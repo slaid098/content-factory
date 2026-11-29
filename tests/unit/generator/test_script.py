@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,11 +38,29 @@ _LOOKS = (
 
 
 class _Writer:
-    """Text model port returning one fixed card answer."""
+    """Text model port returning one card with a unique title per call."""
+
+    def __init__(self) -> None:
+        self.calls = 0
 
     def write(self, system_prompt: str, user_prompt: str = "") -> str:
         del system_prompt, user_prompt
-        return "<result><block>ЗАГОЛОВОК</block><block>Факт\nПанч</block></result>"
+        self.calls += 1
+        return f"<result><block>ЗАГОЛОВОК {self.calls}</block><block>Факт\nПанч</block></result>"
+
+
+class _RepeatWriter:
+    """Text model port that walks a list of titles, repeating the last one."""
+
+    def __init__(self, titles: list[str]) -> None:
+        self._titles = titles
+        self.calls = 0
+
+    def write(self, system_prompt: str, user_prompt: str = "") -> str:
+        del system_prompt, user_prompt
+        title = self._titles[min(self.calls, len(self._titles) - 1)]
+        self.calls += 1
+        return f"<result><block>{title}</block><block>Факт\nПанч</block></result>"
 
 
 class _FailingWriter:
@@ -150,6 +169,21 @@ def test_script_producer_publishes_three_videos(tmp_path: Path, monkeypatch) -> 
     assert len(text_files) == 3
     rotation = next((tmp_path / "generated").rglob("rotation.json"))
     assert '"last_look_id": "graphite"' in rotation.read_text(encoding="utf-8")
+
+
+def test_script_producer_asks_again_when_the_title_repeats(tmp_path: Path, monkeypatch) -> None:
+    _profile(tmp_path)
+    monkeypatch.setattr(script_module, "check_video", lambda *args, **kwargs: None)
+    writer = _RepeatWriter(["ПЕРВЫЙ", "ПЕРВЫЙ", "ВТОРОЙ"])
+
+    artifacts = _producer(writer).produce_layer(_layer(), (), _context(tmp_path, count=2))
+
+    assert [artifact.meta["status"] for artifact in artifacts] == ["done", "done"]
+    assert writer.calls == 3
+    titles = set()
+    for path in (tmp_path / "generated").rglob("text/*.json"):
+        titles.add(json.loads(path.read_text(encoding="utf-8"))["blocks"][0]["lines"][0])
+    assert titles == {"ПЕРВЫЙ", "ВТОРОЙ"}
 
 
 def test_script_producer_marks_text_failure_without_publication(

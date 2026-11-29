@@ -59,7 +59,9 @@ def block_boxes(profile: _Profile, overlay: _Overlay) -> tuple[_TextBox, ...]:
     every next block follows the previous one with ``gap`` of empty frame
     space, and without it the next block sits at ``block2_y`` or ``block1_y +
     gap``. Hug, fixed-width and merged cards move up as a whole to stay in the
-    frame and fail instead of drawing a cut card.
+    frame and fail instead of drawing a cut card. A ``keep_lines`` card
+    shrinks its font so every model line stays one line instead of wrapping
+    into an extra row that would push the stack under the player interface.
 
     Args:
         profile: Loaded profile with frame size and text style.
@@ -75,6 +77,8 @@ def block_boxes(profile: _Profile, overlay: _Overlay) -> tuple[_TextBox, ...]:
     floor = _MIN_HUG_FONT_PX if style.hug_text else _FULL_WIDTH_MIN_FONT_PX
     font_px = max(floor, int(profile.width * style.font_size))
     max_text_width = _text_limit(profile)
+    if style.keep_lines:
+        font_px = _fit_font_px(profile, overlay, font_px, max_text_width)
     boxes: list[_TextBox] = []
     for index, block in enumerate(overlay.blocks):
         number = len(boxes) if style.hug_text else index
@@ -491,6 +495,47 @@ def _wrap_each(
         if line.strip():
             wrapped.extend(_wrap((line,), font, max_width))
     return tuple(wrapped)
+
+
+def _fit_font_px(
+    profile: _Profile,
+    overlay: _Overlay,
+    font_px: int,
+    max_width: int,
+) -> int:
+    """Return the largest font that keeps every model line on one line.
+
+    A ``keep_lines`` card draws a fact and a punch as separate lines. A line
+    wider than the card wraps into a third row and makes the card taller than
+    its siblings, so the whole card shrinks until every line fits. The floor
+    keeps the text readable; a pathologically long line still wraps there.
+    """
+    blocks = [block.lines for block in overlay.blocks if any(line.strip() for line in block.lines)]
+    if not blocks:
+        return font_px
+    style = profile.style
+    floor = _MIN_HUG_FONT_PX if style.hug_text else _FULL_WIDTH_MIN_FONT_PX
+    fitted = font_px
+    while fitted > floor and not _lines_fit(profile, blocks, fitted, max_width):
+        fitted -= 1
+    return fitted
+
+
+def _lines_fit(
+    profile: _Profile,
+    blocks: list[tuple[str, ...]],
+    font_px: int,
+    max_width: int,
+) -> bool:
+    """Return True when every declared line fits the card at *font_px*."""
+    scale = profile.style.cta_scale
+    for position, lines in enumerate(blocks):
+        size = int(font_px * scale) if position else font_px
+        font = _load_font(profile.font, size)
+        for line in lines:
+            if font.getlength(line.strip()) > max_width:
+                return False
+    return True
 
 
 def _chunks(word: str, font: ImageFont.FreeTypeFont, max_width: int) -> list[str]:
