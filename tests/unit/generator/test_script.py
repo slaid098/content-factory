@@ -15,6 +15,7 @@ from tests.unit.generator.helpers import make_profile
 from content_factory.config.settings import GeneratorSettings
 from content_factory.constants import CONTENT_DIR
 from content_factory.exceptions.generator import TextError
+from content_factory.schemas.generator.jade import CRITERIA
 from content_factory.schemas.generator.pipeline import (
     ArtifactKind,
     Layer,
@@ -71,6 +72,19 @@ class _FailingWriter:
         raise TextError("модель недоступна")
 
 
+class _Judge:
+    """Judge port returning the queued scores as the rubric JSON."""
+
+    def __init__(self, scores: list[dict[str, int]]) -> None:
+        self._scores = scores
+        self.calls = 0
+
+    def write(self, system_prompt: str, user_prompt: str = "") -> str:
+        del system_prompt, user_prompt
+        self.calls += 1
+        return json.dumps({"scores": self._scores.pop(0), "reasons": {}})
+
+
 def _profile(tmp_path: Path) -> Any:
     root = tmp_path / "profiles"
     directory = make_profile(
@@ -123,9 +137,10 @@ def _encoder(job: Any) -> None:
     job.output.write_bytes(b"x" * 20_000)
 
 
-def _producer(writer: Any = None) -> ScriptProducer:
+def _producer(writer: Any = None, judge: Any = None) -> ScriptProducer:
     return ScriptProducer(
         writer=writer or _Writer(),
+        judge=judge,
         background=_background,
         renderer=_renderer,
         encoder=_encoder,
@@ -184,6 +199,19 @@ def test_script_producer_asks_again_when_the_title_repeats(tmp_path: Path, monke
     for path in (tmp_path / "generated").rglob("text/*.json"):
         titles.add(json.loads(path.read_text(encoding="utf-8"))["blocks"][0]["lines"][0])
     assert titles == {"ПЕРВЫЙ", "ВТОРОЙ"}
+
+
+def test_script_producer_rewrites_a_card_rejected_by_jade(tmp_path: Path, monkeypatch) -> None:
+    _profile(tmp_path)
+    monkeypatch.setattr(script_module, "check_video", lambda *args, **kwargs: None)
+    writer = _Writer()
+    judge = _Judge([dict.fromkeys(CRITERIA, 5), dict.fromkeys(CRITERIA, 9)])
+
+    artifacts = _producer(writer, judge).produce_layer(_layer(), (), _context(tmp_path, count=1))
+
+    assert [artifact.meta["status"] for artifact in artifacts] == ["done"]
+    assert writer.calls == 2
+    assert judge.calls == 2
 
 
 def test_script_producer_marks_text_failure_without_publication(

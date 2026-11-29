@@ -58,6 +58,25 @@ def test_client_posts_system_prompt_and_returns_content() -> None:
     assert b'"system"' in seen["body"]
 
 
+def test_client_can_use_another_model_and_temperature() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return _chat_response()
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        TextClient(
+            _settings(),
+            client=client,
+            model="glm-5.3-flash",
+            temperature=0.0,
+        ).write("Промпт профиля")
+
+    assert seen["body"]["model"] == "glm-5.3-flash"
+    assert seen["body"]["temperature"] == 0.0
+
+
 def test_client_sends_the_custom_user_message() -> None:
     seen: dict[str, Any] = {}
 

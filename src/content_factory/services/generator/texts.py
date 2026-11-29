@@ -17,11 +17,14 @@ from loguru import logger
 
 from content_factory.config.settings import GeneratorSettings
 from content_factory.exceptions.generator import TextError
+from content_factory.schemas.generator.jade import JadeVerdict
 from content_factory.schemas.generator.text import DEFAULT_USER_MESSAGE, TextWriter
 from content_factory.services.generator.auth import bearer_header
 from content_factory.services.generator.profiles import _Profile, text_prompt
 
-_TEXT_ATTEMPTS = 3
+# A gated card often needs one rewrite after the judge's feedback, so the
+# default leaves room for that without failing the item.
+_TEXT_ATTEMPTS = 4
 _TEXT_PAUSE = 2.0
 _REQUEST_TIMEOUT = 120.0
 # Профильный промпт — доверенный текст с жёстким форматом ответа, его нельзя
@@ -56,11 +59,25 @@ class TextClient:
         *,
         client: httpx.Client | None = None,
         timeout: float = _REQUEST_TIMEOUT,
+        model: str | None = None,
+        temperature: float = 0.9,
     ) -> None:
-        """Store settings; the HTTP client is created on the first request."""
+        """Store settings; the HTTP client is created on the first request.
+
+        Args:
+            settings: Endpoint, key and the default model of the generator.
+            client: Injected HTTP client; production creates its own.
+            timeout: Request timeout in seconds.
+            model: Model of this client; defaults to ``settings.model``. The
+                judge passes ``settings.judge_model`` here.
+            temperature: Sampling temperature. The writer keeps the creative
+                default; the judge passes ``0.0`` for a stable verdict.
+        """
         self._settings = settings
         self._client = client
         self._timeout = timeout
+        self._model = model if model is not None else settings.model
+        self._temperature = temperature
 
     def write(self, system_prompt: str, user_prompt: str = DEFAULT_USER_MESSAGE) -> str:
         """Ask the model for one answer and return its raw text.
@@ -83,7 +100,7 @@ class TextClient:
         if authorization is not None:
             headers["Authorization"] = authorization
         url = f"{self._settings.api_url.rstrip('/')}/chat/completions"
-        payload = _payload(system_prompt, self._settings.model, user_prompt)
+        payload = _payload(system_prompt, self._model, user_prompt, self._temperature)
         try:
             if self._client is None:
                 with httpx.Client(timeout=self._timeout) as http:
@@ -112,10 +129,14 @@ def _bearer(key: str) -> str:
     return bearer_header(key, TextError, "текстовой модели")
 
 
+_Gate = Callable[[_Overlay], JadeVerdict]
+
+
 def generate_overlay(
     profile: _Profile,
     writer: TextWriter,
     *,
+    gate: _Gate | None = None,
     attempts: int = _TEXT_ATTEMPTS,
     pause: float = _TEXT_PAUSE,
     rng: random.Random | None = None,
@@ -126,13 +147,16 @@ def generate_overlay(
     Args:
         profile: _Profile whose ``text_prompt.txt`` drives the model.
         writer: Text model port.
+        gate: Jade gate that scores a parsed card; a rejected card is
+            rewritten with the verdict as feedback. ``None`` skips the gate
+            for photo posts and tests.
         attempts: Total attempts before the item fails.
         pause: Seconds between attempts.
         rng: Random source for prompt spin options.
         sleep: Pause function; tests replace it to stay fast.
 
     Returns:
-        Parsed overlay of one video.
+        Parsed overlay of one video that passed the gate when it is set.
 
     Raises:
         TextError: Every attempt failed. Sources on disk are kept, so the
@@ -141,23 +165,47 @@ def generate_overlay(
     randomizer = rng or random.Random()  # noqa: S311 — prompt variety, not secrets
     waiter = sleep or time.sleep
     prompt = _spin(text_prompt(profile), randomizer)
+    feedback = ""
     last = "пустой ответ"
     for attempt in range(1, max(1, attempts) + 1):
         try:
-            raw = writer.write(prompt)
+            raw = writer.write(prompt, feedback) if feedback else writer.write(prompt)
         except TextError as ex:
             last = str(ex)
         else:
-            overlays = parse_overlays(raw)
-            if overlays:
-                return overlays[0]
-            last = "ответ модели не разобрался"
+            overlay, feedback, last = _candidate(profile, raw, gate)
+            if overlay is not None:
+                return overlay
         logger.bind(profile=profile.name, attempt=attempt, error=last).warning(
             "Текст не получен — повтор"
         )
         if attempt < attempts:
             waiter(pause)
     raise TextError(f"текст для {profile.name} не получен за {attempts} попытки: {last}")
+
+
+def _candidate(
+    profile: _Profile,
+    raw: str,
+    gate: _Gate | None,
+) -> tuple[_Overlay | None, str, str]:
+    """Return an accepted card, the next feedback and the failure reason."""
+    overlays = parse_overlays(raw)
+    if not overlays:
+        return None, "", "ответ модели не разобрался"
+    overlay = overlays[0]
+    if gate is None:
+        return overlay, "", ""
+    try:
+        verdict = gate(overlay)
+    except TextError as ex:
+        return None, "", f"судья недоступен: {ex}"
+    if verdict.passed:
+        return overlay, "", ""
+    logger.bind(profile=profile.name, score=verdict.score, failed=verdict.failed).warning(
+        "Jade: текст отклонён"
+    )
+    return None, verdict.feedback(), verdict.summary()
 
 
 def parse_overlays(raw: str) -> tuple[_Overlay, ...]:
@@ -315,6 +363,7 @@ def _payload(
     system_prompt: str,
     model: str,
     user_prompt: str = DEFAULT_USER_MESSAGE,
+    temperature: float = 0.9,
 ) -> dict[str, Any]:
     """Build the OpenAI-compatible chat-completions payload."""
     return {
@@ -323,7 +372,7 @@ def _payload(
             {"role": "system", "content": system_prompt[:_MAX_DATA_LENGTH]},
             {"role": "user", "content": user_prompt},
         ],
-        "temperature": 0.9,
+        "temperature": temperature,
         "stream": False,
     }
 

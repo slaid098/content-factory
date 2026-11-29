@@ -30,6 +30,7 @@ from content_factory.schemas.generator.pipeline import (
 )
 from content_factory.schemas.generator.text import TextWriter
 from content_factory.services.generator.background import render_background, validate_background
+from content_factory.services.generator.jade import card_gate
 from content_factory.services.generator.media import run as run_media
 from content_factory.services.generator.overlay import render_card
 from content_factory.services.generator.plan import plan_batch, validate_count
@@ -44,6 +45,7 @@ from content_factory.services.generator.rotation import (
 )
 from content_factory.services.generator.texts import (
     TextClient,
+    _Gate,
     _Overlay,
     generate_overlay,
     load_overlay,
@@ -99,6 +101,7 @@ class ScriptProducer:
         self,
         *,
         writer: TextWriter | None = None,
+        judge: TextWriter | None = None,
         renderer: Callable[..., Image.Image] | None = None,
         background: _BackgroundRenderer | None = None,
         encoder: _Encoder | None = None,
@@ -107,14 +110,27 @@ class ScriptProducer:
 
         Args:
             writer: Text model port; defaults to :class:`TextClient`.
+            judge: Jade judge port; defaults to a zero-temperature client on
+                ``settings.judge_model``. A test that injects ``writer`` also
+                injects the judge, so an injected writer never calls the
+                network.
             renderer: Card renderer; defaults to ``overlay.render_card``.
             background: Background renderer; defaults to ``render_background``.
             encoder: ffmpeg cut; defaults to the module encoder.
         """
         self._writer = writer
+        self._judge = judge
         self._renderer = renderer or render_card
         self._background = background or render_background
         self._encoder = encoder or _encode
+
+    def _judge_client(self, settings: Any) -> TextWriter | None:
+        """Build the Jade judge; an injected writer disables the gate."""
+        if self._judge is not None:
+            return self._judge
+        if self._writer is not None:
+            return None
+        return TextClient(settings, model=settings.judge_model, temperature=0.0)
 
     def plan_layer(self, layer: Layer, context: PipelineContext) -> tuple[Artifact, ...]:
         """Plan names, looks, seeds and lengths of every profile."""
@@ -149,6 +165,7 @@ class ScriptProducer:
         del inputs
         validate_count(context.count)
         writer = self._writer or TextClient(context.settings)
+        judge = self._judge_client(context.settings)
         planned = context.planned.get(layer.name)
         artifacts: list[Artifact] = []
         last_look: dict[str, str] = {}
@@ -163,9 +180,10 @@ class ScriptProducer:
                 else list(_fallback_plan(loaded, run_dir, context))
             )
             used_titles = _saved_titles(run_dir)
+            gate = card_gate(loaded, judge) if judge is not None else None
             for artifact in own:
                 produced = self._produce_item(
-                    loaded, artifact, run_dir, writer, context, used_titles
+                    loaded, artifact, run_dir, writer, gate, context, used_titles
                 )
                 artifacts.append(produced)
                 if produced.meta.get("status") == "done":
@@ -181,6 +199,7 @@ class ScriptProducer:
         artifact: Artifact,
         run_dir: Path,
         writer: TextWriter,
+        gate: _Gate | None,
         context: PipelineContext,
         used_titles: set[str],
     ) -> Artifact:
@@ -191,6 +210,7 @@ class ScriptProducer:
                 profile,
                 artifact,
                 writer,
+                gate,
                 self._renderer,
                 self._background,
                 self._encoder,
@@ -288,6 +308,7 @@ def _render_item(
     profile: Any,
     artifact: Artifact,
     writer: TextWriter,
+    gate: _Gate | None,
     renderer: Callable[..., Image.Image],
     background: _BackgroundRenderer,
     encoder: _Encoder,
@@ -308,7 +329,7 @@ def _render_item(
         raise GeneratorError(f"у профиля {profile.name} нет карточки {look_id!r}")
     validate_background(look)
     seconds = _seconds(frames, profile.fps)
-    overlay = _card(profile, writer, run_dir, artifact, final, used_titles)
+    overlay = _card(profile, writer, gate, run_dir, artifact, final, used_titles)
     if not _reusable(final, seconds, profile):
         _build(
             profile,
@@ -350,6 +371,7 @@ def _item_meta(artifact: Artifact) -> tuple[str, int, int]:
 def _card(
     profile: Any,
     writer: TextWriter,
+    gate: _Gate | None,
     run_dir: Path,
     artifact: Artifact,
     final: Path,
@@ -359,7 +381,7 @@ def _card(
     text_path = run_dir / _TEXT_DIR / f"{Path(artifact.item).stem}.json"
     overlay = load_overlay(text_path)
     if overlay is None:
-        overlay = _fresh_overlay(profile, writer, used_titles)
+        overlay = _fresh_overlay(profile, writer, gate, used_titles)
         save_overlay(text_path, overlay)
         final.unlink(missing_ok=True)
     _require_blocks(overlay)
@@ -389,20 +411,25 @@ def _title(overlay: _Overlay | None) -> str:
     return " ".join(overlay.blocks[0].lines).strip().casefold()
 
 
-def _fresh_overlay(profile: Any, writer: TextWriter, used_titles: set[str]) -> _Overlay:
+def _fresh_overlay(
+    profile: Any,
+    writer: TextWriter,
+    gate: _Gate | None,
+    used_titles: set[str],
+) -> _Overlay:
     """Generate a card whose title is not used by another video of the run.
 
     The model picks one theme of the profile prompt per call, so two videos of
     one batch can get the same title. A repeated title is asked again; after
     ``_TITLE_TRIES`` answers the last one is kept rather than failing the item.
     """
-    overlay = generate_overlay(profile, writer)
+    overlay = generate_overlay(profile, writer, gate=gate)
     for _ in range(_TITLE_TRIES - 1):
         title = _title(overlay)
         if not title or title not in used_titles:
             return overlay
         logger.bind(profile=profile.name, title=title).warning("Заголовок повторился — ещё текст")
-        overlay = generate_overlay(profile, writer)
+        overlay = generate_overlay(profile, writer, gate=gate)
     return overlay
 
 

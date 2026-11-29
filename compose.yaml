@@ -111,6 +111,7 @@ services:
       TITLES_MODEL: ${TITLES_MODEL:-deepseek-v4.1-flash}
       VAST_API_TOKEN: ${VAST_API_TOKEN:-}
       GENERATOR_MODEL: ${GENERATOR_MODEL:-deepseek-v4.1-flash}
+      GENERATOR_JUDGE_MODEL: ${GENERATOR_JUDGE_MODEL:-deepseek-v4.1-flash}
       GENERATOR_MAX_COST_PER_HOUR: ${GENERATOR_MAX_COST_PER_HOUR:-}
     volumes:
       - ./app_data:/app/app_data

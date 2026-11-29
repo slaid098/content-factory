@@ -25,6 +25,7 @@ from content_factory.schemas.generator.text import TextWriter
 from content_factory.services import production
 from content_factory.services.generator import (
     comfy,
+    jade,
     media,
     overlay,
     profiles,
@@ -48,6 +49,7 @@ from content_factory.services.generator.report import (
     _write_report,
 )
 from content_factory.services.generator.session_factory import _production_sessions
+from content_factory.services.generator.texts import _Gate
 from content_factory.services.generator.workflow import workflow_builder
 from content_factory.utils.run_id import profile_run_dir
 
@@ -295,6 +297,18 @@ def _remote_verifier(
     return verify
 
 
+def _jade_gate(
+    profile: _Profile,
+    settings: GeneratorSettings,
+    text_writer: TextWriter | None,
+) -> _Gate | None:
+    """Build the Jade gate unless a test writer replaced the production one."""
+    if text_writer is not None:
+        return None
+    judge = texts.TextClient(settings, model=settings.judge_model, temperature=0.0)
+    return jade.card_gate(profile, judge)
+
+
 def _postprocess(
     profile: _Profile,
     layer: Layer,
@@ -309,6 +323,7 @@ def _postprocess(
 ) -> None:
     """Generate texts, overlay cards, mix music and check every mp4."""
     writer = text_writer or texts.TextClient(settings)
+    gate = _jade_gate(profile, settings, text_writer)
     by_file = {entry.file: entry for entry in report.items}
     for result in results:
         item = by_file.get(result.item.filename)
@@ -330,6 +345,7 @@ def _postprocess(
                     result.path,
                     run_dir,
                     writer,
+                    gate,
                     rng,
                     data_root,
                     journal,
@@ -421,6 +437,7 @@ def _finish_item(
     source: Path,
     run_dir: Path,
     writer: TextWriter,
+    gate: _Gate | None,
     rng: random.Random,
     data_root: Path,
     journal: RunJournal | None = None,
@@ -429,7 +446,7 @@ def _finish_item(
     """Run the local stages of one video and publish its final into the stock."""
     if item.frames is None:
         raise GeneratorError(f"у ролика {item.file} не задано число кадров")
-    card = _load_or_generate_card(profile, item, run_dir, writer, rng, journal is not None)
+    card = _load_or_generate_card(profile, item, run_dir, writer, gate, rng, journal is not None)
     audio = _choose_audio(profile, item, run_dir, rng, journal is not None)
     final = run_dir / _FINAL_DIR / item.file
     overlay.mix(profile, card, source, final, audio)
@@ -453,6 +470,7 @@ def _load_or_generate_card(
     item: RunItem,
     run_dir: Path,
     writer: TextWriter,
+    gate: _Gate | None,
     rng: random.Random,
     reuse: bool,
 ) -> texts._Overlay:
@@ -462,7 +480,7 @@ def _load_or_generate_card(
         saved = texts.load_overlay(path)
         if saved is not None:
             return saved
-    card = texts.generate_overlay(profile, writer, rng=rng)
+    card = texts.generate_overlay(profile, writer, gate=gate, rng=rng)
     texts.save_overlay(path, card)
     return card
 
