@@ -105,6 +105,12 @@ def test_card_is_the_builtin_photo_producer() -> None:
     assert producer.supported_outputs == frozenset({ArtifactKind.PHOTO})
 
 
+def test_script_is_the_builtin_cpu_video_producer() -> None:
+    assert "script" in registry.available()
+    producer = registry.resolve("script")
+    assert producer.supported_outputs == frozenset({ArtifactKind.VIDEO})
+
+
 def test_layer_registry_can_be_injected_and_reset() -> None:
     local = ProducerRegistry()
     assert local.available() == ()
@@ -134,7 +140,7 @@ def test_process_registry_restores_builtins_after_injection() -> None:
     assert "fake" in registry.available()
 
     registry.reset()
-    assert registry.available() == ("card", "vast")
+    assert registry.available() == ("card", "script", "vast")
 
 
 def test_qa_builtins_have_their_pipeline_stages() -> None:

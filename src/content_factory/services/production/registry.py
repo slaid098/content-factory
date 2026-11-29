@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from content_factory.services.production.card import CardProducer
 
 VAST_PRODUCER = "vast"
+SCRIPT_PRODUCER = "script"
 _CARD_PRODUCER = "card"
 
 _ProducerFactory = Callable[[], LayerProducer]
@@ -59,6 +60,13 @@ def _card() -> LayerProducer:
     return CardProducer()
 
 
+def _script() -> LayerProducer:
+    """Build the layer producer of short videos on the CPU."""
+    from content_factory.services.production.script import ScriptProducer
+
+    return ScriptProducer()
+
+
 def card_producer(writer: TextWriter | None = None) -> CardProducer:
     """Build a photo producer with an optional text-model port.
 
@@ -72,6 +80,7 @@ def card_producer(writer: TextWriter | None = None) -> CardProducer:
 
 _BUILTINS: Mapping[str, _ProducerFactory] = {
     VAST_PRODUCER: _vast,
+    SCRIPT_PRODUCER: _script,
     _CARD_PRODUCER: _card,
 }
 
@@ -154,6 +163,7 @@ def reset() -> None:
 
 __all__ = [
     "ProducerRegistry",
+    "SCRIPT_PRODUCER",
     "available",
     "card_producer",
     "default_producers",

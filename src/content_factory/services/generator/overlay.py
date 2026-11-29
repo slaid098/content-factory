@@ -84,7 +84,11 @@ def block_boxes(profile: _Profile, overlay: _Overlay) -> tuple[_TextBox, ...]:
             _cta_line_height(font_px, style.cta_scale) if is_cta else _line_height(style, font_px)
         )
         font = _load_font(profile.font, block_px)
-        lines = _wrap(block.lines, font, max_text_width)
+        lines = (
+            _wrap_each(block.lines, font, max_text_width)
+            if style.keep_lines
+            else _wrap(block.lines, font, max_text_width)
+        )
         if not lines:
             continue
         y_pct = style.block1_y if number == 0 else _second_y(style)
@@ -469,6 +473,23 @@ def _wrap(
             current = word
     if current:
         wrapped.append(current)
+    return tuple(wrapped)
+
+
+def _wrap_each(
+    lines: tuple[str, ...],
+    font: ImageFont.FreeTypeFont,
+    max_width: int,
+) -> tuple[str, ...]:
+    """Wrap every model line on its own, keeping the explicit line breaks.
+
+    A profile with ``keep_lines`` writes a fact and a punch as two lines of
+    one block; joining them into a paragraph would break that rhythm.
+    """
+    wrapped: list[str] = []
+    for line in lines:
+        if line.strip():
+            wrapped.extend(_wrap((line,), font, max_width))
     return tuple(wrapped)
 
 

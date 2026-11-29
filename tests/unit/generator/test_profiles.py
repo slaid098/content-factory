@@ -370,6 +370,7 @@ def test_overlay_card_options_default_to_the_old_look(tmp_path: Path) -> None:
     assert profile.style.cta_scale == 1.0
     assert profile.style.cta_divider is False
     assert profile.style.merge_blocks is False
+    assert profile.style.keep_lines is False
 
 
 def test_overlay_card_options_are_read(tmp_path: Path) -> None:
@@ -381,6 +382,7 @@ def test_overlay_card_options_are_read(tmp_path: Path) -> None:
             "cta_scale": 1.5,
             "cta_divider": True,
             "merge_blocks": True,
+            "keep_lines": True,
         },
     )
 
@@ -389,6 +391,7 @@ def test_overlay_card_options_are_read(tmp_path: Path) -> None:
     assert profile.style.cta_scale == 1.5
     assert profile.style.cta_divider is True
     assert profile.style.merge_blocks is True
+    assert profile.style.keep_lines is True
 
 
 @pytest.mark.parametrize("value", [0.2, 0.9])
@@ -474,7 +477,7 @@ def test_bad_gap_fails_before_rent(tmp_path: Path, value: float) -> None:
         load_profile("dating/profile_2", tmp_path / "profiles")
 
 
-@pytest.mark.parametrize("key", ["hug_text", "cta_divider", "merge_blocks"])
+@pytest.mark.parametrize("key", ["hug_text", "cta_divider", "merge_blocks", "keep_lines"])
 def test_card_flags_must_be_boolean(tmp_path: Path, key: str) -> None:
     fixture_profile(tmp_path / "profiles")
     _rewrite(tmp_path / "profiles", **{key: "false"})

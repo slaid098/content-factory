@@ -81,6 +81,7 @@ class _OverlayStyle:
     block2_y: float | None = None
     gap: float = 0.05
     hug_text: bool = False
+    keep_lines: bool = False
     max_text_width: float = _DEFAULT_MAX_TEXT_WIDTH
     card_width: float | None = None
     text_pad_x: float = 0.04
@@ -479,6 +480,7 @@ def _overlay_style(data: Mapping[str, Any]) -> _OverlayStyle:
         block2_y=_optional_number(data.get("block2_y")),
         gap=_ratio(data, "gap", 0.05, 0, 1),
         hug_text=hug_text,
+        keep_lines=_bool_or(data.get("keep_lines"), False, "keep_lines"),
         max_text_width=_ratio(data, "max_text_width", _DEFAULT_MAX_TEXT_WIDTH, 0.2, 0.9),
         card_width=card_width,
         text_pad_x=_ratio(data, "text_pad_x", 0.04, 0.01, 0.10),
