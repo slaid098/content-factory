@@ -61,6 +61,7 @@ _FADE_IN = 0.25
 _FADE_OUT = 0.25
 _AUDIO_FADE_IN = 0.35
 _AUDIO_FADE_OUT = 0.45
+_TITLE_TRIES = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,8 +162,11 @@ class ScriptProducer:
                 if planned is not None
                 else list(_fallback_plan(loaded, run_dir, context))
             )
+            used_titles = _saved_titles(run_dir)
             for artifact in own:
-                produced = self._produce_item(loaded, artifact, run_dir, writer, context)
+                produced = self._produce_item(
+                    loaded, artifact, run_dir, writer, context, used_titles
+                )
                 artifacts.append(produced)
                 if produced.meta.get("status") == "done":
                     look_id = produced.meta.get("look_id")
@@ -178,6 +182,7 @@ class ScriptProducer:
         run_dir: Path,
         writer: TextWriter,
         context: PipelineContext,
+        used_titles: set[str],
     ) -> Artifact:
         """Produce, check and publish one video; failures stay on the artifact."""
         final = run_dir / _FINAL_DIR / artifact.item
@@ -192,6 +197,7 @@ class ScriptProducer:
                 final,
                 run_dir,
                 context,
+                used_titles,
             )
         except _FAILURES as ex:
             return _failed(profile, artifact, final, context, ex)
@@ -288,6 +294,7 @@ def _render_item(
     final: Path,
     run_dir: Path,
     context: PipelineContext,
+    used_titles: set[str],
 ) -> int:
     """Generate, check and publish one video; return its size in bytes.
 
@@ -301,7 +308,7 @@ def _render_item(
         raise GeneratorError(f"у профиля {profile.name} нет карточки {look_id!r}")
     validate_background(look)
     seconds = _seconds(frames, profile.fps)
-    overlay = _card(profile, writer, run_dir, artifact, final)
+    overlay = _card(profile, writer, run_dir, artifact, final, used_titles)
     if not _reusable(final, seconds, profile):
         _build(
             profile,
@@ -346,15 +353,56 @@ def _card(
     run_dir: Path,
     artifact: Artifact,
     final: Path,
+    used_titles: set[str],
 ) -> _Overlay:
     """Return the saved text card, generating and storing it on first use."""
     text_path = run_dir / _TEXT_DIR / f"{Path(artifact.item).stem}.json"
     overlay = load_overlay(text_path)
     if overlay is None:
-        overlay = generate_overlay(profile, writer)
+        overlay = _fresh_overlay(profile, writer, used_titles)
         save_overlay(text_path, overlay)
         final.unlink(missing_ok=True)
     _require_blocks(overlay)
+    title = _title(overlay)
+    if title:
+        used_titles.add(title)
+    return overlay
+
+
+def _saved_titles(run_dir: Path) -> set[str]:
+    """Return the titles of the cards already generated in this run."""
+    directory = run_dir / _TEXT_DIR
+    if not directory.is_dir():
+        return set()
+    titles: set[str] = set()
+    for path in sorted(directory.glob("*.json")):
+        title = _title(load_overlay(path))
+        if title:
+            titles.add(title)
+    return titles
+
+
+def _title(overlay: _Overlay | None) -> str:
+    """Return the normalised first block of a card as its title."""
+    if overlay is None or not overlay.blocks:
+        return ""
+    return " ".join(overlay.blocks[0].lines).strip().casefold()
+
+
+def _fresh_overlay(profile: Any, writer: TextWriter, used_titles: set[str]) -> _Overlay:
+    """Generate a card whose title is not used by another video of the run.
+
+    The model picks one theme of the profile prompt per call, so two videos of
+    one batch can get the same title. A repeated title is asked again; after
+    ``_TITLE_TRIES`` answers the last one is kept rather than failing the item.
+    """
+    overlay = generate_overlay(profile, writer)
+    for _ in range(_TITLE_TRIES - 1):
+        title = _title(overlay)
+        if not title or title not in used_titles:
+            return overlay
+        logger.bind(profile=profile.name, title=title).warning("Заголовок повторился — ещё текст")
+        overlay = generate_overlay(profile, writer)
     return overlay
 
 

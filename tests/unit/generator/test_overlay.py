@@ -355,6 +355,25 @@ def test_keep_lines_preserves_the_model_breaks(tmp_path: Path, monkeypatch) -> N
     assert boxes[0].lines == ("Факт сцены", "Панч читателя")
 
 
+def test_keep_lines_shrinks_the_font_instead_of_wrapping(tmp_path: Path, monkeypatch) -> None:
+    profile = fixture_profile(
+        tmp_path / "profiles",
+        hug_text=True,
+        max_text_width=0.75,
+        extra={"size": 0.06},
+    )
+    profile = replace(profile, style=replace(profile.style, keep_lines=True))
+    _patch_font(monkeypatch)
+    fact = "Очень длинная строка факта, которая не помещается"
+    punch = "Короткий панч"
+    card = _Overlay(blocks=(_TextBlock(lines=(fact, punch)),))
+
+    boxes = block_boxes(profile, card)
+
+    assert boxes[0].lines == (fact, punch)
+    assert boxes[0].font_px < int(profile.width * profile.style.font_size)
+
+
 def test_hug_paragraph_has_no_single_word_lines(tmp_path: Path, monkeypatch) -> None:
     profile = fixture_profile(tmp_path / "profiles", hug_text=True, max_text_width=0.6)
     _patch_font(monkeypatch)
