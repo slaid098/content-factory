@@ -21,7 +21,7 @@ def test_cli_applies_migrations_and_is_idempotent(
     get_settings.cache_clear()
 
     assert main() == 0
-    assert "применено: 0001, 0002, 0003, 0004, 0005, 0006" in capsys.readouterr().out
+    assert "применено: 0001, 0002, 0003, 0004, 0005, 0006, 0007" in capsys.readouterr().out
 
     db_path = tmp_path / "db" / "db.sqlite3"
     assert db_path.is_file()
@@ -35,12 +35,13 @@ def test_cli_applies_migrations_and_is_idempotent(
             "0004",
             "0005",
             "0006",
+            "0007",
         ]
     finally:
         connection.close()
 
     assert main() == 0
-    assert "применено: 0001, 0002, 0003, 0004, 0005, 0006" in capsys.readouterr().out
+    assert "применено: 0001, 0002, 0003, 0004, 0005, 0006, 0007" in capsys.readouterr().out
 
 
 def test_cli_failure_hides_the_destination_password(

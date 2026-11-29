@@ -9,6 +9,7 @@ MIGRATION_MODULES = (
     "content_factory.db.migrations.0004_trusted_devices",
     "content_factory.db.migrations.0005_generator_servers",
     "content_factory.db.migrations.0006_generator_runs",
+    "content_factory.db.migrations.0007_generator_seed_bigint",
 )
 
 __all__ = ["MIGRATION_MODULES"]

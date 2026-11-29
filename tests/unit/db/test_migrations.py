@@ -163,3 +163,38 @@ def test_generator_servers_migration_is_idempotent_and_keeps_contract_unique(
             connection.execute(insert, ("s4", "ready", "t0", "t0", "c1"))
     finally:
         connection.close()
+
+
+class _RecordingPostgres:
+    """Record the statements of a PostgreSQL-only migration."""
+
+    dialect = "postgres"
+
+    def __init__(self) -> None:
+        self.sql: list[str] = []
+
+    def execute(self, sql: str, params: object = ()) -> _EmptyCursor:
+        self.sql.append(sql)
+        return _EmptyCursor()
+
+
+class _StrictSqlite:
+    """Reject every statement: SQLite must keep its 64-bit seed as is."""
+
+    dialect = "sqlite"
+
+    def execute(self, sql: str, params: object = ()) -> _EmptyCursor:
+        raise AssertionError(f"unexpected statement: {sql}")
+
+
+def test_seed_column_is_widened_on_postgres_only() -> None:
+    migration = importlib.import_module("content_factory.db.migrations.0007_generator_seed_bigint")
+
+    postgres = _RecordingPostgres()
+    migration.apply(postgres)
+
+    assert len(postgres.sql) == 1
+    assert "ALTER TABLE generator_items" in postgres.sql[0]
+    assert "TYPE BIGINT" in postgres.sql[0]
+
+    migration.apply(_StrictSqlite())
