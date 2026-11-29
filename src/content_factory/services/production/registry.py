@@ -62,7 +62,7 @@ def _card() -> LayerProducer:
 
 def _script() -> LayerProducer:
     """Build the layer producer of short videos on the CPU."""
-    from content_factory.services.production.script import ScriptProducer
+    from content_factory.services.generator.service import ScriptProducer
 
     return ScriptProducer()
 

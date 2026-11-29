@@ -29,32 +29,27 @@ from content_factory.schemas.generator.pipeline import (
     PipelineContext,
 )
 from content_factory.schemas.generator.text import TextWriter
-from content_factory.services.generator import (
-    TextClient,
-    check_video,
-    generate_overlay,
-    load_overlay,
-    load_profile,
-    media,
-    plan_batch,
-    profile_slug,
-    render_card,
-    save_overlay,
-    validate_count,
-)
-from content_factory.services.generator.background import (
-    render_background,
-    validate_background,
-)
+from content_factory.services.generator.background import render_background, validate_background
+from content_factory.services.generator.media import run as run_media
+from content_factory.services.generator.overlay import render_card
+from content_factory.services.generator.plan import plan_batch, validate_count
+from content_factory.services.generator.profiles import load_profile, profile_slug
 from content_factory.services.generator.publish import publish_stock
+from content_factory.services.generator.qa import check_video
 from content_factory.services.generator.rotation import (
     advance_cursor,
     cursor_path,
     read_cursor_state,
     read_profile_cursor,
 )
-from content_factory.services.generator.texts import _Overlay
-from content_factory.services.production.paths import context_run_dir
+from content_factory.services.generator.texts import (
+    TextClient,
+    _Overlay,
+    generate_overlay,
+    load_overlay,
+    save_overlay,
+)
+from content_factory.utils.run_id import profile_run_dir
 
 _FINAL_DIR = "final"
 _TEXT_DIR = "text"
@@ -84,6 +79,14 @@ class _EncodeJob:
 
 _Encoder = Callable[[_EncodeJob], None]
 _BackgroundRenderer = Callable[[tuple[int, int], Any, int], Image.Image]
+_FAILURES = (
+    GeneratorError,
+    OSError,
+    UnicodeError,
+    Image.DecompressionBombError,
+    MemoryError,
+    OverflowError,
+)
 
 
 class ScriptProducer:
@@ -118,7 +121,7 @@ class ScriptProducer:
         artifacts: list[Artifact] = []
         for profile in context.profiles:
             loaded = load_profile(profile.name, context.data_dir / PROFILES_DIR)
-            run_dir = context_run_dir(context, loaded.language, profile_slug(loaded))
+            run_dir = _run_dir(context, loaded.language, profile_slug(loaded))
             cursor = read_profile_cursor(
                 context.settings.output_dir,
                 loaded.language,
@@ -152,7 +155,7 @@ class ScriptProducer:
         for profile in context.profiles:
             loaded = load_profile(profile.name, context.data_dir / PROFILES_DIR)
             loaded_by_name[loaded.name] = loaded
-            run_dir = context_run_dir(context, loaded.language, profile_slug(loaded))
+            run_dir = _run_dir(context, loaded.language, profile_slug(loaded))
             own = (
                 [artifact for artifact in planned if artifact.profile == loaded.name]
                 if planned is not None
@@ -190,20 +193,8 @@ class ScriptProducer:
                 run_dir,
                 context,
             )
-        except (
-            GeneratorError,
-            OSError,
-            UnicodeError,
-            Image.DecompressionBombError,
-            MemoryError,
-            OverflowError,
-        ) as ex:
-            logger.bind(file=artifact.item, error=str(ex), error_type=type(ex).__name__).error(
-                "Ролик не собран"
-            )
-            if context.journal is not None:
-                context.journal.failed(context.run_id, profile.name, artifact.item, str(ex))
-            return _artifact(profile, artifact, final, "failed", str(ex))
+        except _FAILURES as ex:
+            return _failed(profile, artifact, final, context, ex)
         logger.bind(file=artifact.item).info("Ролик готов")
         return _artifact(profile, artifact, final, "done", None, size)
 
@@ -282,6 +273,11 @@ def _fallback_plan(profile: Any, run_dir: Path, context: PipelineContext) -> tup
     )
 
 
+def _run_dir(context: PipelineContext, language: str, slug: str) -> Path:
+    """Return the run directory of one profile of the group."""
+    return profile_run_dir(context.settings.output_dir, language, slug, context.run_id)
+
+
 def _render_item(
     profile: Any,
     artifact: Artifact,
@@ -299,6 +295,37 @@ def _render_item(
     video that is already on disk is accepted only when it passes the same
     checks; otherwise it is rebuilt.
     """
+    look_id, seed, frames = _item_meta(artifact)
+    look = next((item for item in profile.looks if item.id == look_id), None)
+    if look is None:
+        raise GeneratorError(f"у профиля {profile.name} нет карточки {look_id!r}")
+    validate_background(look)
+    seconds = _seconds(frames, profile.fps)
+    overlay = _card(profile, writer, run_dir, artifact, final)
+    if not _reusable(final, seconds, profile):
+        _build(
+            profile,
+            renderer,
+            background,
+            encoder,
+            final,
+            run_dir,
+            artifact,
+            overlay,
+            look,
+            seed,
+            frames,
+        )
+    _publish(profile, artifact, final, context)
+    return final.stat().st_size
+
+
+def _item_meta(artifact: Artifact) -> tuple[str, int, int]:
+    """Return the look id, seed and frame count of one planned video.
+
+    Raises:
+        GeneratorError: The artifact is missing one of the planned values.
+    """
     look_id = artifact.meta.get("look_id")
     seed = artifact.meta.get("seed")
     frames = artifact.meta.get("frames")
@@ -310,12 +337,17 @@ def _render_item(
         or not isinstance(frames, int)
     ):
         raise GeneratorError(f"у ролика {artifact.item} нет look_id, seed или frames")
-    look = next((item for item in profile.looks if item.id == look_id), None)
-    if look is None:
-        raise GeneratorError(f"у профиля {profile.name} нет карточки {look_id!r}")
-    validate_background(look)
-    seconds = _seconds(frames, profile.fps)
-    expect_audio = bool(profile.audio_tracks)
+    return look_id, seed, frames
+
+
+def _card(
+    profile: Any,
+    writer: TextWriter,
+    run_dir: Path,
+    artifact: Artifact,
+    final: Path,
+) -> _Overlay:
+    """Return the saved text card, generating and storing it on first use."""
     text_path = run_dir / _TEXT_DIR / f"{Path(artifact.item).stem}.json"
     overlay = load_overlay(text_path)
     if overlay is None:
@@ -323,52 +355,78 @@ def _render_item(
         save_overlay(text_path, overlay)
         final.unlink(missing_ok=True)
     _require_blocks(overlay)
-    if final.is_file():
-        try:
-            check_video(
-                final,
-                seconds,
-                expect_audio=expect_audio,
-                width=profile.width,
-                height=profile.height,
-            )
-        except QaError:
-            final.unlink(missing_ok=True)
+    return overlay
+
+
+def _reusable(final: Path, seconds: float, profile: Any) -> bool:
+    """Return True when a finished file is on disk and still passes the check."""
     if not final.is_file():
-        background_path = run_dir / _BACKGROUND_DIR / f"{Path(artifact.item).stem}.png"
-        card_path = run_dir / _CARD_DIR / f"{Path(artifact.item).stem}.png"
-        _write_background(profile, background, background_path, look, seed)
-        _write_card(profile, renderer, card_path, overlay)
-        temporary = final.with_name(f".{final.stem}.tmp{final.suffix}")
-        try:
-            encoder(
-                _EncodeJob(
-                    background=background_path,
-                    card=card_path,
-                    audio=_audio(profile, seed),
-                    output=temporary,
-                    frames=frames,
-                    fps=profile.fps,
-                    width=profile.width,
-                    height=profile.height,
-                )
-            )
-            check_video(
-                temporary,
-                seconds,
-                expect_audio=expect_audio,
+        return False
+    try:
+        _check(final, seconds, profile)
+    except QaError:
+        final.unlink(missing_ok=True)
+        return False
+    return True
+
+
+def _build(
+    profile: Any,
+    renderer: Callable[..., Image.Image],
+    background: _BackgroundRenderer,
+    encoder: _Encoder,
+    final: Path,
+    run_dir: Path,
+    artifact: Artifact,
+    overlay: _Overlay,
+    look: Any,
+    seed: int,
+    frames: int,
+) -> None:
+    """Draw the frames, encode the video and require it to pass the checks."""
+    stem = Path(artifact.item).stem
+    background_path = run_dir / _BACKGROUND_DIR / f"{stem}.png"
+    card_path = run_dir / _CARD_DIR / f"{stem}.png"
+    _write_background(profile, background, background_path, look, seed)
+    _write_card(profile, renderer, card_path, overlay)
+    temporary = final.with_name(f".{final.stem}.tmp{final.suffix}")
+    try:
+        encoder(
+            _EncodeJob(
+                background=background_path,
+                card=card_path,
+                audio=_audio(profile, seed),
+                output=temporary,
+                frames=frames,
+                fps=profile.fps,
                 width=profile.width,
                 height=profile.height,
             )
-            temporary.replace(final)
-        finally:
-            temporary.unlink(missing_ok=True)
+        )
+        _check(temporary, _seconds(frames, profile.fps), profile)
+        temporary.replace(final)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _check(final: Path, seconds: float, profile: Any) -> None:
+    """Run the mp4 check of one finished file against the profile."""
+    check_video(
+        final,
+        seconds,
+        expect_audio=bool(profile.audio_tracks),
+        width=profile.width,
+        height=profile.height,
+    )
+
+
+def _publish(profile: Any, artifact: Artifact, final: Path, context: PipelineContext) -> None:
+    """Record the final video and hard-link it into the stock."""
     if context.journal is not None:
         context.journal.postprocessing(context.run_id, profile.name, artifact.item, str(final))
     publish_stock(profile, final, context.data_dir)
     if context.journal is not None:
         context.journal.published(context.run_id, profile.name, artifact.item)
-    return final.stat().st_size
 
 
 def _write_background(
@@ -511,7 +569,23 @@ def _encode(job: _EncodeJob) -> None:
         "+faststart",
         str(job.output),
     ]
-    media.run(command)
+    run_media(command)
+
+
+def _failed(
+    profile: Any,
+    artifact: Artifact,
+    final: Path,
+    context: PipelineContext,
+    error: Exception,
+) -> Artifact:
+    """Log one failed item, journal it and mark its artifact failed."""
+    logger.bind(file=artifact.item, error=str(error), error_type=type(error).__name__).error(
+        "Ролик не собран"
+    )
+    if context.journal is not None:
+        context.journal.failed(context.run_id, profile.name, artifact.item, str(error))
+    return _artifact(profile, artifact, final, "failed", str(error))
 
 
 def _artifact(

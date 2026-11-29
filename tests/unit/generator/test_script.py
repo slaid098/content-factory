@@ -19,9 +19,9 @@ from content_factory.schemas.generator.pipeline import (
     Layer,
     PipelineContext,
 )
+from content_factory.services.generator import script as script_module
 from content_factory.services.generator.profiles import load_profile
-from content_factory.services.production import script as script_module
-from content_factory.services.production.script import ScriptProducer
+from content_factory.services.generator.script import ScriptProducer
 
 _RUN_ID = "20260101T000000Z"
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -179,7 +179,7 @@ def test_script_plan_rejects_unknown_background(tmp_path: Path) -> None:
 
 def test_encode_builds_a_looped_audio_command(tmp_path: Path, monkeypatch) -> None:
     captured: list[list[str]] = []
-    monkeypatch.setattr(script_module.media, "run", lambda command: captured.append(command))
+    monkeypatch.setattr(script_module, "run_media", lambda command: captured.append(command))
     job = script_module._EncodeJob(
         background=tmp_path / "background.png",
         card=tmp_path / "card.png",

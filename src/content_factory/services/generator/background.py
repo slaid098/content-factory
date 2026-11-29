@@ -65,7 +65,7 @@ _STYLES: Mapping[str, _Palette] = {
 }
 """Built-in palettes; a look may override any colour."""
 
-DEFAULT_GRAIN = 0.10
+_DEFAULT_GRAIN = 0.10
 _MIN_SIZE = 2
 _MAX_SIZE = 8192
 
@@ -167,7 +167,7 @@ def _grain_amount(look: _Look) -> float:
     """Return the grain strength of one look, clamped to ``0..1``."""
     raw = look.values.get("grain")
     if raw is None:
-        return DEFAULT_GRAIN
+        return _DEFAULT_GRAIN
     try:
         value = float(str(raw))
     except (TypeError, ValueError) as ex:
