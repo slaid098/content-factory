@@ -234,9 +234,7 @@ def test_footer_lifts_the_stack_above_the_safe_area(tmp_path: Path, monkeypatch)
     assert frame[3] <= int(profile.height * 0.85)
 
 
-def test_footer_is_skipped_when_the_stack_has_no_room_to_lift(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_footer_is_skipped_when_the_stack_has_no_room_to_lift(tmp_path: Path, monkeypatch) -> None:
     profile = fixture_profile(
         tmp_path / "profiles",
         hug_text=True,
