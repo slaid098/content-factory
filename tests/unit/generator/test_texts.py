@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from tests.unit.generator.helpers import fixture_profile
 
 from content_factory.exceptions.generator import TextError
+from content_factory.schemas.generator.jade import CRITERIA, JadeVerdict
 from content_factory.services.generator.texts import (
     _Overlay,
     _TextBlock,
@@ -78,6 +80,95 @@ def test_all_attempts_failing_raise_text_error(tmp_path: Path) -> None:
 
     with pytest.raises(TextError, match="не получен"):
         generate_overlay(profile, writer, attempts=3, pause=0, sleep=lambda _: None)
+
+
+class _FeedbackWriter:
+    """Writer port that records the feedback of every call."""
+
+    def __init__(self, answers: list[str]) -> None:
+        self.answers = answers
+        self.user_prompts: list[str] = []
+
+    def write(self, system_prompt: str, user_prompt: str = "") -> str:
+        del system_prompt
+        self.user_prompts.append(user_prompt)
+        return self.answers.pop(0)
+
+
+def _verdict(score: int, failed: tuple[str, ...]) -> JadeVerdict:
+    return JadeVerdict(
+        score=score,
+        scores=dict.fromkeys(CRITERIA, 9 if not failed else 5),
+        reasons={"hook": "нет крючка"},
+        failed=failed,
+    )
+
+
+def test_gate_rejection_is_rewritten_with_feedback(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    writer = _FeedbackWriter(
+        [
+            "<result><block>Первый вариант</block></result>",
+            "<result><block>Второй вариант</block></result>",
+        ]
+    )
+    verdicts = [_verdict(70, ("total",)), _verdict(88, ())]
+
+    overlay = generate_overlay(
+        profile,
+        writer,
+        gate=lambda _: verdicts.pop(0),
+        attempts=2,
+        pause=0,
+        sleep=lambda _: None,
+    )
+
+    assert overlay.blocks[0].lines == ("Второй вариант",)
+    assert writer.user_prompts[0] == ""
+    assert "Jade" in writer.user_prompts[1]
+    assert "нет крючка" in writer.user_prompts[1]
+
+
+def test_gate_rejecting_every_attempt_fails_the_item(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    writer = _FeedbackWriter(["<result><block>Один вариант</block></result>"])
+
+    with pytest.raises(TextError, match="Jade 70/100"):
+        generate_overlay(
+            profile,
+            writer,
+            gate=lambda _: _verdict(70, ("total",)),
+            attempts=1,
+            pause=0,
+            sleep=lambda _: None,
+        )
+
+
+def test_unavailable_judge_is_retried(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    writer = _FeedbackWriter(
+        ["<result><block>Первый</block></result>", "<result><block>Второй</block></result>"]
+    )
+    calls = 0
+
+    def gate(_: Any) -> JadeVerdict:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise TextError("судья недоступен")
+        return _verdict(88, ())
+
+    overlay = generate_overlay(
+        profile,
+        writer,
+        gate=gate,
+        attempts=2,
+        pause=0,
+        sleep=lambda _: None,
+    )
+
+    assert overlay.blocks[0].lines == ("Второй",)
+    assert calls == 2
 
 
 def test_overlay_is_saved_as_json(tmp_path: Path) -> None:

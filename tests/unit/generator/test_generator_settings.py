@@ -32,11 +32,19 @@ def test_defaults_and_secret_env_names(monkeypatch, tmp_path: Path) -> None:
 def test_generator_defaults_to_the_shared_endpoint(monkeypatch) -> None:
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("GENERATOR_MODEL", raising=False)
+    monkeypatch.delenv("GENERATOR_JUDGE_MODEL", raising=False)
 
     settings = GeneratorSettings()
 
     assert settings.api_url == "https://ollama.com/v1"
     assert settings.model == "deepseek-v4.1-flash"
+    assert settings.judge_model == "deepseek-v4.1-flash"
+
+
+def test_judge_model_reads_its_own_env(monkeypatch) -> None:
+    monkeypatch.setenv("GENERATOR_JUDGE_MODEL", "judge-model")
+
+    assert GeneratorSettings().judge_model == "judge-model"
 
 
 def test_blank_optional_values_become_none(monkeypatch) -> None:
