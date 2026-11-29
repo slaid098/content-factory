@@ -56,6 +56,8 @@ def mp4_reason(artifact: Artifact) -> str | None:
             artifact.path,
             seconds,
             bool(artifact.meta.get("expect_audio")),
+            width=positive_int(artifact.meta.get("width")),
+            height=positive_int(artifact.meta.get("height")),
         )
     except QaError as ex:
         return str(ex)

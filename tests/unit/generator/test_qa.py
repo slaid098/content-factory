@@ -84,3 +84,14 @@ def test_check_video_passes_the_audio_expectation(tmp_path: Path, monkeypatch) -
 
     with pytest.raises(QaError, match="нет аудиодорожки"):
         qa.check_video(path, 5.0, expect_audio=True)
+
+
+def test_video_size_is_checked_when_expected(tmp_path: Path) -> None:
+    path = tmp_path / "video.mp4"
+
+    qa._check_media(_info(path), 5.0, width=512, height=896)
+
+    with pytest.raises(QaError, match="ширина"):
+        qa._check_media(_info(path), 5.0, width=1080)
+    with pytest.raises(QaError, match="высота"):
+        qa._check_media(_info(path), 5.0, height=1920)

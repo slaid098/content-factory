@@ -102,6 +102,7 @@ class ProfileOverlayStyle(BaseModel):
     block2_y: float | None
     gap: float
     hug_text: bool
+    keep_lines: bool
     max_text_width: float
     card_width: float | None
     text_pad_x: float

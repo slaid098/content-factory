@@ -43,6 +43,7 @@ from content_factory.services.generator.profiles import (
 from content_factory.services.generator.report import _status
 from content_factory.services.generator.resume import resume_unfinished
 from content_factory.services.generator.rotation import read_profile_cursor
+from content_factory.services.generator.script import ScriptProducer
 from content_factory.utils.run_id import validate_run_id
 
 PlannedItem = _PlannedItem
@@ -248,6 +249,7 @@ def _prepare_from_plan(
 
 __all__ = [
     "PlannedItem",
+    "ScriptProducer",
     "generate_batch",
     "planned_item",
     "read_profile_cursor",

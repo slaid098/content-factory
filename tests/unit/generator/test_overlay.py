@@ -344,6 +344,17 @@ def test_block_lines_are_joined_into_one_paragraph(tmp_path: Path, monkeypatch) 
     assert boxes[0].lines == ("Первый абзац текст",)
 
 
+def test_keep_lines_preserves_the_model_breaks(tmp_path: Path, monkeypatch) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    profile = replace(profile, style=replace(profile.style, keep_lines=True))
+    _patch_font(monkeypatch)
+    card = _Overlay(blocks=(_TextBlock(lines=("Факт сцены", "Панч читателя")),))
+
+    boxes = block_boxes(profile, card)
+
+    assert boxes[0].lines == ("Факт сцены", "Панч читателя")
+
+
 def test_hug_paragraph_has_no_single_word_lines(tmp_path: Path, monkeypatch) -> None:
     profile = fixture_profile(tmp_path / "profiles", hug_text=True, max_text_width=0.6)
     _patch_font(monkeypatch)

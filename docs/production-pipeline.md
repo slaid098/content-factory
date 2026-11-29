@@ -105,6 +105,8 @@ Vast/ComfyUI и фото-карточки.
 - `vast` — `services/production/vast.py`, видео через существующий
   `services.generator.generate_batch`; на группу — один вызов со всеми
   профилями;
+- `script` — `services/generator/script.py`, короткое вертикальное видео
+  на CPU: процедурный фон из `looks.yaml`, текст профиля и ffmpeg-склейка;
 - `card` — `services/production/card.py`, фото-пост из текста и карточки.
 
 Встроенные checks — `ArtifactCheck` в `services/production/checks.py` с
