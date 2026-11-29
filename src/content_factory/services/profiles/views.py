@@ -169,6 +169,7 @@ def _settings(profile: Any, info: ProfileInfo) -> ProfileSettings:
         ),
         text=ProfileTextSettings(
             font=profile.font.name,
+            footer_font=profile.footer_font.name if profile.footer_font else None,
             negative_prompt=profile.negative_prompt,
             cfg=profile.cfg,
             style=ProfileOverlayStyle(**asdict(profile.style)),

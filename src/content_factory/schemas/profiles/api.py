@@ -115,6 +115,13 @@ class ProfileOverlayStyle(BaseModel):
     block2_bg: str | None
     block2_text: str | None
     block2_alpha: int | None
+    footer_text: str | None
+    footer_note: str | None
+    footer_size: float
+    footer_color: str
+    footer_alpha: int
+    footer_gap: float
+    footer_accent: str | None
 
 
 class ProfileVideoSettings(BaseModel):
@@ -152,6 +159,7 @@ class ProfileTextSettings(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     font: str
+    footer_font: str | None
     negative_prompt: str | None
     cfg: float | None
     style: ProfileOverlayStyle

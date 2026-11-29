@@ -179,6 +179,104 @@ def test_colours_are_parsed_and_validated() -> None:
         overlay_module._rgb("#GGGGGG")
 
 
+def test_footer_is_drawn_under_the_last_card(tmp_path: Path, monkeypatch) -> None:
+    profile = fixture_profile(
+        tmp_path / "profiles",
+        hug_text=True,
+        extra={
+            "footer_text": "БОЛЬШЕ — В ТЕЛЕГРАМ-КАНАЛЕ",
+            "footer_note": "ССЫЛКА — В ПРОФИЛЕ",
+            "footer_font": "arialbd.ttf",
+            "footer_size": 0.026,
+            "footer_gap": 0.014,
+        },
+    )
+    _patch_font(monkeypatch)
+    card = _Overlay(blocks=(_TextBlock(lines=("Первый",)), _TextBlock(lines=("Второй",))))
+
+    boxes = block_boxes(profile, card)
+    frame = render_card(profile, card).getbbox()
+
+    assert frame is not None
+    gap = int(profile.style.footer_gap * profile.height)
+    last_bottom = boxes[-1].top + boxes[-1].height
+    assert frame[3] > last_bottom + gap
+    assert frame[3] <= int(profile.height * 0.85)
+
+
+def test_footer_is_off_without_a_text(tmp_path: Path, monkeypatch) -> None:
+    profile = fixture_profile(tmp_path / "profiles", hug_text=True)
+    _patch_font(monkeypatch)
+    card = _Overlay(blocks=(_TextBlock(lines=("Первый",)),))
+
+    boxes = block_boxes(profile, card)
+    frame = render_card(profile, card).getbbox()
+
+    assert profile.style.footer_text is None
+    assert frame is not None
+    assert frame[3] == boxes[-1].top + boxes[-1].height + 1
+
+
+def test_footer_lifts_the_stack_above_the_safe_area(tmp_path: Path, monkeypatch) -> None:
+    profile = fixture_profile(
+        tmp_path / "profiles",
+        hug_text=True,
+        extra={"footer_text": "БОЛЬШЕ — В ТЕЛЕГРАМ-КАНАЛЕ", "block1_y": 0.9},
+    )
+    _patch_font(monkeypatch)
+    card = _Overlay(blocks=(_TextBlock(lines=("Первый",)),))
+
+    boxes = block_boxes(profile, card)
+    frame = render_card(profile, card).getbbox()
+
+    assert frame is not None
+    assert frame[1] < boxes[0].top
+    assert frame[3] <= int(profile.height * 0.85)
+
+
+def test_footer_is_skipped_when_the_stack_has_no_room_to_lift(
+    tmp_path: Path, monkeypatch
+) -> None:
+    profile = fixture_profile(
+        tmp_path / "profiles",
+        hug_text=True,
+        extra={"footer_text": "БОЛЬШЕ — В ТЕЛЕГРАМ-КАНАЛЕ", "block1_y": 0.1},
+    )
+    _patch_font(monkeypatch)
+    card = _Overlay(blocks=tuple(_TextBlock(lines=(f"Пункт {index}",)) for index in range(7)))
+
+    boxes = block_boxes(profile, card)
+    frame = render_card(profile, card).getbbox()
+
+    assert frame is not None
+    assert frame[3] == boxes[-1].top + boxes[-1].height + 1
+
+
+def test_footer_divides_its_lines_with_the_accent_colour(tmp_path: Path, monkeypatch) -> None:
+    profile = fixture_profile(
+        tmp_path / "profiles",
+        hug_text=True,
+        extra={
+            "footer_text": "БОЛЬШЕ — В ТЕЛЕГРАМ-КАНАЛЕ",
+            "footer_note": "ССЫЛКА — В ПРОФИЛЕ",
+            "footer_accent": "#B3122E",
+        },
+    )
+    _patch_font(monkeypatch)
+    card = _Overlay(blocks=(_TextBlock(lines=("Первый",)),))
+
+    image = render_card(profile, card)
+
+    accent = [
+        (x, y)
+        for y in range(profile.height)
+        for x in range(profile.width)
+        if image.getpixel((x, y)) == (179, 18, 46, 255)
+    ]
+    assert accent
+    assert len({y for _, y in accent}) == 2
+
+
 def test_blocks_without_text_are_skipped(tmp_path: Path, monkeypatch) -> None:
     profile = fixture_profile(tmp_path / "profiles")
     _patch_font(monkeypatch)
