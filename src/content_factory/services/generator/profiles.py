@@ -94,6 +94,13 @@ class _OverlayStyle:
     block2_bg: str | None = None
     block2_text: str | None = None
     block2_alpha: int | None = None
+    footer_text: str | None = None
+    footer_note: str | None = None
+    footer_size: float = 0.026
+    footer_color: str = "#FFFFFF"
+    footer_alpha: int = 170
+    footer_gap: float = 0.014
+    footer_accent: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +121,7 @@ class _Profile:
     gpu: str
     max_cost: float
     font: Path
+    footer_font: Path | None
     renderer: str
     looks: tuple[_Look, ...]
     audio_tracks: tuple[Path, ...]
@@ -182,6 +190,9 @@ def load_profile(name: str, root: Path) -> _Profile:
     if renderer not in _SUPPORTED_RENDERERS:
         raise ProfileError(f"renderer={renderer!r} не поддержан в v0: допустим только default")
     profile_name = _profile_name(directory, root)
+    font = _resolve_font(directory, _string(data, "font", name), root)
+    footer_font_name = _optional_str(data.get("footer_font"))
+    footer_font = _resolve_font(directory, footer_font_name, root) if footer_font_name else None
     width = read_profile_positive_int(data, "width", name)
     height = read_profile_positive_int(data, "height", name)
     _validate_image_size(name, width, height)
@@ -199,7 +210,8 @@ def load_profile(name: str, root: Path) -> _Profile:
         image=_string(data, "image", name),
         gpu=_string(data, "gpu", name),
         max_cost=_positive_float(data, "max_cost", name),
-        font=_resolve_font(directory, _string(data, "font", name), root),
+        font=font,
+        footer_font=footer_font,
         renderer=renderer,
         looks=_read_looks(directory),
         audio_tracks=_audio_tracks(directory, data),
@@ -493,6 +505,13 @@ def _overlay_style(data: Mapping[str, Any]) -> _OverlayStyle:
         block2_bg=_optional_str(data.get("block2_bg")),
         block2_text=_optional_str(data.get("block2_text")),
         block2_alpha=_optional_int(data.get("block2_alpha")),
+        footer_text=_optional_str(data.get("footer_text")),
+        footer_note=_optional_str(data.get("footer_note")),
+        footer_size=_ratio(data, "footer_size", 0.026, 0.01, 0.06),
+        footer_color=str(data.get("footer_color") or "#FFFFFF"),
+        footer_alpha=_alpha_or(data.get("footer_alpha"), 170),
+        footer_gap=_ratio(data, "footer_gap", 0.014, 0, 0.1),
+        footer_accent=_optional_str(data.get("footer_accent")),
     )
 
 
@@ -600,6 +619,13 @@ def _alpha(value: object) -> int:
         return max(0, min(255, int(str(value))))
     except (TypeError, ValueError) as ex:
         raise ProfileError(f"ожидалась непрозрачность 0..255, получено {value!r}") from ex
+
+
+def _alpha_or(value: object, default: int) -> int:
+    """Opacity of an optional element, defaulting to *default*."""
+    if value is None:
+        return default
+    return _alpha(value)
 
 
 def _float_or(value: object, default: float, key: str) -> float:

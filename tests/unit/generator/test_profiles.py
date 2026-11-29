@@ -373,6 +373,54 @@ def test_overlay_card_options_default_to_the_old_look(tmp_path: Path) -> None:
     assert profile.style.keep_lines is False
 
 
+def test_overlay_footer_defaults_to_off(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+
+    assert profile.style.footer_text is None
+    assert profile.style.footer_note is None
+    assert profile.footer_font is None
+    assert profile.style.footer_alpha == 170
+    assert profile.style.footer_size == 0.026
+    assert profile.style.footer_gap == 0.014
+
+
+def test_overlay_footer_options_are_read(tmp_path: Path) -> None:
+    profile = fixture_profile(
+        tmp_path / "profiles",
+        extra={
+            "footer_text": "БОЛЬШЕ — В ТЕЛЕГРАМ-КАНАЛЕ",
+            "footer_note": "ССЫЛКА — В ПРОФИЛЕ",
+            "footer_font": "arialbd.ttf",
+            "footer_size": 0.03,
+            "footer_color": "#FFF8EF",
+            "footer_alpha": 120,
+            "footer_gap": 0.02,
+            "footer_accent": "#B3122E",
+        },
+    )
+
+    assert profile.style.footer_text == "БОЛЬШЕ — В ТЕЛЕГРАМ-КАНАЛЕ"
+    assert profile.style.footer_note == "ССЫЛКА — В ПРОФИЛЕ"
+    assert profile.footer_font is not None
+    assert profile.footer_font.name == "arialbd.ttf"
+    assert profile.style.footer_size == 0.03
+    assert profile.style.footer_color == "#FFF8EF"
+    assert profile.style.footer_alpha == 120
+    assert profile.style.footer_gap == 0.02
+    assert profile.style.footer_accent == "#B3122E"
+
+
+@pytest.mark.parametrize("value", [0.009, 0.061, "wide"])
+def test_bad_footer_size_fails_before_rent(tmp_path: Path, value: object) -> None:
+    make_profile(
+        tmp_path / "profiles",
+        extra={"footer_text": "БОЛЬШЕ", "footer_size": value},
+    )
+
+    with pytest.raises(ProfileError, match="footer_size"):
+        load_profile("dating/profile_2", tmp_path / "profiles")
+
+
 def test_overlay_card_options_are_read(tmp_path: Path) -> None:
     profile = fixture_profile(
         tmp_path / "profiles",

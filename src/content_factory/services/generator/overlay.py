@@ -24,6 +24,14 @@ _HUG_RADIUS = 10
 _CTA_DIVIDER_INSET = 14
 _CTA_DIVIDER_GAP = 6
 _CTA_DIVIDER_ALPHA = 60
+_FOOTER_SAFE_BOTTOM = 0.85
+_FOOTER_NOTE_SCALE = 0.78
+_FOOTER_NOTE_ALPHA = 0.62
+_FOOTER_LINE_HEIGHT = 1.3
+_FOOTER_TRACKING = 0.07
+_FOOTER_DIVIDER = 0.055
+_FOOTER_TOP_MARGIN = 0.05
+_MIN_FOOTER_FONT_PX = 14
 _MUSIC_VOLUME = 0.35
 
 
@@ -49,6 +57,27 @@ class _TextBox:
     cta_line_px: int = 0
     cta_color: tuple[int, int, int] | None = None
     divider: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _Footer:
+    """Signature line under the card stack.
+
+    It is a profile element, not model text: the same call to action on every
+    video of the channel, sized and coloured by the profile style.
+    """
+
+    text: str
+    note: str
+    font_px: int
+    note_px: int
+    divider_gap: int
+    line_gap: int
+    top: int
+    height: int
+    color: tuple[int, int, int, int]
+    note_color: tuple[int, int, int, int]
+    accent: tuple[int, int, int, int]
 
 
 def block_boxes(profile: _Profile, overlay: _Overlay) -> tuple[_TextBox, ...]:
@@ -239,13 +268,16 @@ def render_card(profile: _Profile, overlay: _Overlay) -> Image.Image:
     image = Image.new("RGBA", (profile.width, profile.height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
     radius = _HUG_RADIUS if profile.style.hug_text else _BOX_RADIUS
-    for box in block_boxes(profile, overlay):
+    boxes, footer = _with_footer(profile, block_boxes(profile, overlay))
+    for box in boxes:
         draw.rounded_rectangle(
             [box.left, box.top, box.left + box.width, box.top + box.height],
             radius=radius,
             fill=box.background,
         )
         _draw_card_text(draw, profile, box)
+    if footer is not None:
+        _draw_footer(draw, profile, footer)
     return image
 
 
@@ -299,6 +331,101 @@ def _draw_lines(
         text_width = draw.textlength(line, font=font)
         draw.text((left + (width - text_width) / 2, y), line, font=font, fill=color)
         y += line_px
+
+
+def _footer(profile: _Profile, boxes: tuple[_TextBox, ...]) -> _Footer | None:
+    """Build the profile signature under the last card.
+
+    The footer is optional and belongs to the profile style. Placement and
+    the safe bottom of the frame are handled by :func:`_with_footer`.
+    """
+    style = profile.style
+    text = (style.footer_text or "").strip()
+    if not text or not boxes:
+        return None
+    note = (style.footer_note or "").strip()
+    font_px = max(_MIN_FOOTER_FONT_PX, int(profile.width * style.footer_size))
+    note_px = max(10, int(font_px * _FOOTER_NOTE_SCALE)) if note else 0
+    divider_gap = max(6, font_px // 2)
+    line_gap = max(4, font_px // 5)
+    height = 2 + divider_gap + _footer_line(font_px)
+    if note:
+        height += line_gap + _footer_line(note_px)
+    top = boxes[-1].top + boxes[-1].height + int(style.footer_gap * profile.height)
+    return _Footer(
+        text=text,
+        note=note,
+        font_px=font_px,
+        note_px=note_px,
+        divider_gap=divider_gap,
+        line_gap=line_gap,
+        top=top,
+        height=height,
+        color=_rgba(style.footer_color, style.footer_alpha),
+        note_color=_rgba(style.footer_color, int(style.footer_alpha * _FOOTER_NOTE_ALPHA)),
+        accent=_rgba(style.footer_accent or style.text_bg_color, 255),
+    )
+
+
+def _with_footer(
+    profile: _Profile, boxes: tuple[_TextBox, ...]
+) -> tuple[tuple[_TextBox, ...], _Footer | None]:
+    """Attach the signature under the stack, lifting the stack when needed.
+
+    The footer never runs under the player interface or overlaps the last
+    card. When the stack has no room to move up, the footer is skipped rather
+    than drawn over the cards. The cards and the footer are never separated.
+    """
+    footer = _footer(profile, boxes)
+    if footer is None:
+        return boxes, None
+    limit = int(profile.height * _FOOTER_SAFE_BOTTOM)
+    overflow = footer.top + footer.height - limit
+    if overflow <= 0:
+        return boxes, footer
+    if boxes[0].top - overflow < int(profile.height * _FOOTER_TOP_MARGIN):
+        return boxes, None
+    shifted = tuple(replace(box, top=box.top - overflow) for box in boxes)
+    return shifted, replace(footer, top=footer.top - overflow)
+
+
+def _footer_line(font_px: int) -> int:
+    """Return the line height of one footer row."""
+    return int(font_px * _FOOTER_LINE_HEIGHT)
+
+
+def _draw_footer(draw: ImageDraw.ImageDraw, profile: _Profile, footer: _Footer) -> None:
+    """Draw the accent dash, the call to action and its note."""
+    center = profile.width // 2
+    y = footer.top
+    half = int(profile.width * _FOOTER_DIVIDER) // 2
+    draw.rectangle([center - half, y, center + half, y + 1], fill=footer.accent)
+    y += 2 + footer.divider_gap
+    font = _load_font(profile.footer_font or profile.font, footer.font_px)
+    _draw_tracked(draw, footer.text, font, center, y, footer.color, footer.font_px)
+    if footer.note:
+        y += _footer_line(footer.font_px) + footer.line_gap
+        note_font = _load_font(profile.footer_font or profile.font, footer.note_px)
+        _draw_tracked(draw, footer.note, note_font, center, y, footer.note_color, footer.note_px)
+
+
+def _draw_tracked(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    center: int,
+    top: int,
+    color: tuple[int, int, int, int],
+    font_px: int,
+) -> None:
+    """Draw letter-spaced centered text; PIL has no tracking of its own."""
+    tracking = max(1, int(font_px * _FOOTER_TRACKING))
+    widths = [font.getlength(char) for char in text]
+    total = sum(widths) + tracking * max(0, len(text) - 1)
+    x = center - total / 2
+    for char, width in zip(text, widths, strict=True):
+        draw.text((x, top), char, font=font, fill=color)
+        x += width + tracking
 
 
 def mix(
