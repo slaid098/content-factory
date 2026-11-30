@@ -204,6 +204,11 @@ check_id = "dead_module"
 path = "src/content_factory/db/migrations/0008_step_modes.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
 
+[[tool.audit.ignore]]
+check_id = "dead_module"
+path = "src/content_factory/db/migrations/0009_title_failures.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
 # _production_sessions — композиционный адаптер аренды: он единственный
 # знает путь к БД и передаёт ServerJournal в VastSession. ORM-моделей здесь
 # нет: db.server_journal — писатель журнала через порт соединения.

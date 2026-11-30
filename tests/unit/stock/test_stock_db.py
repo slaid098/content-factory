@@ -11,13 +11,14 @@ import pytest
 
 from content_factory.db.connection import connect
 from content_factory.db.stock import (
-    count_by_profile,
+    count_ready,
     list_available,
     mark_delivered,
     prune_missing,
     upsert_item,
     upsert_items,
 )
+from content_factory.db.titles import save_title
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.stock.layout import StockFile
@@ -40,8 +41,13 @@ CREATE TABLE stock_items (
 
 
 @pytest.fixture
-def connection(tmp_path: Path) -> Iterator[Connection]:
-    connection = connect(tmp_path / "db" / "db.sqlite3")
+def db_path(tmp_path: Path) -> Path:
+    return tmp_path / "db" / "db.sqlite3"
+
+
+@pytest.fixture
+def connection(db_path: Path) -> Iterator[Connection]:
+    connection = connect(db_path)
     yield connection
     connection.close()
 
@@ -247,7 +253,10 @@ def test_list_available_combines_niche_and_unassigned_filters(connection: Connec
         connection.close()
 
 
-def test_count_by_profile_counts_only_available_rows(connection: Connection) -> None:
+def test_count_ready_plain_counts_only_available_rows(
+    connection: Connection,
+    db_path: Path,
+) -> None:
     try:
         rows = [
             (_item("content/dating/ru/a.mp4"), 1, _NOW),
@@ -263,32 +272,89 @@ def test_count_by_profile_counts_only_available_rows(connection: Connection) -> 
         upsert_items(connection, rows)
         mark_delivered(connection, ["content/dating/ru/c.mp4"], "request-1", _DELIVERED_AT)
 
-        assert count_by_profile(connection, "dating/profile_1") == 2
-        assert count_by_profile(connection, "missing/profile") == 0
+        assert count_ready(connection, db_path, "dating/profile_1", needs_title=False) == 2
+        assert count_ready(connection, db_path, "missing/profile", needs_title=False) == 0
     finally:
         connection.close()
 
 
-def test_count_by_profile_ignores_photos_by_default(connection: Connection) -> None:
+def test_count_ready_requires_a_non_empty_title_for_generated_videos(
+    connection: Connection,
+    db_path: Path,
+) -> None:
     try:
         rows = [
             (_item("content/dating/ru/a.mp4"), 1, _NOW),
-            (
-                _item("content/dating/ru/b.jpg", content_type=ContentType.PHOTO),
-                1,
-                _NOW,
-            ),
+            (_item("content/dating/ru/b.mp4"), 1, _NOW),
+            (_item("content/dating/ru/c.mp4"), 1, _NOW),
         ]
         upsert_items(connection, rows)
+        save_title(connection, "a", "Название файла a", "название a", _NOW)
+        save_title(connection, "b", "   ", "пустое", _NOW)
 
-        assert count_by_profile(connection, "dating/profile_1") == 1
-        assert count_by_profile(connection, "dating/profile_1", content_type=ContentType.PHOTO) == 1
+        assert count_ready(connection, db_path, "dating/profile_1", needs_title=True) == 1
+        assert count_ready(connection, db_path, "dating/profile_1", needs_title=False) == 3
     finally:
         connection.close()
 
 
-def test_count_by_profile_separates_types_and_skips_delivered_rows(
+def test_count_ready_of_ten_videos_without_titles_is_zero(
     connection: Connection,
+    db_path: Path,
+) -> None:
+    try:
+        upsert_items(
+            connection,
+            [(_item(f"content/dating/ru/{index:02}.mp4"), 1, _NOW) for index in range(10)],
+        )
+
+        assert count_ready(connection, db_path, "dating/profile_1", needs_title=True) == 0
+    finally:
+        connection.close()
+
+
+def test_count_ready_does_not_require_titles_for_photos(
+    connection: Connection,
+    db_path: Path,
+) -> None:
+    try:
+        rows = [
+            (_item("content/dating/ru/a.jpg", content_type=ContentType.PHOTO), 1, _NOW),
+            (_item("content/dating/ru/b.jpg", content_type=ContentType.PHOTO), 1, _NOW),
+        ]
+        upsert_items(connection, rows)
+
+        assert (
+            count_ready(
+                connection,
+                db_path,
+                "dating/profile_1",
+                needs_title=False,
+                content_type=ContentType.PHOTO,
+            )
+            == 2
+        )
+    finally:
+        connection.close()
+
+
+def test_count_ready_grows_when_a_video_gets_a_title(
+    connection: Connection,
+    db_path: Path,
+) -> None:
+    try:
+        upsert_item(connection, _item("content/dating/ru/a.mp4"), 1, _NOW)
+
+        assert count_ready(connection, db_path, "dating/profile_1", needs_title=True) == 0
+        save_title(connection, "a", "Название файла a", "название a", _NOW)
+        assert count_ready(connection, db_path, "dating/profile_1", needs_title=True) == 1
+    finally:
+        connection.close()
+
+
+def test_count_ready_separates_types_and_skips_delivered_rows(
+    connection: Connection,
+    db_path: Path,
 ) -> None:
     try:
         rows = [
@@ -305,8 +371,17 @@ def test_count_by_profile_separates_types_and_skips_delivered_rows(
             _DELIVERED_AT,
         )
 
-        assert count_by_profile(connection, "dating/profile_1") == 1
-        assert count_by_profile(connection, "dating/profile_1", content_type=ContentType.PHOTO) == 1
+        assert count_ready(connection, db_path, "dating/profile_1", needs_title=False) == 1
+        assert (
+            count_ready(
+                connection,
+                db_path,
+                "dating/profile_1",
+                needs_title=False,
+                content_type=ContentType.PHOTO,
+            )
+            == 1
+        )
     finally:
         connection.close()
 

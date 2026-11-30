@@ -16,7 +16,7 @@ from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, DB_DIR, DB_FI
 from content_factory.db.connection import connect
 from content_factory.db.lock import GENERATOR_LOCK, lock_path, try_acquire
 from content_factory.db.steps import get_state, list_settings
-from content_factory.db.stock import count_by_profile
+from content_factory.db.stock import count_ready
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.profiles.decision import RefillDecision
@@ -28,7 +28,7 @@ from content_factory.schemas.steps.settings import (
     TickOutcome,
     TripVerdict,
 )
-from content_factory.services.profiles import decide_refill, list_profiles
+from content_factory.services.profiles import decide_refill, list_profiles, title_policy
 from content_factory.services.steps import record_tick
 from content_factory.services.stock import sync_stock
 
@@ -59,7 +59,8 @@ def profile_refill(starter: Callable[[str, int, ContentType], None] | None = Non
     prepare_data_dirs(settings)
     runtime = load_runtime_config(settings.data_dir / CONFIG_DIR / CONFIG_FILENAME)
     profiles = list_profiles(settings.data_dir)
-    connection = connect(settings.data_dir / DB_DIR / DB_FILENAME)
+    db_path = settings.data_dir / DB_DIR / DB_FILENAME
+    connection = connect(db_path)
     try:
         step_settings = list_settings(
             connection,
@@ -75,9 +76,9 @@ def profile_refill(starter: Callable[[str, int, ContentType], None] | None = Non
                 "Добор профилей выключен: нет профилей в режиме auto; исход disabled"
             )
             return "disabled"
-        before = _counts(connection, profiles)
+        before = _counts(connection, profiles, db_path)
         sync_stock(settings.data_dir)
-        after = _counts(connection, profiles)
+        after = _counts(connection, profiles, db_path)
         decision = decide_refill(profiles, step_settings, after[0], after[1])
         if decision is None:
             _record_all(connection, participants, TickOutcome.PROGRESS, now)
@@ -114,13 +115,28 @@ def _participants(
 def _counts(
     connection: Connection,
     profiles: Iterable[ProfileInfo],
+    db_path: Path,
 ) -> tuple[dict[str, int], dict[str, int]]:
-    """Return the video and photo stock of every profile from the index."""
+    """Return the ready video and photo stock of every profile."""
     profile_list = tuple(profiles)
     return (
-        {profile.id: count_by_profile(connection, profile.id) for profile in profile_list},
         {
-            profile.id: count_by_profile(connection, profile.id, content_type=ContentType.PHOTO)
+            profile.id: count_ready(
+                connection,
+                db_path,
+                profile.id,
+                needs_title=title_policy(profile.delivery.title).needs_generation,
+            )
+            for profile in profile_list
+        },
+        {
+            profile.id: count_ready(
+                connection,
+                db_path,
+                profile.id,
+                needs_title=False,
+                content_type=ContentType.PHOTO,
+            )
             for profile in profile_list
         },
     )

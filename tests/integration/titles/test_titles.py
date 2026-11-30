@@ -1053,7 +1053,7 @@ def test_assign_titles_skips_title_equal_to_description(
 
     result = assign_titles(tmp_path, _settings(), now=_NOW)
 
-    assert result == TitlePassResult(candidates=1, titled=0, skipped=1)
+    assert result == TitlePassResult(candidates=1, titled=0, skipped=1, failed=1)
     assert load_titles(_db_path(tmp_path), [sha256]) == {}
 
 
@@ -1129,7 +1129,7 @@ def test_assign_titles_skips_when_every_variant_is_taken(
 
     result = assign_titles(tmp_path, _settings(), now=_NOW)
 
-    assert result == TitlePassResult(candidates=1, titled=0, skipped=1)
+    assert result == TitlePassResult(candidates=1, titled=0, skipped=1, failed=1)
     assert load_titles(db_path, [sha256]) == {}
     assert file_path.exists() is True
 
@@ -1155,7 +1155,7 @@ def test_assign_titles_skips_file_without_frames(
 
     result = assign_titles(tmp_path, _settings(), now=_NOW)
 
-    assert result == TitlePassResult(candidates=1, titled=0, skipped=1)
+    assert result == TitlePassResult(candidates=1, titled=0, skipped=1, failed=1)
     assert called is False
 
 
@@ -1168,7 +1168,7 @@ def test_assign_titles_continues_after_one_file_error(
 
     result = assign_titles(tmp_path, _settings(), now=_NOW)
 
-    assert result == TitlePassResult(candidates=2, titled=1, skipped=1)
+    assert result == TitlePassResult(candidates=2, titled=1, skipped=1, failed=1)
     assert load_titles(_db_path(tmp_path), ["a" * 64, "b" * 64]) == {"b" * 64: "Свет кадра бббббб"}
 
 
@@ -1188,7 +1188,7 @@ def test_assign_titles_skips_unnormalizable_option(
 
     result = assign_titles(tmp_path, _settings(), now=_NOW)
 
-    assert result == TitlePassResult(candidates=1, titled=0, skipped=1)
+    assert result == TitlePassResult(candidates=1, titled=0, skipped=1, failed=1)
     assert load_titles(_db_path(tmp_path), [sha256]) == {}
     records = [record for record in log_records if record["function"] == "_save_candidate"]
     assert [record["level"].name for record in records] == ["DEBUG"]
@@ -1400,7 +1400,7 @@ def test_titles_flow_returns_result(
     monkeypatch.setattr(titles_flow, "load_titles_settings", lambda: _settings())
     monkeypatch.setattr(titles_flow, "assign_titles", fake_assign)
 
-    assert titles_flow.titles.fn() == "titled=2 skipped=1"
+    assert titles_flow.titles.fn() == "titled=2 skipped=1 failed=0 stuck=0"
     assert seen["data_dir"] == settings.data_dir
 
 

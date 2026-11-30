@@ -19,13 +19,21 @@ from content_factory.db.steps import (
     upsert_state,
 )
 from content_factory.db.stock import (
-    count_by_profile,
+    count_ready,
     list_available,
     mark_delivered,
     prune_missing,
     upsert_item,
 )
-from content_factory.db.titles import load_titles, recent_titles, save_title
+from content_factory.db.titles import (
+    clear_failure,
+    list_failures,
+    load_titles,
+    prune_failures,
+    recent_titles,
+    record_failure,
+    save_title,
+)
 from content_factory.db.video_meta import load_video_meta
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.content.delivery import ContentType
@@ -75,13 +83,15 @@ def test_stock_upsert_list_mark_and_prune(pg: Path) -> None:
         assert list_available(connection, "ru", content_type=ContentType.PHOTO) == [
             ("content/dating/ru/b.jpg", "dating/profile_1")
         ]
-        assert count_by_profile(connection, "dating/profile_1") == 1
+        assert count_ready(connection, pg, "dating/profile_1", needs_title=False) == 1
+        save_title(connection, "a", "Название файла a", "название a", _NOW)
+        assert count_ready(connection, pg, "dating/profile_1", needs_title=True) == 1
 
         mark_delivered(connection, ["content/dating/ru/a.mp4"], "request-1", _DELIVERED_AT)
         connection.commit()
 
         assert list_available(connection, "ru") == []
-        assert count_by_profile(connection, "dating/profile_1") == 0
+        assert count_ready(connection, pg, "dating/profile_1", needs_title=True) == 0
         assert prune_missing(connection, set()) == 1
         connection.commit()
     finally:
@@ -128,6 +138,33 @@ def test_titles_conflicts_and_order(pg: Path) -> None:
     # Equal created_at values fall back to the descending SHA-256 tie-breaker.
     assert recent_titles(pg, limit=2) == ("Третье утро", "Второе утро")
     assert recent_titles(pg, limit=0) == ()
+
+
+def test_title_failures_streak_upsert_and_prune(pg: Path) -> None:
+    sha256 = "a" * 64
+    connection = connect(pg)
+    try:
+        assert record_failure(connection, sha256, "нет кадров", now=_NOW) == 1
+        assert (
+            record_failure(connection, sha256, "нет кадров", now="2026-05-01T13:00:00+00:00") == 2
+        )
+
+        rows = list_failures(connection)
+        assert len(rows) == 1
+        assert rows[0].sha256 == sha256
+        assert rows[0].failures == 2
+        assert rows[0].first_failed_at == _NOW
+        assert rows[0].last_failed_at == "2026-05-01T13:00:00+00:00"
+
+        assert prune_failures(connection, {sha256}) == 0
+        assert prune_failures(connection, set()) == 1
+        assert list_failures(connection) == []
+
+        record_failure(connection, sha256, "boom", now=_NOW)
+        clear_failure(connection, sha256)
+        assert list_failures(connection) == []
+    finally:
+        connection.close()
 
 
 def test_step_settings_and_state(pg: Path) -> None:

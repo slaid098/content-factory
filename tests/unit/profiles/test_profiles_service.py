@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 import yaml
+from tests.unit.common.delivery_helpers import add_title
 from tests.unit.common.profile_helpers import (
     add_profile,
     add_profile_photo,
@@ -15,7 +16,7 @@ from tests.unit.common.profile_helpers import (
     set_profile_step,
 )
 
-from content_factory.constants import LANGUAGE_LABELS
+from content_factory.constants import DB_DIR, DB_FILENAME, LANGUAGE_LABELS
 from content_factory.db.errors import OperationalError
 from content_factory.exceptions.errors import (
     ProfileStorageError,
@@ -140,13 +141,14 @@ def test_list_profile_views_counts_stock_only_for_matching_profiles(
 
     def _count(
         _connection: Connection,
+        _db_path: Path,
         profile_id: str,
         **_kwargs: object,
     ) -> int:
         counted.append(profile_id)
         return 0
 
-    monkeypatch.setattr(profiles_service, "count_by_profile", _count)
+    monkeypatch.setattr(profiles_service, "count_ready", _count)
 
     views = profiles_service.list_profile_views(
         tmp_path,
@@ -169,13 +171,14 @@ def test_list_profiles_response_counts_stock_only_for_matching_profiles(
 
     def _count(
         _connection: Connection,
+        _db_path: Path,
         profile_id: str,
         **_kwargs: object,
     ) -> int:
         counted.append(profile_id)
         return 0
 
-    monkeypatch.setattr(profiles_service, "count_by_profile", _count)
+    monkeypatch.setattr(profiles_service, "count_ready", _count)
 
     response = profiles_service.list_profiles_response(
         tmp_path,
@@ -403,10 +406,15 @@ def test_counters_fall_back_when_read_fails(
 ) -> None:
     add_profile(tmp_path)
 
-    def _fail(_connection: Connection, _profile_id: str, **_kwargs: object) -> int:
+    def _fail(
+        _connection: Connection,
+        _db_path: Path,
+        _profile_id: str,
+        **_kwargs: object,
+    ) -> int:
         raise OperationalError("table is locked")
 
-    monkeypatch.setattr(profiles_service, "count_by_profile", _fail)
+    monkeypatch.setattr(profiles_service, "count_ready", _fail)
 
     views = profiles_service.list_profile_views(
         tmp_path,
@@ -440,6 +448,9 @@ def test_get_profile_view_counts_video_and_photo_stock(tmp_path: Path) -> None:
     add_profile(tmp_path)
     add_profile_video(tmp_path, filename="dating_profile_1_001.mp4")
     add_profile_video(tmp_path, filename="dating_profile_1_002.mp4")
+    db_path = tmp_path / DB_DIR / DB_FILENAME
+    add_title(db_path, "dating_profile_1_001", "Первое название")
+    add_title(db_path, "dating_profile_1_002", "Второе название")
     add_profile_photo(tmp_path)
     set_profile_step(
         tmp_path,

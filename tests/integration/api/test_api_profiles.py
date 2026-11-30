@@ -15,6 +15,7 @@ import httpx
 import pytest
 import yaml
 from fastapi.testclient import TestClient
+from tests.unit.common.delivery_helpers import add_title
 from tests.unit.common.profile_helpers import (
     add_profile,
     add_profile_photo,
@@ -119,6 +120,10 @@ def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path)
     add_profile_video(data_dir, "dating", "profile_1", filename="dating_profile_1_001.mp4")
     add_profile_video(data_dir, "dating", "profile_1", filename="dating_profile_1_002.mp4")
     add_profile_video(data_dir, "auto", "profile_2", language="en")
+    db_path = data_dir / DB_DIR / "db.sqlite3"
+    add_title(db_path, "dating_profile_1_001", "Первое название")
+    add_title(db_path, "dating_profile_1_002", "Второе название")
+    add_title(db_path, "auto_profile_2_run_001", "Профильное название")
     add_profile_photo(data_dir, "dating", "profile_1")
     set_profile_step(data_dir, "dating/profile_1", target=5, refill_at=1)
     write_run_report(
@@ -402,6 +407,11 @@ def test_list_skips_non_utf8_run_report(
 def test_get_returns_one_profile(data_dir: Path) -> None:
     _full_profile(data_dir)
     add_profile_video(data_dir, "dating", "profile_1")
+    add_title(
+        data_dir / DB_DIR / "db.sqlite3",
+        "dating_profile_1_run_001",
+        "Название профиля",
+    )
     add_profile_photo(data_dir, "dating", "profile_1")
 
     response = _get(_client(), f"{_PREFIX}/dating/profile_1")

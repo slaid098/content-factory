@@ -12,3 +12,5 @@ class TitlePassResult:
     candidates: int
     titled: int
     skipped: int
+    failed: int = 0
+    stuck: tuple[str, ...] = ()
