@@ -205,6 +205,7 @@ class ScriptProducer:
     ) -> Artifact:
         """Produce, check and publish one video; failures stay on the artifact."""
         final = run_dir / _FINAL_DIR / artifact.item
+        final.parent.mkdir(parents=True, exist_ok=True)
         try:
             size = _render_item(
                 profile,

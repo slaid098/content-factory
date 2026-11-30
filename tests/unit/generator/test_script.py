@@ -136,7 +136,8 @@ def _renderer(profile: Any, overlay: Any) -> Image.Image:
 
 
 def _encoder(job: Any) -> None:
-    job.output.parent.mkdir(parents=True, exist_ok=True)
+    # The real encoder opens the file itself; the parent dir is the producer's
+    # job, so the test must not create it here.
     job.output.write_bytes(b"x" * 20_000)
 
 
