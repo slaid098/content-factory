@@ -19,7 +19,6 @@ from content_factory.constants import PROFILES_DIR
 from content_factory.exceptions.generator import GeneratorError
 from content_factory.schemas.generator.journal import RunJournal
 from content_factory.schemas.generator.run import RunStatus
-from content_factory.schemas.generator.text import TextWriter
 from content_factory.services.generator import media, profiles, rotation, safety
 from content_factory.services.generator.batch import _run_all
 from content_factory.services.generator.comfy import (
@@ -71,7 +70,6 @@ def generate_batch(
     settings: GeneratorSettings | None = None,
     session_factory: _SessionFactory | None = None,
     client_factory: _ClientFactory | None = None,
-    text_writer: TextWriter | None = None,
     store: _Store | None = None,
     safety_checker: safety._Checker | None = None,
     rng: random.Random | None = None,
@@ -82,10 +80,11 @@ def generate_batch(
     """Produce a batch of dating videos and write ``run.json``.
 
     Every profile and plan is validated before the first rent. The server is
-    destroyed as soon as generation ends, before the text, overlay and music
-    steps, and the teardown is verified against the Vast.ai instance list.
-    With safety enabled, one Clef request on a synthetic frame runs before the
-    rent; every downloaded source is then checked before the text card.
+    destroyed as soon as generation ends and the teardown is verified against
+    the Vast.ai instance list. A downloaded source is the result of this call:
+    text and assembly run later in their own queue ticks. With safety enabled,
+    one Clef request on a synthetic frame runs before the rent; every
+    downloaded source is then checked.
 
     Args:
         profiles: Comma-separated profile names, for example
@@ -98,7 +97,6 @@ def generate_batch(
         settings: Generator settings; defaults to the environment.
         session_factory: Rental factory; tests inject a fake server.
         client_factory: ComfyUI client factory; tests inject a fake client.
-        text_writer: Text model port; tests inject a fake writer.
         store: Saver of downloaded bytes; tests avoid calling ffmpeg.
         safety_checker: Clef frame checker; tests inject a fake one.
         rng: Random source, seeded in tests.
@@ -144,7 +142,6 @@ def generate_batch(
         dry_run,
         session_factory,
         client_factory,
-        text_writer,
         store,
         checker,
         randomizer,

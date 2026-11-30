@@ -422,7 +422,7 @@ def test_prefect_profile_refill_deployment_contract() -> None:
     assert callable(module.profile_refill)
 
 
-def test_prefect_declares_seven_deployments() -> None:
+def test_prefect_declares_nine_deployments() -> None:
     names = [deployment["name"] for deployment in _load("prefect.yaml")["deployments"]]
 
     assert names == [
@@ -430,10 +430,52 @@ def test_prefect_declares_seven_deployments() -> None:
         "titles",
         "profile_refill",
         "generate_batch",
+        "text_batch",
+        "assembly_batch",
         "overlay_batch",
         "profiles_describe",
         "generator_recovery",
     ]
+
+
+def test_prefect_text_batch_deployment_contract() -> None:
+    deployment = _deployment("text_batch")
+
+    assert deployment["entrypoint"] == ("src/content_factory/flows/text_batch/flow.py:text_batch")
+    assert deployment["work_pool"]["name"] == "content-factory"
+    assert deployment["concurrency_limit"] == 1
+    assert deployment["schedules"] == [
+        {
+            "slug": "every-10-minutes",
+            "cron": "*/10 * * * *",
+            "timezone": "UTC",
+            "active": True,
+        }
+    ]
+
+    module = importlib.import_module("content_factory.flows.text_batch.flow")
+    assert callable(module.text_batch)
+
+
+def test_prefect_assembly_batch_deployment_contract() -> None:
+    deployment = _deployment("assembly_batch")
+
+    assert deployment["entrypoint"] == (
+        "src/content_factory/flows/assembly_batch/flow.py:assembly_batch"
+    )
+    assert deployment["work_pool"]["name"] == "content-factory"
+    assert deployment["concurrency_limit"] == 1
+    assert deployment["schedules"] == [
+        {
+            "slug": "every-10-minutes",
+            "cron": "*/10 * * * *",
+            "timezone": "UTC",
+            "active": True,
+        }
+    ]
+
+    module = importlib.import_module("content_factory.flows.assembly_batch.flow")
+    assert callable(module.assembly_batch)
 
 
 def test_prefect_profiles_describe_deployment_contract() -> None:

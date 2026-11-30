@@ -60,6 +60,34 @@ deployments:
       name: content-factory
     concurrency_limit: 1
 
+  - name: text_batch
+    description: "Текстовый шаг: карточка для каждого скачанного исходника"
+    entrypoint: src/content_factory/flows/text_batch/flow.py:text_batch
+    work_pool:
+      name: content-factory
+    # Локальный шаг без аренды: берёт до limit items профиля из очереди
+    # downloaded и пишет текст. Тик каждые 10 минут, один за раз.
+    schedules:
+      - slug: every-10-minutes
+        cron: "*/10 * * * *"
+        timezone: UTC
+        active: true
+    concurrency_limit: 1
+
+  - name: assembly_batch
+    description: "Шаг сборки: карточка и музыка в mp4, проверка и публикация"
+    entrypoint: src/content_factory/flows/assembly_batch/flow.py:assembly_batch
+    work_pool:
+      name: content-factory
+    # Локальный шаг без аренды: берёт до limit items профиля из очереди
+    # text_ready, собирает mp4, проверяет и публикует в сток.
+    schedules:
+      - slug: every-10-minutes
+        cron: "*/10 * * * *"
+        timezone: UTC
+        active: true
+    concurrency_limit: 1
+
   - name: overlay_batch
     description: "Ручной батч оверлеев: плотные частицы на чёрном фоне, zip + превью"
     entrypoint: src/content_factory/flows/overlay_batch/flow.py:overlay_batch

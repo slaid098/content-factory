@@ -45,7 +45,13 @@ class ArtifactCheck:
 
 
 def mp4_reason(artifact: Artifact) -> str | None:
-    """Probe the final mp4 and return the first defect reason."""
+    """Probe the final mp4 and return the first defect reason.
+
+    A downloaded source is not a final mp4: the assembly step runs this check
+    after mixing, so generation accepts the source without probing it here.
+    """
+    if artifact.meta.get("status") == "downloaded":
+        return None
     seconds = _number(artifact.meta.get("expected_seconds"))
     if seconds is None:
         return f"у ролика {artifact.item} нет ожидаемой длительности"

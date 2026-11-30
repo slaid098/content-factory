@@ -20,15 +20,13 @@ from content_factory.exceptions.generator import (
     ComfyError,
     GeneratorError,
     ProfileError,
-    QaError,
     RentError,
     SafetyError,
 )
 from content_factory.services.generator import (
-    batch,
     comfy,
     media,
-    overlay,
+    postprocess,
     publish,
     qa,
     safety,
@@ -127,18 +125,6 @@ class _InterruptedSession(FakeSession):
         raise KeyboardInterrupt
 
 
-class _Writer:
-    def __init__(self, events: list[str] | None = None) -> None:
-        self.events = events if events is not None else []
-        self.calls = 0
-
-    def write(self, system_prompt: str) -> str:
-        del system_prompt
-        self.calls += 1
-        self.events.append("text")
-        return "<result><block>Текст карточки</block><block>напиши мне</block></result>"
-
-
 class _Checker:
     """Clef checker fake: records calls and replays verdicts or an error."""
 
@@ -178,30 +164,6 @@ def _settings(tmp_path: Path, **overrides: Any) -> GeneratorSettings:
     return GeneratorSettings(**values)
 
 
-def _fake_postprocess(monkeypatch, events: list[str]) -> None:
-    def mix(profile, card, source, output, audio) -> None:
-        del profile, card, source, audio
-        events.append("mix")
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_bytes(b"final")
-
-    def check(path: Path, expected: float, expect_audio: bool = False) -> media._MediaInfo:
-        if expect_audio:
-            events.append("audio")
-        return media._MediaInfo(
-            path=path,
-            duration=expected,
-            width=512,
-            height=896,
-            has_video=True,
-            has_audio=True,
-            size=path.stat().st_size,
-        )
-
-    monkeypatch.setattr(overlay, "mix", mix)
-    monkeypatch.setattr(qa, "check_video", check)
-
-
 def _cursor_path(tmp_path: Path) -> Path:
     return tmp_path / "generated" / "ru" / "dating_profile_2" / "rotation.json"
 
@@ -215,7 +177,6 @@ def _run_batch(
 ) -> service._BatchResult:
     events: list[str] = []
     session = FakeSession(events)
-    _fake_postprocess(monkeypatch, events)
     return service.generate_batch(
         profiles="dating/profile_2",
         count=count,
@@ -223,7 +184,6 @@ def _run_batch(
         settings=_settings(tmp_path),
         session_factory=lambda profile, settings: session,
         client_factory=lambda connection: _Transport(events, fail_first=fail_first),
-        text_writer=_Writer(events),
         store=lambda path, content: path.write_bytes(content),
         rng=random.Random(1),
         now=_NOW,
@@ -254,7 +214,6 @@ def _run_split(
     """Run a batch on fake servers and return its sessions."""
     events: list[str] = []
     farm = _Farm()
-    _fake_postprocess(monkeypatch, events)
     result = service.generate_batch(
         profiles="dating/profile_2",
         count=count,
@@ -262,7 +221,6 @@ def _run_split(
         settings=settings or _settings(tmp_path),
         session_factory=farm,
         client_factory=lambda connection: _ChunkTransport(events, fail_at=fail_at),
-        text_writer=_Writer(events),
         store=lambda path, content: path.write_bytes(content),
         rng=random.Random(1),
         now=_NOW,
@@ -284,7 +242,6 @@ def test_dry_run_writes_report_without_network(tmp_path: Path) -> None:
         settings=_settings(tmp_path),
         session_factory=fail,
         client_factory=fail,
-        text_writer=fail,
         store=fail,
         rng=random.Random(1),
         now=_NOW,
@@ -347,14 +304,10 @@ def test_generate_batch_rejects_an_unsafe_run_id(tmp_path: Path, run_id: str) ->
     assert not (tmp_path / "generated").exists()
 
 
-def test_batch_writes_final_files_and_destroys_server_before_text(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_batch_writes_sources_and_destroys_server(tmp_path: Path) -> None:
     fixture_profile(tmp_path / "profiles")
     events: list[str] = []
     session = FakeSession(events)
-    writer = _Writer(events)
-    _fake_postprocess(monkeypatch, events)
 
     result = service.generate_batch(
         profiles="dating/profile_2",
@@ -363,7 +316,6 @@ def test_batch_writes_final_files_and_destroys_server_before_text(
         settings=_settings(tmp_path),
         session_factory=lambda profile, settings: session,
         client_factory=lambda connection: _Transport(events),
-        text_writer=writer,
         store=lambda path, content: path.write_bytes(content),
         rng=random.Random(1),
         now=_NOW,
@@ -374,14 +326,15 @@ def test_batch_writes_final_files_and_destroys_server_before_text(
     assert result.failed == 0
     assert session.opened == 1
     assert session.destroyed == 1
-    assert events.index("destroy") < events.index("text")
     report = json.loads((result.run_dirs[0] / "run.json").read_text(encoding="utf-8"))
     assert report["status"] == "done"
     assert report["server"]["contract_id"] == "42"
     assert report["totals"] == {"generated": 2, "failed": 0, "bytes": 10}
     for item in report["items"]:
         assert item["status"] == "done"
-        assert (result.run_dirs[0] / "final" / item["file"]).is_file()
+        assert (result.run_dirs[0] / "source" / item["file"]).is_file()
+    assert not (result.run_dirs[0] / "final").exists()
+    assert not (tmp_path / "content").exists()
 
 
 def test_publish_stock_hardlinks_final_into_profile_niche(tmp_path: Path) -> None:
@@ -631,7 +584,6 @@ def test_invalid_profile_niche_fails_before_the_rent(tmp_path: Path) -> None:
             settings=_settings(tmp_path),
             session_factory=lambda profile, settings: session,
             client_factory=lambda connection: _Transport(events),
-            text_writer=_Writer(events),
             store=lambda path, content: path.write_bytes(content),
             rng=random.Random(1),
             now=_NOW,
@@ -640,19 +592,16 @@ def test_invalid_profile_niche_fails_before_the_rent(tmp_path: Path) -> None:
     assert session.opened == 0
 
 
-def test_publication_error_marks_the_video_failed_and_keeps_the_final(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_generate_batch_does_not_mix_or_publish(tmp_path: Path, monkeypatch) -> None:
     fixture_profile(tmp_path / "profiles")
     events: list[str] = []
-    _fake_postprocess(monkeypatch, events)
 
-    def fail_publish(profile: object, final: Path, data_root: Path) -> Path:
-        del profile, data_root
-        raise GeneratorError(f"не удалось положить в сток: {final}")
+    def forbidden(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise AssertionError("generation must not touch text, video or stock")
 
-    monkeypatch.setattr(batch, "publish_stock", fail_publish)
+    monkeypatch.setattr(postprocess.overlay, "mix", forbidden)
+    monkeypatch.setattr(postprocess, "publish_stock", forbidden)
 
     result = service.generate_batch(
         profiles="dating/profile_2",
@@ -660,27 +609,20 @@ def test_publication_error_marks_the_video_failed_and_keeps_the_final(
         settings=_settings(tmp_path),
         session_factory=lambda profile, settings: FakeSession(events),
         client_factory=lambda connection: _Transport(events),
-        text_writer=_Writer(events),
         store=lambda path, content: path.write_bytes(content),
         rng=random.Random(1),
         now=_NOW,
     )
 
-    assert result.generated == 0
-    assert result.failed == 1
-    report = json.loads((result.run_dirs[0] / "run.json").read_text(encoding="utf-8"))
-    item = report["items"][0]
-    assert item["status"] == "failed"
-    assert "не удалось положить в сток" in item["error"]
-    assert (result.run_dirs[0] / "final" / item["file"]).is_file()
+    assert result.generated == 1
+    assert result.failed == 0
+    assert not (tmp_path / "content").exists()
 
 
 def test_one_failed_item_does_not_stop_the_batch(tmp_path: Path, monkeypatch) -> None:
     fixture_profile(tmp_path / "profiles")
     events: list[str] = []
     session = FakeSession(events)
-    writer = _Writer(events)
-    _fake_postprocess(monkeypatch, events)
 
     result = service.generate_batch(
         profiles="dating/profile_2",
@@ -689,7 +631,6 @@ def test_one_failed_item_does_not_stop_the_batch(tmp_path: Path, monkeypatch) ->
         settings=_settings(tmp_path),
         session_factory=lambda profile, settings: session,
         client_factory=lambda connection: _Transport(events, fail_first=True),
-        text_writer=writer,
         store=lambda path, content: path.write_bytes(content),
         rng=random.Random(1),
         now=_NOW,
@@ -700,7 +641,7 @@ def test_one_failed_item_does_not_stop_the_batch(tmp_path: Path, monkeypatch) ->
     report = json.loads((result.run_dirs[0] / "run.json").read_text(encoding="utf-8"))
     assert [item["status"] for item in report["items"]] == ["failed", "done"]
     assert (result.run_dirs[0] / "source").is_dir()
-    assert writer.calls == 1
+    assert not (tmp_path / "content").exists()
 
 
 def test_seven_videos_use_one_server(tmp_path: Path, monkeypatch) -> None:
@@ -839,7 +780,6 @@ def test_cancelled_rent_in_single_server_mode_destroys_the_session(tmp_path: Pat
             settings=_settings(tmp_path),
             session_factory=lambda profile, settings: session,
             client_factory=lambda connection: _Transport(events),
-            text_writer=_Writer(events),
             store=lambda path, content: path.write_bytes(content),
             rng=random.Random(1),
             now=_NOW,
@@ -868,7 +808,6 @@ def test_cancelled_rent_in_every_split_chunk_destroys_its_session(tmp_path: Path
             settings=_settings(tmp_path),
             session_factory=factory,
             client_factory=lambda connection: _Transport(events),
-            text_writer=_Writer(events),
             store=lambda path, content: path.write_bytes(content),
             rng=random.Random(1),
             now=_NOW,
@@ -922,7 +861,6 @@ def test_dead_comfy_server_is_destroyed_and_fails_the_remaining_items(tmp_path: 
             settings=settings,
             session_factory=lambda profile, settings: session,
             client_factory=lambda connection: transport,
-            text_writer=_Writer(events),
             store=lambda path, content: path.write_bytes(content),
             rng=random.Random(1),
             now=_NOW,
@@ -1083,7 +1021,6 @@ def _run_safety_batch(
     events: list[str] = []
     session = FakeSession(events)
     transport = _Transport(events)
-    _fake_postprocess(monkeypatch, events)
     checker.events = events
     result = service.generate_batch(
         profiles="dating/profile_2",
@@ -1096,7 +1033,6 @@ def _run_safety_batch(
         ),
         session_factory=lambda profile, settings: session,
         client_factory=lambda connection: transport,
-        text_writer=_Writer(events),
         store=lambda path, content: path.write_bytes(content),
         safety_checker=checker,
         rng=random.Random(1),
@@ -1140,7 +1076,6 @@ def test_disabled_safety_skips_preflight_and_frames(tmp_path: Path, monkeypatch)
     events: list[str] = []
     session = FakeSession(events)
     checker = _Checker(preflight_error=SafetyError("must not be called"))
-    _fake_postprocess(monkeypatch, events)
 
     result = service.generate_batch(
         profiles="dating/profile_2",
@@ -1148,7 +1083,6 @@ def test_disabled_safety_skips_preflight_and_frames(tmp_path: Path, monkeypatch)
         settings=_settings(tmp_path),
         session_factory=lambda profile, settings: session,
         client_factory=lambda connection: _Transport(events),
-        text_writer=_Writer(events),
         store=lambda path, content: path.write_bytes(content),
         safety_checker=checker,
         rng=random.Random(1),
@@ -1177,7 +1111,6 @@ def test_unsafe_source_is_regenerated_with_the_next_seed(tmp_path: Path, monkeyp
     assert transport.seeds[0] == planned
     assert transport.seeds[1] == attempt_seed(planned, 2)
     assert transport.seeds[0] != transport.seeds[1]
-    assert checker.events.index("verify") < checker.events.index("mix")
 
 
 def test_second_unsafe_source_makes_the_slot_failed(tmp_path: Path, monkeypatch) -> None:
@@ -1233,7 +1166,6 @@ def test_twelve_frames_include_the_last_second_of_the_source(tmp_path: Path, mon
     monkeypatch.setattr(media, "frame_png", frame)
     events: list[str] = []
     session = FakeSession(events)
-    _fake_postprocess(monkeypatch, events)
 
     result = service.generate_batch(
         profiles="dating/profile_2",
@@ -1241,7 +1173,6 @@ def test_twelve_frames_include_the_last_second_of_the_source(tmp_path: Path, mon
         settings=_settings(tmp_path, safety_enabled=True),
         session_factory=lambda profile, settings: session,
         client_factory=lambda connection: _Transport(events),
-        text_writer=_Writer(events),
         store=lambda path, content: path.write_bytes(content),
         safety_checker=safety.FrameChecker(
             _settings(tmp_path, safety_enabled=True),
@@ -1259,48 +1190,6 @@ def test_twelve_frames_include_the_last_second_of_the_source(tmp_path: Path, mon
     assert len(clef.images) == 13
 
 
-def test_profile_music_requires_an_audio_track(tmp_path: Path, monkeypatch) -> None:
-    fixture_profile(tmp_path / "profiles")
-    events: list[str] = []
-    session = FakeSession(events)
-    _fake_postprocess(monkeypatch, events)
-
-    service.generate_batch(
-        profiles="dating/profile_2",
-        data_dir=tmp_path,
-        settings=_settings(tmp_path),
-        session_factory=lambda profile, settings: session,
-        client_factory=lambda connection: _Transport(events),
-        text_writer=_Writer(events),
-        store=lambda path, content: path.write_bytes(content),
-        rng=random.Random(1),
-        now=_NOW,
-    )
-
-    assert "audio" in events
-
-
-def test_silent_profile_does_not_require_audio(tmp_path: Path, monkeypatch) -> None:
-    fixture_profile(tmp_path / "profiles", audio=False)
-    events: list[str] = []
-    session = FakeSession(events)
-    _fake_postprocess(monkeypatch, events)
-
-    service.generate_batch(
-        profiles="dating/profile_2",
-        data_dir=tmp_path,
-        settings=_settings(tmp_path),
-        session_factory=lambda profile, settings: session,
-        client_factory=lambda connection: _Transport(events),
-        text_writer=_Writer(events),
-        store=lambda path, content: path.write_bytes(content),
-        rng=random.Random(1),
-        now=_NOW,
-    )
-
-    assert "audio" not in events
-
-
 def test_recipe_mp4_only_still_runs_the_clef_preflight_and_frames(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1311,7 +1200,6 @@ def test_recipe_mp4_only_still_runs_the_clef_preflight_and_frames(
     events: list[str] = []
     session = FakeSession(events)
     checker = _Checker(events)
-    _fake_postprocess(monkeypatch, events)
 
     result = service.generate_batch(
         profiles="dating/profile_2",
@@ -1319,7 +1207,6 @@ def test_recipe_mp4_only_still_runs_the_clef_preflight_and_frames(
         settings=_settings(tmp_path, safety_enabled=True),
         session_factory=lambda profile, settings: session,
         client_factory=lambda connection: _Transport(events),
-        text_writer=_Writer(events),
         store=lambda path, content: path.write_bytes(content),
         safety_checker=checker,
         rng=random.Random(1),
@@ -1331,7 +1218,6 @@ def test_recipe_mp4_only_still_runs_the_clef_preflight_and_frames(
     assert checker.preflights == 1
     assert checker.calls == [("dating_profile_2_20260101T000000Z_001.mp4", 1)]
     assert checker.events.index("preflight") < checker.events.index("open")
-    assert checker.events.index("verify") < checker.events.index("mix")
     report = json.loads((result.run_dirs[0] / "run.json").read_text(encoding="utf-8"))
     assert report["production"] == [{"producer": "vast", "type": "video", "qa": ["mp4"]}]
     assert report["items"][0]["producer"] == "vast"
@@ -1384,48 +1270,33 @@ def test_unknown_producer_fails_before_the_rent(tmp_path: Path) -> None:
         )
 
 
-def test_clef_only_recipe_still_rejects_a_broken_mp4_before_publish(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_generation_does_not_probe_the_final_mp4(tmp_path: Path, monkeypatch) -> None:
     fixture_profile(
         tmp_path / "profiles",
         extra={"production": [{"producer": "vast", "qa": ["clef"]}]},
     )
     events: list[str] = []
-    session = FakeSession(events)
-    _fake_postprocess(monkeypatch, events)
-    published: list[Path] = []
 
-    def reject(path: Path, expected: float, expect_audio: bool = False) -> media._MediaInfo:
-        del expected, expect_audio
-        raise QaError(f"битый mp4: {path}")
+    def forbidden(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise AssertionError("the mp4 belongs to the assembly step")
 
-    monkeypatch.setattr(qa, "check_video", reject)
-    monkeypatch.setattr(
-        batch,
-        "publish_stock",
-        lambda profile, final, data_root: published.append(final),
-    )
+    monkeypatch.setattr(qa, "check_video", forbidden)
 
     result = service.generate_batch(
         profiles="dating/profile_2",
         data_dir=tmp_path,
         settings=_settings(tmp_path),
-        session_factory=lambda profile, settings: session,
+        session_factory=lambda profile, settings: FakeSession(events),
         client_factory=lambda connection: _Transport(events),
-        text_writer=_Writer(events),
         store=lambda path, content: path.write_bytes(content),
         rng=random.Random(1),
         now=_NOW,
     )
 
-    assert result.status == "failed"
-    assert result.generated == 0
-    assert result.failed == 1
-    assert published == []
-    report = json.loads((result.run_dirs[0] / "run.json").read_text(encoding="utf-8"))
-    assert report["items"][0]["status"] == "failed"
-    assert "битый mp4" in report["items"][0]["error"]
+    assert result.status == "done"
+    assert result.generated == 1
+    assert result.failed == 0
 
 
 def test_safety_disabled_skips_clef_even_when_the_recipe_declares_it(
@@ -1438,7 +1309,6 @@ def test_safety_disabled_skips_clef_even_when_the_recipe_declares_it(
     events: list[str] = []
     session = FakeSession(events)
     checker = _Checker(preflight_error=SafetyError("must not be called"))
-    _fake_postprocess(monkeypatch, events)
 
     result = service.generate_batch(
         profiles="dating/profile_2",
@@ -1446,7 +1316,6 @@ def test_safety_disabled_skips_clef_even_when_the_recipe_declares_it(
         settings=_settings(tmp_path),
         session_factory=lambda profile, settings: session,
         client_factory=lambda connection: _Transport(events),
-        text_writer=_Writer(events),
         store=lambda path, content: path.write_bytes(content),
         safety_checker=checker,
         rng=random.Random(1),

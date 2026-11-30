@@ -77,6 +77,15 @@ def _view(profile_id: str = "dating/profile_1") -> dict[str, Any]:
     }
 
 
+def _queue_view(profile_id: str, step: str) -> dict[str, Any]:
+    return {
+        **_view(profile_id),
+        "step": step,
+        "mode": "auto",
+        "limit": 5,
+    }
+
+
 def test_list_returns_every_profile_with_defaults(data_dir: Path) -> None:
     add_profile(data_dir, "dating", "profile_1")
     add_profile(data_dir, "auto", "profile_2")
@@ -88,7 +97,16 @@ def test_list_returns_every_profile_with_defaults(data_dir: Path) -> None:
     assert response.json() == {
         "steps": [
             _view("auto/profile_2"),
-            {**_view("dating/profile_1"), "mode": "auto", "target": 5, "refill_at": 1},
+            _queue_view("auto/profile_2", "text"),
+            _queue_view("auto/profile_2", "assembly"),
+            {
+                **_view("dating/profile_1"),
+                "mode": "auto",
+                "target": 5,
+                "refill_at": 1,
+            },
+            _queue_view("dating/profile_1", "text"),
+            _queue_view("dating/profile_1", "assembly"),
         ]
     }
 

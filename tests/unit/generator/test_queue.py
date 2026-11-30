@@ -1,0 +1,454 @@
+"""One tick of the local text and assembly queues."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+from tests.unit.generator.helpers import make_profile
+
+from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR
+from content_factory.db import generator_runs
+from content_factory.db.connection import connect
+from content_factory.db.steps import get_settings, get_state, upsert_settings
+from content_factory.exceptions.generator import ProfileError, QaError
+from content_factory.schemas.config.runtime import GeneratorConfig
+from content_factory.schemas.database.port import Connection
+from content_factory.schemas.generator.journal import JournalPlanItem
+from content_factory.schemas.steps.settings import (
+    StepMode,
+    StepName,
+    StepSettings,
+)
+from content_factory.services.generator import queue
+from content_factory.services.steps import service as steps_service
+from content_factory.utils.run_id import profile_run_dir
+
+_PROFILE = "dating/profile_2"
+_RUN_ID = "20260101T000000Z"
+_NOW = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
+_CONFIG = GeneratorConfig(target=20, refill_at=2)
+
+
+def _settings(
+    step: StepName = StepName.TEXT,
+    *,
+    mode: StepMode = StepMode.AUTO,
+    limit: int = 5,
+    max_errors: int = 3,
+) -> StepSettings:
+    return StepSettings(
+        profile_id=_PROFILE,
+        step=step,
+        mode=mode,
+        target=20,
+        refill_at=2,
+        photo_target=0,
+        photo_refill_at=0,
+        limit=limit,
+        max_errors=max_errors,
+        max_idle_ticks=6,
+    )
+
+
+def _profile(tmp_path: Path) -> Path:
+    make_profile(tmp_path / PROFILES_DIR)
+    return tmp_path / PROFILES_DIR
+
+
+def _run_dir(tmp_path: Path, file: str = "a.mp4") -> Path:
+    return profile_run_dir(tmp_path / "generated", "ru", "dating_profile_2", _RUN_ID)
+
+
+def _connect(tmp_path: Path) -> Connection:
+    return connect(tmp_path / DB_DIR / DB_FILENAME)
+
+
+def _seed(
+    tmp_path: Path,
+    files: tuple[str, ...] = ("a.mp4",),
+    *,
+    profile: str = _PROFILE,
+    source: bool = True,
+) -> None:
+    """Insert downloaded items with real source files unless asked otherwise."""
+    connection = _connect(tmp_path)
+    try:
+        generator_runs.insert_run(
+            connection,
+            run_id=_RUN_ID,
+            profiles=(profile,),
+            count=1,
+            content_type="video",
+            now=_NOW.isoformat(),
+        )
+        generator_runs.insert_plan(
+            connection,
+            _RUN_ID,
+            tuple(
+                JournalPlanItem(
+                    profile=profile,
+                    file=file,
+                    producer="vast",
+                    type="video",
+                    look_id="c01",
+                    seed=7,
+                    frames=119,
+                )
+                for file in files
+            ),
+            _NOW.isoformat(),
+        )
+        for file in files:
+            path = _run_dir(tmp_path, file) / "source" / file
+            if source:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"video")
+            generator_runs.mark_downloaded(
+                connection,
+                run_id=_RUN_ID,
+                profile=profile,
+                file=file,
+                source_path=str(path),
+                now=_NOW.isoformat(),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _rows(tmp_path: Path) -> list[generator_runs.GeneratorItemRow]:
+    connection = _connect(tmp_path)
+    try:
+        return generator_runs.list_items(connection, _RUN_ID)
+    finally:
+        connection.close()
+
+
+def _text_ready(tmp_path: Path, file: str = "a.mp4") -> None:
+    connection = _connect(tmp_path)
+    try:
+        generator_runs.claim_text(
+            connection,
+            run_id=_RUN_ID,
+            profile=_PROFILE,
+            file=file,
+            now=_NOW.isoformat(),
+        )
+        generator_runs.mark_text_ready(
+            connection,
+            run_id=_RUN_ID,
+            profile=_PROFILE,
+            file=file,
+            now=_NOW.isoformat(),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _tick(
+    tmp_path: Path,
+    *,
+    step: StepName = StepName.TEXT,
+    scheduled: bool = True,
+    handler: queue.ItemHandler | None = None,
+) -> queue.TickReport:
+    connection = _connect(tmp_path)
+    try:
+        return queue.tick(
+            connection,
+            step=step,
+            data_dir=tmp_path,
+            output_dir=tmp_path / "generated",
+            config=_CONFIG,
+            now=_NOW,
+            scheduled=scheduled,
+            handler=handler or (lambda profile, item, run_dir: None),
+        )
+    finally:
+        connection.close()
+
+
+def test_text_tick_writes_the_text_and_moves_the_item(tmp_path: Path) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path)
+    calls: list[tuple[str, Path]] = []
+
+    def handler(profile: Any, item: Any, run_dir: Path) -> None:
+        del profile
+        calls.append((item.file, run_dir))
+
+    report = _tick(tmp_path, handler=handler)
+
+    assert calls == [("a.mp4", _run_dir(tmp_path))]
+    assert (report.claimed, report.advanced, report.failed) == (1, 1, 0)
+    assert report.code() == "done:1"
+    row = _rows(tmp_path)[0]
+    assert row.status == generator_runs.TEXT_READY
+    assert row.final_path is None
+
+
+def test_assembly_tick_records_the_final_path(tmp_path: Path) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path)
+    _text_ready(tmp_path)
+
+    def handler(profile: Any, item: Any, run_dir: Path) -> Path:
+        del profile
+        return run_dir / "final" / item.file
+
+    report = _tick(tmp_path, step=StepName.ASSEMBLY, handler=handler)
+
+    assert (report.claimed, report.advanced, report.failed) == (1, 1, 0)
+    row = _rows(tmp_path)[0]
+    assert row.status == generator_runs.ITEM_DONE
+    assert row.final_path == str(_run_dir(tmp_path) / "final" / "a.mp4")
+
+
+def test_scheduled_tick_skips_a_manual_profile(tmp_path: Path) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path)
+    connection = _connect(tmp_path)
+    try:
+        upsert_settings(connection, _settings(mode=StepMode.MANUAL), _NOW.isoformat())
+        connection.commit()
+    finally:
+        connection.close()
+
+    def forbidden(*args: object) -> None:
+        del args
+        raise AssertionError("a manual profile is not processed by the schedule")
+
+    report = _tick(tmp_path, handler=forbidden)
+
+    assert (report.claimed, report.skipped) == (0, 1)
+    assert report.code() == "disabled"
+    assert _rows(tmp_path)[0].status == generator_runs.DOWNLOADED
+    connection = _connect(tmp_path)
+    try:
+        state = get_state(connection, _PROFILE, StepName.TEXT)
+    finally:
+        connection.close()
+    assert state.last_tick_at == _NOW.isoformat()
+
+
+def test_manual_tick_processes_a_manual_profile(tmp_path: Path) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path)
+    connection = _connect(tmp_path)
+    try:
+        upsert_settings(connection, _settings(mode=StepMode.MANUAL), _NOW.isoformat())
+        connection.commit()
+    finally:
+        connection.close()
+
+    report = _tick(tmp_path, scheduled=False)
+
+    assert (report.claimed, report.advanced, report.skipped) == (1, 1, 0)
+    assert _rows(tmp_path)[0].status == generator_runs.TEXT_READY
+
+
+def test_transient_failure_returns_the_item_to_the_queue(tmp_path: Path) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path)
+
+    def handler(profile: Any, item: Any, run_dir: Path) -> None:
+        del profile, item, run_dir
+        raise QaError("модель недоступна")
+
+    report = _tick(tmp_path, handler=handler)
+
+    assert (report.claimed, report.advanced, report.failed) == (1, 0, 1)
+    assert report.code() == "failed:1"
+    row = _rows(tmp_path)[0]
+    assert row.status == generator_runs.DOWNLOADED
+    assert row.error == "QaError: модель недоступна"
+
+
+def test_one_broken_item_does_not_stop_the_others(tmp_path: Path) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path, ("a.mp4", "b.mp4"))
+
+    def handler(profile: Any, item: Any, run_dir: Path) -> None:
+        del profile, run_dir
+        if item.file == "a.mp4":
+            raise QaError("модель недоступна")
+
+    report = _tick(tmp_path, handler=handler)
+
+    assert (report.claimed, report.advanced, report.failed) == (2, 1, 1)
+    assert report.code() == "partial:1/1"
+    rows = {row.file: row for row in _rows(tmp_path)}
+    assert rows["a.mp4"].status == generator_runs.DOWNLOADED
+    assert rows["b.mp4"].status == generator_runs.TEXT_READY
+
+
+def test_missing_source_fails_the_item(tmp_path: Path) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path, source=False)
+
+    report = _tick(tmp_path)
+
+    assert (report.claimed, report.advanced, report.failed) == (1, 0, 1)
+    row = _rows(tmp_path)[0]
+    assert row.status == generator_runs.ITEM_FAILED
+    assert row.error is not None
+    assert "исходник не найден" in row.error
+
+
+def test_profile_error_fails_the_item(tmp_path: Path) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path)
+
+    def handler(profile: Any, item: Any, run_dir: Path) -> None:
+        del profile, item, run_dir
+        raise ProfileError("сломанный рецепт")
+
+    _tick(tmp_path, handler=handler)
+
+    row = _rows(tmp_path)[0]
+    assert row.status == generator_runs.ITEM_FAILED
+    assert row.error == "сломанный рецепт"
+
+
+def test_missing_profile_fails_its_rows(tmp_path: Path) -> None:
+    _seed(tmp_path, profile="dating/missing")
+
+    report = _tick(tmp_path)
+
+    assert (report.claimed, report.failed) == (0, 1)
+    row = _rows(tmp_path)[0]
+    assert row.status == generator_runs.ITEM_FAILED
+    assert row.error is not None
+    assert "не найден или сломан" in row.error
+
+
+def test_zero_limit_takes_nothing(tmp_path: Path) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path)
+    connection = _connect(tmp_path)
+    try:
+        upsert_settings(connection, _settings(limit=0), _NOW.isoformat())
+        connection.commit()
+    finally:
+        connection.close()
+
+    report = _tick(tmp_path)
+
+    assert (report.claimed, report.advanced) == (0, 0)
+    assert report.code() == "idle"
+    assert _rows(tmp_path)[0].status == generator_runs.DOWNLOADED
+
+
+def test_limit_takes_only_the_configured_batch(tmp_path: Path) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path, ("a.mp4", "b.mp4"))
+    connection = _connect(tmp_path)
+    try:
+        upsert_settings(connection, _settings(limit=1), _NOW.isoformat())
+        connection.commit()
+    finally:
+        connection.close()
+
+    report = _tick(tmp_path)
+
+    assert (report.claimed, report.advanced) == (1, 1)
+    statuses = sorted(row.status for row in _rows(tmp_path))
+    assert statuses == [generator_runs.DOWNLOADED, generator_runs.TEXT_READY]
+
+
+def test_stale_claims_are_released_before_listing(tmp_path: Path) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path)
+    connection = _connect(tmp_path)
+    try:
+        generator_runs.claim_text(
+            connection,
+            run_id=_RUN_ID,
+            profile=_PROFILE,
+            file="a.mp4",
+            now="2025-01-01T00:00:00+00:00",
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    report = _tick(tmp_path)
+
+    assert report.released == 1
+    assert report.advanced == 1
+    row = _rows(tmp_path)[0]
+    assert row.status == generator_runs.TEXT_READY
+
+
+def test_guard_trips_and_skips_the_next_scheduled_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path)
+    connection = _connect(tmp_path)
+    try:
+        upsert_settings(
+            connection,
+            _settings(max_errors=1),
+            _NOW.isoformat(),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    monkeypatch.setattr(steps_service, "send_critical", lambda *args, **kwargs: None)
+
+    def failed(profile: Any, item: Any, run_dir: Path) -> None:
+        del profile, item, run_dir
+        raise QaError("модель недоступна")
+
+    first = _tick(tmp_path, handler=failed)
+    second = _tick(tmp_path)
+
+    assert first.tripped == (_PROFILE,)
+    assert first.code() == f"trip:{_PROFILE}"
+    connection = _connect(tmp_path)
+    try:
+        stored = get_settings(connection, _PROFILE, StepName.TEXT, _CONFIG)
+    finally:
+        connection.close()
+    assert stored.mode is StepMode.MANUAL
+    assert (second.claimed, second.skipped) == (0, 1)
+    assert second.tripped == ()
+    assert second.code() == "disabled"
+    assert _rows(tmp_path)[0].status == generator_runs.DOWNLOADED
+
+
+def test_empty_queue_is_idle(tmp_path: Path) -> None:
+    _profile(tmp_path)
+
+    report = _tick(tmp_path)
+
+    assert report.claimed == 0
+    assert report.code() == "idle"
+
+
+def test_unknown_step_is_rejected(tmp_path: Path) -> None:
+    _profile(tmp_path)
+
+    with pytest.raises(ValueError, match="не является локальной очередью"):
+        _tick(tmp_path, step=StepName.GENERATION)
+
+
+@pytest.mark.parametrize(
+    ("report", "code"),
+    [
+        (queue.TickReport(StepName.TEXT, tripped=("p",)), "trip:p"),
+        (queue.TickReport(StepName.TEXT, skipped=1), "disabled"),
+        (queue.TickReport(StepName.TEXT, skipped=1, released=2), "idle"),
+        (queue.TickReport(StepName.TEXT), "idle"),
+        (queue.TickReport(StepName.TEXT, claimed=2, failed=2), "failed:2"),
+        (queue.TickReport(StepName.TEXT, claimed=3, advanced=2, failed=1), "partial:2/1"),
+        (queue.TickReport(StepName.TEXT, claimed=3, advanced=3), "done:3"),
+    ],
+)
+def test_report_code(report: queue.TickReport, code: str) -> None:
+    assert report.code() == code

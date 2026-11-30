@@ -323,12 +323,28 @@ def test_list_step_views_reports_every_registry_profile(tmp_path: Path) -> None:
     add_profile(tmp_path, "dating", "profile_2")
     set_profile_step(tmp_path, "dating/profile_2", target=5, refill_at=1)
 
-    views = service.list_step_views(tmp_path, _CONFIG)
+    views = [
+        view
+        for view in service.list_step_views(tmp_path, _CONFIG)
+        if view.step is StepName.GENERATION
+    ]
 
     assert [view.profile_id for view in views] == ["dating/profile_1", "dating/profile_2"]
     assert views[0].mode is StepMode.MANUAL
     assert views[1].mode is StepMode.AUTO
     assert views[1].target == 5
+
+
+def test_queue_steps_start_auto_with_their_own_limit(tmp_path: Path) -> None:
+    add_profile(tmp_path, "dating", "profile_1")
+
+    views = {view.step: view for view in service.list_step_views(tmp_path, _CONFIG)}
+
+    assert views[StepName.TEXT].mode is StepMode.AUTO
+    assert views[StepName.ASSEMBLY].mode is StepMode.AUTO
+    assert views[StepName.TEXT].limit == 5
+    assert views[StepName.ASSEMBLY].limit == 5
+    assert views[StepName.GENERATION].mode is StepMode.MANUAL
 
 
 def test_send_trip_alert_uses_the_shared_critical_service(

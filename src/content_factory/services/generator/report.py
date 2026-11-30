@@ -15,7 +15,7 @@ from content_factory.services.generator.plan import _PlannedItem
 from content_factory.services.generator.profiles import _Profile
 
 _RUN_FILENAME = "run.json"
-_FINAL_DIR = "final"
+_SOURCE_DIR = "source"
 
 
 def _report(
@@ -49,13 +49,13 @@ def _report(
 
 
 def _finalize(report: RunReport, run_dir: Path, items: tuple[_PlannedItem, ...]) -> None:
-    """Count results and write the final report."""
+    """Count downloaded sources and write the final generation report."""
     generated = sum(1 for item in report.items if item.status == RunStatus.DONE)
     failed = sum(1 for item in report.items if item.status == RunStatus.FAILED)
     size = sum(
-        (run_dir / _FINAL_DIR / item.filename).stat().st_size
+        (run_dir / _SOURCE_DIR / item.filename).stat().st_size
         for item in items
-        if (run_dir / _FINAL_DIR / item.filename).is_file()
+        if (run_dir / _SOURCE_DIR / item.filename).is_file()
     )
     report.totals = RunTotals(generated=generated, failed=failed, bytes=size)
     report.status = RunStatus.DONE if failed == 0 else RunStatus.FAILED

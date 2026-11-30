@@ -271,7 +271,14 @@ def _record_tick(
     """Advance the state, persist it and apply a trip when the guard fires."""
     state = get_state(connection, settings.profile_id, settings.step)
     updated = _advance(state, outcome, now)
-    verdict = evaluate(settings, updated)
+    # A skipped or neutral tick never changes the counters, so it cannot trip
+    # the guard again: without this, every scheduled tick of an already
+    # stopped profile would alert anew.
+    verdict = (
+        TripVerdict()
+        if outcome in (TickOutcome.SKIPPED, TickOutcome.NEUTRAL)
+        else evaluate(settings, updated)
+    )
     moment = now.isoformat()
     if verdict.reason is not None:
         updated = replace(updated, tripped_at=moment, trip_reason=verdict.reason)
