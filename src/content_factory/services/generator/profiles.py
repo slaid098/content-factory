@@ -127,6 +127,7 @@ class _Profile:
     audio_tracks: tuple[Path, ...]
     workflow: Mapping[str, Any]
     production: tuple[Layer, ...] = production.DEFAULT_RECIPE
+    jade: bool = False
     negative_prompt: str | None = None
     cfg: float | None = None
     rent: _RentOptions = _RentOptions()
@@ -217,6 +218,7 @@ def load_profile(name: str, root: Path) -> _Profile:
         audio_tracks=_audio_tracks(directory, data),
         workflow=_read_workflow(directory, root),
         production=production.read_recipe(data, name),
+        jade=_bool_or(data.get("jade"), False, "jade"),
         negative_prompt=_optional_text(directory / "negative_prompt.txt"),
         cfg=_optional_float(data, "cfg"),
         rent=_RentOptions(

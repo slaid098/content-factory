@@ -85,23 +85,26 @@ class _Judge:
         return json.dumps({"scores": self._scores.pop(0), "reasons": {}})
 
 
-def _profile(tmp_path: Path) -> Any:
+def _profile(tmp_path: Path, *, jade: bool = True) -> Any:
     root = tmp_path / "profiles"
+    extra: dict[str, Any] = {
+        "frames": 100,
+        "fps": 20,
+        "size": 0.05,
+        "block1_y": 0.2,
+        "gap": 0.02,
+        "keep_lines": True,
+        "production": [{"producer": "script", "type": "video", "qa": ["mp4"]}],
+    }
+    if jade:
+        extra["jade"] = True
     directory = make_profile(
         root,
         width=180,
         height=320,
         frames_jitter=20,
         hug_text=True,
-        extra={
-            "frames": 100,
-            "fps": 20,
-            "size": 0.05,
-            "block1_y": 0.2,
-            "gap": 0.02,
-            "keep_lines": True,
-            "production": [{"producer": "script", "type": "video", "qa": ["mp4"]}],
-        },
+        extra=extra,
     )
     (directory / "looks.yaml").write_text(_LOOKS, encoding="utf-8")
     return load_profile("dating/profile_2", root)
@@ -212,6 +215,21 @@ def test_script_producer_rewrites_a_card_rejected_by_jade(tmp_path: Path, monkey
     assert [artifact.meta["status"] for artifact in artifacts] == ["done"]
     assert writer.calls == 2
     assert judge.calls == 2
+
+
+def test_script_producer_skips_jade_for_a_profile_without_the_flag(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _profile(tmp_path, jade=False)
+    monkeypatch.setattr(script_module, "check_video", lambda *args, **kwargs: None)
+    writer = _Writer()
+    judge = _Judge([dict.fromkeys(CRITERIA, 5)])
+
+    artifacts = _producer(writer, judge).produce_layer(_layer(), (), _context(tmp_path, count=1))
+
+    assert [artifact.meta["status"] for artifact in artifacts] == ["done"]
+    assert writer.calls == 1
+    assert judge.calls == 0
 
 
 def test_script_producer_marks_text_failure_without_publication(

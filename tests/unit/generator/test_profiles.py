@@ -121,6 +121,23 @@ def test_photo_size_at_the_limit_is_accepted(tmp_path: Path) -> None:
     assert load_profile("dating/profile_2", root).width == 8192
 
 
+def test_jade_gate_is_off_by_default_and_opt_in(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(root, name="dating/profile_2")
+    make_profile(root, name="psychology/profile_9", extra={"jade": True, "niche": "psychology"})
+
+    assert load_profile("dating/profile_2", root).jade is False
+    assert load_profile("psychology/profile_9", root).jade is True
+
+
+def test_invalid_jade_flag_fails_before_rent(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(root, extra={"jade": "yes"})
+
+    with pytest.raises(ProfileError, match="jade"):
+        load_profile("dating/profile_2", root)
+
+
 def test_empty_niche_falls_back_to_the_profile_category(tmp_path: Path) -> None:
     root = tmp_path / "profiles"
     make_profile(root, extra={"niche": ""})
