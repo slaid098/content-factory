@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import random
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,10 +16,17 @@ from content_factory.config.settings import (
     load_generator_settings,
 )
 from content_factory.constants import PROFILES_DIR
+from content_factory.db import generator_runs
+from content_factory.db.steps import get_settings as get_step_settings
 from content_factory.exceptions.generator import GeneratorError
+from content_factory.schemas.config.runtime import GeneratorConfig
+from content_factory.schemas.database.port import Connection
 from content_factory.schemas.generator.journal import RunJournal
+from content_factory.schemas.generator.queue import TickReport
 from content_factory.schemas.generator.run import RunStatus
+from content_factory.schemas.steps.settings import StepName
 from content_factory.services.generator import media, profiles, rotation, safety
+from content_factory.services.generator import queue as generator_queue
 from content_factory.services.generator.batch import _run_all
 from content_factory.services.generator.comfy import (
     _ClientFactory,
@@ -39,6 +46,7 @@ from content_factory.services.generator.profiles import (
     parse_names,
     vast_layer,
 )
+from content_factory.services.generator.queue import ItemHandler
 from content_factory.services.generator.report import _status
 from content_factory.services.generator.resume import resume_unfinished
 from content_factory.services.generator.rotation import read_profile_cursor
@@ -244,6 +252,95 @@ def _prepare_from_plan(
     return prepared
 
 
+@dataclass(frozen=True, slots=True)
+class _QueueSpec:
+    """Statuses and database transitions of one local step."""
+
+    queued: str
+    claim: Callable[..., bool]
+    mark: Callable[..., bool]
+    release: Callable[..., bool]
+
+
+_QUEUES = {
+    StepName.TEXT: _QueueSpec(
+        queued=generator_runs.DOWNLOADED,
+        claim=generator_runs.claim_text,
+        mark=generator_runs.mark_text_ready,
+        release=generator_runs.release_text,
+    ),
+    StepName.ASSEMBLY: _QueueSpec(
+        queued=generator_runs.TEXT_READY,
+        claim=generator_runs.claim_assembly,
+        mark=generator_runs.mark_assembled,
+        release=generator_runs.release_assembly,
+    ),
+}
+
+
+def tick(
+    connection: Connection,
+    *,
+    step: StepName,
+    data_dir: Path,
+    output_dir: Path,
+    config: GeneratorConfig,
+    now: datetime,
+    scheduled: bool,
+    handler: ItemHandler,
+) -> TickReport:
+    """Process one pass of a local queue and record the guard outcomes.
+
+    Args:
+        connection: Open connection to the operational database.
+        step: ``text`` or ``assembly``.
+        data_dir: Root ``app_data`` directory with profiles.
+        output_dir: Root of generated runs.
+        config: Global generator goal and threshold for missing settings rows.
+        now: Moment of the tick.
+        scheduled: True for an automatic schedule tick, False for a manual run.
+        handler: Local work of one claimed item.
+
+    Returns:
+        Counters of the tick and the profiles whose guard tripped.
+
+    Raises:
+        ValueError: The step is not a local queue step.
+    """
+    return generator_queue.tick(
+        connection,
+        step=step,
+        data_dir=data_dir,
+        output_dir=output_dir,
+        config=config,
+        now=now,
+        scheduled=scheduled,
+        handler=handler,
+        ops=_queue_ops(step),
+    )
+
+
+def _queue_ops(step: StepName) -> generator_queue._QueueOps:
+    """Bind the database operations of one local step."""
+    from content_factory.services.steps.service import record_tick
+
+    spec = _QUEUES.get(step)
+    if spec is None:
+        raise ValueError(f"шаг {step.value!r} не является локальной очередью")
+    return generator_queue._QueueOps(
+        queued=spec.queued,
+        claim=spec.claim,
+        mark=spec.mark,
+        release=spec.release,
+        mark_failed=generator_runs.mark_failed,
+        release_stale=generator_runs.release_stale,
+        list_profiles=generator_runs.list_profiles_by_status,
+        list_rows=generator_runs.list_by_status,
+        step_settings=get_step_settings,
+        record_tick=record_tick,
+    )
+
+
 __all__ = [
     "PlannedItem",
     "ScriptProducer",
@@ -251,4 +348,5 @@ __all__ = [
     "planned_item",
     "read_profile_cursor",
     "resume_unfinished",
+    "tick",
 ]

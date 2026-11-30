@@ -2,29 +2,22 @@
 
 from __future__ import annotations
 
-import random
 from datetime import UTC, datetime
-from pathlib import Path
 
 from loguru import logger
 from prefect import flow
 
 from content_factory.config.runtime import load_runtime_config
 from content_factory.config.settings import (
-    GeneratorSettings,
     get_settings,
     load_generator_settings,
     prepare_data_dirs,
 )
 from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
-from content_factory.db.generator_runs import GeneratorItemRow
-from content_factory.flows.schedule import scheduled_run
+from content_factory.flows.schedule.flow import scheduled_run
 from content_factory.schemas.steps.settings import StepName
-from content_factory.services.generator import jade, texts
-from content_factory.services.generator.postprocess import write_text
-from content_factory.services.generator.profiles import _Profile
-from content_factory.services.generator.queue import ItemHandler, tick
+from content_factory.services.generator import make_text_handler, tick
 
 
 @flow(name="text_batch")
@@ -57,7 +50,7 @@ def text_batch(scheduled_tick: bool | None = None) -> str:
             config=runtime.generator,
             now=datetime.now(UTC),
             scheduled=scheduled,
-            handler=_handler(generator_settings),
+            handler=make_text_handler(generator_settings),
         )
     finally:
         connection.close()
@@ -72,19 +65,6 @@ def text_batch(scheduled_tick: bool | None = None) -> str:
         tripped=report.tripped,
     ).info("Текстовый шаг завершён")
     return report.code()
-
-
-def _handler(settings: GeneratorSettings) -> ItemHandler:
-    """Build the per-item text work with one writer, judge and random source."""
-    writer = texts.TextClient(settings)
-    judge = texts.TextClient(settings, model=settings.judge_model, temperature=0.0)
-    rng = random.Random()  # noqa: S311 — prompt variety, not secrets
-
-    def write(profile: _Profile, item: GeneratorItemRow, run_dir: Path) -> None:
-        gate = jade.card_gate(profile, judge) if profile.jade else None
-        write_text(profile, item, run_dir, writer, gate, rng)
-
-    return write
 
 
 __all__ = ["text_batch"]

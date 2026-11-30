@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import random
 from datetime import UTC, datetime
-from pathlib import Path
 
 from loguru import logger
 from prefect import flow
@@ -17,12 +15,9 @@ from content_factory.config.settings import (
 )
 from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
-from content_factory.db.generator_runs import GeneratorItemRow
-from content_factory.flows.schedule import scheduled_run
+from content_factory.flows.schedule.flow import scheduled_run
 from content_factory.schemas.steps.settings import StepName
-from content_factory.services.generator.postprocess import assemble
-from content_factory.services.generator.profiles import _Profile
-from content_factory.services.generator.queue import ItemHandler, tick
+from content_factory.services.generator import make_assembly_handler, tick
 
 
 @flow(name="assembly_batch")
@@ -55,7 +50,7 @@ def assembly_batch(scheduled_tick: bool | None = None) -> str:
             config=runtime.generator,
             now=datetime.now(UTC),
             scheduled=scheduled,
-            handler=_handler(settings.data_dir),
+            handler=make_assembly_handler(settings.data_dir),
         )
     finally:
         connection.close()
@@ -70,16 +65,6 @@ def assembly_batch(scheduled_tick: bool | None = None) -> str:
         tripped=report.tripped,
     ).info("Шаг сборки завершён")
     return report.code()
-
-
-def _handler(data_dir: Path) -> ItemHandler:
-    """Build the per-item assembly work with one random source."""
-    rng = random.Random()  # noqa: S311 — music variety, not secrets
-
-    def assemble_one(profile: _Profile, item: GeneratorItemRow, run_dir: Path) -> Path:
-        return assemble(profile, item, run_dir, rng, data_dir)
-
-    return assemble_one
 
 
 __all__ = ["assembly_batch"]

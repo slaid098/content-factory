@@ -12,6 +12,7 @@ import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from loguru import logger
 
@@ -218,41 +219,114 @@ def _remote(
     """Generate the sources of one profile and return its server block."""
     build = workflow_builder(profile, rng)
     verify = _remote_verifier(checker)
-    lock = threading.Lock()
+    on_submit = _submit_hook(journal, report.run_id, profile.name)
+    on_download = _download_hook(journal, report.run_id, profile.name, downloaded)
+    if comfy.server_count(len(items), settings) > 1:
+        return _remote_many(
+            profile,
+            items,
+            run_dir,
+            settings,
+            session_factory,
+            client_factory,
+            store,
+            build,
+            verify,
+            on_submit,
+            on_download,
+        )
+    return _remote_one(
+        profile,
+        items,
+        run_dir,
+        settings,
+        session_factory,
+        client_factory,
+        store,
+        build,
+        verify,
+        on_submit,
+        on_download,
+    )
+
+
+def _submit_hook(
+    journal: RunJournal | None,
+    run_id: str,
+    profile_name: str,
+) -> Callable[[_PlannedItem, int, str, str], None]:
+    """Build the journal callback for one submitted ComfyUI job."""
 
     def on_submit(item: _PlannedItem, attempt: int, prompt_id: str, contract_id: str) -> None:
         if journal is not None:
-            journal.submitted(
-                report.run_id,
-                profile.name,
-                item.filename,
-                prompt_id,
-                attempt,
-                contract_id,
-            )
+            journal.submitted(run_id, profile_name, item.filename, prompt_id, attempt, contract_id)
+
+    return on_submit
+
+
+def _download_hook(
+    journal: RunJournal | None,
+    run_id: str,
+    profile_name: str,
+    downloaded: set[str],
+) -> Callable[[_PlannedItem, Path], None]:
+    """Build the journal callback for one downloaded source."""
+    lock = threading.Lock()
 
     def on_download(item: _PlannedItem, source: Path) -> None:
         if journal is not None:
-            journal.downloaded(report.run_id, profile.name, item.filename, str(source))
+            journal.downloaded(run_id, profile_name, item.filename, str(source))
         with lock:
             downloaded.add(item.filename)
 
-    if comfy.server_count(len(items), settings) > 1:
-        batch = comfy.run_servers(
-            profile,
-            settings,
-            comfy.split_batch(items, settings),
-            session_factory,
-            client_factory,
-            build,
-            run_dir / _SOURCE_DIR,
-            store=store,
-            verify=verify,
-            on_submit=on_submit,
-            on_download=on_download,
-        )
-        server = _server(profile, batch.servers[0]) if batch.servers else None
-        return batch.results, server
+    return on_download
+
+
+def _remote_many(
+    profile: _Profile,
+    items: tuple[_PlannedItem, ...],
+    run_dir: Path,
+    settings: GeneratorSettings,
+    session_factory: _SessionFactory,
+    client_factory: _ClientFactory,
+    store: _Store | None,
+    build: Callable[[_PlannedItem, int], dict[str, Any]],
+    verify: Callable[[_PlannedItem, Path, int], str | None],
+    on_submit: Callable[[_PlannedItem, int, str, str], None],
+    on_download: Callable[[_PlannedItem, Path], None],
+) -> tuple[tuple[comfy._JobResult, ...], RunServer | None]:
+    """Generate the sources on several servers."""
+    batch = comfy.run_servers(
+        profile,
+        settings,
+        comfy.split_batch(items, settings),
+        session_factory,
+        client_factory,
+        build,
+        run_dir / _SOURCE_DIR,
+        store=store,
+        verify=verify,
+        on_submit=on_submit,
+        on_download=on_download,
+    )
+    server = _server(profile, batch.servers[0]) if batch.servers else None
+    return batch.results, server
+
+
+def _remote_one(
+    profile: _Profile,
+    items: tuple[_PlannedItem, ...],
+    run_dir: Path,
+    settings: GeneratorSettings,
+    session_factory: _SessionFactory,
+    client_factory: _ClientFactory,
+    store: _Store | None,
+    build: Callable[[_PlannedItem, int], dict[str, Any]],
+    verify: Callable[[_PlannedItem, Path, int], str | None],
+    on_submit: Callable[[_PlannedItem, int, str, str], None],
+    on_download: Callable[[_PlannedItem, Path], None],
+) -> tuple[tuple[comfy._JobResult, ...], RunServer | None]:
+    """Generate the sources on one server."""
     info, results = comfy.run_server(
         session_factory(profile, settings),
         client_factory,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import random
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from tests.unit.generator.helpers import fixture_profile
@@ -122,6 +123,78 @@ def _patch_media(
     monkeypatch.setattr(postprocess.overlay, "mix", mix)
     monkeypatch.setattr(postprocess.qa, "check_video", check)
     return mixes
+
+
+def test_make_text_handler_uses_the_jade_gate_only_for_a_jade_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, object]] = []
+    writer = object()
+    judge = object()
+    clients = iter([writer, judge])
+    monkeypatch.setattr(postprocess.texts, "TextClient", lambda *args, **kwargs: next(clients))
+    monkeypatch.setattr(
+        postprocess.jade,
+        "card_gate",
+        lambda profile, judge: ("gate", profile, judge),
+    )
+    monkeypatch.setattr(
+        postprocess,
+        "write_text",
+        lambda profile, item, run_dir, writer, gate, rng: calls.append(
+            {"profile": profile, "item": item, "run_dir": run_dir, "writer": writer, "gate": gate}
+        ),
+    )
+    handler = postprocess.make_text_handler(SimpleNamespace(judge_model="judge"))
+    profile = SimpleNamespace(jade=True)
+    item = object()
+
+    handler(profile, item, Path("/tmp/run"))
+
+    assert calls[0]["profile"] is profile
+    assert calls[0]["item"] is item
+    assert calls[0]["writer"] is writer
+    assert calls[0]["gate"] == ("gate", profile, judge)
+
+
+def test_make_text_handler_skips_the_gate_without_the_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writer = object()
+    gates: list[object] = []
+    monkeypatch.setattr(postprocess.texts, "TextClient", lambda *args, **kwargs: writer)
+    monkeypatch.setattr(postprocess.jade, "card_gate", lambda *args: pytest.fail("no gate"))
+    monkeypatch.setattr(
+        postprocess,
+        "write_text",
+        lambda profile, item, run_dir, writer, gate, rng: gates.append(gate),
+    )
+    handler = postprocess.make_text_handler(SimpleNamespace(judge_model="judge"))
+
+    handler(SimpleNamespace(jade=False), object(), Path("/tmp/run"))
+
+    assert gates == [None]
+
+
+def test_make_assembly_handler_calls_assemble_with_the_data_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[object, object, Path, Path]] = []
+    monkeypatch.setattr(
+        postprocess,
+        "assemble",
+        lambda profile, item, run_dir, rng, data_dir: (
+            seen.append((profile, item, run_dir, data_dir)) or Path("/tmp/final.mp4")
+        ),
+    )
+    handler = postprocess.make_assembly_handler(Path("/tmp/app-data"))
+    profile = object()
+    item = object()
+
+    result = handler(profile, item, Path("/tmp/run"))
+
+    assert result == Path("/tmp/final.mp4")
+    assert seen == [(profile, item, Path("/tmp/run"), Path("/tmp/app-data"))]
 
 
 def test_write_text_saves_the_card(tmp_path: Path) -> None:

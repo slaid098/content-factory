@@ -22,7 +22,7 @@ from content_factory.schemas.steps.settings import (
     StepName,
     StepSettings,
 )
-from content_factory.services.generator import queue
+from content_factory.services.generator import queue, service
 from content_factory.services.steps import service as steps_service
 from content_factory.utils.run_id import profile_run_dir
 
@@ -158,7 +158,7 @@ def _tick(
 ) -> queue.TickReport:
     connection = _connect(tmp_path)
     try:
-        return queue.tick(
+        return service.tick(
             connection,
             step=step,
             data_dir=tmp_path,

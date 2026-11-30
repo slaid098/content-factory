@@ -4,11 +4,13 @@ Both local steps share the same loop: release stale claims, take up to the
 profile limit of queued items, run one item at a time and record one guard
 outcome per profile. A transient item failure returns the item to its queue;
 only a missing source, a broken profile or a broken recipe marks it failed.
+Database operations are injected by the capsule entry, so this module stays
+free of the database layer.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -16,76 +18,54 @@ from pathlib import Path
 from loguru import logger
 
 from content_factory.constants import PROFILES_DIR
-from content_factory.db import generator_runs
-from content_factory.db.steps import get_settings
 from content_factory.exceptions.generator import GeneratorError, ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.database.port import Connection
-from content_factory.schemas.steps.settings import StepMode, StepName, TickOutcome, TripVerdict
+from content_factory.schemas.generator.queue import QueueItem, TickReport
+from content_factory.schemas.steps.settings import (
+    StepMode,
+    StepName,
+    StepSettings,
+    TickOutcome,
+    TripVerdict,
+)
 from content_factory.services.generator.postprocess import MissingSource
 from content_factory.services.generator.profiles import _Profile, load_profile, profile_slug
-from content_factory.services.steps.service import record_tick
 from content_factory.utils.run_id import profile_run_dir
 
 CLAIM_TTL = timedelta(minutes=30)
 _STALE_ERROR = "захват просрочен: тик шага не завершился"
 _ITEM_ERROR_LIMIT = 1000
 
-ItemHandler = Callable[[_Profile, generator_runs.GeneratorItemRow, Path], Path | None]
+ItemHandler = Callable[[_Profile, QueueItem, Path], Path | None]
 
 
 @dataclass(frozen=True, slots=True)
-class _Queue:
-    """Statuses and transitions of one local step."""
+class _QueueOps:
+    """Database operations one queue tick depends on."""
 
     queued: str
-    running: str
     claim: Callable[..., bool]
     mark: Callable[..., bool]
     release: Callable[..., bool]
-
-
-_QUEUES = {
-    StepName.TEXT: _Queue(
-        queued=generator_runs.DOWNLOADED,
-        running=generator_runs.TEXT_RUNNING,
-        claim=generator_runs.claim_text,
-        mark=generator_runs.mark_text_ready,
-        release=generator_runs.release_text,
-    ),
-    StepName.ASSEMBLY: _Queue(
-        queued=generator_runs.TEXT_READY,
-        running=generator_runs.ASSEMBLING,
-        claim=generator_runs.claim_assembly,
-        mark=generator_runs.mark_assembled,
-        release=generator_runs.release_assembly,
-    ),
-}
+    mark_failed: Callable[..., None]
+    release_stale: Callable[..., int]
+    list_profiles: Callable[[Connection, str], list[str]]
+    list_rows: Callable[..., Sequence[QueueItem]]
+    step_settings: Callable[..., StepSettings]
+    record_tick: Callable[..., TripVerdict]
 
 
 @dataclass(frozen=True, slots=True)
-class TickReport:
-    """Outcome of one queue tick across every profile."""
+class _ProfileTick:
+    """Counters and guard flag of one profile inside a tick."""
 
-    step: StepName
-    released: int = 0
+    outcome: TickOutcome
     claimed: int = 0
     advanced: int = 0
     failed: int = 0
     skipped: int = 0
-    tripped: tuple[str, ...] = ()
-
-    def code(self) -> str:
-        """Return a short flow result code."""
-        if self.tripped:
-            return f"trip:{self.tripped[0]}"
-        if self.claimed == 0:
-            return "disabled" if self.skipped and not self.released else "idle"
-        if self.failed and not self.advanced:
-            return f"failed:{self.failed}"
-        if self.failed:
-            return f"partial:{self.advanced}/{self.failed}"
-        return f"done:{self.advanced}"
+    tripped: bool = False
 
 
 def tick(
@@ -98,6 +78,7 @@ def tick(
     now: datetime,
     scheduled: bool,
     handler: ItemHandler,
+    ops: _QueueOps,
 ) -> TickReport:
     """Process one pass of a local queue and record the guard outcomes.
 
@@ -110,171 +91,194 @@ def tick(
         now: Moment of the tick.
         scheduled: True for an automatic schedule tick, False for a manual run.
         handler: Local work of one claimed item.
+        ops: Database operations of the step, built by the capsule entry.
 
     Returns:
         Counters of the tick and the profiles whose guard tripped.
     """
-    queue = _queues(step)
     moment = now.isoformat()
-    stale_before = (now - CLAIM_TTL).isoformat()
-    released = generator_runs.release_stale(
+    released = ops.release_stale(
         connection,
         now=moment,
-        stale_before=stale_before,
+        stale_before=(now - CLAIM_TTL).isoformat(),
         error=_STALE_ERROR,
     )
     connection.commit()
-    claimed = advanced = failed = skipped = 0
-    tripped: list[str] = []
-    for profile_id in generator_runs.list_profiles_by_status(connection, queue.queued):
-        settings = get_settings(connection, profile_id, step, config)
-        if scheduled and settings.mode is not StepMode.AUTO:
-            record_tick(connection, settings, TickOutcome.SKIPPED, now=now)
-            skipped += 1
-            continue
-        rows = generator_runs.list_by_status(
+    profiles = ops.list_profiles(connection, ops.queued)
+    results = [
+        _tick_profile(
             connection,
-            queue.queued,
-            settings.limit,
-            profile=profile_id,
+            ops=ops,
+            profile_id=profile_id,
+            step=step,
+            data_dir=data_dir,
+            output_dir=output_dir,
+            config=config,
+            now=now,
+            moment=moment,
+            scheduled=scheduled,
+            handler=handler,
         )
-        if not rows:
-            record_tick(connection, settings, TickOutcome.NEUTRAL, now=now)
-            continue
-        loaded = _load(profile_id, data_dir)
-        if loaded is None:
-            reason = f"профиль {profile_id} не найден или сломан"
-            failed += _fail_rows(connection, queue.queued, rows, reason, moment)
-            verdict = record_tick(connection, settings, TickOutcome.FAILED, now=now, error=reason)
-            _trip(tripped, profile_id, verdict)
-            continue
-        try:
-            outcome, own_claimed, own_advanced, own_failed = _process_rows(
-                connection,
-                queue=queue,
-                rows=rows,
-                profile=loaded,
-                handler=handler,
-                output_dir=output_dir,
-                moment=moment,
-            )
-        except Exception as ex:  # one broken row must not stop the profile loop
-            logger.bind(
-                profile_id=profile_id,
-                step=step.value,
-                error=ex,
-                error_type=type(ex).__name__,
-            ).error("Тик шага {} профиля {} прерван", step.value, profile_id)
-            outcome = TickOutcome.FAILED
-            own_claimed = own_advanced = 0
-            own_failed = len(rows)
-        claimed += own_claimed
-        advanced += own_advanced
-        failed += own_failed
-        error = _error_text(own_failed) if outcome is TickOutcome.FAILED else None
-        verdict = record_tick(connection, settings, outcome, now=now, error=error)
-        _trip(tripped, profile_id, verdict)
+        for profile_id in profiles
+    ]
     return TickReport(
         step=step,
         released=released,
-        claimed=claimed,
-        advanced=advanced,
-        failed=failed,
-        skipped=skipped,
-        tripped=tuple(tripped),
+        claimed=sum(item.claimed for item in results),
+        advanced=sum(item.advanced for item in results),
+        failed=sum(item.failed for item in results),
+        skipped=sum(item.skipped for item in results),
+        tripped=tuple(
+            profile_id for profile_id, item in zip(profiles, results, strict=True) if item.tripped
+        ),
     )
+
+
+def _tick_profile(
+    connection: Connection,
+    *,
+    ops: _QueueOps,
+    profile_id: str,
+    step: StepName,
+    data_dir: Path,
+    output_dir: Path,
+    config: GeneratorConfig,
+    now: datetime,
+    moment: str,
+    scheduled: bool,
+    handler: ItemHandler,
+) -> _ProfileTick:
+    """Run one profile inside a tick and record its guard outcome."""
+    settings = ops.step_settings(connection, profile_id, step, config)
+    skipped = _skipped_tick(connection, ops, settings, now) if scheduled else None
+    if skipped is not None:
+        return skipped
+    rows = ops.list_rows(
+        connection,
+        ops.queued,
+        settings.limit,
+        profile=profile_id,
+    )
+    if not rows:
+        ops.record_tick(connection, settings, TickOutcome.NEUTRAL, now=now)
+        return _ProfileTick(TickOutcome.NEUTRAL)
+    loaded = load_step_profile(profile_id, data_dir)
+    if loaded is None:
+        return _failed_profile(connection, ops, settings, rows, profile_id, now, moment)
+    outcome, claimed, advanced, failed = _run_rows(
+        connection,
+        ops=ops,
+        rows=rows,
+        profile=loaded,
+        handler=handler,
+        output_dir=output_dir,
+        moment=moment,
+        step=step,
+        profile_id=profile_id,
+    )
+    error = _error_text(failed) if outcome is TickOutcome.FAILED else None
+    verdict = ops.record_tick(connection, settings, outcome, now=now, error=error)
+    return _ProfileTick(
+        outcome,
+        claimed,
+        advanced,
+        failed,
+        tripped=verdict.reason is not None,
+    )
+
+
+def _skipped_tick(
+    connection: Connection,
+    ops: _QueueOps,
+    settings: StepSettings,
+    now: datetime,
+) -> _ProfileTick | None:
+    """Skip an automatic tick of a profile that is not in auto mode."""
+    if settings.mode is StepMode.AUTO:
+        return None
+    ops.record_tick(connection, settings, TickOutcome.SKIPPED, now=now)
+    return _ProfileTick(TickOutcome.SKIPPED, skipped=1)
+
+
+def _failed_profile(
+    connection: Connection,
+    ops: _QueueOps,
+    settings: StepSettings,
+    rows: Sequence[QueueItem],
+    profile_id: str,
+    now: datetime,
+    moment: str,
+) -> _ProfileTick:
+    """Fail every selected row of a profile that cannot be loaded."""
+    reason = f"профиль {profile_id} не найден или сломан"
+    failed = _fail_rows(connection, ops, rows, reason, moment)
+    verdict = ops.record_tick(connection, settings, TickOutcome.FAILED, now=now, error=reason)
+    return _ProfileTick(
+        TickOutcome.FAILED,
+        failed=failed,
+        tripped=verdict.reason is not None,
+    )
+
+
+def _run_rows(
+    connection: Connection,
+    *,
+    ops: _QueueOps,
+    rows: Sequence[QueueItem],
+    profile: _Profile,
+    handler: ItemHandler,
+    output_dir: Path,
+    moment: str,
+    step: StepName,
+    profile_id: str,
+) -> tuple[TickOutcome, int, int, int]:
+    """Process the rows of one profile; one broken row must not stop the loop."""
+    try:
+        return _process_rows(
+            connection,
+            ops=ops,
+            rows=rows,
+            profile=profile,
+            handler=handler,
+            output_dir=output_dir,
+            moment=moment,
+        )
+    except Exception as ex:  # one broken row must not stop the profile loop
+        logger.bind(
+            profile_id=profile_id,
+            step=step.value,
+            error=ex,
+            error_type=type(ex).__name__,
+        ).error("Тик шага {} профиля {} прерван", step.value, profile_id)
+        return TickOutcome.FAILED, 0, 0, len(rows)
 
 
 def _process_rows(
     connection: Connection,
     *,
-    queue: _Queue,
-    rows: list[generator_runs.GeneratorItemRow],
+    ops: _QueueOps,
+    rows: Sequence[QueueItem],
     profile: _Profile,
     handler: ItemHandler,
     output_dir: Path,
     moment: str,
 ) -> tuple[TickOutcome, int, int, int]:
     """Claim and run the selected rows of one profile."""
-    claimed = advanced = failed = 0
-    for row in rows:
-        if not queue.claim(
+    results = [
+        _process_row(
             connection,
-            run_id=row.run_id,
-            profile=row.profile,
-            file=row.file,
-            now=moment,
-        ):
-            continue
-        connection.commit()
-        claimed += 1
-        try:
-            _ensure_source(row)
-            run_dir = profile_run_dir(
-                output_dir,
-                profile.language,
-                profile_slug(profile),
-                row.run_id,
-            )
-            final = handler(profile, row, run_dir)
-            completed = (
-                queue.mark(
-                    connection,
-                    run_id=row.run_id,
-                    profile=row.profile,
-                    file=row.file,
-                    now=moment,
-                )
-                if final is None
-                else queue.mark(
-                    connection,
-                    run_id=row.run_id,
-                    profile=row.profile,
-                    file=row.file,
-                    final_path=str(final),
-                    now=moment,
-                )
-            )
-            connection.commit()
-        except (MissingSource, ProfileError) as ex:
-            generator_runs.mark_failed(
-                connection,
-                run_id=row.run_id,
-                profile=row.profile,
-                file=row.file,
-                error=str(ex),
-                now=moment,
-            )
-            connection.commit()
-            failed += 1
-            logger.bind(file=row.file, error=str(ex), error_type=type(ex).__name__).error(
-                "Ролик не может быть обработан: {error}", error=ex
-            )
-        except Exception as ex:
-            reason = f"{type(ex).__name__}: {ex}"
-            queue.release(
-                connection,
-                run_id=row.run_id,
-                profile=row.profile,
-                file=row.file,
-                error=reason,
-                now=moment,
-            )
-            connection.commit()
-            failed += 1
-            logger.bind(
-                file=row.file,
-                step=queue.queued,
-                error=str(ex),
-                error_type=type(ex).__name__,
-            ).warning("Ролик возвращён в очередь")
-        else:
-            if not completed:
-                logger.bind(file=row.file, step=queue.queued).warning(
-                    "Статус ролика изменился до завершения шага"
-                )
-                continue
-            advanced += 1
+            ops=ops,
+            row=row,
+            profile=profile,
+            handler=handler,
+            output_dir=output_dir,
+            moment=moment,
+        )
+        for row in rows
+    ]
+    claimed = sum(1 for item in results if item[0])
+    advanced = sum(1 for item in results if item[1])
+    failed = sum(1 for item in results if item[2])
     if advanced and failed == 0:
         return TickOutcome.SUCCESS, claimed, advanced, failed
     if advanced:
@@ -284,8 +288,136 @@ def _process_rows(
     return TickOutcome.NEUTRAL, claimed, advanced, failed
 
 
-def _ensure_source(row: generator_runs.GeneratorItemRow) -> None:
-    """Reject an item whose downloaded source is gone."""
+def _process_row(
+    connection: Connection,
+    *,
+    ops: _QueueOps,
+    row: QueueItem,
+    profile: _Profile,
+    handler: ItemHandler,
+    output_dir: Path,
+    moment: str,
+) -> tuple[bool, bool, bool]:
+    """Claim and run one row; return ``(claimed, advanced, failed)``."""
+    if not ops.claim(
+        connection,
+        run_id=row.run_id,
+        profile=row.profile,
+        file=row.file,
+        now=moment,
+    ):
+        return False, False, False
+    connection.commit()
+    try:
+        run_dir = _item_run_dir(row, profile, output_dir)
+        final = handler(profile, row, run_dir)
+        completed = _finish_row(connection, ops, row, moment, final)
+        connection.commit()
+    except (MissingSource, ProfileError) as ex:
+        _fail_item(connection, ops, row, ex, moment)
+        return True, False, True
+    except Exception as ex:
+        _release_item(connection, ops, row, ex, moment)
+        return True, False, True
+    if not completed:
+        logger.bind(file=row.file, step=ops.queued).warning(
+            "Статус ролика изменился до завершения шага"
+        )
+        return True, False, False
+    return True, True, False
+
+
+def _item_run_dir(row: QueueItem, profile: _Profile, output_dir: Path) -> Path:
+    """Ensure the source is present and return the run directory of an item."""
+    ensure_source(row)
+    return profile_run_dir(
+        output_dir,
+        profile.language,
+        profile_slug(profile),
+        row.run_id,
+    )
+
+
+def _finish_row(
+    connection: Connection,
+    ops: _QueueOps,
+    row: QueueItem,
+    moment: str,
+    final: Path | None,
+) -> bool:
+    """Mark a processed row with its final artifact or as text-ready."""
+    if final is None:
+        return ops.mark(
+            connection,
+            run_id=row.run_id,
+            profile=row.profile,
+            file=row.file,
+            now=moment,
+        )
+    return ops.mark(
+        connection,
+        run_id=row.run_id,
+        profile=row.profile,
+        file=row.file,
+        final_path=str(final),
+        now=moment,
+    )
+
+
+def _fail_item(
+    connection: Connection,
+    ops: _QueueOps,
+    row: QueueItem,
+    ex: Exception,
+    moment: str,
+) -> None:
+    """Mark a row failed when its source or recipe can never be retried."""
+    ops.mark_failed(
+        connection,
+        run_id=row.run_id,
+        profile=row.profile,
+        file=row.file,
+        error=str(ex),
+        now=moment,
+    )
+    connection.commit()
+    logger.bind(file=row.file, error=str(ex), error_type=type(ex).__name__).error(
+        "Ролик не может быть обработан: {error}", error=ex
+    )
+
+
+def _release_item(
+    connection: Connection,
+    ops: _QueueOps,
+    row: QueueItem,
+    ex: Exception,
+    moment: str,
+) -> None:
+    """Return a row to its queue after a transient failure."""
+    reason = f"{type(ex).__name__}: {ex}"
+    ops.release(
+        connection,
+        run_id=row.run_id,
+        profile=row.profile,
+        file=row.file,
+        error=reason,
+        now=moment,
+    )
+    connection.commit()
+    logger.bind(
+        file=row.file,
+        step=ops.queued,
+        error=str(ex),
+        error_type=type(ex).__name__,
+    ).warning("Ролик возвращён в очередь")
+
+
+def ensure_source(row: QueueItem) -> None:
+    """Reject an item whose downloaded source is gone.
+
+    Raises:
+        MissingSource: The row has no source path or the file disappeared.
+    """
     if not row.source_path:
         raise MissingSource(f"у ролика {row.file} не записан исходник")
     source = Path(row.source_path)
@@ -293,7 +425,7 @@ def _ensure_source(row: generator_runs.GeneratorItemRow) -> None:
         raise MissingSource(f"исходник не найден: {source}")
 
 
-def _load(profile_id: str, data_dir: Path) -> _Profile | None:
+def load_step_profile(profile_id: str, data_dir: Path) -> _Profile | None:
     """Load one profile, returning ``None`` when it is missing or broken."""
     try:
         return load_profile(profile_id, data_dir / PROFILES_DIR)
@@ -308,17 +440,17 @@ def _load(profile_id: str, data_dir: Path) -> _Profile | None:
 
 def _fail_rows(
     connection: Connection,
-    status: str,
-    rows: list[generator_runs.GeneratorItemRow],
+    ops: _QueueOps,
+    rows: Sequence[QueueItem],
     reason: str,
     moment: str,
 ) -> int:
     """Mark every selected row failed with the same reason."""
     failed = 0
     for row in rows:
-        if row.status != status:
+        if row.status != ops.queued:
             continue
-        generator_runs.mark_failed(
+        ops.mark_failed(
             connection,
             run_id=row.run_id,
             profile=row.profile,
@@ -338,22 +470,12 @@ def _error_text(failed: int) -> str | None:
     return f"ошибок в тике: {failed}"[:_ITEM_ERROR_LIMIT]
 
 
-def _trip(tripped: list[str], profile_id: str, verdict: TripVerdict) -> None:
-    """Record a guard trip of one profile."""
-    if verdict.reason is not None:
-        tripped.append(profile_id)
-
-
-def _queues(step: StepName) -> _Queue:
-    """Return the queue description of one local step.
-
-    Raises:
-        ValueError: The step is not a local queue step.
-    """
-    queue = _QUEUES.get(step)
-    if queue is None:
-        raise ValueError(f"шаг {step.value!r} не является локальной очередью")
-    return queue
-
-
-__all__ = ["CLAIM_TTL", "ItemHandler", "TickReport", "tick"]
+__all__ = [
+    "CLAIM_TTL",
+    "ItemHandler",
+    "_QueueOps",
+    "TickReport",
+    "ensure_source",
+    "load_step_profile",
+    "tick",
+]

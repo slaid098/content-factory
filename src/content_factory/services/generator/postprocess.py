@@ -9,15 +9,17 @@ reported as :class:`MissingSource` because no retry can restore it.
 from __future__ import annotations
 
 import random
+from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from loguru import logger
 
-from content_factory.db.generator_runs import GeneratorItemRow
 from content_factory.exceptions.generator import GeneratorError, QaError
 from content_factory.schemas.generator.pipeline import Layer
+from content_factory.schemas.generator.queue import QueueItem
 from content_factory.schemas.generator.text import TextWriter
-from content_factory.services.generator import media, overlay, qa, texts
+from content_factory.services.generator import jade, media, overlay, qa, texts
 from content_factory.services.generator.profiles import _Profile, vast_layer
 from content_factory.services.generator.publish import publish_stock
 from content_factory.services.generator.texts import _Gate
@@ -25,14 +27,44 @@ from content_factory.services.generator.texts import _Gate
 _TEXT_DIR = "text"
 _FINAL_DIR = "final"
 
+if TYPE_CHECKING:
+    from content_factory.config.settings import GeneratorSettings
+
 
 class MissingSource(GeneratorError):
     """The downloaded source of an item is gone and cannot be regenerated here."""
 
 
+def make_text_handler(
+    settings: GeneratorSettings,
+) -> Callable[[_Profile, QueueItem, Path], Path | None]:
+    """Build the per-item text work with one writer, judge and random source."""
+    writer = texts.TextClient(settings)
+    judge = texts.TextClient(settings, model=settings.judge_model, temperature=0.0)
+    rng = random.Random()  # noqa: S311 — prompt variety, not secrets
+
+    def write(profile: _Profile, item: QueueItem, run_dir: Path) -> None:
+        gate = jade.card_gate(profile, judge) if profile.jade else None
+        write_text(profile, item, run_dir, writer, gate, rng)
+
+    return write
+
+
+def make_assembly_handler(
+    data_dir: Path,
+) -> Callable[[_Profile, QueueItem, Path], Path | None]:
+    """Build the per-item assembly work with one random source."""
+    rng = random.Random()  # noqa: S311 — music variety, not secrets
+
+    def assemble_one(profile: _Profile, item: QueueItem, run_dir: Path) -> Path:
+        return assemble(profile, item, run_dir, rng, data_dir)
+
+    return assemble_one
+
+
 def write_text(
     profile: _Profile,
-    item: GeneratorItemRow,
+    item: QueueItem,
     run_dir: Path,
     writer: TextWriter,
     gate: _Gate | None,
@@ -70,7 +102,7 @@ def write_text(
 
 def assemble(
     profile: _Profile,
-    item: GeneratorItemRow,
+    item: QueueItem,
     run_dir: Path,
     rng: random.Random,
     data_root: Path,
@@ -121,7 +153,7 @@ def assemble(
     return final
 
 
-def _source(item: GeneratorItemRow) -> Path:
+def _source(item: QueueItem) -> Path:
     """Return the recorded source file or raise :class:`MissingSource`."""
     if not item.source_path:
         raise MissingSource(f"у ролика {item.file} не записан исходник")
@@ -161,7 +193,7 @@ def _checked_final(
 
 def _choose_audio(
     profile: _Profile,
-    item: GeneratorItemRow,
+    item: QueueItem,
     run_dir: Path,
     rng: random.Random,
 ) -> Path | None:
@@ -182,4 +214,10 @@ def _choose_audio(
     return audio
 
 
-__all__ = ["MissingSource", "assemble", "write_text"]
+__all__ = [
+    "MissingSource",
+    "assemble",
+    "make_assembly_handler",
+    "make_text_handler",
+    "write_text",
+]
