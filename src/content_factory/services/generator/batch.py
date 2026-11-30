@@ -303,7 +303,7 @@ def _jade_gate(
     text_writer: TextWriter | None,
 ) -> _Gate | None:
     """Build the Jade gate unless a test writer replaced the production one."""
-    if text_writer is not None:
+    if text_writer is not None or not profile.jade:
         return None
     judge = texts.TextClient(settings, model=settings.judge_model, temperature=0.0)
     return jade.card_gate(profile, judge)

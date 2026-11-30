@@ -180,7 +180,7 @@ class ScriptProducer:
                 else list(_fallback_plan(loaded, run_dir, context))
             )
             used_titles = _saved_titles(run_dir)
-            gate = card_gate(loaded, judge) if judge is not None else None
+            gate = card_gate(loaded, judge) if judge is not None and loaded.jade else None
             for artifact in own:
                 produced = self._produce_item(
                     loaded, artifact, run_dir, writer, gate, context, used_titles
