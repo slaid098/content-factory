@@ -12,7 +12,7 @@ from content_factory.config.settings import GeneratorSettings
 from content_factory.exceptions.generator import GeneratorError
 from content_factory.schemas.generator.overlay import OverlayPackage
 from content_factory.schemas.generator.server import ServerConnection, ServerInfo
-from content_factory.services.generator import comfy, overlay_batch
+from content_factory.services.generator import comfy, overlay_batch, overlay_quality
 from content_factory.services.generator.overlay_batch import generate_overlays
 from content_factory.services.generator.overlay_plan import plan_overlay
 from content_factory.services.generator.overlay_profiles import load_overlay_profile
@@ -222,6 +222,9 @@ def test_weak_clips_are_rejected_even_when_the_profile_asks_for_less(
     profile = load_overlay_profile("overlay/profile_1", tmp_path / "profiles")
     assert profile.min_density == 3.0
 
+    # rejection_reason lives in overlay_quality and reads its own bright_share;
+    # the batch copy only feeds the density report.
+    monkeypatch.setattr(overlay_quality, "bright_share", lambda *args, **kwargs: 2.0)
     monkeypatch.setattr(overlay_batch, "bright_share", lambda *args, **kwargs: 2.0)
     videos = directory / "videos"
     videos.mkdir()
@@ -233,6 +236,8 @@ def test_weak_clips_are_rejected_even_when_the_profile_asks_for_less(
 
     assert dry.accepted == ()
     assert len(dry.rejected) == 10
+    assert "плотность 2.00%" in dry.rejected[0][1]
+    assert "не меньше 3%" in dry.rejected[0][1]
 
     for clip in clips:
         clip.unlink()
@@ -254,4 +259,7 @@ def test_weak_clips_are_rejected_even_when_the_profile_asks_for_less(
         )
 
     clips[0].write_bytes(b"clip")
-    assert captured["verify"](None, clips[0], 0) is not None
+    reason = captured["verify"](None, clips[0], 0)
+    assert reason is not None
+    assert "плотность 2.00%" in reason
+    assert "не меньше 3%" in reason
