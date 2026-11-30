@@ -14,8 +14,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from loguru import logger
-
 from content_factory.config.settings import GeneratorSettings
 from content_factory.schemas.generator.journal import RunJournal
 from content_factory.schemas.generator.pipeline import Layer, content_type
@@ -395,46 +393,15 @@ def _record_generation(
             journal.failed(run_id, item.profile, item.file, item.error)
     for item in report.items:
         if item.status is RunStatus.DONE:
-            _advance_cursor(output_dir, profile, item.look_id, run_id)
+            rotation.advance_profile_cursor(
+                output_dir,
+                language=profile.language,
+                slug=profiles.profile_slug(profile),
+                looks=[look.id for look in profile.looks],
+                look_id=item.look_id,
+                run_id=run_id,
+            )
     _write_report(run_dir, report)
-
-
-def _advance_cursor(
-    output_dir: Path,
-    profile: _Profile,
-    look_id: str | None,
-    run_id: str,
-) -> None:
-    """Move the rotation cursor forward after a downloaded source.
-
-    A cursor written by the same run is never moved back: when several chunks
-    finish out of order, the later card keeps the cursor. A cursor left by an
-    earlier run may move to any card, so a batch that wraps around the card
-    list still advances.
-    """
-    if look_id is None:
-        return
-    path = rotation.cursor_path(output_dir, profile.language, profiles.profile_slug(profile))
-    state = rotation.read_cursor_state(path)
-    if state is not None:
-        current_id, current_run = state
-        order = [look.id for look in profile.looks]
-        if (
-            current_run == run_id
-            and current_id in order
-            and look_id in order
-            and order.index(look_id) <= order.index(current_id)
-        ):
-            return
-    try:
-        rotation.advance_cursor(path, look_id, run_id, datetime.now(UTC))
-    except OSError as ex:
-        logger.bind(
-            profile=profile.name,
-            look_id=look_id,
-            error=str(ex),
-            error_type=type(ex).__name__,
-        ).warning("Курсор карточек не обновлён — следующий прогон может повторить карточку")
 
 
 def _server(profile: _Profile, info: ServerInfo) -> RunServer:

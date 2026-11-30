@@ -361,6 +361,29 @@ def test_prompt_found_in_history_is_downloaded_without_resubmission(
     assert Path(rows[0].source_path or "").is_file()
 
 
+def test_resume_download_moves_the_rotation_cursor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_profile(tmp_path / "profiles")
+    _start_run(tmp_path, (_item(_FILE, look_id="c01"),))
+    _ready_server(tmp_path)
+    transport = _Transport()
+    transport.history_map["p1"] = _history(_FILE)
+    _patch_store(monkeypatch)
+
+    outcomes = _resume(
+        tmp_path,
+        provider=_Provider(["c1"]),
+        client_factory=lambda connection: transport,
+    )
+
+    assert outcomes[0].status == "done"
+    cursor = _settings(tmp_path).output_dir / "ru" / _SLUG / "rotation.json"
+    payload = json.loads(cursor.read_text(encoding="utf-8"))
+    assert payload["last_look_id"] == "c01"
+    assert payload["run_id"] == _RUN_ID
+
+
 def test_lost_prompt_is_resubmitted_with_the_next_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

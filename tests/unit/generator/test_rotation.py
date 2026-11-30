@@ -11,6 +11,7 @@ import pytest
 from content_factory.services.generator.rotation import (
     ROTATION_FILENAME,
     advance_cursor,
+    advance_profile_cursor,
     read_cursor,
 )
 
@@ -73,3 +74,47 @@ def test_advance_leaves_no_temporary_file(tmp_path: Path) -> None:
     advance_cursor(path, "c07", _RUN_ID, _NOW)
 
     assert [entry.name for entry in path.parent.iterdir()] == [ROTATION_FILENAME]
+
+
+def test_profile_cursor_does_not_move_back_within_one_run(tmp_path: Path) -> None:
+    advance_profile_cursor(
+        tmp_path / "generated",
+        language="ru",
+        slug="dating_profile_2",
+        looks=["c01", "c02"],
+        look_id="c02",
+        run_id=_RUN_ID,
+    )
+
+    advance_profile_cursor(
+        tmp_path / "generated",
+        language="ru",
+        slug="dating_profile_2",
+        looks=["c01", "c02"],
+        look_id="c01",
+        run_id=_RUN_ID,
+    )
+
+    assert read_cursor(_cursor(tmp_path)) == "c02"
+
+
+def test_profile_cursor_moves_to_an_earlier_card_of_a_new_run(tmp_path: Path) -> None:
+    advance_profile_cursor(
+        tmp_path / "generated",
+        language="ru",
+        slug="dating_profile_2",
+        looks=["c01", "c02"],
+        look_id="c02",
+        run_id="run-1",
+    )
+
+    advance_profile_cursor(
+        tmp_path / "generated",
+        language="ru",
+        slug="dating_profile_2",
+        looks=["c01", "c02"],
+        look_id="c01",
+        run_id="run-2",
+    )
+
+    assert read_cursor(_cursor(tmp_path)) == "c01"

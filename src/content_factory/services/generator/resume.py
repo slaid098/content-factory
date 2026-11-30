@@ -43,7 +43,7 @@ from content_factory.schemas.generator.run import (
 from content_factory.schemas.generator.server import ServerConnection, ServerInfo
 from content_factory.schemas.generator.text import TextWriter
 from content_factory.services import production
-from content_factory.services.generator import comfy, safety
+from content_factory.services.generator import comfy, rotation, safety
 from content_factory.services.generator.plan import (
     _PlannedItem,
     planned_item,
@@ -299,7 +299,13 @@ def _resume_videos(
     run_dir = profile_run_dir(
         settings.output_dir, profile.language, profile_slug(profile), run.run_id
     )
-    pending = _video_results(profile, video_rows, journal, run.run_id)
+    pending = _video_results(
+        profile,
+        video_rows,
+        journal,
+        run.run_id,
+        output_dir=settings.output_dir,
+    )
     results: list[comfy._JobResult] = []
     if pending:
         results.extend(
@@ -318,6 +324,9 @@ def _resume_videos(
                 rng=rng,
             )
         )
+    for result in results:
+        if result.path is not None:
+            _advance_cursor(profile, settings.output_dir, run.run_id, result.item.look.id)
     _record_results(journal, run.run_id, results)
 
 
@@ -326,6 +335,8 @@ def _video_results(
     rows: Sequence[generator_runs.GeneratorItemRow],
     journal: RunJournalWriter,
     run_id: str,
+    *,
+    output_dir: Path,
 ) -> list[generator_runs.GeneratorItemRow]:
     """Journal rows whose source is still there and return the ones to regenerate."""
     pending: list[generator_runs.GeneratorItemRow] = []
@@ -335,15 +346,34 @@ def _video_results(
         source = _source(row)
         if row.status in generator_runs.GENERATION_DONE_STATUSES:
             if source is not None:
+                _advance_cursor(profile, output_dir, run_id, row.look_id)
                 continue
             journal.requeue(run_id, profile.name, row.file)
             pending.append(row)
             continue
         if source is not None:
             journal.downloaded(run_id, profile.name, row.file, str(source))
+            _advance_cursor(profile, output_dir, run_id, row.look_id)
             continue
         pending.append(row)
     return pending
+
+
+def _advance_cursor(
+    profile: _Profile,
+    output_dir: Path,
+    run_id: str,
+    look_id: str | None,
+) -> None:
+    """Move the rotation cursor after a video source is present on disk."""
+    rotation.advance_profile_cursor(
+        output_dir,
+        language=profile.language,
+        slug=profile_slug(profile),
+        looks=[look.id for look in profile.looks],
+        look_id=look_id,
+        run_id=run_id,
+    )
 
 
 def _record_results(
