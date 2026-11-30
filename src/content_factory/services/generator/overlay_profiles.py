@@ -20,6 +20,7 @@ from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.generator.overlay import OverlayProfile
 from content_factory.schemas.generator.server import RentOptions
 from content_factory.services.generator.overlay_prompts import read_prompts, validate_prompts
+from content_factory.services.generator.overlay_quality import minimum_density
 from content_factory.services.generator.profiles import (
     _SHARED_DIR,
     _WORKFLOWS_DIR,
@@ -55,6 +56,8 @@ def load_overlay_profile(name: str, root: Path) -> OverlayProfile:
 
     Returns:
         Frozen profile with prompts and the shared overlay ComfyUI graph.
+        ``min_density`` is already raised to the channel norm, so callers use
+        it as the final acceptance threshold.
 
     Raises:
         ProfileError: A parameter is missing or invalid, the prompt count
@@ -91,7 +94,9 @@ def load_overlay_profile(name: str, root: Path) -> OverlayProfile:
         rent=_rent(data, profile_name),
         workflow=workflow,
         prompts=prompts,
-        min_density=_positive_float(data, "min_density", profile_name, DEFAULT_MIN_DENSITY),
+        min_density=minimum_density(
+            _positive_float(data, "min_density", profile_name, DEFAULT_MIN_DENSITY)
+        ),
         negative_prompt=_optional_text(directory / "negative_prompt.txt"),
         cfg=_optional_float(data, "cfg"),
     )

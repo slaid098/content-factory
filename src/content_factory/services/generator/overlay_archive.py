@@ -8,6 +8,7 @@ separate files.
 
 from __future__ import annotations
 
+import shutil
 import zipfile
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -116,14 +117,24 @@ def _write_archive(
     return archive
 
 
+def _reset_dir(path: Path) -> None:
+    """Remove *path* with the files of an earlier run and create it empty."""
+    if path.exists():
+        shutil.rmtree(path)
+    path.mkdir(parents=True)
+
+
 def _write_preview(clips: Sequence[Path], directory: Path) -> Path:
-    """Cut one second of every clip and concatenate them into one preview."""
+    """Cut one second of every clip and concatenate them into one preview.
+
+    The parts are rebuilt from scratch: a cached part belongs to the clip
+    list of an earlier run and, once a clip is regenerated or excluded, it
+    would show a frame that is no longer in the archive.
+    """
     parts_dir = directory / "preview_parts"
-    parts_dir.mkdir(parents=True, exist_ok=True)
+    _reset_dir(parts_dir)
     parts = tuple(parts_dir / f"part_{index:03d}.mp4" for index in range(1, len(clips) + 1))
     for source, target in zip(clips, parts, strict=True):
-        if target.is_file() and target.stat().st_size > 0:
-            continue
         media.run(
             [
                 "ffmpeg",

@@ -48,6 +48,10 @@ class PromptConflict:
 class OverlayProfile:
     """Validated overlay profile, ready to plan and generate clips.
 
+    ``min_density`` is the effective acceptance threshold: the loader raises a
+    lower configured value to the channel norm, so a sparse clip never reaches
+    the archive.
+
     The fields ``name``, ``gpu``, ``image``, ``max_cost`` and ``rent`` are
     exactly what :class:`~content_factory.services.generator.vast.VastSession`
     reads, so the same rental, journal and teardown code serves overlays.

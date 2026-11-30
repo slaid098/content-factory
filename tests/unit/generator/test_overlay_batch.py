@@ -208,3 +208,50 @@ def test_submit_and_download_hooks_match_the_real_server_queue(tmp_path: Path) -
 
     assert results[0].path == tmp_path / planned.filename
     assert _Session.destroyed == 1
+
+
+def test_weak_clips_are_rejected_even_when_the_profile_asks_for_less(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = make_overlay_profile(
+        tmp_path / "profiles",
+        "overlay/profile_1",
+        extra={"min_density": 1.0},
+    )
+    profile = load_overlay_profile("overlay/profile_1", tmp_path / "profiles")
+    assert profile.min_density == 3.0
+
+    monkeypatch.setattr(overlay_batch, "bright_share", lambda *args, **kwargs: 2.0)
+    videos = directory / "videos"
+    videos.mkdir()
+    clips = tuple(videos / f"overlay_profile_1_{index:03d}.mp4" for index in range(1, 11))
+    for clip in clips:
+        clip.write_bytes(b"clip")
+
+    dry = generate_overlays("overlay/profile_1", data_dir=tmp_path, dry_run=True)
+
+    assert dry.accepted == ()
+    assert len(dry.rejected) == 10
+
+    for clip in clips:
+        clip.unlink()
+    captured: dict[str, Any] = {}
+
+    def fake_run(*args: Any, **kwargs: Any) -> tuple[None, tuple[comfy._JobResult, ...]]:
+        captured["verify"] = kwargs["verify"]
+        return None, ()
+
+    monkeypatch.setattr(overlay_batch.comfy, "run_server", fake_run)
+    monkeypatch.setattr(overlay_batch.media, "ensure_free_space", lambda *args, **kwargs: None)
+
+    with pytest.raises(GeneratorError, match="не прошёл плотность"):
+        generate_overlays(
+            "overlay/profile_1",
+            data_dir=tmp_path,
+            settings=_settings(tmp_path),
+            session_factory=lambda profile, settings: object(),
+        )
+
+    clips[0].write_bytes(b"clip")
+    assert captured["verify"](None, clips[0], 0) is not None
