@@ -44,10 +44,11 @@ def profile_refill(starter: Callable[[str, int, ContentType], None] | None = Non
     Внутри профиля видео проверяется раньше фото.
 
     Каждый исход записывается в guard шага: запуск — успех, пустой тик —
-    прогресс, занятый генератор — нейтральный тик, ошибка запуска — провал.
-    Тик с непустой нехваткой, где сток не вырос с прошлой синхронизации, —
-    простой. Достигнутый предел переводит пару ``(профиль, шаг)`` в
-    ``manual`` и отправляет алерт; исход тогда ``trip:<профиль>``.
+    прогресс, занятый генератор — нейтральный тик, ошибка запуска — провал,
+    выключенный добор — пропуск (``SKIPPED``). Тик с непустой нехваткой, где
+    сток не вырос с прошлой синхронизации, — простой. Достигнутый предел
+    переводит пару ``(профиль, шаг)`` в ``manual`` и отправляет алерт; исход
+    тогда ``trip:<профиль>``.
 
     Args:
         starter: Запуск партии ``starter(profile_id, count, content_type)``;
@@ -67,7 +68,9 @@ def profile_refill(starter: Callable[[str, int, ContentType], None] | None = Non
             runtime.generator,
         )
         participants = _participants(profiles, step_settings)
+        now = datetime.now(UTC)
         if not participants:
+            _record_all(connection, step_settings.values(), TickOutcome.SKIPPED, now)
             logger.bind().info(
                 "Добор профилей выключен: нет профилей в режиме auto; исход disabled"
             )
@@ -76,7 +79,6 @@ def profile_refill(starter: Callable[[str, int, ContentType], None] | None = Non
         sync_stock(settings.data_dir)
         after = _counts(connection, profiles)
         decision = decide_refill(profiles, step_settings, after[0], after[1])
-        now = datetime.now(UTC)
         if decision is None:
             _record_all(connection, participants, TickOutcome.PROGRESS, now)
             logger.bind().info(

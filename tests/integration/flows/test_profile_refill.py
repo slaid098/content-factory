@@ -13,11 +13,11 @@ from tests.unit.common.profile_helpers import add_profile_photo
 
 from content_factory.db.connection import connect
 from content_factory.db.lock import GENERATOR_LOCK, lock_path, try_acquire
-from content_factory.db.steps import get_settings, get_state, upsert_settings
+from content_factory.db.steps import get_settings, get_state, upsert_settings, upsert_state
 from content_factory.flows.profile_refill.flow import profile_refill
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.content.delivery import ContentType
-from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings
+from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings, StepState
 from content_factory.services.steps import reset_step
 
 _NOW = datetime(2026, 11, 24, 12, 0, tzinfo=UTC).isoformat()
@@ -168,6 +168,42 @@ def test_manual_profile_of_the_registry_is_disabled(tmp_path: Path) -> None:
 
     assert outcome == "disabled"
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("mode", "target"),
+    [(StepMode.MANUAL, 20), (StepMode.AUTO, 0)],
+)
+def test_disabled_tick_marks_skipped_profiles_and_keeps_counters(
+    tmp_path: Path,
+    mode: StepMode,
+    target: int,
+) -> None:
+    _make_profile(tmp_path)
+    _set_step(tmp_path, "dating/profile_2", mode=mode, target=target, refill_at=0)
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        upsert_state(
+            connection,
+            "dating/profile_2",
+            StepName.GENERATION,
+            StepState(1, 2, None, None, None, None, None),
+            _NOW,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    calls: list[tuple[str, int, str]] = []
+
+    outcome = profile_refill.fn(starter=_recorder(calls))
+
+    assert outcome == "disabled"
+    assert calls == []
+    state = _state(tmp_path)
+    assert state.last_tick_at is not None
+    assert state.error_streak == 1
+    assert state.idle_ticks == 2
+    assert state.trip_reason is None
 
 
 def test_enabled_profile_starts_exactly_one_batch(tmp_path: Path) -> None:
