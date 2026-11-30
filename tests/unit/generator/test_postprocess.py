@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +22,7 @@ _PROFILE = "dating/profile_2"
 _RUN_ID = "20260101T000000Z"
 _NOW = "2026-01-01T00:00:00+00:00"
 _FILE = f"dating_profile_2_{_RUN_ID}_001.mp4"
+_FILE2 = f"dating_profile_2_{_RUN_ID}_002.mp4"
 
 
 class _Writer:
@@ -306,6 +308,34 @@ def test_write_text_reuses_a_saved_card(tmp_path: Path) -> None:
     )
 
     assert result == path
+
+
+def test_write_text_asks_again_when_a_script_title_repeats(tmp_path: Path) -> None:
+    make_profile(
+        tmp_path / "profiles",
+        extra={"production": [{"producer": "script", "type": "video"}]},
+    )
+    profile = load_profile("dating/profile_2", tmp_path / "profiles")
+    run_dir = _run_dir(tmp_path)
+    writer = _Writer(
+        [
+            "<result><block>ПЕРВЫЙ</block><block>раз</block></result>",
+            "<result><block>ПЕРВЫЙ</block><block>два</block></result>",
+            "<result><block>ВТОРОЙ</block><block>три</block></result>",
+        ]
+    )
+    first = replace(_item(None), producer="script")
+    second = replace(_item(None), file=_FILE2, producer="script", look_id="c02")
+
+    postprocess.write_text(profile, first, run_dir, writer, None, random.Random(1))
+    postprocess.write_text(profile, second, run_dir, writer, None, random.Random(1))
+
+    assert writer.calls == 3
+    titles = {
+        json.loads(path.read_text(encoding="utf-8"))["blocks"][0]["lines"][0]
+        for path in (run_dir / "text").glob("*.json")
+    }
+    assert titles == {"ПЕРВЫЙ", "ВТОРОЙ"}
 
 
 def test_write_text_passes_the_jade_gate_and_rewrites_once(

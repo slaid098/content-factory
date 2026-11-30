@@ -20,7 +20,7 @@ from content_factory.exceptions.generator import RentError
 from content_factory.schemas.generator.journal import JournalPlanItem
 from content_factory.schemas.generator.run import RunReport
 from content_factory.schemas.generator.server import ServerConnection, ServerInfo
-from content_factory.services.generator import comfy, resume
+from content_factory.services.generator import comfy, postprocess, resume
 from content_factory.utils.run_id import profile_run_dir
 
 _RUN_ID = "20260101T000000Z"
@@ -908,7 +908,7 @@ def test_recorded_local_source_is_not_regenerated_when_the_file_is_gone(
     assert provider.queries == 0
 
 
-def test_legacy_photo_row_with_a_final_is_not_published_again(tmp_path: Path) -> None:
+def test_published_legacy_photo_pair_is_completed_without_duplicates(tmp_path: Path) -> None:
     make_profile(
         tmp_path / "profiles",
         width=544,
@@ -927,6 +927,12 @@ def test_legacy_photo_row_with_a_final_is_not_published_again(tmp_path: Path) ->
     sidecar = final.with_suffix(".json")
     caption = json.dumps({"text": "Текст поста"}, ensure_ascii=False, indent=2) + "\n"
     sidecar.write_text(caption, encoding="utf-8")
+    saved = run_dir / "text" / f"{Path(_PHOTO).stem}.json"
+    saved.parent.mkdir(parents=True)
+    saved.write_text(
+        json.dumps({"blocks": [{"lines": ["Текст поста"]}]}),
+        encoding="utf-8",
+    )
     published = tmp_path / "content" / "dating" / "ru" / _PHOTO
     published.parent.mkdir(parents=True)
     published.write_bytes(final.read_bytes())
@@ -942,10 +948,83 @@ def test_legacy_photo_row_with_a_final_is_not_published_again(tmp_path: Path) ->
     )
 
     assert outcomes[0].status == "done"
-    assert _item_rows(tmp_path)[0].status == "postprocessing"
+    assert _item_rows(tmp_path)[0].status == "done"
     assert published.read_bytes() == final.read_bytes()
     assert published_text.read_text(encoding="utf-8") == caption
     assert sorted(path.name for path in published.parent.iterdir()) == [
+        _PHOTO,
+        f"{Path(_PHOTO).stem}.json",
+    ]
+    assert provider.queries == 0
+
+
+def test_photo_pair_is_completed_after_a_restart_between_publishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_profile(
+        tmp_path / "profiles",
+        width=544,
+        height=960,
+        extra={"production": [{"producer": "card", "type": "photo"}]},
+    )
+    _start_run(
+        tmp_path,
+        (_item(_PHOTO, producer="card", type="photo", look_id=None, seed=None, frames=None),),
+        content_type="photo",
+    )
+    run_dir = _run_dir(tmp_path)
+    final = run_dir / "final" / _PHOTO
+    final.parent.mkdir(parents=True)
+    Image.new("RGB", (544, 960), "white").save(final, format="JPEG")
+    sidecar = final.with_suffix(".json")
+    caption = json.dumps({"text": "Текст поста"}, ensure_ascii=False, indent=2) + "\n"
+    sidecar.write_text(caption, encoding="utf-8")
+    saved = run_dir / "text" / f"{Path(_PHOTO).stem}.json"
+    saved.parent.mkdir(parents=True)
+    saved.write_text(
+        json.dumps({"blocks": [{"lines": ["Текст поста"]}]}),
+        encoding="utf-8",
+    )
+    published_text = tmp_path / "content" / "dating" / "ru" / f"{Path(_PHOTO).stem}.json"
+    published_text.parent.mkdir(parents=True)
+    published_text.write_text(caption, encoding="utf-8")
+    _journal(tmp_path).postprocessing(_RUN_ID, _PROFILE, _PHOTO, str(final))
+
+    original_publish = postprocess.publish_photo
+    published: list[Path] = []
+
+    def publish(profile: Any, photo: Path, data_root: Path) -> Path:
+        published.append(photo)
+        return original_publish(profile, photo, data_root)
+
+    monkeypatch.setattr(postprocess, "publish_photo", publish)
+    provider = _Provider()
+
+    outcomes = _resume(
+        tmp_path,
+        provider=provider,
+        client_factory=lambda connection: (_ for _ in ()).throw(AssertionError("no network")),
+    )
+
+    stock = tmp_path / "content" / "dating" / "ru"
+    assert outcomes[0].status == "done"
+    assert _item_rows(tmp_path)[0].status == "done"
+    assert (stock / _PHOTO).is_file()
+    assert published_text.read_text(encoding="utf-8") == caption
+    assert sorted(path.name for path in stock.iterdir()) == [
+        _PHOTO,
+        f"{Path(_PHOTO).stem}.json",
+    ]
+    assert published == [final]
+
+    _resume(
+        tmp_path,
+        provider=provider,
+        client_factory=lambda connection: (_ for _ in ()).throw(AssertionError("no network")),
+    )
+
+    assert published == [final]
+    assert sorted(path.name for path in stock.iterdir()) == [
         _PHOTO,
         f"{Path(_PHOTO).stem}.json",
     ]

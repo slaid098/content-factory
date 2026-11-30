@@ -21,6 +21,11 @@ class QueueItem(Protocol):
     def file(self) -> str: ...
 
     @property
+    def producer(self) -> str:
+        """Producer that made the source of the row."""
+        ...
+
+    @property
     def type(self) -> str: ...
 
     @property

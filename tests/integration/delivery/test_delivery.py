@@ -1745,6 +1745,7 @@ def test_producer_photo_post_is_scanned_and_delivered_with_its_text(
     run_dir = tmp_path / "generated" / "ru" / "dating_profile_2" / run_id
     item = SimpleNamespace(
         file=artifacts[0].item,
+        producer="card",
         type="photo",
         source_path=str(artifacts[0].path),
     )

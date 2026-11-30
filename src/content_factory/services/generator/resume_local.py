@@ -7,12 +7,16 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Protocol
 
+from loguru import logger
+
 from content_factory.config.settings import GeneratorSettings
+from content_factory.exceptions.generator import GeneratorError
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.generator.journal import RunJournal
 from content_factory.schemas.generator.pipeline import PipelineContext
 from content_factory.schemas.generator.queue import QueueItem
 from content_factory.services import production
+from content_factory.services.generator.postprocess import _text_path, assemble_photo
 from content_factory.services.generator.profiles import _Profile, profile_slug
 from content_factory.services.generator.script import ScriptProducer
 from content_factory.utils.clock import start_moment
@@ -21,11 +25,6 @@ from content_factory.utils.run_id import profile_run_dir
 
 class _Item(QueueItem, Protocol):
     """Journal row fields used while resuming a local source."""
-
-    @property
-    def producer(self) -> str:
-        """Producer of the journal row."""
-        ...
 
     @property
     def look_id(self) -> str | None:
@@ -72,6 +71,7 @@ def resume_local(
     *,
     terminal_statuses: Sequence[str],
     done_statuses: Sequence[str],
+    postprocessing_status: str,
 ) -> None:
     """Finish local sources without renting a server or repeating text.
 
@@ -91,6 +91,7 @@ def resume_local(
         advance_cursor: Callback that moves the rotation cursor of the profile.
         terminal_statuses: Item statuses that need no resume work.
         done_statuses: Statuses whose source is already journaled.
+        postprocessing_status: Legacy status of a photo pair left half-published.
     """
     local = [row for row in rows if row.producer != production.VAST_PRODUCER]
     if not local:
@@ -103,6 +104,9 @@ def resume_local(
     card = production.card_producer()
     for row in local:
         if row.status in terminal_statuses:
+            continue
+        if row.type == ContentType.PHOTO.value and row.status == postprocessing_status:
+            _finish_legacy_photo(profile, row, run_dir, data_dir, journal)
             continue
         if row.source_path:
             if row.status not in done_statuses:
@@ -130,6 +134,33 @@ def resume_local(
             # opaque canvas of the profile.
             continue
         card.produce_one(profile, row.file, run_dir, context)
+
+
+def _finish_legacy_photo(
+    profile: _Profile,
+    row: _Item,
+    run_dir: Path,
+    data_dir: Path,
+    journal: RunJournal,
+) -> None:
+    """Complete a photo pair left in ``postprocessing`` by the old path.
+
+    Assembly and publication are idempotent, so a sidecar published before the
+    crash is accepted and only the missing JPEG is placed. A missing or broken
+    text file sends the row back to ``downloaded`` for the normal text step.
+    """
+    if not _text_path(run_dir, row.file).is_file():
+        journal.downloaded(row.run_id, row.profile, row.file, row.source_path or "")
+        return
+    try:
+        assemble_photo(profile, row, run_dir, data_dir)
+    except GeneratorError as ex:
+        logger.bind(file=row.file, error=str(ex), error_type=type(ex).__name__).warning(
+            "Старое фото не собрано — верну в очередь"
+        )
+        journal.downloaded(row.run_id, row.profile, row.file, row.source_path or "")
+        return
+    journal.published(row.run_id, row.profile, row.file)
 
 
 def _context(

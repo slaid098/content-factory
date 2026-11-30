@@ -26,6 +26,7 @@ from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.generator.pipeline import ArtifactKind, Layer
 from content_factory.schemas.generator.queue import QueueItem
 from content_factory.schemas.generator.text import TextWriter
+from content_factory.services import production
 from content_factory.services.generator import jade, media, overlay, qa, texts
 from content_factory.services.generator.profiles import _Profile
 from content_factory.services.generator.publish import publish_photo, publish_stock
@@ -35,6 +36,7 @@ _TEXT_DIR = "text"
 _FINAL_DIR = "final"
 _JPEG_QUALITY = 90
 _MAX_CAPTION_BYTES = 4096
+_TITLE_TRIES = 3
 
 if TYPE_CHECKING:
     from content_factory.config.settings import GeneratorSettings
@@ -109,9 +111,55 @@ def write_text(
     saved = texts.load_overlay(path)
     if saved is not None:
         return path
-    card = texts.generate_overlay(profile, writer, gate=gate, rng=rng)
+    card = _generate_card(profile, item, run_dir, writer, gate, rng)
     texts.save_overlay(path, card)
     return path
+
+
+def _generate_card(
+    profile: _Profile,
+    item: QueueItem,
+    run_dir: Path,
+    writer: TextWriter,
+    gate: _Gate | None,
+    rng: random.Random,
+) -> _Overlay:
+    """Generate one card, keeping script titles distinct within the run.
+
+    The old script producer asked again when the first block repeated a title
+    already saved in the run. Vast and photo items keep a single model call.
+    """
+    if item.producer != production.SCRIPT_PRODUCER:
+        return texts.generate_overlay(profile, writer, gate=gate, rng=rng)
+    used_titles = _saved_titles(run_dir)
+    card = texts.generate_overlay(profile, writer, gate=gate, rng=rng)
+    for _ in range(_TITLE_TRIES - 1):
+        title = _title(card)
+        if not title or title not in used_titles:
+            return card
+        logger.bind(profile=profile.name, title=title).warning("Заголовок повторился — ещё текст")
+        card = texts.generate_overlay(profile, writer, gate=gate, rng=rng)
+    return card
+
+
+def _saved_titles(run_dir: Path) -> set[str]:
+    """Return the normalised titles of the cards saved in this run."""
+    directory = run_dir / _TEXT_DIR
+    if not directory.is_dir():
+        return set()
+    titles: set[str] = set()
+    for path in sorted(directory.glob("*.json")):
+        title = _title(texts.load_overlay(path))
+        if title:
+            titles.add(title)
+    return titles
+
+
+def _title(card: _Overlay | None) -> str:
+    """Return the normalised first block of a card as its title."""
+    if card is None or not card.blocks:
+        return ""
+    return " ".join(card.blocks[0].lines).strip().casefold()
 
 
 def assemble_video(
