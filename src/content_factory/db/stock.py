@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from pathlib import Path
 
 from content_factory.db.connection import Connection
+from content_factory.db.titles import load_titles
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.stock.layout import StockFile
 
@@ -155,31 +157,50 @@ def mark_delivered(
     )
 
 
-def count_by_profile(
+def count_ready(
     connection: Connection,
+    db_path: Path,
     profile_id: str,
     *,
+    needs_title: bool,
     content_type: ContentType = ContentType.VIDEO,
 ) -> int:
-    """Count the undelivered stock files of one profile and type.
+    """Count the undelivered stock files of one profile that delivery can take.
+
+    A video of a profile with generated titles is a reserve only when the
+    ``titles`` table holds a non-empty title for its file stem. Fixed titles
+    and photos need no stored title, so their callers pass
+    ``needs_title=False`` and get the plain stock count.
 
     Args:
         connection: Open connection to the operational database.
+        db_path: Operational database path, used to read the stored titles.
         profile_id: Profile identifier such as ``dating/profile_1``.
-        content_type: Media type to count; video by default, so photos do not
-            change the profile refill decision.
+        needs_title: Require a non-empty stored title for every video.
+        content_type: Media type to count; video by default.
 
     Returns:
         Number of available files attributed to the profile.
     """
-    row = connection.execute(
+    if not needs_title:
+        row = connection.execute(
+            """
+            SELECT COUNT(*) FROM stock_items
+            WHERE profile_id = ? AND content_type = ? AND delivered_at IS NULL
+            """,
+            (profile_id, content_type.value),
+        ).fetchone()
+        return 0 if row is None else int(row[0])
+    rows = connection.execute(
         """
-        SELECT COUNT(*) FROM stock_items
+        SELECT path FROM stock_items
         WHERE profile_id = ? AND content_type = ? AND delivered_at IS NULL
         """,
         (profile_id, content_type.value),
-    ).fetchone()
-    return 0 if row is None else int(row[0])
+    ).fetchall()
+    hashes = [Path(str(row[0])).stem for row in rows]
+    titles = load_titles(db_path, hashes)
+    return sum(1 for sha256 in hashes if titles.get(sha256, "").strip())
 
 
 def _params(
@@ -198,7 +219,7 @@ def _params(
 
 
 __all__ = [
-    "count_by_profile",
+    "count_ready",
     "list_available",
     "mark_delivered",
     "prune_missing",

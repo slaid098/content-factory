@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import yaml
 from loguru import logger
@@ -12,7 +13,7 @@ from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
 from content_factory.db.steps import get_state, list_settings
-from content_factory.db.stock import count_by_profile
+from content_factory.db.stock import count_ready
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.profiles.api import (
@@ -49,6 +50,7 @@ from content_factory.services.profiles.settings import (
     updated_settings,
     write_settings,
 )
+from content_factory.services.profiles.titles import title_policy
 from content_factory.services.profiles.views import (
     _language_options,
     _production,
@@ -58,6 +60,9 @@ from content_factory.services.profiles.views import (
     select_profiles,
 )
 from content_factory.services.stock import sync_stock
+
+if TYPE_CHECKING:
+    from content_factory.db.connection import Connection
 
 _LOOKS_FILENAME = "looks.yaml"
 
@@ -305,21 +310,18 @@ def _counters(
             error_type=type(ex).__name__,
         ).warning("Не удалось синхронизировать индекс стока")
         return {}, {}, {}, {}
+    db_path = data_dir / DB_DIR / DB_FILENAME
     try:
-        connection = connect(data_dir / DB_DIR / DB_FILENAME)
+        connection = connect(db_path)
     except (OSError, DatabaseError) as ex:
         logger.bind(
-            path=str(data_dir / DB_DIR / DB_FILENAME),
+            path=str(db_path),
             error=ex,
             error_type=type(ex).__name__,
         ).warning("Не удалось прочитать настройки профилей")
         return {}, {}, {}, {}
     try:
-        stock = {profile.id: count_by_profile(connection, profile.id) for profile in profiles}
-        photo_stock = {
-            profile.id: count_by_profile(connection, profile.id, content_type=ContentType.PHOTO)
-            for profile in profiles
-        }
+        stock, photo_stock = _ready_counts(connection, db_path, profiles)
         settings = list_settings(
             connection,
             (profile.id for profile in profiles),
@@ -340,6 +342,34 @@ def _counters(
     finally:
         connection.close()
     return stock, photo_stock, settings, states
+
+
+def _ready_counts(
+    connection: Connection,
+    db_path: Path,
+    profiles: tuple[ProfileInfo, ...],
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Return ready video and photo stock of every profile keyed by id."""
+    stock = {
+        profile.id: count_ready(
+            connection,
+            db_path,
+            profile.id,
+            needs_title=title_policy(profile.delivery.title).needs_generation,
+        )
+        for profile in profiles
+    }
+    photo_stock = {
+        profile.id: count_ready(
+            connection,
+            db_path,
+            profile.id,
+            needs_title=False,
+            content_type=ContentType.PHOTO,
+        )
+        for profile in profiles
+    }
+    return stock, photo_stock
 
 
 def _cards(profiles: tuple[ProfileInfo, ...]) -> dict[str, int | None]:

@@ -10,7 +10,15 @@ from loguru import logger
 from content_factory.config.settings import TitlesSettings
 from content_factory.constants import CONTENT_DIR, DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
-from content_factory.db.titles import load_titles, recent_titles, save_title
+from content_factory.db.errors import DatabaseError
+from content_factory.db.titles import (
+    clear_failure,
+    load_titles,
+    prune_failures,
+    recent_titles,
+    record_failure,
+    save_title,
+)
 from content_factory.db.video_meta import load_video_meta
 from content_factory.exceptions.titles import TitleError
 from content_factory.schemas.content.titles import TitlePassResult
@@ -29,6 +37,9 @@ from content_factory.services.titles.text import (
 
 _RECENT_LIMIT = 40
 _EMPTY_META = VideoMeta(description="", query="")
+# Three failed ten-minute ticks mean the file has been retried for half an
+# hour; one alert then tells the operator instead of silent endless retries.
+_STUCK_AFTER = 3
 
 
 def assign_titles(
@@ -54,7 +65,8 @@ def assign_titles(
         now: Creation moment of the stored rows; defaults to UTC now.
 
     Returns:
-        Counts of candidates, saved titles and skipped files.
+        Counts of candidates, saved titles, skipped and failed files, and the
+        files that reached the stuck threshold in this pass.
     """
     moment = now or datetime.now(UTC)
     db_path = data_dir / DB_DIR / DB_FILENAME
@@ -62,6 +74,7 @@ def assign_titles(
     fixed_profiles = _fixed_profiles(data_dir)
     connection = connect(db_path)
     try:
+        _prune_failures(connection, {item.path.stem for item in files})
         stored = load_titles(db_path, [item.path.stem for item in files])
         pending = [
             item
@@ -72,8 +85,10 @@ def assign_titles(
         recent = list(recent_titles(db_path))
         titled = 0
         skipped = 0
+        failed = 0
+        stuck: list[str] = []
         for item in pending:
-            result, recent = _title_one(
+            result, recent, failures = _title_one(
                 connection,
                 item.path,
                 item.language,
@@ -84,11 +99,20 @@ def assign_titles(
             )
             if result is None:
                 skipped += 1
+                failed += 1
+                if failures == _STUCK_AFTER:
+                    stuck.append(str(item.path))
             else:
                 titled += 1
     finally:
         connection.close()
-    return TitlePassResult(candidates=len(pending), titled=titled, skipped=skipped)
+    return TitlePassResult(
+        candidates=len(pending),
+        titled=titled,
+        skipped=skipped,
+        failed=failed,
+        stuck=tuple(stuck),
+    )
 
 
 def _fixed_profiles(data_dir: Path) -> frozenset[str]:
@@ -108,13 +132,13 @@ def _title_one(
     recent: list[str],
     settings: TitlesSettings,
     moment: datetime,
-) -> tuple[str | None, list[str]]:
-    """Title one stock file, returning the saved title and the new recent list."""
+) -> tuple[str | None, list[str], int]:
+    """Title one stock file, returning the title, the recent list and failures."""
     try:
         frames = extract_frames(path, meta.duration)
         if not frames:
             logger.bind(path=str(path)).warning("Не удалось получить ни одного кадра")
-            return None, recent
+            return None, recent, _note_failure(connection, path.stem, "нет кадров", moment)
         options = generate_titles(
             frames,
             language,
@@ -127,7 +151,11 @@ def _title_one(
         logger.bind(path=str(path), error=ex, error_type=type(ex).__name__).warning(
             "Не удалось подготовить название"
         )
-        return None, recent
+        return (
+            None,
+            recent,
+            _note_failure(connection, path.stem, f"{type(ex).__name__}: {ex}", moment),
+        )
     saved = _save_candidate(
         connection,
         path.stem,
@@ -138,8 +166,62 @@ def _title_one(
     )
     if saved is None:
         logger.bind(path=str(path)).warning("Все варианты названия заняты или невалидны")
-        return None, recent
-    return saved, ([saved, *recent])[:_RECENT_LIMIT]
+        return (
+            None,
+            recent,
+            _note_failure(connection, path.stem, "все варианты названия заняты", moment),
+        )
+    _forget_failure(connection, path.stem)
+    return saved, ([saved, *recent])[:_RECENT_LIMIT], 0
+
+
+def _prune_failures(connection: Connection, existing: set[str]) -> None:
+    """Drop streaks of missing files, keeping the title pass alive on a DB error."""
+    try:
+        prune_failures(connection, existing)
+    except DatabaseError as ex:
+        logger.bind(error=ex, error_type=type(ex).__name__).warning(
+            "Не удалось очистить счётчики неудач названий"
+        )
+        _rollback(connection)
+
+
+def _note_failure(connection: Connection, sha256: str, error: str, moment: datetime) -> int:
+    """Record one failed pass, returning zero when the counter cannot be written."""
+    try:
+        return record_failure(connection, sha256, error, now=moment)
+    except DatabaseError as ex:
+        logger.bind(sha256=sha256, error=ex, error_type=type(ex).__name__).warning(
+            "Не удалось записать счётчик неудач названия"
+        )
+        _rollback(connection)
+        return 0
+
+
+def _forget_failure(connection: Connection, sha256: str) -> None:
+    """Clear the failure streak after a title was saved, best effort."""
+    try:
+        clear_failure(connection, sha256)
+    except DatabaseError as ex:
+        logger.bind(sha256=sha256, error=ex, error_type=type(ex).__name__).warning(
+            "Не удалось сбросить счётчик неудач названия"
+        )
+        _rollback(connection)
+
+
+def _rollback(connection: Connection) -> None:
+    """Return an aborted PostgreSQL transaction to a usable state.
+
+    A failed statement leaves ``autocommit=False`` connections unusable until
+    the transaction is rolled back; without this the next title write would
+    fail and the whole pass would stop.
+    """
+    try:
+        connection.rollback()
+    except DatabaseError as ex:
+        logger.bind(error=ex, error_type=type(ex).__name__).warning(
+            "Не удалось откатить прерванную транзакцию"
+        )
 
 
 def _save_candidate(

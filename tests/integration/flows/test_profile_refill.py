@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 import yaml
+from tests.unit.common.delivery_helpers import add_title
 from tests.unit.common.profile_helpers import add_profile_photo
 
 from content_factory.db.connection import connect
@@ -39,6 +40,7 @@ def _make_profile(
     name: str = "profile_2",
     *,
     production: list[dict[str, str]] | None = None,
+    delivery: dict[str, Any] | None = None,
 ) -> None:
     directory = root / "profiles" / category / name
     directory.mkdir(parents=True)
@@ -51,6 +53,8 @@ def _make_profile(
     }
     if production is not None:
         data["production"] = production
+    if delivery is not None:
+        data["delivery"] = delivery
     (directory / "profile.yaml").write_text(
         yaml.safe_dump(data, allow_unicode=True),
         encoding="utf-8",
@@ -98,8 +102,11 @@ def _touch_stock(
 ) -> None:
     directory = root / "content" / category / "ru"
     directory.mkdir(parents=True, exist_ok=True)
+    db_path = root / "db" / "db.sqlite3"
     for index in range(counts):
-        (directory / f"{category}_{name}_run_{index:03}.mp4").write_bytes(b"video")
+        filename = f"{category}_{name}_run_{index:03}.mp4"
+        (directory / filename).write_bytes(b"video")
+        add_title(db_path, filename[: -len(".mp4")], f"Название {category} {index}")
 
 
 def _touch_photos(root: Path, counts: int, category: str = "dating") -> None:
@@ -242,6 +249,39 @@ def test_profile_with_enough_stock_is_idle(tmp_path: Path) -> None:
     assert outcome == "idle"
     assert calls == []
     assert _state(tmp_path).last_progress_at is not None
+
+
+def test_generated_videos_without_titles_do_not_fill_the_target(tmp_path: Path) -> None:
+    _make_profile(tmp_path)
+    _set_step(tmp_path, "dating/profile_2", target=3, refill_at=2)
+    directory = tmp_path / "content" / "dating" / "ru"
+    directory.mkdir(parents=True)
+    for index in range(3):
+        (directory / f"dating_profile_2_run_{index:03}.mp4").write_bytes(b"video")
+    calls: list[tuple[str, int, str]] = []
+
+    outcome = profile_refill.fn(starter=_recorder(calls))
+
+    assert outcome == "started:dating/profile_2"
+    assert calls == [("dating/profile_2", 3, "video")]
+
+
+def test_fixed_profile_counts_videos_without_stored_titles(tmp_path: Path) -> None:
+    _make_profile(
+        tmp_path,
+        delivery={"title": {"mode": "fixed", "value": "Название профиля"}},
+    )
+    _set_step(tmp_path, "dating/profile_2", target=3, refill_at=2)
+    directory = tmp_path / "content" / "dating" / "ru"
+    directory.mkdir(parents=True)
+    for index in range(3):
+        (directory / f"dating_profile_2_run_{index:03}.mp4").write_bytes(b"video")
+    calls: list[tuple[str, int, str]] = []
+
+    outcome = profile_refill.fn(starter=_recorder(calls))
+
+    assert outcome == "idle"
+    assert calls == []
 
 
 def test_profile_at_threshold_refills_only_the_deficit(tmp_path: Path) -> None:
