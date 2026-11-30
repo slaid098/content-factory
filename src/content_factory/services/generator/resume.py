@@ -41,7 +41,6 @@ from content_factory.schemas.generator.run import (
     RunTotals,
 )
 from content_factory.schemas.generator.server import ServerConnection, ServerInfo
-from content_factory.schemas.generator.text import TextWriter
 from content_factory.services import production
 from content_factory.services.generator import comfy, rotation, safety
 from content_factory.services.generator.plan import (
@@ -55,6 +54,7 @@ from content_factory.services.generator.profiles import (
     profile_slug,
 )
 from content_factory.services.generator.report import _write_report
+from content_factory.services.generator.resume_local import resume_local
 from content_factory.services.generator.vast import (
     VastSession,
     destroy_verified,
@@ -109,7 +109,6 @@ def resume_unfinished(
     provider: VastProvider | None = None,
     journal: RunJournalWriter | None = None,
     client_factory: Callable[[ServerConnection], comfy._ComfyTransport] = comfy.ComfyClient,
-    text_writer: TextWriter | None = None,
     checker: safety._Checker | None = None,
     rng: random.Random | None = None,
 ) -> list[RunOutcome]:
@@ -127,7 +126,6 @@ def resume_unfinished(
             and no server is destroyed.
         journal: Run journal writer; the database in *data_dir* when omitted.
         client_factory: ComfyUI transport factory.
-        text_writer: Text model used by photo cards; a default is built.
         checker: Safety checker; defaults to the configured Clef client.
         rng: Random source of a rebuilt plan and text cards.
 
@@ -147,7 +145,6 @@ def resume_unfinished(
                 provider=provider,
                 journal=writer,
                 client_factory=client_factory,
-                text_writer=text_writer,
                 checker=checker,
                 rng=randomizer,
             )
@@ -164,7 +161,6 @@ def _resume_one(
     provider: VastProvider | None,
     journal: RunJournalWriter,
     client_factory: Callable[[ServerConnection], comfy._ComfyTransport],
-    text_writer: TextWriter | None,
     checker: safety._Checker | None,
     rng: random.Random,
 ) -> RunOutcome:
@@ -184,7 +180,6 @@ def _resume_one(
             provider=provider,
             journal=journal,
             client_factory=client_factory,
-            text_writer=text_writer,
             checker=checker,
             rng=rng,
         )
@@ -223,13 +218,13 @@ def _resume_content(
     provider: VastProvider | None,
     journal: RunJournalWriter,
     client_factory: Callable[[ServerConnection], comfy._ComfyTransport],
-    text_writer: TextWriter | None,
     checker: safety._Checker | None,
     rng: random.Random,
 ) -> None:
     """Resume the items of every profile of the run."""
     needs_video = any(
         row.type == ContentType.VIDEO.value
+        and row.producer == production.VAST_PRODUCER
         and row.status not in generator_runs.TERMINAL_ITEM_STATUSES
         and (row.status not in generator_runs.GENERATION_DONE_STATUSES or _source(row) is None)
         for row in rows
@@ -237,7 +232,19 @@ def _resume_content(
     active_checker = _active_checker(settings, checker) if needs_video else None
     for profile in loaded:
         own = [row for row in rows if row.profile == profile.name]
-        _resume_photos(profile, own, run, data_dir, settings, journal, text_writer, rng)
+        resume_local(
+            profile,
+            own,
+            run,
+            data_dir,
+            settings,
+            journal,
+            rng,
+            _advance_cursor,
+            terminal_statuses=generator_runs.TERMINAL_ITEM_STATUSES,
+            done_statuses=generator_runs.GENERATION_DONE_STATUSES,
+            postprocessing_status=generator_runs.POSTPROCESSING,
+        )
         _resume_videos(
             connection,
             run,
@@ -251,31 +258,6 @@ def _resume_content(
             checker=active_checker,
             rng=rng,
         )
-
-
-def _resume_photos(
-    profile: _Profile,
-    rows: Sequence[generator_runs.GeneratorItemRow],
-    run: generator_runs.GeneratorRunRow,
-    data_dir: Path,
-    settings: GeneratorSettings,
-    journal: RunJournalWriter,
-    text_writer: TextWriter | None,
-    rng: random.Random,
-) -> None:
-    """Finish photo items locally; no server takes part in this layer."""
-    photo_rows = [row for row in rows if row.type == ContentType.PHOTO.value]
-    if not photo_rows:
-        return
-    context = _context(profile, run, data_dir, settings, journal, rng)
-    producer = production.card_producer(writer=text_writer)
-    run_dir = profile_run_dir(
-        settings.output_dir, profile.language, profile_slug(profile), run.run_id
-    )
-    for row in photo_rows:
-        if row.status in generator_runs.TERMINAL_ITEM_STATUSES:
-            continue
-        producer.produce_one(profile, row.file, run_dir, context)
 
 
 def _resume_videos(
@@ -292,8 +274,12 @@ def _resume_videos(
     checker: safety._Checker | None,
     rng: random.Random,
 ) -> None:
-    """Resume the video layer of one profile on its existing servers."""
-    video_rows = [row for row in rows if row.type == ContentType.VIDEO.value]
+    """Resume the remote video layer of one profile on its existing servers."""
+    video_rows = [
+        row
+        for row in rows
+        if row.type == ContentType.VIDEO.value and row.producer == production.VAST_PRODUCER
+    ]
     if not video_rows:
         return
     run_dir = profile_run_dir(
@@ -730,27 +716,6 @@ def _plan_item(layer: Layer, artifact: Any) -> JournalPlanItem:
     )
 
 
-def _context(
-    profile: _Profile,
-    run: generator_runs.GeneratorRunRow,
-    data_dir: Path,
-    settings: GeneratorSettings,
-    journal: RunJournalWriter,
-    rng: random.Random,
-) -> PipelineContext:
-    """Build a minimal pipeline context for a single resumed profile."""
-    return PipelineContext(
-        profiles=(profile,),
-        count=run.count,
-        data_dir=data_dir,
-        settings=settings,
-        run_id=run.run_id,
-        rng=rng,
-        journal=journal,
-        now=start_moment(run.started_at),
-    )
-
-
 def _live_servers(
     connection: Connection,
     run: generator_runs.GeneratorRunRow,
@@ -899,7 +864,7 @@ def _run_item(
         look_id=row.look_id,
         seed=row.seed,
         frames=row.frames,
-        status=_item_status(row.status),
+        status=_item_status(row.status, row.producer),
         error=row.error,
         producer=row.producer,
         type=ContentType(row.type),
@@ -926,8 +891,10 @@ def _server_block(
     return None
 
 
-def _item_status(status: str) -> RunStatus:
+def _item_status(status: str, producer: str) -> RunStatus:
     """Map a journal item status to the generation report status."""
+    if status == generator_runs.DOWNLOADED and producer in ("script", "card"):
+        return RunStatus.DOWNLOADED
     if status in generator_runs.GENERATION_DONE_STATUSES:
         return RunStatus.DONE
     if status == generator_runs.ITEM_FAILED:

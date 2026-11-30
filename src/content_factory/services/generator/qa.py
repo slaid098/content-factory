@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from PIL import Image
+
 from content_factory.exceptions.generator import QaError
 from content_factory.services import production
 from content_factory.services.generator.media import _MediaInfo, probe
@@ -88,6 +90,35 @@ def check_declared(
         if reason is not None:
             raise QaError(reason)
     return info
+
+
+def check_image(path: Path, width: int, height: int) -> str | None:
+    """Return a defect reason when the photo is unreadable or has another size.
+
+    Args:
+        path: Finished JPEG of one post.
+        width: Expected width of the profile or of the source.
+        height: Expected height of the profile or of the source.
+
+    Returns:
+        ``None`` for a non-empty readable JPEG of the expected size, otherwise
+        a user-facing reason.
+    """
+    try:
+        if path.stat().st_size <= 0:
+            return f"файл пуст: {path}"
+        with Image.open(path) as image:
+            if image.format != "JPEG":
+                return f"не JPEG ({image.format}): {path}"
+            image.load()
+            size = image.size
+    except Image.DecompressionBombError:
+        return f"слишком большое изображение: {path}"
+    except (OSError, ValueError):
+        return f"не удалось открыть JPEG: {path}"
+    if size != (width, height):
+        return f"размер {size[0]}x{size[1]} не совпадает с профилем {width}x{height}: {path}"
+    return None
 
 
 def _check_media(

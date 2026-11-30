@@ -1,4 +1,4 @@
-"""Flow: one profile with a video and a photo chain publishes both."""
+"""Flow: one profile with a video and a photo chain produces both sources."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from PIL import Image
 from tests.unit.generator.helpers import make_profile
 
 from content_factory.config.settings import GeneratorSettings
@@ -39,19 +38,6 @@ _ENV_NAMES = (
 )
 
 
-class _Writer:
-    """Text model port returning one fixed card answer."""
-
-    def write(self, system_prompt: str) -> str:
-        del system_prompt
-        return "<result><block>Первая строка</block><block>Пиши мне</block></result>"
-
-
-def _renderer(profile: Any, overlay: Any) -> Image.Image:
-    del overlay
-    return Image.new("RGBA", (profile.width, profile.height), (0, 0, 0, 0))
-
-
 @pytest.fixture(autouse=True)
 def _flow_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Point the flow at an isolated data directory."""
@@ -61,7 +47,7 @@ def _flow_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("GENERATOR_OUTPUT_DIR", str(tmp_path / "generated"))
 
 
-def test_mixed_recipe_publishes_video_and_photo_in_one_run(
+def test_mixed_recipe_produces_video_and_photo_source_in_one_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     make_profile(
@@ -114,10 +100,7 @@ def test_mixed_recipe_publishes_video_and_photo_in_one_run(
 
     monkeypatch.setattr(vast_module, "generate_batch", fake_generate_batch)
     monkeypatch.setattr(generator_service, "check_video", lambda *args, **kwargs: None)
-    registry.register(
-        "card",
-        lambda: CardProducer(writer=_Writer(), renderer=_renderer),
-    )
+    registry.register("card", CardProducer)
     try:
         outcome = generate_batch.fn(profiles="dating/profile_2", count=1)
     finally:
@@ -132,13 +115,19 @@ def test_mixed_recipe_publishes_video_and_photo_in_one_run(
         {"producer": "card", "type": "photo", "qa": ["image"]},
     ]
     assert [item["type"] for item in report["items"]] == ["video", "photo"]
-    assert [item["status"] for item in report["items"]] == ["done", "done"]
-    photo = (
-        tmp_path / CONTENT_DIR / "dating" / "ru" / f"dating_profile_2_{report['run_id']}_001.jpg"
+    assert [item["status"] for item in report["items"]] == ["done", "downloaded"]
+    name = f"dating_profile_2_{report['run_id']}_001"
+    photo_source = (
+        tmp_path
+        / "generated"
+        / "ru"
+        / "dating_profile_2"
+        / report["run_id"]
+        / "source"
+        / f"{name}.jpg"
     )
-    video = (
-        tmp_path / CONTENT_DIR / "dating" / "ru" / f"dating_profile_2_{report['run_id']}_001.mp4"
-    )
+    video = tmp_path / CONTENT_DIR / "dating" / "ru" / f"{name}.mp4"
     assert published == [str(video)]
-    assert photo.is_file()
+    assert photo_source.is_file()
     assert video.is_file()
+    assert not (tmp_path / CONTENT_DIR / "dating" / "ru" / f"{name}.jpg").exists()

@@ -1,10 +1,11 @@
-"""MP4 checks of a finished video."""
+"""MP4 and JPEG checks of a finished item."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from content_factory.exceptions.generator import QaError
 from content_factory.services.generator import qa
@@ -95,3 +96,53 @@ def test_video_size_is_checked_when_expected(tmp_path: Path) -> None:
         qa._check_media(_info(path), 5.0, width=1080)
     with pytest.raises(QaError, match="высота"):
         qa._check_media(_info(path), 5.0, height=1920)
+
+
+def test_check_image_accepts_a_matching_jpeg(tmp_path: Path) -> None:
+    path = tmp_path / "post.jpg"
+    Image.new("RGB", (544, 960), "white").save(path, format="JPEG", quality=90)
+
+    assert qa.check_image(path, 544, 960) is None
+
+
+def test_check_image_rejects_another_size_and_broken_files(tmp_path: Path) -> None:
+    small = tmp_path / "small.jpg"
+    Image.new("RGB", (10, 10), "white").save(small, format="JPEG")
+
+    assert "размер" in str(qa.check_image(small, 544, 960))
+
+    broken = tmp_path / "broken.jpg"
+    broken.write_bytes(b"not a jpeg")
+    assert qa.check_image(broken, 544, 960) is not None
+
+    empty = tmp_path / "empty.jpg"
+    empty.write_bytes(b"")
+    assert "пуст" in str(qa.check_image(empty, 544, 960))
+
+
+def test_check_image_rejects_a_png_named_jpg(tmp_path: Path) -> None:
+    path = tmp_path / "post.jpg"
+    Image.new("RGB", (544, 960), "white").save(path, format="PNG")
+
+    reason = qa.check_image(path, 544, 960)
+
+    assert reason is not None
+    assert "JPEG" in reason
+
+
+def test_check_image_reports_a_decompression_bomb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "bomb.jpg"
+    path.write_bytes(b"jpeg")
+
+    def bomb(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise Image.DecompressionBombError("too many pixels")
+
+    monkeypatch.setattr(qa.Image, "open", bomb)
+
+    reason = qa.check_image(path, 544, 960)
+
+    assert reason is not None
+    assert "большое" in reason
