@@ -25,12 +25,13 @@ from content_factory.schemas.generator.pipeline import (
     PipelineResult,
 )
 from content_factory.schemas.generator.run import RunItem, RunReport, RunServer, RunStatus
+from content_factory.services.generator.qa import check_image
 from content_factory.services.production import checks as checks_module
 from content_factory.services.production import qa as production_qa
 from content_factory.services.production import registry
 from content_factory.services.production import reports as reports_module
 from content_factory.services.production import vast as vast_module
-from content_factory.services.production.card import CardProducer, check_image
+from content_factory.services.production.card import CardProducer
 from content_factory.services.production.registry import ProducerRegistry
 from content_factory.services.production.vast import VastProducer
 
@@ -646,3 +647,35 @@ def test_pipeline_context_rejects_an_unsafe_run_id(tmp_path: Path) -> None:
             settings=_settings(tmp_path),
             run_id="../../escape",
         )
+
+
+@pytest.mark.parametrize("producer", ["script", "card"])
+def test_local_source_is_reported_downloaded_not_done(tmp_path: Path, producer: str) -> None:
+    kind = ArtifactKind.PHOTO if producer == "card" else ArtifactKind.VIDEO
+    artifact = _artifact(tmp_path, kind=kind, status="downloaded")
+    artifact.path.write_bytes(b"source")
+    result = PipelineResult(
+        layers=(
+            LayerOutcome(
+                layer="layer",
+                artifacts=(artifact,),
+                failures=(),
+                produced=(artifact,),
+            ),
+        ),
+        artifacts=(artifact,),
+        failures=(),
+    )
+    layer = Layer("layer", producer, (), kind)
+
+    report = reports_module.build_report(
+        SimpleNamespace(name="dating/profile_2"),
+        (layer,),
+        _context(tmp_path),
+        result,
+    )
+
+    assert report.status is RunStatus.DONE
+    assert report.items[0].status is RunStatus.DOWNLOADED
+    assert report.totals.generated == 1
+    assert report.totals.bytes == 6

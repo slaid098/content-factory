@@ -1,112 +1,52 @@
-"""Layer producer of photo posts: profile text rendered onto an opaque card."""
+"""Layer producer of the photo background: an opaque card canvas.
+
+The producer draws the background of one photo post and saves it as
+``source/<stem>.jpg``. The text, the final card render, QA and the stock pair
+are produced by the separate text and assembly steps.
+"""
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from loguru import logger
 from PIL import Image
 
 from content_factory.constants import PROFILES_DIR
-from content_factory.exceptions.generator import GeneratorError, OverlayError, QaError
+from content_factory.exceptions.generator import GeneratorError, OverlayError
 from content_factory.schemas.generator.pipeline import (
     Artifact,
     ArtifactKind,
     Layer,
     PipelineContext,
 )
-from content_factory.schemas.generator.text import TextWriter
-from content_factory.services.generator import (
-    TextClient,
-    generate_overlay,
-    load_overlay,
-    load_profile,
-    profile_slug,
-    publish_photo,
-    render_card,
-    save_overlay,
-    validate_count,
-)
+from content_factory.services.generator import load_profile, profile_slug, validate_count
 from content_factory.services.production.paths import context_run_dir
 from content_factory.utils.run_id import validate_run_id
 
-_FINAL_DIR = "final"
-_TEXT_DIR = "text"
+_SOURCE_DIR = "source"
 _JPEG_QUALITY = 90
-_MAX_CAPTION_BYTES = 4096
 _JPEG_MEDIA_TYPE = "image/jpeg"
 
-
-class _Style(Protocol):
-    """Text card settings the photo background needs."""
-
-    @property
-    def text_bg_color(self) -> str:
-        """Opaque background colour of the text card."""
-        ...
-
-
-class _CardProfile(Protocol):
-    """Profile fields the card renderer reads."""
-
-    @property
-    def width(self) -> int:
-        """Width of the photo in pixels."""
-        ...
-
-    @property
-    def height(self) -> int:
-        """Height of the photo in pixels."""
-        ...
-
-    @property
-    def style(self) -> _Style:
-        """Text card style of the profile."""
-        ...
-
-
-class _TextBlock(Protocol):
-    """One visual block of a card."""
-
-    @property
-    def lines(self) -> tuple[str, ...]:
-        """Lines of the block."""
-        ...
-
-
-class _CardText(Protocol):
-    """Parsed text card of one post."""
-
-    @property
-    def blocks(self) -> tuple[_TextBlock, ...]:
-        """Blocks in drawing order."""
-        ...
-
-
-_Renderer = Callable[..., Image.Image]
+_BackgroundRenderer = Callable[[Any], Image.Image | None]
 
 
 class CardProducer:
-    """Build photo posts from the profile caption and its rendered card."""
+    """Produce the opaque background of every photo post."""
 
     supported_outputs = frozenset({ArtifactKind.PHOTO})
 
-    def __init__(
-        self,
-        *,
-        writer: TextWriter | None = None,
-        renderer: _Renderer | None = None,
-    ) -> None:
-        """Store optional test seams; production uses the text model and PIL.
+    def __init__(self, *, background: _BackgroundRenderer | None = None) -> None:
+        """Store an optional background seam; production uses a profile colour.
 
         Args:
-            writer: Text model port; defaults to :class:`TextClient`.
-            renderer: Card renderer; defaults to ``overlay.render_card``.
+            background: Background renderer; defaults to an opaque canvas of
+                ``profile.style.text_bg_color``. Returning ``None`` means the
+                profile needs no source and the assembly step draws the canvas.
         """
-        self._writer, self._renderer = writer, renderer
+        self._background = background or _card_background
 
     def plan_layer(self, layer: Layer, context: PipelineContext) -> tuple[Artifact, ...]:
         """Plan photo post names of every profile of the group."""
@@ -122,7 +62,7 @@ class CardProducer:
                         item=filename,
                         profile=loaded.name,
                         kind=ArtifactKind.PHOTO,
-                        path=run_dir / _FINAL_DIR / filename,
+                        path=run_dir / _SOURCE_DIR / filename,
                         media_type=_JPEG_MEDIA_TYPE,
                         meta=_plan_meta(loaded),
                     )
@@ -135,11 +75,9 @@ class CardProducer:
         inputs: tuple[Artifact, ...],
         context: PipelineContext,
     ) -> tuple[Artifact, ...]:
-        """Produce *count* photo posts of every profile and publish pairs."""
+        """Produce the background of every photo and journal it as downloaded."""
         del inputs
         validate_count(context.count)
-        writer = self._writer or TextClient(context.settings)
-        renderer = self._renderer or render_card
         artifacts: list[Artifact] = []
         planned = context.planned.get(layer.name)
         for profile in context.profiles:
@@ -159,16 +97,7 @@ class CardProducer:
                 ]
             )
             for filename in names:
-                artifacts.append(
-                    self._produce_item(
-                        loaded,
-                        filename,
-                        run_dir,
-                        writer,
-                        renderer,
-                        context,
-                    )
-                )
+                artifacts.append(self._produce_item(loaded, filename, run_dir, context))
         return tuple(artifacts)
 
     def produce_one(
@@ -178,32 +107,20 @@ class CardProducer:
         run_dir: Path,
         context: PipelineContext,
     ) -> Artifact:
-        """Produce, check and publish one photo of a resumed run."""
-        writer = self._writer or TextClient(context.settings)
-        renderer = self._renderer or render_card
-        return self._produce_item(profile, filename, run_dir, writer, renderer, context)
+        """Produce the background of one photo of a resumed run."""
+        return self._produce_item(profile, filename, run_dir, context)
 
     def _produce_item(
         self,
         profile: Any,
         filename: str,
         run_dir: Path,
-        writer: TextWriter,
-        renderer: _Renderer,
         context: PipelineContext,
     ) -> Artifact:
-        """Produce, check and publish one photo; failures stay on the artifact."""
-        final = run_dir / _FINAL_DIR / filename
+        """Produce one background; failures stay on the artifact."""
+        source = run_dir / _SOURCE_DIR / filename
         try:
-            size = _produce_item(
-                profile,
-                filename,
-                writer,
-                renderer,
-                final,
-                run_dir / _TEXT_DIR,
-                context,
-            )
+            size = _render_source(profile, source, self._background)
         except (
             GeneratorError,
             OSError,
@@ -213,77 +130,72 @@ class CardProducer:
             OverflowError,
         ) as ex:
             logger.bind(file=filename, error=str(ex), error_type=type(ex).__name__).error(
-                "Фото не собрано"
+                "Фон фото не создан"
             )
             if context.journal is not None:
                 context.journal.failed(context.run_id, profile.name, filename, str(ex))
-            return _artifact(profile, filename, final, "failed", str(ex))
-        logger.bind(file=filename).info("Фото готово")
-        return _artifact(profile, filename, final, "done", None, size)
+            return _artifact(profile, filename, source, "failed", str(ex))
+        if context.journal is not None:
+            recorded = str(source) if source.is_file() else ""
+            context.journal.downloaded(context.run_id, profile.name, filename, recorded)
+        logger.bind(file=filename).info("Фон фото готов")
+        return _artifact(profile, filename, source, "downloaded", None, size)
 
 
-def _produce_item(
-    profile: Any,
-    filename: str,
-    writer: TextWriter,
-    renderer: _Renderer,
-    final: Path,
-    text_dir: Path,
-    context: PipelineContext,
-) -> int:
-    """Generate, check and publish one photo; return its JPEG size.
+def _render_source(profile: Any, source: Path, background: _BackgroundRenderer) -> int:
+    """Draw the background JPEG of one post; return its size in bytes.
 
-    A saved card is reused, so a restart renders the same text again. A final
-    photo and its sidecar that are already on disk are accepted as they are.
+    An existing source is reused as is, so a repeated producer pass does not
+    redraw the same item.
+    """
+    if source.is_file() and source.stat().st_size > 0:
+        return source.stat().st_size
+    image = background(profile)
+    if image is None:
+        source.unlink(missing_ok=True)
+        return 0
+    if image.size != (profile.width, profile.height):
+        raise OverlayError(
+            f"фон {image.size[0]}x{image.size[1]} не совпадает с профилем "
+            f"{profile.width}x{profile.height}"
+        )
+    source.parent.mkdir(parents=True, exist_ok=True)
+    temporary = source.with_name(f".{source.name}.tmp")
+    try:
+        image.convert("RGB").save(temporary, format="JPEG", quality=_JPEG_QUALITY)
+        temporary.replace(source)
+    except OSError as ex:
+        temporary.unlink(missing_ok=True)
+        raise OverlayError(f"не удалось сохранить JPEG {source}: {ex}") from ex
+    return source.stat().st_size
+
+
+def _card_background(profile: Any) -> Image.Image:
+    """Draw the opaque background colour of the profile card.
 
     Raises:
-        QaError: The mandatory image check rejected the photo.
-        GeneratorError: The caption or the publication failed.
-        OSError: A file could not be read or written.
-        UnicodeError: The caption cannot be encoded as UTF-8.
-        MemoryError: The image does not fit into memory.
-        OverflowError: The image size overflows the renderer.
-        Image.DecompressionBombError: The JPEG declares too many pixels.
+        OverlayError: The configured colour is not a valid image colour.
     """
-    card_path = text_dir / f"{Path(filename).stem}.json"
-    sidecar = final.with_suffix(".json")
-    saved = load_overlay(card_path)
-    if saved is not None and final.is_file() and sidecar.is_file():
-        overlay = saved
-        caption = _checked_caption(overlay)
-    else:
-        overlay = saved if saved is not None else generate_overlay(profile, writer)
-        caption = _checked_caption(overlay)
-        if saved is None:
-            save_overlay(card_path, overlay)
-        _render_jpeg(profile, overlay, renderer, final)
-        _write_sidecar(final, caption)
-    reason = check_image(final, profile.width, profile.height)
-    if reason is not None:
-        raise QaError(reason)
-    size = final.stat().st_size
-    if context.journal is not None:
-        context.journal.postprocessing(context.run_id, profile.name, filename, str(final))
-    publish_photo(profile, final, context.data_dir)
-    if context.journal is not None:
-        context.journal.published(context.run_id, profile.name, filename)
-    return size
+    try:
+        return Image.new("RGB", (profile.width, profile.height), profile.style.text_bg_color)
+    except (ValueError, OSError) as ex:
+        raise OverlayError(f"неверный цвет фона {profile.style.text_bg_color!r}: {ex}") from ex
 
 
 def _artifact(
     profile: Any,
     filename: str,
-    final: Path,
+    source: Path,
     status: str,
     error: str | None,
     size: int = 0,
 ) -> Artifact:
-    """Describe one produced photo as a layer artifact."""
+    """Describe one produced background as a layer artifact."""
     return Artifact(
         item=filename,
         profile=profile.name,
         kind=ArtifactKind.PHOTO,
-        path=final,
+        path=source,
         media_type=_JPEG_MEDIA_TYPE,
         meta={
             "look_id": None,
@@ -320,112 +232,4 @@ def _post_name(name: str, run_id: str, seq: int) -> str:
     return f"{name.replace('/', '_')}_{run_id}_{seq:03d}.jpg"
 
 
-def _render_jpeg(
-    profile: _CardProfile,
-    overlay: _CardText,
-    renderer: _Renderer,
-    target: Path,
-) -> None:
-    """Draw the card over an opaque background and save the RGB JPEG.
-
-    Raises:
-        OverlayError: The profile colour or the card renderer failed.
-        OSError: The JPEG cannot be written.
-        MemoryError: The image does not fit into memory.
-        OverflowError: The image size overflows the renderer.
-    """
-    try:
-        image = Image.new("RGB", (profile.width, profile.height), profile.style.text_bg_color)
-    except (ValueError, OSError) as ex:
-        raise OverlayError(f"неверный цвет фона {profile.style.text_bg_color!r}: {ex}") from ex
-    try:
-        card = renderer(profile, overlay)
-        if card.mode != "RGBA":
-            card = card.convert("RGBA")
-        image.paste(card, (0, 0), card)
-    except (OSError, ValueError) as ex:
-        raise OverlayError(f"не удалось нарисовать карточку: {ex}") from ex
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(f".{target.name}.tmp")
-    try:
-        image.save(temporary, format="JPEG", quality=_JPEG_QUALITY)
-        temporary.replace(target)
-    except OSError as ex:
-        temporary.unlink(missing_ok=True)
-        raise OverlayError(f"не удалось сохранить JPEG {target}: {ex}") from ex
-
-
-def _caption(overlay: _CardText) -> str:
-    """Join every line of every block into the post text."""
-    return "\n".join(line for block in overlay.blocks for line in block.lines)
-
-
-def _checked_caption(overlay: _CardText) -> str:
-    """Return the caption only when it is valid UTF-8 within the size limit.
-
-    Raises:
-        GeneratorError: The caption contains a lone surrogate or is longer
-            than ``_MAX_CAPTION_BYTES`` UTF-8 bytes.
-    """
-    caption = _caption(overlay)
-    try:
-        size = len(caption.encode("utf-8"))
-    except UnicodeEncodeError as ex:
-        raise GeneratorError("текст поста не кодируется в UTF-8") from ex
-    if size > _MAX_CAPTION_BYTES:
-        raise GeneratorError(f"текст поста больше {_MAX_CAPTION_BYTES} байт UTF-8: {size}")
-    return caption
-
-
-def _write_sidecar(final: Path, caption: str) -> None:
-    """Serialize and encode ``{"text": caption}`` before opening the file.
-
-    Raises:
-        GeneratorError: The caption cannot be encoded as UTF-8.
-    """
-    try:
-        payload = (json.dumps({"text": caption}, ensure_ascii=False, indent=2) + "\n").encode(
-            "utf-8"
-        )
-    except UnicodeEncodeError as ex:
-        raise GeneratorError("текст поста не кодируется в UTF-8") from ex
-    sidecar = final.with_suffix(".json")
-    temporary = sidecar.with_name(f".{sidecar.name}.tmp")
-    try:
-        temporary.write_bytes(payload)
-        temporary.replace(sidecar)
-    except OSError:
-        temporary.unlink(missing_ok=True)
-        raise
-
-
-def check_image(path: Path, width: int, height: int) -> str | None:
-    """Return a defect reason when the photo is unreadable or has another size.
-
-    Args:
-        path: Finished JPEG of one post.
-        width: Expected width of the profile.
-        height: Expected height of the profile.
-
-    Returns:
-        ``None`` for a non-empty readable JPEG of the profile size, otherwise
-        a user-facing reason.
-    """
-    try:
-        if path.stat().st_size <= 0:
-            return f"файл пуст: {path}"
-        with Image.open(path) as image:
-            if image.format != "JPEG":
-                return f"не JPEG ({image.format}): {path}"
-            image.load()
-            size = image.size
-    except Image.DecompressionBombError:
-        return f"слишком большое изображение: {path}"
-    except (OSError, ValueError):
-        return f"не удалось открыть JPEG: {path}"
-    if size != (width, height):
-        return f"размер {size[0]}x{size[1]} не совпадает с профилем {width}x{height}: {path}"
-    return None
-
-
-__all__ = ["CardProducer", "check_image"]
+__all__ = ["CardProducer"]

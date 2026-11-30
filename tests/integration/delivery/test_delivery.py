@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import random
 import sqlite3
 import zipfile
 from datetime import UTC, datetime, timedelta
@@ -12,7 +13,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageFont
 from tests.unit.common.delivery_helpers import (
     REQUEST_ID,
     add_downloaded_video,
@@ -44,6 +45,7 @@ from content_factory.services.delivery.service import (
 )
 from content_factory.services.delivery.sidecars import save_job
 from content_factory.services.delivery.topics import collect_topics
+from content_factory.services.generator import load_profile, postprocess
 from content_factory.services.production.card import CardProducer
 from content_factory.services.stock import stock_files
 
@@ -1716,20 +1718,18 @@ class _CardWriter:
         return "<result><block>Первая строка\nВторая строка</block><block>Пиши мне</block></result>"
 
 
-def test_producer_photo_post_is_scanned_and_delivered_with_its_text(tmp_path: Path) -> None:
+def test_producer_photo_post_is_scanned_and_delivered_with_its_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     make_profile(
         tmp_path / "profiles",
         width=544,
         height=960,
         extra={"production": [{"producer": "card", "type": "photo"}]},
     )
-
-    def render(profile: Any, overlay: Any) -> Image.Image:
-        del overlay
-        return Image.new("RGBA", (profile.width, profile.height), (0, 0, 0, 0))
-
     settings = GeneratorSettings(output_dir=tmp_path / "generated", safety_enabled=False)
-    CardProducer(writer=_CardWriter(), renderer=render).produce_layer(
+    run_id = "20260101T000000Z"
+    artifacts = CardProducer().produce_layer(
         Layer("card", "card", (), ArtifactKind.PHOTO, ("image",)),
         (),
         PipelineContext(
@@ -1737,10 +1737,24 @@ def test_producer_photo_post_is_scanned_and_delivered_with_its_text(tmp_path: Pa
             count=1,
             data_dir=tmp_path,
             settings=settings,
-            run_id="20260101T000000Z",
+            run_id=run_id,
             now=datetime(2026, 1, 1, tzinfo=UTC),
         ),
     )
+    profile = load_profile("dating/profile_2", tmp_path / "profiles")
+    run_dir = tmp_path / "generated" / "ru" / "dating_profile_2" / run_id
+    item = SimpleNamespace(
+        file=artifacts[0].item,
+        type="photo",
+        source_path=str(artifacts[0].path),
+    )
+    postprocess.write_text(profile, item, run_dir, _CardWriter(), None, random.Random(1))
+    monkeypatch.setattr(
+        postprocess.overlay,
+        "_load_font",
+        lambda path, size: ImageFont.load_default(size=size),
+    )
+    postprocess.assemble_photo(profile, item, run_dir, tmp_path)
 
     scanned = stock_files(
         tmp_path / CONTENT_DIR,

@@ -12,6 +12,7 @@ from PIL import Image
 from tests.unit.generator.helpers import make_profile
 
 from content_factory.constants import PROFILES_DIR
+from content_factory.db.run_journal import RunJournalWriter as journal_type
 from content_factory.exceptions.generator import GeneratorError, ProfileError
 from content_factory.flows.generate_batch import flow as generate_flow
 from content_factory.flows.generate_batch.flow import generate_batch
@@ -24,7 +25,6 @@ from content_factory.schemas.generator.pipeline import (
 )
 from content_factory.services.generator import load_profile
 from content_factory.services.production import registry
-from content_factory.services.production.card import CardProducer
 
 _ENV_NAMES = (
     "OPENAI_API_KEY",
@@ -146,23 +146,6 @@ class _BrokenProducer(_FakeProducer):
         raise AssertionError("producer must not be called")
 
 
-class _CardWriter:
-    """Text model port with one fixed, parseable card answer."""
-
-    def __init__(self) -> None:
-        self.prompts: list[str] = []
-
-    def write(self, system_prompt: str) -> str:
-        self.prompts.append(system_prompt)
-        return "<result><block>Первая строка</block><block>Пиши мне</block></result>"
-
-
-def _card_renderer(profile: Any, overlay: Any) -> Image.Image:
-    """Draw no text over a transparent card of the profile size."""
-    del overlay
-    return Image.new("RGBA", (profile.width, profile.height), (0, 0, 0, 0))
-
-
 def _recipe(*producers: str, kind: str = "video", qa: str = "clef") -> dict[str, object]:
     return {
         "production": [{"producer": producer, "type": kind, "qa": [qa]} for producer in producers]
@@ -217,7 +200,9 @@ def test_same_recipe_profiles_share_one_run_and_one_call(tmp_path: Path) -> None
     }
 
 
-def test_card_group_gives_every_profile_its_own_report_and_stock(tmp_path: Path) -> None:
+def test_card_group_gives_every_profile_its_own_report_and_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     names = ("dating/profile_2", "dating/profile_1")
     for name in names:
         make_profile(
@@ -227,8 +212,14 @@ def test_card_group_gives_every_profile_its_own_report_and_stock(tmp_path: Path)
             height=960,
             extra={"production": [{"producer": "card", "type": "photo"}]},
         )
-    writer = _CardWriter()
-    registry.register("card", lambda: CardProducer(writer=writer, renderer=_card_renderer))
+    written: list[str] = []
+    original_downloaded = journal_type.downloaded
+
+    def downloaded(self: Any, run_id: str, profile: str, file: str, source: str) -> None:
+        written.append(file)
+        original_downloaded(self, run_id, profile, file, source)
+
+    monkeypatch.setattr(journal_type, "downloaded", downloaded)
     try:
         outcome = generate_batch.fn(profiles=",".join(names), count=2)
     finally:
@@ -251,12 +242,14 @@ def test_card_group_gives_every_profile_its_own_report_and_stock(tmp_path: Path)
         assert [item["file"] for item in report["items"]] == [
             f"{slug}_{run_id}_{seq:03d}.jpg" for seq in (1, 2)
         ]
+        assert [item["status"] for item in report["items"]] == ["downloaded", "downloaded"]
         for item in report["items"]:
-            assert (run_dir / "final" / item["file"]).is_file()
-    stock = tmp_path / "content" / "dating" / "ru"
-    assert sorted(path.name for path in stock.glob("*.jpg")) == sorted(
+            assert (run_dir / "source" / item["file"]).is_file()
+            assert not (run_dir / "final" / item["file"]).exists()
+    assert sorted(written) == sorted(
         f"{name.replace('/', '_')}_{run_id}_{seq:03d}.jpg" for name in names for seq in (1, 2)
     )
+    assert not (tmp_path / "content" / "dating" / "ru").exists()
 
 
 def test_slug_collision_is_rejected_before_any_producer(tmp_path: Path) -> None:

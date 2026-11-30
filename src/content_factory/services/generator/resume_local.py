@@ -1,0 +1,156 @@
+"""Resume local sources of unfinished runs without renting a server."""
+
+from __future__ import annotations
+
+import random
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Protocol
+
+from content_factory.config.settings import GeneratorSettings
+from content_factory.schemas.content.delivery import ContentType
+from content_factory.schemas.generator.journal import RunJournal
+from content_factory.schemas.generator.pipeline import PipelineContext
+from content_factory.schemas.generator.queue import QueueItem
+from content_factory.services import production
+from content_factory.services.generator.profiles import _Profile, profile_slug
+from content_factory.services.generator.script import ScriptProducer
+from content_factory.utils.clock import start_moment
+from content_factory.utils.run_id import profile_run_dir
+
+
+class _Item(QueueItem, Protocol):
+    """Journal row fields used while resuming a local source."""
+
+    @property
+    def producer(self) -> str:
+        """Producer of the journal row."""
+        ...
+
+    @property
+    def look_id(self) -> str | None:
+        """Rotation card of a video row."""
+        ...
+
+    @property
+    def seed(self) -> int | None:
+        """Seed of a video row."""
+        ...
+
+
+class _Run(Protocol):
+    """Journal run fields used while resuming local sources."""
+
+    @property
+    def run_id(self) -> str:
+        """Identifier of the run."""
+        ...
+
+    @property
+    def count(self) -> int:
+        """Planned number of items per layer."""
+        ...
+
+    @property
+    def started_at(self) -> str:
+        """Stored start timestamp of the run."""
+        ...
+
+
+_AdvanceCursor = Callable[[_Profile, Path, str, str | None], None]
+
+
+def resume_local(
+    profile: _Profile,
+    rows: Sequence[_Item],
+    run: _Run,
+    data_dir: Path,
+    settings: GeneratorSettings,
+    journal: RunJournal,
+    rng: random.Random,
+    advance_cursor: _AdvanceCursor,
+    *,
+    terminal_statuses: Sequence[str],
+    done_statuses: Sequence[str],
+) -> None:
+    """Finish local sources without renting a server or repeating text.
+
+    A row with a recorded source is only journaled as downloaded when it was
+    still planned or queued; a downloaded source waits for the text and
+    assembly steps and is never regenerated. A photo without any source is a
+    valid downloaded item: its assembly draws the opaque profile canvas.
+
+    Args:
+        profile: Loaded profile of the run.
+        rows: Journal rows of the profile.
+        run: Journal row of the run.
+        data_dir: Root ``app_data`` directory with profiles.
+        settings: Generator settings with the output root.
+        journal: Run journal writer.
+        rng: Random source of a rebuilt plan.
+        advance_cursor: Callback that moves the rotation cursor of the profile.
+        terminal_statuses: Item statuses that need no resume work.
+        done_statuses: Statuses whose source is already journaled.
+    """
+    local = [row for row in rows if row.producer != production.VAST_PRODUCER]
+    if not local:
+        return
+    context = _context(profile, run, data_dir, settings, journal, rng)
+    run_dir = profile_run_dir(
+        settings.output_dir, profile.language, profile_slug(profile), run.run_id
+    )
+    script = ScriptProducer()
+    card = production.card_producer()
+    for row in local:
+        if row.status in terminal_statuses:
+            continue
+        if row.source_path:
+            if row.status not in done_statuses:
+                journal.downloaded(run.run_id, row.profile, row.file, row.source_path)
+            if row.type == ContentType.VIDEO.value:
+                advance_cursor(profile, settings.output_dir, run.run_id, row.look_id)
+            continue
+        if row.type == ContentType.VIDEO.value:
+            if row.producer != production.SCRIPT_PRODUCER:
+                continue
+            produced = script.produce_one(
+                profile,
+                row.file,
+                run_dir,
+                context,
+                look_id=row.look_id,
+                seed=row.seed,
+                frames=row.frames,
+            )
+            if produced.meta.get("status") == "downloaded":
+                advance_cursor(profile, settings.output_dir, run.run_id, row.look_id)
+            continue
+        if row.status in done_statuses:
+            # No background is a valid finished source: assembly draws the
+            # opaque canvas of the profile.
+            continue
+        card.produce_one(profile, row.file, run_dir, context)
+
+
+def _context(
+    profile: _Profile,
+    run: _Run,
+    data_dir: Path,
+    settings: GeneratorSettings,
+    journal: RunJournal,
+    rng: random.Random,
+) -> PipelineContext:
+    """Build a minimal pipeline context for a single resumed profile."""
+    return PipelineContext(
+        profiles=(profile,),
+        count=run.count,
+        data_dir=data_dir,
+        settings=settings,
+        run_id=run.run_id,
+        rng=rng,
+        journal=journal,
+        now=start_moment(run.started_at),
+    )
+
+
+__all__ = ["resume_local"]

@@ -26,6 +26,7 @@ class RunStatus(StrEnum):
 
     RUNNING = "running"
     GENERATING = "generating"
+    DOWNLOADED = "downloaded"
     POSTPROCESSING = "postprocessing"
     DONE = "done"
     FAILED = "failed"

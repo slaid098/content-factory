@@ -77,12 +77,18 @@ def source_reason(artifact: Artifact) -> str | None:
 
 
 def image_reason(artifact: Artifact) -> str | None:
-    """Open the finished JPEG and return the first defect reason."""
+    """Open the finished JPEG and return the first defect reason.
+
+    A downloaded background is not a final photo: the assembly step draws the
+    card over it, so generation accepts the source without probing it here.
+    """
+    if artifact.meta.get("status") == "downloaded":
+        return None
     width = positive_int(artifact.meta.get("width"))
     height = positive_int(artifact.meta.get("height"))
     if width is None or height is None:
         return f"у фото {artifact.item} нет размера профиля"
-    from content_factory.services.production.card import check_image
+    from content_factory.services.generator import check_image
 
     return check_image(artifact.path, width, height)
 

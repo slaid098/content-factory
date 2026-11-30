@@ -4,28 +4,37 @@ Generation ends at a downloaded source. These functions run later, each in
 its own scheduled queue tick, and never rent a server. A transient failure is
 raised to the caller, which returns the item to its queue; a missing source is
 reported as :class:`MissingSource` because no retry can restore it.
+
+Video and photo items share the text step. The assembly step dispatches by the
+content type of the journal row: a video is mixed with its card and music, a
+photo is rendered over its background together with its caption sidecar.
 """
 
 from __future__ import annotations
 
+import json
 import random
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from loguru import logger
+from PIL import Image, ImageOps
 
-from content_factory.exceptions.generator import GeneratorError, QaError
-from content_factory.schemas.generator.pipeline import Layer
+from content_factory.exceptions.generator import GeneratorError, ProfileError, QaError
+from content_factory.schemas.content.delivery import ContentType
+from content_factory.schemas.generator.pipeline import ArtifactKind, Layer
 from content_factory.schemas.generator.queue import QueueItem
 from content_factory.schemas.generator.text import TextWriter
 from content_factory.services.generator import jade, media, overlay, qa, texts
-from content_factory.services.generator.profiles import _Profile, vast_layer
-from content_factory.services.generator.publish import publish_stock
-from content_factory.services.generator.texts import _Gate
+from content_factory.services.generator.profiles import _Profile
+from content_factory.services.generator.publish import publish_photo, publish_stock
+from content_factory.services.generator.texts import _Gate, _Overlay
 
 _TEXT_DIR = "text"
 _FINAL_DIR = "final"
+_JPEG_QUALITY = 90
+_MAX_CAPTION_BYTES = 4096
 
 if TYPE_CHECKING:
     from content_factory.config.settings import GeneratorSettings
@@ -57,7 +66,11 @@ def make_assembly_handler(
     rng = random.Random()  # noqa: S311 — music variety, not secrets
 
     def assemble_one(profile: _Profile, item: QueueItem, run_dir: Path) -> Path:
-        return assemble(profile, item, run_dir, rng, data_dir)
+        if item.type == ContentType.VIDEO.value:
+            return assemble_video(profile, item, run_dir, rng, data_dir)
+        if item.type == ContentType.PHOTO.value:
+            return assemble_photo(profile, item, run_dir, data_dir)
+        raise ProfileError(f"у ролика {item.file} неизвестный тип контента {item.type!r}")
 
     return assemble_one
 
@@ -70,16 +83,17 @@ def write_text(
     gate: _Gate | None,
     rng: random.Random,
 ) -> Path:
-    """Write the text card of one downloaded source and save it.
+    """Write the text of one downloaded item and save it.
 
-    An existing ``text/<stem>.json`` is reused as is, so a killed tick never
-    spends another model call on the same item. The internal attempts of
-    :func:`texts.generate_overlay` stay the budget of one pass: when they run
-    out the error reaches the caller and the item returns to the queue.
+    Works for video and photo items alike. An existing ``text/<stem>.json``
+    is reused as is, so a killed tick never spends another model call on the
+    same item. The internal attempts of :func:`texts.generate_overlay` stay
+    the budget of one pass: when they run out the error reaches the caller and
+    the item returns to the queue.
 
     Args:
         profile: Loaded profile whose prompt drives the model.
-        item: Journal row of the downloaded source.
+        item: Journal row of the downloaded item.
         run_dir: Run directory that holds ``text/``.
         writer: Text model port.
         gate: Jade gate of a ``jade: true`` profile, or ``None``.
@@ -100,7 +114,7 @@ def write_text(
     return path
 
 
-def assemble(
+def assemble_video(
     profile: _Profile,
     item: QueueItem,
     run_dir: Path,
@@ -132,7 +146,7 @@ def assemble(
     source = _source(item)
     if item.frames is None:
         raise GeneratorError(f"у ролика {item.file} не задано число кадров")
-    layer = vast_layer(profile)
+    layer = _video_layer(profile)
     card = texts.load_overlay(_text_path(run_dir, item.file))
     if card is None:
         raise GeneratorError(f"нет текста ролика {item.file}: {_text_path(run_dir, item.file)}")
@@ -153,6 +167,53 @@ def assemble(
     return final
 
 
+def assemble_photo(
+    profile: _Profile,
+    item: QueueItem,
+    run_dir: Path,
+    data_root: Path,
+) -> Path:
+    """Render the text card over the background, check the JPEG and publish it.
+
+    The caption of the sidecar is the same saved text the card is drawn from,
+    so the assembly never calls the model. A background source is optional: a
+    profile without one gets the opaque canvas of its style. A final JPEG with
+    its sidecar that already passes the image check is reused, and publication
+    is idempotent.
+
+    Args:
+        profile: Loaded photo profile with frame size, style and QA checks.
+        item: Journal row in ``text_ready`` with an optional source path.
+        run_dir: Run directory that holds ``text/`` and ``final/``.
+        data_root: Root ``app_data`` directory of the stock.
+
+    Returns:
+        Path of the final JPEG in ``final/``.
+
+    Raises:
+        MissingSource: The recorded background source is gone.
+        GeneratorError: The text is missing, the card cannot be rendered or
+            the publication failed.
+        QaError: The image check rejected the final photo.
+    """
+    text_path = _text_path(run_dir, item.file)
+    card = texts.load_overlay(text_path)
+    if card is None:
+        raise GeneratorError(f"нет текста фото {item.file}: {text_path}")
+    caption = _checked_caption(card)
+    final = run_dir / _FINAL_DIR / item.file
+    if not _photo_is_reusable(profile, final):
+        background = _photo_background(profile, item)
+        _render_photo(profile, card, background, final)
+    _write_sidecar(final, caption)
+    reason = qa.check_image(final, profile.width, profile.height)
+    if reason is not None:
+        raise QaError(reason)
+    publish_photo(profile, final, data_root)
+    logger.bind(file=item.file).info("Фото собрано")
+    return final
+
+
 def _source(item: QueueItem) -> Path:
     """Return the recorded source file or raise :class:`MissingSource`."""
     if not item.source_path:
@@ -161,6 +222,18 @@ def _source(item: QueueItem) -> Path:
     if not path.is_file():
         raise MissingSource(f"исходник не найден: {path}")
     return path
+
+
+def _video_layer(profile: _Profile) -> Layer:
+    """Return the video layer of the profile that owns the final mp4.
+
+    Raises:
+        ProfileError: The recipe has no video layer.
+    """
+    for layer in profile.production:
+        if layer.output is ArtifactKind.VIDEO:
+            return layer
+    raise ProfileError(f"у профиля {profile.name} нет видео-слоя")
 
 
 def _text_path(run_dir: Path, file: str) -> Path:
@@ -214,9 +287,133 @@ def _choose_audio(
     return audio
 
 
+def _photo_is_reusable(profile: _Profile, final: Path) -> bool:
+    """Return True when a finished JPEG already passes the image check."""
+    if not final.is_file():
+        return False
+    reason = qa.check_image(final, profile.width, profile.height)
+    if reason is None:
+        return True
+    logger.bind(file=final.name, error=reason).warning(
+        "Готовое фото не прошло проверку — будет собрано заново"
+    )
+    return False
+
+
+def _photo_background(profile: _Profile, item: QueueItem) -> Image.Image:
+    """Return the recorded background or the opaque canvas of the profile.
+
+    Raises:
+        MissingSource: The row records a source that is no longer on disk.
+        GeneratorError: The recorded image cannot be read.
+    """
+    if not item.source_path:
+        return _canvas(profile)
+    source = Path(item.source_path)
+    if not source.is_file():
+        raise MissingSource(f"исходник не найден: {source}")
+    try:
+        with Image.open(source) as image:
+            background = image.convert("RGB")
+    except Image.DecompressionBombError as ex:
+        raise GeneratorError(f"слишком большое изображение фона: {source}") from ex
+    except (OSError, ValueError) as ex:
+        raise GeneratorError(f"не удалось прочитать фон {source}: {ex}") from ex
+    if background.size != (profile.width, profile.height):
+        background = ImageOps.fit(background, (profile.width, profile.height))
+    return background
+
+
+def _canvas(profile: _Profile) -> Image.Image:
+    """Draw the opaque background colour of the profile card.
+
+    Raises:
+        GeneratorError: The configured colour is not a valid image colour.
+    """
+    try:
+        return Image.new("RGB", (profile.width, profile.height), profile.style.text_bg_color)
+    except (ValueError, OSError) as ex:
+        raise GeneratorError(f"неверный цвет фона {profile.style.text_bg_color!r}: {ex}") from ex
+
+
+def _render_photo(
+    profile: _Profile,
+    card: _Overlay,
+    background: Image.Image,
+    final: Path,
+) -> None:
+    """Draw the card over the background and save the RGB JPEG atomically.
+
+    Raises:
+        GeneratorError: The card renderer or the JPEG writer failed.
+    """
+    try:
+        image = overlay.render_card(profile, card)
+        if image.mode != "RGBA":
+            image = image.convert("RGBA")
+        result = background.copy()
+        result.paste(image, (0, 0), image)
+    except (OSError, ValueError) as ex:
+        raise GeneratorError(f"не удалось нарисовать карточку: {ex}") from ex
+    final.parent.mkdir(parents=True, exist_ok=True)
+    temporary = final.with_name(f".{final.name}.tmp")
+    try:
+        result.save(temporary, format="JPEG", quality=_JPEG_QUALITY)
+        temporary.replace(final)
+    except OSError as ex:
+        temporary.unlink(missing_ok=True)
+        raise GeneratorError(f"не удалось сохранить JPEG {final}: {ex}") from ex
+
+
+def _caption(card: _Overlay) -> str:
+    """Join every line of every block into the post text."""
+    return "\n".join(line for block in card.blocks for line in block.lines)
+
+
+def _checked_caption(card: _Overlay) -> str:
+    """Return the caption only when it is valid UTF-8 within the size limit.
+
+    Raises:
+        GeneratorError: The caption contains a lone surrogate or is longer
+            than ``_MAX_CAPTION_BYTES`` UTF-8 bytes.
+    """
+    caption = _caption(card)
+    try:
+        size = len(caption.encode("utf-8"))
+    except UnicodeEncodeError as ex:
+        raise GeneratorError("текст поста не кодируется в UTF-8") from ex
+    if size > _MAX_CAPTION_BYTES:
+        raise GeneratorError(f"текст поста больше {_MAX_CAPTION_BYTES} байт UTF-8: {size}")
+    return caption
+
+
+def _write_sidecar(final: Path, caption: str) -> None:
+    """Serialize and encode ``{"text": caption}`` before opening the file.
+
+    Raises:
+        GeneratorError: The caption cannot be encoded as UTF-8.
+    """
+    try:
+        payload = (json.dumps({"text": caption}, ensure_ascii=False, indent=2) + "\n").encode(
+            "utf-8"
+        )
+    except UnicodeEncodeError as ex:
+        raise GeneratorError("текст поста не кодируется в UTF-8") from ex
+    sidecar = final.with_suffix(".json")
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    temporary = sidecar.with_name(f".{sidecar.name}.tmp")
+    try:
+        temporary.write_bytes(payload)
+        temporary.replace(sidecar)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
 __all__ = [
     "MissingSource",
-    "assemble",
+    "assemble_photo",
+    "assemble_video",
     "make_assembly_handler",
     "make_text_handler",
     "write_text",

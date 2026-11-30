@@ -20,6 +20,7 @@ from loguru import logger
 from content_factory.constants import PROFILES_DIR
 from content_factory.exceptions.generator import GeneratorError, ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
+from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.generator.queue import QueueItem, TickReport
 from content_factory.schemas.steps.settings import (
@@ -413,12 +414,19 @@ def _release_item(
 
 
 def ensure_source(row: QueueItem) -> None:
-    """Reject an item whose downloaded source is gone.
+    """Reject an item whose recorded source is gone.
+
+    A photo may have no background source at all: its assembly draws the
+    opaque canvas of the profile. A recorded photo background is checked like
+    a video source.
 
     Raises:
-        MissingSource: The row has no source path or the file disappeared.
+        MissingSource: The row records a source path whose file disappeared,
+            or a video has no source at all.
     """
     if not row.source_path:
+        if row.type == ContentType.PHOTO.value:
+            return
         raise MissingSource(f"у ролика {row.file} не записан исходник")
     source = Path(row.source_path)
     if not source.is_file():

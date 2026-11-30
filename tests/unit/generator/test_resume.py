@@ -20,9 +20,7 @@ from content_factory.exceptions.generator import RentError
 from content_factory.schemas.generator.journal import JournalPlanItem
 from content_factory.schemas.generator.run import RunReport
 from content_factory.schemas.generator.server import ServerConnection, ServerInfo
-from content_factory.services import production
 from content_factory.services.generator import comfy, resume
-from content_factory.services.production.card import CardProducer
 from content_factory.utils.run_id import profile_run_dir
 
 _RUN_ID = "20260101T000000Z"
@@ -266,18 +264,6 @@ class _Session:
         self.destroyed += 1
 
 
-class _Writer:
-    """Text model fake that counts calls."""
-
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def write(self, system_prompt: str) -> str:
-        del system_prompt
-        self.calls += 1
-        return "<result><block>Текст карточки</block><block>напиши мне</block></result>"
-
-
 def _patch_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """Replace the ffmpeg download step with a plain file write."""
     monkeypatch.setattr(comfy, "_store_video", lambda path, content: path.write_bytes(content))
@@ -288,7 +274,6 @@ def _resume(
     *,
     provider: _Provider,
     client_factory: Any,
-    writer: _Writer | None = None,
 ) -> list[resume.RunOutcome]:
     connection = _connection(tmp_path)
     try:
@@ -299,7 +284,6 @@ def _resume(
             provider=provider,  # type: ignore[arg-type]
             journal=_journal(tmp_path),
             client_factory=client_factory,
-            text_writer=writer or _Writer(),
             rng=random.Random(1),
         )
     finally:
@@ -702,17 +686,13 @@ def test_legacy_postprocessing_item_keeps_the_cursor_and_the_stock(
         json.dumps({"last_look_id": "c02", "run_id": _RUN_ID, "updated_at": _NOW}),
         encoding="utf-8",
     )
-    writer = _Writer()
-
     outcomes = _resume(
         tmp_path,
         provider=_Provider(),
         client_factory=lambda connection: (_ for _ in ()).throw(AssertionError("no network")),
-        writer=writer,
     )
 
     assert outcomes[0].status == "done"
-    assert writer.calls == 0
     assert stock.read_bytes() == b"final"
     assert json.loads(cursor.read_text(encoding="utf-8"))["last_look_id"] == "c02"
     assert _item_rows(tmp_path)[0].status == "postprocessing"
@@ -815,9 +795,120 @@ def test_destroyed_chunk_server_does_not_fail_a_live_chunk(
     assert provider.destroyed == ["c2"]
 
 
-def test_photo_pair_is_completed_after_a_restart_between_publishes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_downloaded_photo_without_a_source_waits_for_text_and_assembly(
+    tmp_path: Path,
 ) -> None:
+    make_profile(
+        tmp_path / "profiles",
+        width=544,
+        height=960,
+        extra={"production": [{"producer": "card", "type": "photo"}]},
+    )
+    _start_run(
+        tmp_path,
+        (_item(_PHOTO, producer="card", type="photo", look_id=None, seed=None, frames=None),),
+        content_type="photo",
+    )
+    _journal(tmp_path).downloaded(_RUN_ID, _PROFILE, _PHOTO, "")
+    provider = _Provider()
+
+    outcomes = _resume(
+        tmp_path,
+        provider=provider,
+        client_factory=lambda connection: (_ for _ in ()).throw(AssertionError("no network")),
+    )
+
+    assert [(outcome.status, outcome.generated) for outcome in outcomes] == [("done", 1)]
+    row = _item_rows(tmp_path)[0]
+    assert row.status == "downloaded"
+    assert row.source_path == ""
+    assert not (_run_dir(tmp_path) / "final" / _PHOTO).exists()
+    assert not (tmp_path / "content" / "dating" / "ru").exists()
+    assert provider.queries == 0
+
+
+def test_planned_photo_row_gets_its_background_on_resume(tmp_path: Path) -> None:
+    make_profile(
+        tmp_path / "profiles",
+        width=544,
+        height=960,
+        extra={"production": [{"producer": "card", "type": "photo"}]},
+    )
+    _start_run(
+        tmp_path,
+        (_item(_PHOTO, producer="card", type="photo", look_id=None, seed=None, frames=None),),
+        content_type="photo",
+    )
+    provider = _Provider()
+
+    outcomes = _resume(
+        tmp_path,
+        provider=provider,
+        client_factory=lambda connection: (_ for _ in ()).throw(AssertionError("no network")),
+    )
+
+    assert [(outcome.status, outcome.generated) for outcome in outcomes] == [("done", 1)]
+    row = _item_rows(tmp_path)[0]
+    assert row.status == "downloaded"
+    assert row.source_path == str(_run_dir(tmp_path) / "source" / _PHOTO)
+    assert (_run_dir(tmp_path) / "source" / _PHOTO).is_file()
+    assert not (_run_dir(tmp_path) / "final" / _PHOTO).exists()
+    assert not (tmp_path / "content" / "dating" / "ru").exists()
+    assert provider.queries == 0
+
+
+@pytest.mark.parametrize(
+    ("producer", "file", "type", "content_type"),
+    [("script", _FILE, "video", "video"), ("card", _PHOTO, "photo", "photo")],
+)
+def test_recorded_local_source_is_not_regenerated_when_the_file_is_gone(
+    tmp_path: Path,
+    producer: str,
+    file: str,
+    type: str,
+    content_type: str,
+) -> None:
+    make_profile(
+        tmp_path / "profiles",
+        extra={"production": [{"producer": producer, "type": type}]},
+    )
+    video = producer == "script"
+    _start_run(
+        tmp_path,
+        (
+            _item(
+                file,
+                producer=producer,
+                type=type,
+                look_id="c01" if video else None,
+                seed=7 if video else None,
+                frames=119 if video else None,
+            ),
+        ),
+        content_type=content_type,
+    )
+    source = _run_dir(tmp_path) / "source" / file
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"source")
+    _journal(tmp_path).downloaded(_RUN_ID, _PROFILE, file, str(source))
+    source.unlink()
+    provider = _Provider()
+
+    outcomes = _resume(
+        tmp_path,
+        provider=provider,
+        client_factory=lambda connection: (_ for _ in ()).throw(AssertionError("no network")),
+    )
+
+    assert outcomes[0].status == "done"
+    row = _item_rows(tmp_path)[0]
+    assert row.status == "downloaded"
+    assert row.source_path == str(source)
+    assert not source.is_file()
+    assert provider.queries == 0
+
+
+def test_legacy_photo_row_with_a_final_is_not_published_again(tmp_path: Path) -> None:
     make_profile(
         tmp_path / "profiles",
         width=544,
@@ -836,26 +927,12 @@ def test_photo_pair_is_completed_after_a_restart_between_publishes(
     sidecar = final.with_suffix(".json")
     caption = json.dumps({"text": "Текст поста"}, ensure_ascii=False, indent=2) + "\n"
     sidecar.write_text(caption, encoding="utf-8")
-    saved = run_dir / "text" / f"{Path(_PHOTO).stem}.json"
-    saved.parent.mkdir(parents=True)
-    saved.write_text(
-        json.dumps({"blocks": [{"lines": ["Текст поста"]}]}),
-        encoding="utf-8",
-    )
-    published_text = tmp_path / "content" / "dating" / "ru" / f"{Path(_PHOTO).stem}.json"
-    published_text.parent.mkdir(parents=True)
+    published = tmp_path / "content" / "dating" / "ru" / _PHOTO
+    published.parent.mkdir(parents=True)
+    published.write_bytes(final.read_bytes())
+    published_text = published.with_suffix(".json")
     published_text.write_text(caption, encoding="utf-8")
     _journal(tmp_path).postprocessing(_RUN_ID, _PROFILE, _PHOTO, str(final))
-
-    def factory(*, writer: Any = None) -> CardProducer:
-        return CardProducer(
-            writer=writer or _Writer(),
-            renderer=lambda profile, overlay: Image.new(
-                "RGBA", (profile.width, profile.height), (0, 0, 0, 0)
-            ),
-        )
-
-    monkeypatch.setattr(production, "card_producer", factory)
     provider = _Provider()
 
     outcomes = _resume(
@@ -865,14 +942,13 @@ def test_photo_pair_is_completed_after_a_restart_between_publishes(
     )
 
     assert outcomes[0].status == "done"
-    published = tmp_path / "content" / "dating" / "ru" / _PHOTO
-    assert published.is_file()
+    assert _item_rows(tmp_path)[0].status == "postprocessing"
+    assert published.read_bytes() == final.read_bytes()
     assert published_text.read_text(encoding="utf-8") == caption
     assert sorted(path.name for path in published.parent.iterdir()) == [
         _PHOTO,
         f"{Path(_PHOTO).stem}.json",
     ]
-    assert _item_rows(tmp_path)[0].status == "done"
     assert provider.queries == 0
 
 

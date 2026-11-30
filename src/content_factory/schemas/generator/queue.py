@@ -21,6 +21,9 @@ class QueueItem(Protocol):
     def file(self) -> str: ...
 
     @property
+    def type(self) -> str: ...
+
+    @property
     def status(self) -> str: ...
 
     @property

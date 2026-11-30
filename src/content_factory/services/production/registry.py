@@ -9,7 +9,6 @@ from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.generator.pipeline import LayerProducer
 
 if TYPE_CHECKING:
-    from content_factory.schemas.generator.text import TextWriter
     from content_factory.services.production.card import CardProducer
 
 VAST_PRODUCER = "vast"
@@ -54,7 +53,7 @@ def _vast() -> LayerProducer:
 
 
 def _card() -> LayerProducer:
-    """Build the layer producer of photo posts from the profile text card."""
+    """Build the layer producer of the photo background."""
     from content_factory.services.production.card import CardProducer
 
     return CardProducer()
@@ -67,15 +66,11 @@ def _script() -> LayerProducer:
     return ScriptProducer()
 
 
-def card_producer(writer: TextWriter | None = None) -> CardProducer:
-    """Build a photo producer with an optional text-model port.
-
-    Args:
-        writer: Text model port; the producer defaults to :class:`TextClient`.
-    """
+def card_producer() -> CardProducer:
+    """Build a photo background producer."""
     from content_factory.services.production.card import CardProducer
 
-    return CardProducer(writer=writer)
+    return CardProducer()
 
 
 _BUILTINS: Mapping[str, _ProducerFactory] = {

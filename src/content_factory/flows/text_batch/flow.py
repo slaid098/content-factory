@@ -1,4 +1,4 @@
-"""Scheduled text step: one card per downloaded source."""
+"""Scheduled text step: one saved card per downloaded item."""
 
 from __future__ import annotations
 

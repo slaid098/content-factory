@@ -8,13 +8,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.unit.generator.helpers import fixture_profile
+from PIL import Image, ImageFont
+from tests.unit.generator.helpers import fixture_profile, make_profile
 
 from content_factory.db.generator_runs import DOWNLOADED, GeneratorItemRow
 from content_factory.exceptions.generator import GeneratorError, QaError
 from content_factory.schemas.generator.jade import CRITERIA, JadeVerdict
 from content_factory.schemas.generator.text import DEFAULT_USER_MESSAGE
-from content_factory.services.generator import media, postprocess
+from content_factory.services.generator import load_profile, media, postprocess
 
 _PROFILE = "dating/profile_2"
 _RUN_ID = "20260101T000000Z"
@@ -90,6 +91,56 @@ def _run_dir(tmp_path: Path) -> Path:
 
 def _text_path(run_dir: Path) -> Path:
     return run_dir / "text" / f"{Path(_FILE).stem}.json"
+
+
+_PHOTO = f"dating_profile_2_{_RUN_ID}_001.jpg"
+
+
+def _photo_profile(tmp_path: Path) -> object:
+    make_profile(
+        tmp_path / "profiles",
+        width=544,
+        height=960,
+        extra={"production": [{"producer": "card", "type": "photo"}]},
+    )
+    return load_profile("dating/profile_2", tmp_path / "profiles")
+
+
+def _photo_item(source: Path | None) -> GeneratorItemRow:
+    return GeneratorItemRow(
+        run_id=_RUN_ID,
+        profile=_PROFILE,
+        file=_PHOTO,
+        producer="card",
+        type="photo",
+        look_id=None,
+        seed=None,
+        frames=None,
+        status=DOWNLOADED,
+        prompt_id=None,
+        attempt=0,
+        server_id=None,
+        source_path=None if source is None else str(source),
+        final_path=None,
+        error=None,
+        updated_at=_NOW,
+    )
+
+
+def _photo_source(tmp_path: Path) -> Path:
+    path = tmp_path / "source" / _PHOTO
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (544, 960), "#FFFFFF").save(path, format="JPEG")
+    return path
+
+
+def _patch_font(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace the fixture font file with a real built-in font."""
+    monkeypatch.setattr(
+        postprocess.overlay,
+        "_load_font",
+        lambda path, size: ImageFont.load_default(size=size),
+    )
 
 
 def _patch_media(
@@ -176,25 +227,53 @@ def test_make_text_handler_skips_the_gate_without_the_flag(
     assert gates == [None]
 
 
-def test_make_assembly_handler_calls_assemble_with_the_data_root(
+def test_make_assembly_handler_sends_a_video_to_assemble_video(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen: list[tuple[object, object, Path, Path]] = []
     monkeypatch.setattr(
         postprocess,
-        "assemble",
+        "assemble_video",
         lambda profile, item, run_dir, rng, data_dir: (
             seen.append((profile, item, run_dir, data_dir)) or Path("/tmp/final.mp4")
         ),
     )
     handler = postprocess.make_assembly_handler(Path("/tmp/app-data"))
     profile = object()
-    item = object()
+    item = SimpleNamespace(type="video", file="a.mp4")
 
     result = handler(profile, item, Path("/tmp/run"))
 
     assert result == Path("/tmp/final.mp4")
     assert seen == [(profile, item, Path("/tmp/run"), Path("/tmp/app-data"))]
+
+
+def test_make_assembly_handler_sends_a_photo_to_assemble_photo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[object, object, Path, Path]] = []
+    monkeypatch.setattr(
+        postprocess,
+        "assemble_photo",
+        lambda profile, item, run_dir, data_dir: (
+            seen.append((profile, item, run_dir, data_dir)) or Path("/tmp/final.jpg")
+        ),
+    )
+    handler = postprocess.make_assembly_handler(Path("/tmp/app-data"))
+    profile = object()
+    item = SimpleNamespace(type="photo", file="a.jpg")
+
+    result = handler(profile, item, Path("/tmp/run"))
+
+    assert result == Path("/tmp/final.jpg")
+    assert seen == [(profile, item, Path("/tmp/run"), Path("/tmp/app-data"))]
+
+
+def test_make_assembly_handler_rejects_an_unknown_content_type() -> None:
+    handler = postprocess.make_assembly_handler(Path("/tmp/app-data"))
+
+    with pytest.raises(GeneratorError, match="тип контента"):
+        handler(object(), SimpleNamespace(type="audio", file="a.mp3"), Path("/tmp/run"))
 
 
 def test_write_text_saves_the_card(tmp_path: Path) -> None:
@@ -287,7 +366,7 @@ def test_assemble_mixes_checks_and_publishes(tmp_path: Path, monkeypatch) -> Non
     audios: list[Path | None] = []
     mixes = _patch_media(monkeypatch, audios)
 
-    final = postprocess.assemble(
+    final = postprocess.assemble_video(
         profile, _item(_source(tmp_path)), run_dir, random.Random(1), tmp_path
     )
 
@@ -328,7 +407,7 @@ def test_assemble_reuses_a_valid_final_without_mixing(tmp_path: Path, monkeypatc
         ),
     )
 
-    published = postprocess.assemble(
+    published = postprocess.assemble_video(
         profile, _item(_source(tmp_path)), run_dir, random.Random(1), tmp_path
     )
 
@@ -365,7 +444,7 @@ def test_assemble_remakes_an_invalid_final(tmp_path: Path, monkeypatch) -> None:
 
     monkeypatch.setattr(postprocess.qa, "check_video", check)
 
-    rebuilt = postprocess.assemble(
+    rebuilt = postprocess.assemble_video(
         profile, _item(_source(tmp_path)), run_dir, random.Random(1), tmp_path
     )
 
@@ -395,7 +474,9 @@ def test_assemble_rejects_a_final_that_fails_qa(tmp_path: Path, monkeypatch) -> 
     monkeypatch.setattr(postprocess.qa, "check_video", reject)
 
     with pytest.raises(QaError, match="битый mp4"):
-        postprocess.assemble(profile, _item(_source(tmp_path)), run_dir, random.Random(1), tmp_path)
+        postprocess.assemble_video(
+            profile, _item(_source(tmp_path)), run_dir, random.Random(1), tmp_path
+        )
 
     assert not (tmp_path / "content" / "dating" / "ru" / _FILE).exists()
 
@@ -404,7 +485,7 @@ def test_assemble_reports_a_missing_source(tmp_path: Path) -> None:
     profile = fixture_profile(tmp_path / "profiles")
 
     with pytest.raises(postprocess.MissingSource, match="исходник не найден"):
-        postprocess.assemble(
+        postprocess.assemble_video(
             profile,
             _item(tmp_path / "source" / "gone.mp4"),
             _run_dir(tmp_path),
@@ -418,9 +499,94 @@ def test_assemble_requires_frames_and_text(tmp_path: Path) -> None:
     source = _source(tmp_path)
 
     with pytest.raises(GeneratorError, match="число кадров"):
-        postprocess.assemble(
+        postprocess.assemble_video(
             profile, _item(source, frames=None), _run_dir(tmp_path), random.Random(1), tmp_path
         )
 
     with pytest.raises(GeneratorError, match="нет текста"):
-        postprocess.assemble(profile, _item(source), _run_dir(tmp_path), random.Random(1), tmp_path)
+        postprocess.assemble_video(
+            profile, _item(source), _run_dir(tmp_path), random.Random(1), tmp_path
+        )
+
+
+def test_assemble_photo_publishes_the_pair_and_reuses_the_final(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = _photo_profile(tmp_path)
+    run_dir = _run_dir(tmp_path)
+    item = _photo_item(_photo_source(tmp_path))
+    postprocess.write_text(profile, item, run_dir, _Writer(), None, random.Random(1))
+    _patch_font(monkeypatch)
+
+    final = postprocess.assemble_photo(profile, item, run_dir, tmp_path)
+
+    assert final == run_dir / "final" / _PHOTO
+    with Image.open(final) as image:
+        assert image.format == "JPEG"
+        assert image.size == (544, 960)
+    sidecar = final.with_suffix(".json")
+    assert json.loads(sidecar.read_text(encoding="utf-8")) == {"text": "Текст карточки\nнапиши мне"}
+    stock = tmp_path / "content" / "dating" / "ru"
+    assert (stock / _PHOTO).read_bytes() == final.read_bytes()
+    assert (stock / f"{Path(_PHOTO).stem}.json").read_text(encoding="utf-8") == (
+        sidecar.read_text(encoding="utf-8")
+    )
+
+    def forbidden(*args: object, **kwargs: object) -> Image.Image:
+        del args, kwargs
+        raise AssertionError("a valid final photo must not be rendered again")
+
+    monkeypatch.setattr(postprocess.overlay, "render_card", forbidden)
+
+    assert postprocess.assemble_photo(profile, item, run_dir, tmp_path) == final
+
+
+def test_assemble_photo_draws_the_profile_canvas_without_a_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = _photo_profile(tmp_path)
+    run_dir = _run_dir(tmp_path)
+    item = _photo_item(None)
+    postprocess.write_text(profile, item, run_dir, _Writer(), None, random.Random(1))
+    _patch_font(monkeypatch)
+
+    final = postprocess.assemble_photo(profile, item, run_dir, tmp_path)
+
+    with Image.open(final) as image:
+        assert image.getpixel((0, 0)) == pytest.approx((255, 241, 220), abs=3)
+
+
+def test_assemble_photo_reports_a_missing_recorded_source(tmp_path: Path) -> None:
+    profile = _photo_profile(tmp_path)
+    run_dir = _run_dir(tmp_path)
+    item = _photo_item(tmp_path / "source" / "gone.jpg")
+    postprocess.write_text(profile, item, run_dir, _Writer(), None, random.Random(1))
+
+    with pytest.raises(postprocess.MissingSource, match="исходник не найден"):
+        postprocess.assemble_photo(profile, item, run_dir, tmp_path)
+
+
+def test_assemble_photo_requires_the_saved_text(tmp_path: Path) -> None:
+    profile = _photo_profile(tmp_path)
+
+    with pytest.raises(GeneratorError, match="нет текста"):
+        postprocess.assemble_photo(profile, _photo_item(None), _run_dir(tmp_path), tmp_path)
+
+
+def test_assemble_video_uses_the_video_layer_of_a_script_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_profile(
+        tmp_path / "profiles",
+        extra={"production": [{"producer": "script", "type": "video", "qa": ["mp4"]}]},
+    )
+    profile = load_profile("dating/profile_2", tmp_path / "profiles")
+    run_dir = _run_dir(tmp_path)
+    item = _item(_source(tmp_path))
+    postprocess.write_text(profile, item, run_dir, _Writer(), None, random.Random(1))
+    _patch_media(monkeypatch, [])
+
+    final = postprocess.assemble_video(profile, item, run_dir, random.Random(1), tmp_path)
+
+    assert final == run_dir / "final" / _FILE
+    assert final.read_bytes() == b"final"
