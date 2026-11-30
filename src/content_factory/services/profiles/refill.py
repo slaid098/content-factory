@@ -15,38 +15,36 @@ from collections.abc import Iterable, Mapping
 
 from loguru import logger
 
-from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.content.delivery import ContentType
-from content_factory.schemas.profiles.refill import ProfileRefill, RefillDecision
+from content_factory.schemas.profiles.decision import RefillDecision
 from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.steps.settings import StepMode, StepSettings
 
 
 def decide_refill(
     profiles: Iterable[ProfileInfo],
-    settings: Mapping[str, ProfileRefill],
+    settings: Mapping[str, StepSettings],
     stock: Mapping[str, int],
     photo_stock: Mapping[str, int],
-    global_config: GeneratorConfig,
 ) -> RefillDecision | None:
     """Choose the first profile and content type that need a refill.
 
     Profiles are checked in id order, and within one profile video comes
-    before photo. A type takes part only when the profile declares it in
-    ``outputs``, the refill is enabled, the available count is at or below its
-    threshold and the goal is still above that count. Effective video values
-    merge the profile overrides with the global ones; the photo pair has no
-    global fallback. Invalid settings are logged and skip that type of the
+    before photo. Only an ``auto`` step with a positive video goal takes part;
+    a profile without settings, in ``manual`` or with ``target = 0`` does not.
+    A type is chosen only when the profile declares it in ``outputs``, the
+    available count is at or below its threshold and the goal is still above
+    that count. Invalid settings are logged and skip that type of the
     profile, while its other type is still considered.
 
     Args:
         profiles: Profiles of the registry, in any order.
-        settings: Refill settings keyed by profile id. A missing id means the
-            profile is disabled.
+        settings: Step settings keyed by profile id. A missing id means the
+            profile takes no part.
         stock: Available video count keyed by profile id; a missing id counts
             as zero.
         photo_stock: Available photo count keyed by profile id; a missing id
             counts as zero.
-        global_config: Global video target and refill threshold.
 
     Returns:
         The decision for the first eligible profile and type, or ``None``
@@ -54,7 +52,7 @@ def decide_refill(
     """
     for profile in sorted(profiles, key=lambda item: item.id):
         override = settings.get(profile.id)
-        if override is None or not override.enabled:
+        if override is None or override.mode is not StepMode.AUTO or override.target <= 0:
             continue
         for content_type, available in (
             (ContentType.VIDEO, stock),
@@ -62,7 +60,7 @@ def decide_refill(
         ):
             if content_type not in profile.outputs:
                 continue
-            decision = _decision(profile, override, available, content_type, global_config)
+            decision = _decision(profile, override, available, content_type)
             if decision is not None:
                 return decision
     return None
@@ -70,13 +68,12 @@ def decide_refill(
 
 def _decision(
     profile: ProfileInfo,
-    override: ProfileRefill,
+    settings: StepSettings,
     available: Mapping[str, int],
     content_type: ContentType,
-    global_config: GeneratorConfig,
 ) -> RefillDecision | None:
     """Return the decision for one profile and type, if it needs a refill."""
-    limits = _limits(profile.id, override, content_type, global_config)
+    limits = _limits(profile.id, settings, content_type)
     if limits is None:
         return None
     target, refill_at = limits
@@ -94,9 +91,8 @@ def _decision(
 
 def _limits(
     profile_id: str,
-    override: ProfileRefill,
+    settings: StepSettings,
     content_type: ContentType,
-    global_config: GeneratorConfig,
 ) -> tuple[int, int] | None:
     """Return the effective goal and threshold of one type, or ``None`` if off.
 
@@ -104,13 +100,11 @@ def _limits(
     with a non-zero threshold and any other invalid pair are logged.
     """
     if content_type is ContentType.VIDEO:
-        target = override.target or global_config.target
-        refill_at = (
-            override.refill_at if override.refill_at is not None else global_config.refill_at
-        )
+        target = settings.target
+        refill_at = settings.refill_at
     else:
-        target = override.photo_target
-        refill_at = override.photo_refill_at
+        target = settings.photo_target
+        refill_at = settings.photo_refill_at
         if target == 0:
             if refill_at != 0:
                 _invalid(profile_id, content_type, target, refill_at)
@@ -127,7 +121,7 @@ def _invalid(
     target: int,
     refill_at: int,
 ) -> None:
-    """Log invalid refill settings of one profile and type."""
+    """Log invalid step settings of one profile and type."""
     logger.bind().warning(
         "Настройки добора {} профиля {} некорректны: target={}, refill_at={}; тип пропущен",
         content_type.value,

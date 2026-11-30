@@ -15,3 +15,4 @@ class AlertKind(StrEnum):
     BITBROWSER_UNAVAILABLE = "bitbrowser_unavailable"
     STORAGE_ERROR = "storage_error"
     ALL_DOWNLOADS_FAILED = "all_downloads_failed"
+    STEP_TRIPPED = "step_tripped"

@@ -12,7 +12,7 @@ from tests.unit.common.profile_helpers import (
     add_profile,
     add_profile_photo,
     add_profile_video,
-    set_profile_refill,
+    set_profile_step,
 )
 
 from content_factory.constants import LANGUAGE_LABELS
@@ -29,7 +29,9 @@ from content_factory.schemas.profiles.api import (
     ProfileUpdateRequest,
 )
 from content_factory.schemas.profiles.preview import ProfilePreview
+from content_factory.schemas.steps.settings import StepMode, StepName
 from content_factory.services.profiles import service as profiles_service
+from content_factory.services.profiles import settings as profile_settings
 from content_factory.services.profiles.registry import get_profile
 
 _GLOBAL = GeneratorConfig(target=20, refill_at=2)
@@ -301,17 +303,17 @@ def test_update_returns_the_card_count(tmp_path: Path) -> None:
     directory = add_profile(tmp_path)
     _write_looks(directory, {"looks": [{"age": 30}]})
 
-    view = _update(tmp_path, ProfileUpdateRequest(refill_enabled=True))
+    view = _update(tmp_path, ProfileUpdateRequest(mode=StepMode.AUTO))
 
     assert view.cards == 1
 
 
 def test_update_rejects_oversized_stored_target(tmp_path: Path) -> None:
     add_profile(tmp_path)
-    set_profile_refill(tmp_path, "dating/profile_1", enabled=True, target=2000, refill_at=1)
+    set_profile_step(tmp_path, "dating/profile_1", target=2000, refill_at=1)
 
     with pytest.raises(ProfileValidationError, match="target"):
-        _update(tmp_path, ProfileUpdateRequest(refill_enabled=True))
+        _update(tmp_path, ProfileUpdateRequest(mode=StepMode.AUTO))
 
 
 def test_read_error_maps_to_storage_error(
@@ -320,13 +322,18 @@ def test_read_error_maps_to_storage_error(
 ) -> None:
     add_profile(tmp_path)
 
-    def _fail(_connection: Connection, _profile_id: str) -> object:
+    def _fail(
+        _connection: Connection,
+        _profile_id: str,
+        _step: StepName,
+        _config: object,
+    ) -> object:
         raise OperationalError("schema is locked")
 
-    monkeypatch.setattr(profiles_service, "get_refill", _fail)
+    monkeypatch.setattr(profile_settings, "read_stored_settings", _fail)
 
     with pytest.raises(ProfileStorageError, match="прочитать"):
-        _update(tmp_path, ProfileUpdateRequest(refill_enabled=True))
+        _update(tmp_path, ProfileUpdateRequest(mode=StepMode.AUTO))
 
 
 def test_write_connect_error_maps_to_storage_error(
@@ -334,7 +341,7 @@ def test_write_connect_error_maps_to_storage_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     add_profile(tmp_path)
-    original_connect = profiles_service.connect
+    original_connect = profile_settings.connect
     calls = 0
 
     def _connect(path: Path) -> Connection:
@@ -344,10 +351,10 @@ def test_write_connect_error_maps_to_storage_error(
             return original_connect(path)
         raise OperationalError("cannot open")
 
-    monkeypatch.setattr(profiles_service, "connect", _connect)
+    monkeypatch.setattr(profile_settings, "connect", _connect)
 
     with pytest.raises(ProfileStorageError, match="сохранить"):
-        _update(tmp_path, ProfileUpdateRequest(refill_enabled=True))
+        _update(tmp_path, ProfileUpdateRequest(mode=StepMode.AUTO))
 
 
 def test_write_error_maps_to_storage_error(
@@ -359,10 +366,10 @@ def test_write_error_maps_to_storage_error(
     def _fail(*args: object, **kwargs: object) -> None:
         raise OperationalError("disk is full")
 
-    monkeypatch.setattr(profiles_service, "upsert_refill", _fail)
+    monkeypatch.setattr(profile_settings, "upsert_settings", _fail)
 
     with pytest.raises(ProfileStorageError, match="сохранить"):
-        _update(tmp_path, ProfileUpdateRequest(refill_enabled=True))
+        _update(tmp_path, ProfileUpdateRequest(mode=StepMode.AUTO))
 
 
 def test_counters_fall_back_when_connect_fails(
@@ -386,7 +393,8 @@ def test_counters_fall_back_when_connect_fails(
     assert views[0].stock == 0
     assert views[0].photo_stock == 0
     assert views[0].target == 20
-    assert views[0].refill_enabled is False
+    assert views[0].mode is StepMode.MANUAL
+    assert views[0].trip_reason is None
 
 
 def test_counters_fall_back_when_read_fails(
@@ -433,10 +441,9 @@ def test_get_profile_view_counts_video_and_photo_stock(tmp_path: Path) -> None:
     add_profile_video(tmp_path, filename="dating_profile_1_001.mp4")
     add_profile_video(tmp_path, filename="dating_profile_1_002.mp4")
     add_profile_photo(tmp_path)
-    set_profile_refill(
+    set_profile_step(
         tmp_path,
         "dating/profile_1",
-        enabled=True,
         target=7,
         refill_at=3,
         photo_target=9,
@@ -454,11 +461,9 @@ def test_get_profile_view_counts_video_and_photo_stock(tmp_path: Path) -> None:
     assert view.photo_stock == 1
     assert view.target == 7
     assert view.refill_at == 3
-    assert view.target_override == 7
-    assert view.refill_at_override == 3
     assert view.photo_target == 9
     assert view.photo_refill_at == 4
-    assert view.refill_enabled is True
+    assert view.mode is StepMode.AUTO
 
 
 def test_update_stores_the_photo_pair(tmp_path: Path) -> None:

@@ -31,9 +31,8 @@ function summary(overrides: Record<string, unknown> = {}): Record<string, unknow
     refill_at: 5,
     photo_target: 30,
     photo_refill_at: 5,
-    refill_enabled: false,
-    target_override: null,
-    refill_at_override: null,
+    mode: "manual",
+    trip_reason: null,
     preview_url: "/api/v1/content/profiles/dating/profile_1/preview",
     last_run: null,
     ...overrides,
@@ -157,7 +156,7 @@ function handler(overrides: HandlerOverrides = {}): FetchHandler {
       return jsonResponse({ filename: "text_prompt.txt", text: bodyOf(init).text });
     }
     if (url === "/api/v1/content/profiles/dating/profile_1" && method === "PATCH") {
-      return jsonResponse(summary({ refill_enabled: true, ...bodyOf(init) }));
+      return jsonResponse(summary({ ...bodyOf(init) }));
     }
     throw new Error(`unexpected ${method} ${url}`);
   };
@@ -261,7 +260,7 @@ describe("createProfilesView", () => {
     expect(row?.textContent).toContain("фото");
     expect(row?.textContent).toContain("8 / 20");
     expect(row?.querySelector(".profile-preview")).toBeNull();
-    expect(refillButton().getAttribute("aria-label")).toBe("Включить добор dating/profile_1");
+    expect(refillButton().getAttribute("aria-label")).toBe("Включить авто dating/profile_1");
     expect(gear().getAttribute("aria-label")).toBe("Открыть профиль dating/profile_1");
   });
 
@@ -405,14 +404,14 @@ describe("createProfilesView", () => {
 
     const patch = fetched.calls().find((call) => call.init?.method === "PATCH");
     expect(patch?.url).toBe("/api/v1/content/profiles/dating/profile_1");
-    expect(bodyOf(patch?.init)).toEqual({ refill_enabled: true });
+    expect(bodyOf(patch?.init)).toEqual({ mode: "auto" });
     expect(refillButton().disabled).toBe(true);
 
-    pending.resolve(jsonResponse(summary({ refill_enabled: true })));
+    pending.resolve(jsonResponse(summary({ mode: "auto" })));
     await flush();
 
     expect(refillButton().disabled).toBe(false);
-    expect(refillButton().getAttribute("aria-label")).toBe("Пауза добора dating/profile_1");
+    expect(refillButton().getAttribute("aria-label")).toBe("Поставить на паузу dating/profile_1");
   });
 
   it("keeps a refill error visible inline", async () => {
@@ -491,18 +490,55 @@ describe("createProfilesView", () => {
     await openProfile();
     const button = node<HTMLButtonElement>("profile-view-refill");
 
-    expect(button.getAttribute("aria-label")).toBe("Включить добор dating/profile_1");
+    expect(button.getAttribute("aria-label")).toBe("Включить авто dating/profile_1");
     button.click();
     await flush();
 
     const patch = fetched.calls().find((call) => call.init?.method === "PATCH");
-    expect(bodyOf(patch?.init)).toEqual({ refill_enabled: true });
+    expect(bodyOf(patch?.init)).toEqual({ mode: "auto" });
     expect(node<HTMLButtonElement>("profile-view-refill").getAttribute("aria-label")).toBe(
-      "Пауза добора dating/profile_1",
+      "Поставить на паузу dating/profile_1",
     );
     expect(node("profiles-list").querySelector(".profile-refill")?.getAttribute("aria-label")).toBe(
-      "Пауза добора dating/profile_1",
+      "Поставить на паузу dating/profile_1",
     );
+  });
+
+  it("shows the trip reason and returns the step to auto", async () => {
+    const fetched = mockFetch((input, init) => {
+      if (init?.method === "POST") {
+        return jsonResponse({
+          profile_id: "dating/profile_1",
+          step: "generation",
+          mode: "auto",
+          target: 20,
+          refill_at: 5,
+          limit: 1,
+          error_streak: 0,
+          idle_ticks: 0,
+          tripped_at: null,
+          trip_reason: null,
+          last_success_at: null,
+        });
+      }
+      return handler({ detail: detail({ trip_reason: "ошибок подряд: 3 (порог 3)" }) })(
+        input,
+        init,
+      );
+    });
+    await openProfile();
+
+    expect(node<HTMLElement>("profile-trip").hidden).toBe(false);
+    expect(node("profile-trip-reason").textContent).toBe("ошибок подряд: 3 (порог 3)");
+
+    node<HTMLButtonElement>("profile-trip-reset").click();
+    await flush();
+
+    const reset = fetched.calls().find((call) => call.init?.method === "POST");
+    expect(reset?.url).toBe("/api/v1/production/steps/dating/profile_1/generation/reset");
+    expect(node<HTMLElement>("profile-trip").hidden).toBe(true);
+    expect(node<HTMLInputElement>("profile-step-mode").checked).toBe(true);
+    expect(node("profile-step-mode-label").textContent).toBe("Авто");
   });
 
   it("autosaves the template after 500 ms", async () => {
@@ -595,7 +631,9 @@ describe("createProfilesView", () => {
     expect(node("profile-settings-rent").textContent).toContain("RTX 4090");
     expect(node("profile-settings-text").textContent).toContain("arialbd.ttf");
     expect(node("profile-settings-delivery").textContent).toContain("generated");
-    expect(node<HTMLInputElement>("profile-target").placeholder).toBe("20");
+    expect(node<HTMLInputElement>("profile-target").value).toBe("20");
+    expect(node<HTMLInputElement>("profile-step-mode").checked).toBe(false);
+    expect(node("profile-step-mode-label").textContent).toBe("Пауза");
     expect(node<HTMLInputElement>("profile-photo-target").value).toBe("30");
 
     const target = node<HTMLInputElement>("profile-target");
@@ -606,6 +644,26 @@ describe("createProfilesView", () => {
     const patch = fetched.calls().find((call) => call.init?.method === "PATCH");
     expect(bodyOf(patch?.init)).toMatchObject({ target: 25 });
     expect(node("profile-settings-status").textContent).toBe("Сохранено.");
+  });
+
+  it("turns video refill off with a zero target", async () => {
+    const fetched = mockFetch(handler());
+    await openProfile();
+    node<HTMLButtonElement>("profile-tab-settings").click();
+
+    const target = node<HTMLInputElement>("profile-target");
+    target.value = "0";
+    target.dispatchEvent(new Event("change", { bubbles: true }));
+    await flush();
+
+    const patch = fetched.calls().find((call) => call.init?.method === "PATCH");
+    expect(bodyOf(patch?.init)).toEqual({
+      target: 0,
+      refill_at: 0,
+      photo_target: 30,
+      photo_refill_at: 5,
+      mode: "manual",
+    });
   });
 
   it("shows cards in the photo tab when the profile has no video output", async () => {

@@ -27,12 +27,32 @@ CREATE TABLE titles (
     norm TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL
 );
-CREATE TABLE profile_settings (
-    profile_id TEXT PRIMARY KEY,
-    refill_enabled INTEGER NOT NULL DEFAULT 0,
-    target INTEGER,
-    refill_at INTEGER,
-    updated_at TEXT NOT NULL
+CREATE TABLE step_settings (
+    profile_id TEXT NOT NULL,
+    step TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    target INTEGER NOT NULL DEFAULT 0,
+    refill_at INTEGER NOT NULL DEFAULT 0,
+    photo_target INTEGER NOT NULL DEFAULT 0,
+    photo_refill_at INTEGER NOT NULL DEFAULT 0,
+    "limit" INTEGER NOT NULL DEFAULT 1,
+    max_errors INTEGER NOT NULL DEFAULT 3,
+    max_idle_ticks INTEGER NOT NULL DEFAULT 6,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, step)
+);
+CREATE TABLE step_state (
+    profile_id TEXT NOT NULL,
+    step TEXT NOT NULL,
+    error_streak INTEGER NOT NULL DEFAULT 0,
+    idle_ticks INTEGER NOT NULL DEFAULT 0,
+    last_tick_at TEXT,
+    last_success_at TEXT,
+    last_progress_at TEXT,
+    tripped_at TEXT,
+    trip_reason TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, step)
 );
 CREATE TABLE runtime_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -88,8 +108,21 @@ def _make_source(path: Path) -> None:
         )
         connection.execute(
             """
-            INSERT INTO profile_settings (profile_id, refill_enabled, target, refill_at, updated_at)
-            VALUES (?, 1, 30, 5, ?)
+            INSERT INTO step_settings (
+                profile_id, step, mode, target, refill_at, photo_target, photo_refill_at,
+                "limit", max_errors, max_idle_ticks, updated_at
+            )
+            VALUES (?, 'generation', 'auto', 30, 5, 10, 4, 1, 3, 6, ?)
+            """,
+            ("dating/profile_1", "2026-05-01"),
+        )
+        connection.execute(
+            """
+            INSERT INTO step_state (
+                profile_id, step, error_streak, idle_ticks, last_tick_at, last_success_at,
+                last_progress_at, tripped_at, trip_reason, updated_at
+            )
+            VALUES (?, 'generation', 1, 2, NULL, NULL, NULL, NULL, NULL, ?)
             """,
             ("dating/profile_1", "2026-05-01"),
         )
@@ -140,7 +173,8 @@ def _assert_target_rows(db_path: Path) -> None:
         assert (video["language"], video["status"]) == ("", "downloaded")
         assert connection.execute("SELECT COUNT(*) FROM downloads").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM titles").fetchone()[0] == 1
-        assert connection.execute("SELECT COUNT(*) FROM profile_settings").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM step_settings").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM step_state").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM runtime_state").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM alert_cooldowns").fetchone()[0] == 1
     finally:
@@ -159,7 +193,8 @@ def test_import_between_sqlite_files_is_idempotent(
     assert counts == {
         "stock_items": 1,
         "titles": 1,
-        "profile_settings": 1,
+        "step_settings": 1,
+        "step_state": 1,
         "runtime_state": 1,
         "alert_cooldowns": 1,
         "videos": 1,
@@ -181,7 +216,8 @@ def test_import_preserves_delivered_at_into_postgres(pg: Path, tmp_path: Path) -
     assert counts == {
         "stock_items": 1,
         "titles": 1,
-        "profile_settings": 1,
+        "step_settings": 1,
+        "step_state": 1,
         "runtime_state": 1,
         "alert_cooldowns": 1,
         "videos": 1,

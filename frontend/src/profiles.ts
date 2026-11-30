@@ -6,14 +6,17 @@ import { formatCount, languageName } from "./lib/format";
 import { ApiError, requestJson } from "./lib/http";
 
 const PROFILES_URL = "/api/v1/content/profiles";
+const STEPS_URL = "/api/v1/production/steps";
+const STEP_NAME = "generation";
 const AUTOSAVE_MS = 500;
-const TARGET_MIN = 1;
+const TARGET_MIN = 0;
 const TARGET_MAX = 1000;
 const REFILL_MIN = 0;
 const PHOTO_REFILL_MAX = 999;
 
 type ContentType = "video" | "photo";
 type ProfileTab = ContentType | "settings";
+type StepMode = "manual" | "auto";
 type CheckStage = "source" | "final";
 
 const OUTPUT_ORDER: readonly ContentType[] = ["video", "photo"];
@@ -73,9 +76,8 @@ interface ProfileSummary {
   refillAt: number;
   photoTarget: number;
   photoRefillAt: number;
-  refillEnabled: boolean;
-  targetOverride: number | null;
-  refillAtOverride: number | null;
+  mode: StepMode;
+  tripReason: string;
   previewUrl: string;
 }
 
@@ -144,6 +146,9 @@ function profilesUi() {
     meta: byId("profile-view-meta"),
     viewMessage: byId("profile-view-message"),
     viewRefill: byId<HTMLButtonElement>("profile-view-refill"),
+    trip: byId("profile-trip"),
+    tripReason: byId("profile-trip-reason"),
+    tripReset: byId<HTMLButtonElement>("profile-trip-reset"),
     preview: byId<HTMLButtonElement>("profile-preview"),
     previewImage: byId<HTMLImageElement>("profile-preview-image"),
     previewFallback: byId("profile-preview-fallback"),
@@ -160,7 +165,8 @@ function profilesUi() {
     video: byId("profile-video"),
     photo: byId("profile-photo"),
     form: byId<HTMLFormElement>("profile-settings-form"),
-    refillEnabled: byId<HTMLInputElement>("profile-refill-enabled"),
+    stepMode: byId<HTMLInputElement>("profile-step-mode"),
+    stepModeLabel: byId("profile-step-mode-label"),
     target: byId<HTMLInputElement>("profile-target"),
     refillAt: byId<HTMLInputElement>("profile-refill-at"),
     photoTarget: byId<HTMLInputElement>("profile-photo-target"),
@@ -336,12 +342,9 @@ export function createProfilesView(): ProfilesView {
       const primary = primaryCounter(profile);
       counts.textContent = `${formatCount(primary.stock)} / ${formatCount(primary.target)}`;
       counts.title = primary.photo ? "Фото" : "Видео";
-      refill.replaceChildren(icon(profile.refillEnabled ? "pause" : "play"));
-      refill.setAttribute(
-        "aria-label",
-        `${profile.refillEnabled ? "Пауза добора" : "Включить добор"} ${profile.id}`,
-      );
-      refill.setAttribute("aria-pressed", String(profile.refillEnabled));
+      refill.replaceChildren(icon(profile.mode === "auto" ? "pause" : "play"));
+      refill.setAttribute("aria-label", modeAction(profile));
+      refill.setAttribute("aria-pressed", String(profile.mode === "auto"));
       gear.setAttribute("aria-label", `Открыть профиль ${profile.id}`);
     }
 
@@ -376,7 +379,7 @@ export function createProfilesView(): ProfilesView {
     row.setStatus("Сохраняем…", false);
     try {
       const updated = await patchProfile(profile.id, {
-        refill_enabled: !profile.refillEnabled,
+        mode: profile.mode === "auto" ? "manual" : "auto",
       });
       applySummary(profile, updated);
       row.update();
@@ -445,6 +448,7 @@ export function createProfilesView(): ProfilesView {
     );
     renderPreview(profile);
     renderViewRefill(profile);
+    renderTrip(profile);
     fillRefillForm(profile);
     renderReadonlySettings(profile);
     renderTabs(profile);
@@ -496,25 +500,30 @@ export function createProfilesView(): ProfilesView {
   }
 
   function renderViewRefill(profile: ProfileDetail): void {
-    const label = profile.refillEnabled ? "Пауза добора" : "Включить добор";
     ui.viewRefill.replaceChildren(
-      icon(profile.refillEnabled ? "pause" : "play"),
-      el("span", "", label),
+      icon(profile.mode === "auto" ? "pause" : "play"),
+      el("span", "", modeLabel(profile.mode)),
     );
-    ui.viewRefill.setAttribute("aria-label", `${label} ${profile.id}`);
-    ui.viewRefill.setAttribute("aria-pressed", String(profile.refillEnabled));
+    ui.viewRefill.setAttribute("aria-label", modeAction(profile));
+    ui.viewRefill.setAttribute("aria-pressed", String(profile.mode === "auto"));
     ui.viewRefill.disabled = pending.has(profile.id);
   }
 
+  function renderTrip(profile: ProfileDetail): void {
+    const reason = profile.tripReason;
+    setText(ui.tripReason, reason);
+    toggle(ui.trip, reason !== "");
+    ui.tripReset.disabled = pending.has(profile.id);
+  }
+
   function fillRefillForm(profile: ProfileDetail): void {
-    ui.target.value = profile.targetOverride === null ? "" : String(profile.targetOverride);
-    ui.target.placeholder = String(profile.target);
-    ui.refillAt.value = profile.refillAtOverride === null ? "" : String(profile.refillAtOverride);
-    ui.refillAt.placeholder = String(profile.refillAt);
+    ui.target.value = String(profile.target);
+    ui.refillAt.value = String(profile.refillAt);
     ui.photoTarget.value = String(profile.photoTarget);
     ui.photoRefillAt.value = String(profile.photoRefillAt);
     ui.photoRefillAt.disabled = profile.photoTarget === 0;
-    ui.refillEnabled.checked = profile.refillEnabled;
+    ui.stepMode.checked = profile.mode === "auto";
+    setText(ui.stepModeLabel, modeLabel(profile.mode));
   }
 
   function renderReadonlySettings(profile: ProfileDetail): void {
@@ -697,7 +706,7 @@ export function createProfilesView(): ProfilesView {
     setPromptStatus(ui.settingsStatus, "Сохраняем…", false);
     try {
       const updated = await patchProfile(profile.id, {
-        refill_enabled: !profile.refillEnabled,
+        mode: profile.mode === "auto" ? "manual" : "auto",
       });
       applySummary(profile, updated);
       renderViewRefill(profile);
@@ -709,6 +718,33 @@ export function createProfilesView(): ProfilesView {
     } finally {
       pending.delete(profile.id);
       renderViewRefill(profile);
+    }
+  }
+
+  async function resetTrip(): Promise<void> {
+    const profile = viewProfile;
+    if (profile === null || pending.has(profile.id)) {
+      return;
+    }
+    pending.add(profile.id);
+    renderViewRefill(profile);
+    renderTrip(profile);
+    setPromptStatus(ui.settingsStatus, "Возвращаем в авто…", false);
+    try {
+      const step = asObject(await requestJson(stepUrl(profile.id), { method: "POST" }));
+      profile.mode = step.mode === "auto" ? "auto" : "manual";
+      profile.tripReason = text(step.trip_reason);
+      syncMode(profile.id, profile.mode, profile.tripReason);
+      renderViewRefill(profile);
+      renderTrip(profile);
+      fillRefillForm(profile);
+      setPromptStatus(ui.settingsStatus, "Сохранено.", false);
+    } catch (error) {
+      setPromptStatus(ui.settingsStatus, errorMessage(error), true);
+    } finally {
+      pending.delete(profile.id);
+      renderViewRefill(profile);
+      renderTrip(profile);
     }
   }
 
@@ -740,12 +776,12 @@ export function createProfilesView(): ProfilesView {
   }
 
   function refillPayload(): Record<string, unknown> | null {
-    const target = readOptionalInt(ui.target.value, TARGET_MIN, TARGET_MAX);
-    if (target === undefined) {
+    const target = readRequiredInt(ui.target.value, TARGET_MIN, TARGET_MAX);
+    if (target === null) {
       return invalidNumber("Цель видео", TARGET_MIN, TARGET_MAX);
     }
-    const refillAt = readOptionalInt(ui.refillAt.value, REFILL_MIN, TARGET_MAX);
-    if (refillAt === undefined) {
+    const refillAt = target === 0 ? 0 : readRequiredInt(ui.refillAt.value, REFILL_MIN, TARGET_MAX);
+    if (refillAt === null) {
       return invalidNumber("Порог добора видео", REFILL_MIN, TARGET_MAX);
     }
     const photoTarget = readRequiredInt(ui.photoTarget.value, 0, TARGET_MAX);
@@ -762,7 +798,7 @@ export function createProfilesView(): ProfilesView {
       refill_at: refillAt,
       photo_target: photoTarget,
       photo_refill_at: photoRefillAt,
-      refill_enabled: ui.refillEnabled.checked,
+      mode: ui.stepMode.checked ? "auto" : "manual",
     };
   }
 
@@ -772,13 +808,7 @@ export function createProfilesView(): ProfilesView {
   }
 
   function setSettingsBusy(busy: boolean): void {
-    for (const input of [
-      ui.target,
-      ui.refillAt,
-      ui.photoTarget,
-      ui.photoRefillAt,
-      ui.refillEnabled,
-    ]) {
+    for (const input of [ui.target, ui.refillAt, ui.photoTarget, ui.photoRefillAt, ui.stepMode]) {
       input.disabled = busy;
     }
     if (!busy && viewProfile) {
@@ -795,12 +825,22 @@ export function createProfilesView(): ProfilesView {
     row?.update();
   }
 
+  function syncMode(id: string, mode: StepMode, tripReason: string): void {
+    const live = profiles.find((item) => item.id === id);
+    if (live) {
+      live.mode = mode;
+      live.tripReason = tripReason;
+    }
+    rows.get(id)?.update();
+  }
+
   function syncView(id: string, updated: ProfileSummary): void {
     if (viewProfile === null || viewProfile.id !== id) {
       return;
     }
     applySummary(viewProfile, updated);
     renderViewRefill(viewProfile);
+    renderTrip(viewProfile);
     fillRefillForm(viewProfile);
   }
 
@@ -910,8 +950,12 @@ export function createProfilesView(): ProfilesView {
   ui.viewRefill.addEventListener("click", () => {
     void saveViewRefill();
   });
-  ui.refillEnabled.addEventListener("change", () => {
+  ui.stepMode.addEventListener("change", () => {
+    setText(ui.stepModeLabel, ui.stepMode.checked ? "Авто" : "Пауза");
     void saveRefillFields();
+  });
+  ui.tripReset.addEventListener("click", () => {
+    void resetTrip();
   });
   for (const input of [ui.target, ui.refillAt, ui.photoTarget, ui.photoRefillAt]) {
     input.addEventListener("change", () => {
@@ -969,6 +1013,15 @@ function firstTab(profile: ProfileSummary): ProfileTab {
 
 function typeName(type: ContentType): string {
   return type === "video" ? "видео" : "фото";
+}
+
+function modeLabel(mode: StepMode): string {
+  return mode === "auto" ? "Авто" : "Пауза";
+}
+
+function modeAction(profile: ProfileSummary): string {
+  const action = profile.mode === "auto" ? "Поставить на паузу" : "Включить авто";
+  return `${action} ${profile.id}`;
 }
 
 function describeValues(values: Record<string, unknown>): string {
@@ -1078,23 +1131,21 @@ function profileUrl(id: string): string {
   return `${PROFILES_URL}/${encodeURIComponent(category)}/${encodeURIComponent(name)}`;
 }
 
+function stepUrl(id: string): string {
+  const slash = id.indexOf("/");
+  const category = slash < 0 ? id : id.slice(0, slash);
+  const name = slash < 0 ? "" : id.slice(slash + 1);
+  return (
+    `${STEPS_URL}/${encodeURIComponent(category)}/${encodeURIComponent(name)}` +
+    `/${STEP_NAME}/reset`
+  );
+}
+
 function promptError(error: unknown): string {
   if (error instanceof ApiError && error.status === 404) {
     return "Промты не найдены.";
   }
   return errorMessage(error);
-}
-
-function readOptionalInt(raw: string, min: number, max: number): number | null | undefined {
-  const text = raw.trim();
-  if (text === "") {
-    return null;
-  }
-  const value = Number(text);
-  if (!Number.isInteger(value) || value < min || value > max) {
-    return undefined;
-  }
-  return value;
 }
 
 function readRequiredInt(raw: string, min: number, max: number): number | null {
@@ -1162,9 +1213,8 @@ function normalizeSummary(value: unknown): ProfileSummary {
     refillAt: numberValue(body.refill_at),
     photoTarget: numberValue(body.photo_target),
     photoRefillAt: numberValue(body.photo_refill_at),
-    refillEnabled: Boolean(body.refill_enabled),
-    targetOverride: numberOrNull(body.target_override),
-    refillAtOverride: numberOrNull(body.refill_at_override),
+    mode: body.mode === "auto" ? "auto" : "manual",
+    tripReason: text(body.trip_reason),
     previewUrl: text(body.preview_url),
   };
 }
@@ -1242,14 +1292,6 @@ function normalizeOutputs(value: unknown): ContentType[] {
 function numberValue(value: unknown): number {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : 0;
-}
-
-function numberOrNull(value: unknown): number | null {
-  if (value === null || value === undefined) {
-    return null;
-  }
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : null;
 }
 
 function text(value: unknown): string {

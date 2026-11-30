@@ -1,4 +1,4 @@
-"""Profile API: listing, refill settings and preview."""
+"""Profile API: listing, step settings and preview."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from tests.unit.common.profile_helpers import (
     add_profile,
     add_profile_photo,
     add_profile_video,
-    set_profile_refill,
+    set_profile_step,
     write_run_report,
 )
 from tests.unit.generator.helpers import make_profile
@@ -120,7 +120,7 @@ def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path)
     add_profile_video(data_dir, "dating", "profile_1", filename="dating_profile_1_002.mp4")
     add_profile_video(data_dir, "auto", "profile_2", language="en")
     add_profile_photo(data_dir, "dating", "profile_1")
-    set_profile_refill(data_dir, "dating/profile_1", enabled=True, target=5, refill_at=1)
+    set_profile_step(data_dir, "dating/profile_1", target=5, refill_at=1)
     write_run_report(
         data_dir / "generated",
         generated=2,
@@ -154,9 +154,8 @@ def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path)
         "photo_stock": 0,
         "target": 20,
         "refill_at": 2,
-        "refill_enabled": False,
-        "target_override": None,
-        "refill_at_override": None,
+        "mode": "manual",
+        "trip_reason": None,
         "photo_target": 0,
         "photo_refill_at": 0,
         "preview_url": "/api/v1/content/profiles/auto/profile_2/preview",
@@ -168,9 +167,8 @@ def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path)
     assert second["audio"] is False
     assert second["target"] == 5
     assert second["refill_at"] == 1
-    assert second["refill_enabled"] is True
-    assert second["target_override"] == 5
-    assert second["refill_at_override"] == 1
+    assert second["mode"] == "auto"
+    assert second["trip_reason"] is None
     assert second["photo_target"] == 0
     assert second["photo_refill_at"] == 0
     assert second["last_run"] == {
@@ -355,7 +353,7 @@ def test_list_does_not_change_stored_settings(data_dir: Path) -> None:
 
     connection = sqlite3.connect(data_dir / DB_DIR / "db.sqlite3")
     try:
-        rows = connection.execute("SELECT * FROM profile_settings").fetchall()
+        rows = connection.execute("SELECT * FROM step_settings").fetchall()
     finally:
         connection.close()
     assert rows == []
@@ -455,39 +453,29 @@ def test_get_rejects_unsafe_profile_id(data_dir: Path) -> None:
     assert response.json() == {"detail": "unsafe profile id"}
 
 
-def test_patch_toggles_and_clears_overrides(data_dir: Path) -> None:
+def test_patch_switches_mode_and_keeps_the_other_values(data_dir: Path) -> None:
     add_profile(data_dir, "dating", "profile_1")
     client = _client()
+    path = f"{_PREFIX}/dating/profile_1"
 
-    enabled = _patch(client, f"{_PREFIX}/dating/profile_1", {"refill_enabled": True})
+    enabled = _patch(client, path, {"mode": "auto"})
     assert enabled.status_code == 200
-    assert enabled.json()["refill_enabled"] is True
+    assert enabled.json()["mode"] == "auto"
     assert enabled.json()["target"] == 20
-    assert enabled.json()["target_override"] is None
 
-    stored = _patch(
-        client,
-        f"{_PREFIX}/dating/profile_1",
-        {"target": 10, "refill_at": 0},
-    )
+    stored = _patch(client, path, {"target": 10, "refill_at": 0})
     assert stored.status_code == 200
     assert stored.json()["target"] == 10
     assert stored.json()["refill_at"] == 0
-    assert stored.json()["target_override"] == 10
-    assert stored.json()["refill_at_override"] == 0
+    assert stored.json()["mode"] == "auto"
 
-    cleared_target = _patch(client, f"{_PREFIX}/dating/profile_1", {"target": None})
-    assert cleared_target.status_code == 200
-    assert cleared_target.json()["target"] == 20
-    assert cleared_target.json()["target_override"] is None
-    assert cleared_target.json()["refill_at"] == 0
-    assert cleared_target.json()["refill_at_override"] == 0
+    disabled = _patch(client, path, {"mode": "manual"})
+    assert disabled.status_code == 200
+    assert disabled.json()["mode"] == "manual"
+    assert disabled.json()["target"] == 10
 
-    cleared_refill = _patch(client, f"{_PREFIX}/dating/profile_1", {"refill_at": None})
-    assert cleared_refill.status_code == 200
-    assert cleared_refill.json()["refill_at"] == 2
-    assert cleared_refill.json()["refill_at_override"] is None
-    assert cleared_refill.json()["refill_enabled"] is True
+    rejected = _patch(client, path, {"target": None})
+    assert rejected.status_code == 422
 
 
 def test_patch_returns_the_appearance_card_count(data_dir: Path) -> None:
@@ -497,7 +485,7 @@ def test_patch_returns_the_appearance_card_count(data_dir: Path) -> None:
         encoding="utf-8",
     )
 
-    response = _patch(_client(), f"{_PREFIX}/dating/profile_1", {"refill_enabled": True})
+    response = _patch(_client(), f"{_PREFIX}/dating/profile_1", {"mode": "auto"})
 
     assert response.status_code == 200
     assert response.json()["cards"] == 2
@@ -578,7 +566,7 @@ def test_patch_rejects_invalid_photo_settings(
         {"target": 0},
         {"target": 1001},
         {"refill_at": -1},
-        {"refill_enabled": None},
+        {"mode": None},
         {"unknown": 1},
     ],
 )
@@ -591,7 +579,7 @@ def test_patch_rejects_invalid_body(data_dir: Path, payload: dict[str, object]) 
 
 
 def test_patch_missing_profile_returns_404(data_dir: Path) -> None:
-    response = _patch(_client(), f"{_PREFIX}/dating/missing", {"refill_enabled": True})
+    response = _patch(_client(), f"{_PREFIX}/dating/missing", {"mode": "auto"})
 
     assert response.status_code == 404
 
@@ -602,7 +590,7 @@ def test_patch_storage_failure_returns_500(data_dir: Path) -> None:
     db_path.parent.mkdir(parents=True)
     db_path.write_bytes(b"not a database")
 
-    response = _patch(_client(), f"{_PREFIX}/dating/profile_1", {"refill_enabled": True})
+    response = _patch(_client(), f"{_PREFIX}/dating/profile_1", {"mode": "auto"})
 
     assert response.status_code == 500
     assert response.json() == {"detail": "profile settings write failed"}
@@ -798,7 +786,7 @@ def test_patch_requires_token(data_dir: Path) -> None:
     response = _patch(
         _client(),
         f"{_PREFIX}/dating/profile_1",
-        {"refill_enabled": True},
+        {"mode": "auto"},
         token=None,
     )
 

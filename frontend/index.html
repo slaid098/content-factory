@@ -248,6 +248,11 @@
             <p class="message is-error" id="profile-view-message"
                role="status" aria-live="polite" hidden></p>
 
+            <div class="profile-trip" id="profile-trip" role="status" hidden>
+              <p class="profile-trip-reason" id="profile-trip-reason"></p>
+              <button type="button" class="button secondary" id="profile-trip-reset">Вернуть в авто</button>
+            </div>
+
             <div class="profile-view-body">
               <div class="profile-preview-column">
                 <button type="button" class="button ghost profile-preview-box" id="profile-preview"
@@ -282,12 +287,12 @@
                       <div class="field">
                         <label class="field-label" for="profile-target">Цель видео</label>
                         <input id="profile-target" type="number" inputmode="numeric"
-                               min="1" max="1000" step="1" placeholder="как в генераторе">
+                               min="0" max="1000" step="1">
                       </div>
                       <div class="field">
                         <label class="field-label" for="profile-refill-at">Порог добора видео</label>
                         <input id="profile-refill-at" type="number" inputmode="numeric"
-                               min="0" max="999" step="1" placeholder="как в генераторе">
+                               min="0" max="999" step="1">
                       </div>
                       <div class="field">
                         <label class="field-label" for="profile-photo-target">Цель фото</label>
@@ -301,11 +306,11 @@
                       </div>
                     </div>
                     <div class="field">
-                      <span class="field-label" id="profile-refill-label">Добор</span>
+                      <span class="field-label" id="profile-mode-label">Режим шага</span>
                       <div class="settings-language-toggle">
-                        <input type="checkbox" id="profile-refill-enabled"
-                               aria-labelledby="profile-refill-label">
-                        <span>Добор включён</span>
+                        <input type="checkbox" id="profile-step-mode"
+                               aria-labelledby="profile-mode-label">
+                        <span id="profile-step-mode-label">Пауза</span>
                       </div>
                     </div>
                     <p class="status" id="profile-settings-status"

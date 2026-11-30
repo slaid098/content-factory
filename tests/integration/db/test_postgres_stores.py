@@ -6,12 +6,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from content_factory.db.connection import connect, connect_readonly, db_exists
-from content_factory.db.profiles import get_refill, upsert_refill
 from content_factory.db.runtime_state import (
     load_alert_times,
     load_state,
     save_alert_time,
     save_state,
+)
+from content_factory.db.steps import (
+    get_settings,
+    get_state,
+    upsert_settings,
+    upsert_state,
 )
 from content_factory.db.stock import (
     count_by_profile,
@@ -22,16 +27,24 @@ from content_factory.db.stock import (
 )
 from content_factory.db.titles import load_titles, recent_titles, save_title
 from content_factory.db.video_meta import load_video_meta
+from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.content.video import VideoMeta
-from content_factory.schemas.profiles.refill import ProfileRefill
 from content_factory.schemas.state.state import RuntimeState
+from content_factory.schemas.steps.settings import (
+    EMPTY_STATE,
+    StepMode,
+    StepName,
+    StepSettings,
+    StepState,
+)
 from content_factory.schemas.stock.layout import StockFile
 from content_factory.schemas.supplier.results import FilterDecision
 from content_factory.schemas.supplier.video import DownloadedVideo, Video, VideoMetadata
 from content_factory.services.supplier.repository import Repository
 
 _NOW = "2026-05-01T12:00:00+00:00"
+_CONFIG = GeneratorConfig(target=20, refill_at=2)
 _DELIVERED_AT = "2026-05-02T12:00:00+00:00"
 
 
@@ -117,13 +130,35 @@ def test_titles_conflicts_and_order(pg: Path) -> None:
     assert recent_titles(pg, limit=0) == ()
 
 
-def test_profile_refill_settings(pg: Path) -> None:
+def test_step_settings_and_state(pg: Path) -> None:
+    settings = StepSettings(
+        "dating/profile_1",
+        StepName.GENERATION,
+        StepMode.AUTO,
+        30,
+        5,
+        10,
+        4,
+        2,
+        7,
+        9,
+    )
+    state = StepState(2, 3, _NOW, None, _NOW, None, None)
     connection = connect(pg)
     try:
-        assert get_refill(connection, "dating/profile_1") == ProfileRefill(False, None, None)
-        upsert_refill(connection, "dating/profile_1", ProfileRefill(True, 30, 5, 10, 4), _NOW)
+        assert (
+            get_settings(connection, "dating/profile_1", StepName.GENERATION, _CONFIG).mode
+            is StepMode.MANUAL
+        )
+        upsert_settings(connection, settings, _NOW)
         connection.commit()
-        assert get_refill(connection, "dating/profile_1") == ProfileRefill(True, 30, 5, 10, 4)
+        assert (
+            get_settings(connection, "dating/profile_1", StepName.GENERATION, _CONFIG) == settings
+        )
+        assert get_state(connection, "dating/profile_1", StepName.GENERATION) == EMPTY_STATE
+        upsert_state(connection, "dating/profile_1", StepName.GENERATION, state, _NOW)
+        connection.commit()
+        assert get_state(connection, "dating/profile_1", StepName.GENERATION) == state
     finally:
         connection.close()
 

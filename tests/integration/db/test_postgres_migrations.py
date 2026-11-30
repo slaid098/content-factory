@@ -21,7 +21,8 @@ _TABLES = (
     "videos",
     "alert_cooldowns",
     "runtime_state",
-    "profile_settings",
+    "step_settings",
+    "step_state",
     "titles",
     "stock_items",
     "source_items",
@@ -51,14 +52,32 @@ def test_migrations_apply_from_scratch_and_again(
     connection_module._ready.clear()
     first = connect(pg)
     try:
-        assert applied_versions(first) == ("0001", "0002", "0003", "0004", "0005", "0006", "0007")
+        assert applied_versions(first) == (
+            "0001",
+            "0002",
+            "0003",
+            "0004",
+            "0005",
+            "0006",
+            "0007",
+            "0008",
+        )
     finally:
         first.close()
 
     connection_module._ready.clear()
     second = connect(pg)
     try:
-        assert applied_versions(second) == ("0001", "0002", "0003", "0004", "0005", "0006", "0007")
+        assert applied_versions(second) == (
+            "0001",
+            "0002",
+            "0003",
+            "0004",
+            "0005",
+            "0006",
+            "0007",
+            "0008",
+        )
     finally:
         second.close()
 

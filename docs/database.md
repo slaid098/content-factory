@@ -50,10 +50,11 @@ SQL во всём сервисе пишется с плейсхолдерами 
 
 ## Схема
 
-Операционных таблиц девять: `stock_items`, `titles`, `profile_settings`,
-`runtime_state`, `alert_cooldowns`, `videos`, `downloads`, `source_items`,
-`source_cursors`. Схема описана миграциями
-`db/migrations/0001_initial.py` и `db/migrations/0002_sources.py` и включает:
+Операционных таблиц десять: `stock_items`, `titles`, `step_settings`,
+`step_state`, `runtime_state`, `alert_cooldowns`, `videos`, `downloads`,
+`source_items`, `source_cursors`. Схема описана миграциями от
+`db/migrations/0001_initial.py` до `db/migrations/0008_step_modes.py` и
+включает:
 
 - `stock_items.content_type` (`video`/`photo`) и индекс по языку, типу и
   выдаче;
@@ -102,8 +103,12 @@ python -m content_factory.db.migrate
 python -m content_factory.db.import_sqlite --sqlite app_data/db/db.sqlite3
 ```
 
-Импорт читает семь операционных таблиц стока, названий и настроек, пишет в
-текущую базу (DSN) и печатает счётчики по таблицам. Метаданные
+Импорт читает восемь операционных таблиц стока, названий, настроек шага,
+guard и служебного состояния, пишет в текущую базу (DSN) и печатает счётчики
+по таблицам.
+Исходная SQLite-база должна быть на текущей схеме: `import_sqlite` открывает
+её только для чтения и миграции не применяет, поэтому сначала выполните
+`python -m content_factory.db.migrate` без DSN. Метаданные
 `source_items`/`source_cursors` он не переносит: источники уникализатора
 восстанавливаются импортом папок, а курсоры начинаются заново. Вставки идут с
 `ON CONFLICT DO NOTHING`, поэтому повторный запуск не создаёт дублей и не

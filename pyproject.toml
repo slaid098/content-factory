@@ -199,6 +199,11 @@ check_id = "dead_module"
 path = "src/content_factory/db/migrations/0007_generator_seed_bigint.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
 
+[[tool.audit.ignore]]
+check_id = "dead_module"
+path = "src/content_factory/db/migrations/0008_step_modes.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
 # _production_sessions — композиционный адаптер аренды: он единственный
 # знает путь к БД и передаёт ServerJournal в VastSession. ORM-моделей здесь
 # нет: db.server_journal — писатель журнала через порт соединения.
@@ -215,6 +220,14 @@ reason = "фабрика-адаптер аренды: db.server_journal — пи
 check_id = "orm_in_core"
 path = "src/content_factory/services/stock/index.py"
 reason = "синхронизация индекса stock_items через db.connection, ORM-моделей нет"
+
+# settings.py — адаптер настроек шага generation капсулы профилей: он
+# открывает SQLite через db.connection и читает/пишет step_settings. ORM-моделей
+# здесь нет; service.py остаётся оркестрацией представлений.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/profiles/settings.py"
+reason = "адаптер настроек шага: db.connection и db.steps, ORM-моделей нет"
 
 # Имя модуля миграции начинается с цифры, поэтому статический импорт
 # невозможен: раннер подключает его строкой из MIGRATION_MODULES и вызывает
