@@ -43,7 +43,7 @@ from content_factory.schemas.generator.run import (
 from content_factory.schemas.generator.server import ServerConnection, ServerInfo
 from content_factory.schemas.generator.text import TextWriter
 from content_factory.services import production
-from content_factory.services.generator import batch, comfy, safety
+from content_factory.services.generator import comfy, rotation, safety
 from content_factory.services.generator.plan import (
     _PlannedItem,
     planned_item,
@@ -69,7 +69,6 @@ from content_factory.utils.run_id import profile_run_dir
 if TYPE_CHECKING:
     from content_factory.db.connection import Connection
 
-_FINAL_DIR = "final"
 _SOURCE_DIR = "source"
 _SERVER_GONE = "сервер профиля уничтожен до завершения элемента"
 
@@ -128,7 +127,7 @@ def resume_unfinished(
             and no server is destroyed.
         journal: Run journal writer; the database in *data_dir* when omitted.
         client_factory: ComfyUI transport factory.
-        text_writer: Text model used by post-processing; a default is built.
+        text_writer: Text model used by photo cards; a default is built.
         checker: Safety checker; defaults to the configured Clef client.
         rng: Random source of a rebuilt plan and text cards.
 
@@ -232,6 +231,7 @@ def _resume_content(
     needs_video = any(
         row.type == ContentType.VIDEO.value
         and row.status not in generator_runs.TERMINAL_ITEM_STATUSES
+        and (row.status not in generator_runs.GENERATION_DONE_STATUSES or _source(row) is None)
         for row in rows
     )
     active_checker = _active_checker(settings, checker) if needs_video else None
@@ -248,7 +248,6 @@ def _resume_content(
             provider=provider,
             journal=journal,
             client_factory=client_factory,
-            text_writer=text_writer,
             checker=active_checker,
             rng=rng,
         )
@@ -290,7 +289,6 @@ def _resume_videos(
     provider: VastProvider | None,
     journal: RunJournalWriter,
     client_factory: Callable[[ServerConnection], comfy._ComfyTransport],
-    text_writer: TextWriter | None,
     checker: safety._Checker | None,
     rng: random.Random,
 ) -> None:
@@ -298,19 +296,13 @@ def _resume_videos(
     video_rows = [row for row in rows if row.type == ContentType.VIDEO.value]
     if not video_rows:
         return
-    layer = _layer_for(profile, video_rows[0])
     run_dir = profile_run_dir(
         settings.output_dir, profile.language, profile_slug(profile), run.run_id
     )
-    report = _report(
-        run,
-        profile,
-        video_rows,
-        _server_block(connection, run, profile.name),
-        profile.production,
-        run_dir,
+    pending = _video_results(
+        profile, video_rows, journal, run.run_id, output_dir=settings.output_dir
     )
-    results, pending = _video_results(profile, video_rows, journal, run.run_id)
+    results: list[comfy._JobResult] = []
     if pending:
         results.extend(
             _run_remote(
@@ -328,18 +320,10 @@ def _resume_videos(
                 rng=rng,
             )
         )
-    batch._postprocess(
-        profile,
-        layer,
-        tuple(results),
-        run_dir,
-        report,
-        settings,
-        text_writer,
-        rng,
-        data_dir,
-        journal,
-    )
+    for result in results:
+        if result.path is not None:
+            _advance_cursor(profile, settings.output_dir, run.run_id, result.item.look.id)
+    _record_results(journal, run.run_id, results)
 
 
 def _video_results(
@@ -347,25 +331,59 @@ def _video_results(
     rows: Sequence[generator_runs.GeneratorItemRow],
     journal: RunJournalWriter,
     run_id: str,
-) -> tuple[list[comfy._JobResult], list[generator_runs.GeneratorItemRow]]:
-    """Separate finished sources from the rows that still need a server."""
-    results: list[comfy._JobResult] = []
+    *,
+    output_dir: Path,
+) -> list[generator_runs.GeneratorItemRow]:
+    """Journal rows whose source is still there and return the ones to regenerate."""
     pending: list[generator_runs.GeneratorItemRow] = []
     for row in rows:
+        if row.status == generator_runs.ITEM_DONE:
+            _advance_cursor(profile, output_dir, run_id, row.look_id)
+            continue
         if row.status in generator_runs.TERMINAL_ITEM_STATUSES:
             continue
-        final = Path(row.final_path) if row.final_path else None
-        if final is not None and final.is_file():
-            results.append(comfy._JobResult(item=_planned(profile, row), final=final))
-            continue
         source = _source(row)
-        if source is not None:
-            results.append(comfy._JobResult(item=_planned(profile, row), path=source))
-            continue
-        if _had_source(row):
+        if row.status in generator_runs.GENERATION_DONE_STATUSES:
+            if source is not None:
+                _advance_cursor(profile, output_dir, run_id, row.look_id)
+                continue
             journal.requeue(run_id, profile.name, row.file)
+            pending.append(row)
+            continue
+        if source is not None:
+            journal.downloaded(run_id, profile.name, row.file, str(source))
+            _advance_cursor(profile, output_dir, run_id, row.look_id)
+            continue
         pending.append(row)
-    return results, pending
+    return pending
+
+
+def _advance_cursor(
+    profile: _Profile,
+    output_dir: Path,
+    run_id: str,
+    look_id: str | None,
+) -> None:
+    """Move the rotation cursor after a video source is present on disk."""
+    rotation.advance_profile_cursor(
+        output_dir,
+        language=profile.language,
+        slug=profile_slug(profile),
+        looks=[look.id for look in profile.looks],
+        look_id=look_id,
+        run_id=run_id,
+    )
+
+
+def _record_results(
+    journal: RunJournalWriter,
+    run_id: str,
+    results: Sequence[comfy._JobResult],
+) -> None:
+    """Mark remote failures failed; successful downloads are already journaled."""
+    for result in results:
+        if result.error:
+            journal.failed(run_id, result.item.profile, result.item.filename, result.error)
 
 
 def _run_remote(
@@ -644,14 +662,6 @@ def _source(row: generator_runs.GeneratorItemRow) -> Path | None:
     return path if path.is_file() else None
 
 
-def _had_source(row: generator_runs.GeneratorItemRow) -> bool:
-    """Return whether the journal recorded a source that is now gone."""
-    return bool(row.source_path) and row.status in (
-        generator_runs.DOWNLOADED,
-        generator_runs.POSTPROCESSING,
-    )
-
-
 def _load_profiles(
     run: generator_runs.GeneratorRunRow,
     root: Path,
@@ -738,23 +748,6 @@ def _context(
         rng=rng,
         journal=journal,
         now=start_moment(run.started_at),
-    )
-
-
-def _layer_for(
-    profile: _Profile,
-    row: generator_runs.GeneratorItemRow,
-) -> Layer:
-    """Return the recipe layer of one journal item.
-
-    Raises:
-        GeneratorError: The recipe no longer has that producer and type.
-    """
-    for layer in profile.production:
-        if layer.producer == row.producer and layer.output.value == row.type:
-            return layer
-    raise GeneratorError(
-        f"в рецепте профиля {profile.name} нет слоя {row.producer!r} типа {row.type!r}"
     )
 
 
@@ -859,12 +852,12 @@ def _report(
     run_dir: Path,
     force_failed: bool = False,
 ) -> RunReport:
-    """Build the report of one profile from journal rows."""
+    """Build the generation report of one profile from journal rows."""
     items = [_run_item(profile, row, recipe) for row in rows]
-    done = [row for row in rows if row.status == generator_runs.ITEM_DONE]
+    done = [row for row in rows if row.status in generator_runs.GENERATION_DONE_STATUSES]
     failed = [row for row in rows if row.status == generator_runs.ITEM_FAILED]
-    final_dir = run_dir / _FINAL_DIR
-    size = sum(path.stat().st_size for row in done if (path := final_dir / row.file).is_file())
+    source_dir = run_dir / _SOURCE_DIR
+    size = sum(path.stat().st_size for row in done if (path := source_dir / row.file).is_file())
     return RunReport(
         run_id=run.run_id,
         started_at=start_moment(run.started_at),
@@ -934,8 +927,8 @@ def _server_block(
 
 
 def _item_status(status: str) -> RunStatus:
-    """Map a journal item status to the report status."""
-    if status == generator_runs.ITEM_DONE:
+    """Map a journal item status to the generation report status."""
+    if status in generator_runs.GENERATION_DONE_STATUSES:
         return RunStatus.DONE
     if status == generator_runs.ITEM_FAILED:
         return RunStatus.FAILED
@@ -960,7 +953,7 @@ def _outcome(
     return RunOutcome(
         run_id=run_id,
         status=status,
-        generated=sum(1 for row in rows if row.status == generator_runs.ITEM_DONE),
+        generated=sum(1 for row in rows if row.status in generator_runs.GENERATION_DONE_STATUSES),
         failed=sum(1 for row in rows if row.status == generator_runs.ITEM_FAILED),
     )
 
@@ -971,9 +964,15 @@ def _fail_run(
     journal: RunJournalWriter,
     reason: str,
 ) -> None:
-    """Mark every unfinished item and the run itself failed with *reason*."""
+    """Fail the run and the items that still need generation.
+
+    A downloaded source is never thrown away by a run-level failure: it
+    already waits for the text step, which owns its own retries.
+    """
     try:
         for row in generator_runs.list_items(connection, run.run_id):
+            if row.status in generator_runs.GENERATION_DONE_STATUSES:
+                continue
             if row.status not in generator_runs.TERMINAL_ITEM_STATUSES:
                 journal.failed(run.run_id, row.profile, row.file, reason)
         journal.finish_run(run.run_id, generator_runs.FAILED, reason)

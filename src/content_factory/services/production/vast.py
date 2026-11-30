@@ -28,7 +28,7 @@ from content_factory.services.generator.service import PlannedItem, planned_item
 from content_factory.services.production.paths import context_run_dir
 from content_factory.utils.fields import optional_int, optional_text
 
-_FINAL_DIR = "final"
+_SOURCE_DIR = "source"
 _RUN_FILENAME = "run.json"
 _VIDEO_MEDIA_TYPE = "video/mp4"
 
@@ -62,7 +62,7 @@ class VastProducer:
                         item=item.filename,
                         profile=loaded.name,
                         kind=ArtifactKind.VIDEO,
-                        path=run_dir / _FINAL_DIR / item.filename,
+                        path=run_dir / _SOURCE_DIR / item.filename,
                         media_type=_VIDEO_MEDIA_TYPE,
                         meta={
                             "look_id": item.look.id,
@@ -173,7 +173,7 @@ def _planned_by_profile(
                 item=item.filename,
                 profile=loaded.name,
                 kind=ArtifactKind.VIDEO,
-                path=run_dir / _FINAL_DIR / item.filename,
+                path=run_dir / _SOURCE_DIR / item.filename,
                 media_type=_VIDEO_MEDIA_TYPE,
                 meta={
                     "look_id": item.look.id,
@@ -230,14 +230,14 @@ def _artifact(
     if item is None:
         status, error = "failed", "нет отчёта генератора"
     elif item.status is RunStatus.DONE:
-        status, error = "done", None
+        status, error = "downloaded", None
     else:
         status, error = "failed", item.error
     return Artifact(
         item=filename,
         profile=profile,
         kind=ArtifactKind.VIDEO,
-        path=_final_path(run_dir, filename),
+        path=_source_path(run_dir, filename),
         media_type=_VIDEO_MEDIA_TYPE,
         meta={
             "look_id": look_id,
@@ -258,16 +258,18 @@ def _plain_name(filename: str) -> bool:
     return bool(filename) and filename not in (".", "..") and Path(filename).name == filename
 
 
-def _final_path(run_dir: Path, filename: str) -> Path:
-    """Return the final path of *filename*, checked to stay inside ``final``.
+def _source_path(run_dir: Path, filename: str) -> Path:
+    """Return the source path of *filename*, checked to stay inside ``source``.
 
     Raises:
-        GeneratorError: The name is not a plain file inside the final directory.
+        GeneratorError: The name is not a plain file inside the source directory.
     """
-    final_dir = (run_dir / _FINAL_DIR).resolve()
-    if not _plain_name(filename) or not (final_dir / filename).resolve().is_relative_to(final_dir):
+    source_dir = (run_dir / _SOURCE_DIR).resolve()
+    if not _plain_name(filename) or not (source_dir / filename).resolve().is_relative_to(
+        source_dir
+    ):
         raise GeneratorError(f"недопустимый файл генератора: {filename!r}")
-    return run_dir / _FINAL_DIR / filename
+    return run_dir / _SOURCE_DIR / filename
 
 
 def _read_report(path: Path) -> RunReport:

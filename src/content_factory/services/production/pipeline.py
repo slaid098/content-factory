@@ -241,6 +241,10 @@ def _journal_results(
             context.journal.failed(context.run_id, artifact.profile, artifact.item, reason)
             continue
         status = artifact.meta.get("status")
+        if status == "downloaded":
+            # The generator journaled every source in its download hook; the
+            # text and assembly steps own the rest of the item lifecycle.
+            continue
         if status == "done":
             context.journal.published(context.run_id, artifact.profile, artifact.item)
         elif status == "failed":

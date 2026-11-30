@@ -21,7 +21,7 @@ from content_factory.schemas.generator.journal import JournalPlanItem
 from content_factory.schemas.generator.run import RunReport
 from content_factory.schemas.generator.server import ServerConnection, ServerInfo
 from content_factory.services import production
-from content_factory.services.generator import batch, comfy, media, resume
+from content_factory.services.generator import comfy, resume
 from content_factory.services.production.card import CardProducer
 from content_factory.utils.run_id import profile_run_dir
 
@@ -278,29 +278,8 @@ class _Writer:
         return "<result><block>Текст карточки</block><block>напиши мне</block></result>"
 
 
-def _patch_media(monkeypatch: pytest.MonkeyPatch, audios: list[Path | None]) -> None:
-    """Replace ffmpeg and ffprobe with fast local stand-ins."""
-
-    def mix(profile: Any, card: Any, source: Path, output: Path, audio: Path | None) -> None:
-        del profile, card, source
-        audios.append(audio)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_bytes(b"final")
-
-    def check(path: Path, expected: float, expect_audio: bool = False) -> media._MediaInfo:
-        del expected, expect_audio
-        return media._MediaInfo(
-            path=path,
-            duration=4.96,
-            width=512,
-            height=896,
-            has_video=True,
-            has_audio=True,
-            size=path.stat().st_size,
-        )
-
-    monkeypatch.setattr(batch.overlay, "mix", mix)
-    monkeypatch.setattr(batch.qa, "check_video", check)
+def _patch_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace the ffmpeg download step with a plain file write."""
     monkeypatch.setattr(comfy, "_store_video", lambda path, content: path.write_bytes(content))
 
 
@@ -335,8 +314,7 @@ def test_plan_is_rebuilt_and_the_live_server_finishes_it(
     _ready_server(tmp_path)
     transport = _Transport()
     provider = _Provider(["c1"])
-    audios: list[Path | None] = []
-    _patch_media(monkeypatch, audios)
+    _patch_store(monkeypatch)
 
     outcomes = _resume(
         tmp_path,
@@ -348,10 +326,10 @@ def test_plan_is_rebuilt_and_the_live_server_finishes_it(
         (_RUN_ID, "done", 1)
     ]
     rows = _item_rows(tmp_path)
-    assert [(row.file, row.status) for row in rows] == [(_FILE, "done")]
+    assert [(row.file, row.status) for row in rows] == [(_FILE, "downloaded")]
     assert rows[0].prompt_id == "prompt-1"
     assert rows[0].source_path == str(_run_dir(tmp_path) / "source" / _FILE)
-    assert rows[0].final_path == str(_run_dir(tmp_path) / "final" / _FILE)
+    assert rows[0].final_path is None
     assert transport.submitted == ["prompt-1"]
     assert provider.created == []
     assert provider.destroyed == ["c1"]
@@ -367,7 +345,7 @@ def test_prompt_found_in_history_is_downloaded_without_resubmission(
     transport = _Transport()
     transport.history_map["p1"] = _history(_FILE)
     provider = _Provider(["c1"])
-    _patch_media(monkeypatch, [])
+    _patch_store(monkeypatch)
 
     outcomes = _resume(
         tmp_path,
@@ -379,8 +357,67 @@ def test_prompt_found_in_history_is_downloaded_without_resubmission(
     assert transport.submitted == []
     rows = _item_rows(tmp_path)
     assert rows[0].prompt_id == "p1"
-    assert rows[0].status == "done"
+    assert rows[0].status == "downloaded"
     assert Path(rows[0].source_path or "").is_file()
+
+
+def test_resume_download_moves_the_rotation_cursor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_profile(tmp_path / "profiles")
+    _start_run(tmp_path, (_item(_FILE, look_id="c01"),))
+    _ready_server(tmp_path)
+    transport = _Transport()
+    transport.history_map["p1"] = _history(_FILE)
+    _patch_store(monkeypatch)
+
+    outcomes = _resume(
+        tmp_path,
+        provider=_Provider(["c1"]),
+        client_factory=lambda connection: transport,
+    )
+
+    assert outcomes[0].status == "done"
+    cursor = _settings(tmp_path).output_dir / "ru" / _SLUG / "rotation.json"
+    payload = json.loads(cursor.read_text(encoding="utf-8"))
+    assert payload["last_look_id"] == "c01"
+    assert payload["run_id"] == _RUN_ID
+
+
+def test_done_item_moves_the_cursor_past_an_earlier_downloaded_item(
+    tmp_path: Path,
+) -> None:
+    make_profile(tmp_path / "profiles")
+    done_file = _FILE
+    downloaded_file = f"{_SLUG}_{_RUN_ID}_002.mp4"
+    _start_run(
+        tmp_path,
+        (
+            _item(done_file, look_id="c03"),
+            _item(downloaded_file, look_id="c02"),
+        ),
+        count=2,
+    )
+    _journal(tmp_path).published(_RUN_ID, _PROFILE, done_file)
+    source = _run_dir(tmp_path) / "source" / downloaded_file
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"source")
+    _journal(tmp_path).downloaded(_RUN_ID, _PROFILE, downloaded_file, str(source))
+    cursor = _settings(tmp_path).output_dir / "ru" / _SLUG / "rotation.json"
+    cursor.parent.mkdir(parents=True, exist_ok=True)
+    cursor.write_text(
+        json.dumps({"last_look_id": "c01", "run_id": "old-run", "updated_at": _NOW}),
+        encoding="utf-8",
+    )
+
+    outcomes = _resume(
+        tmp_path,
+        provider=_Provider(),
+        client_factory=lambda connection: (_ for _ in ()).throw(AssertionError("no network")),
+    )
+
+    assert outcomes[0].status == "done"
+    assert json.loads(cursor.read_text(encoding="utf-8"))["last_look_id"] == "c03"
 
 
 def test_lost_prompt_is_resubmitted_with_the_next_attempt(
@@ -392,7 +429,7 @@ def test_lost_prompt_is_resubmitted_with_the_next_attempt(
     _journal(tmp_path).submitted(_RUN_ID, _PROFILE, _FILE, "gone", 2, "c1")
     transport = _Transport()
     provider = _Provider(["c1"])
-    _patch_media(monkeypatch, [])
+    _patch_store(monkeypatch)
 
     outcomes = _resume(
         tmp_path,
@@ -403,7 +440,7 @@ def test_lost_prompt_is_resubmitted_with_the_next_attempt(
     assert outcomes[0].status == "done"
     assert transport.submitted == ["prompt-1"]
     row = _item_rows(tmp_path)[0]
-    assert row.status == "done"
+    assert row.status == "downloaded"
     assert row.attempt == 3
 
 
@@ -420,7 +457,7 @@ def test_missing_downloaded_source_is_requeued_and_found_again(
     _ready_server(tmp_path)
     transport = _Transport()
     transport.history_map["p1"] = _history(_FILE)
-    _patch_media(monkeypatch, [])
+    _patch_store(monkeypatch)
 
     outcomes = _resume(
         tmp_path,
@@ -431,7 +468,7 @@ def test_missing_downloaded_source_is_requeued_and_found_again(
     assert outcomes[0].status == "done"
     assert transport.submitted == []
     row = _item_rows(tmp_path)[0]
-    assert row.status == "done"
+    assert row.status == "downloaded"
     assert row.source_path == str(source)
     assert source.is_file()
 
@@ -443,7 +480,7 @@ def test_run_without_a_server_rents_one_and_generates(
     _start_run(tmp_path, (_item(_FILE),))
     transport = _Transport()
     session = _Session()
-    _patch_media(monkeypatch, [])
+    _patch_store(monkeypatch)
 
     def session_factory(*args: Any, **kwargs: Any) -> _Session:
         del args, kwargs
@@ -460,7 +497,7 @@ def test_run_without_a_server_rents_one_and_generates(
     assert outcomes[0].status == "done"
     assert transport.submitted == ["prompt-1"]
     assert (session.opened, session.destroyed) == (1, 1)
-    assert _item_rows(tmp_path)[0].status == "done"
+    assert _item_rows(tmp_path)[0].status == "downloaded"
 
 
 def test_pending_items_of_a_profile_without_a_server_stay_off_another_profile_server(
@@ -478,7 +515,7 @@ def test_pending_items_of_a_profile_without_a_server_stay_off_another_profile_se
     transport = _Transport()
     session = _Session()
     contracts: list[str] = []
-    _patch_media(monkeypatch, [])
+    _patch_store(monkeypatch)
 
     def session_factory(*args: Any, **kwargs: Any) -> _Session:
         del args, kwargs
@@ -502,7 +539,7 @@ def test_pending_items_of_a_profile_without_a_server_stay_off_another_profile_se
     assert transport.submitted == ["prompt-1"]
     rows = {row.profile: row for row in _item_rows(tmp_path)}
     assert rows[_PROFILE].status == "done"
-    assert rows[_PROFILE_B].status == "done"
+    assert rows[_PROFILE_B].status == "downloaded"
 
 
 def test_destroyed_server_of_another_profile_does_not_fail_the_run(
@@ -519,7 +556,7 @@ def test_destroyed_server_of_another_profile_does_not_fail_the_run(
     _destroy_server(tmp_path, _ready_server(tmp_path))
     transport = _Transport()
     session = _Session()
-    _patch_media(monkeypatch, [])
+    _patch_store(monkeypatch)
 
     def session_factory(*args: Any, **kwargs: Any) -> _Session:
         del args, kwargs
@@ -538,10 +575,10 @@ def test_destroyed_server_of_another_profile_does_not_fail_the_run(
     assert transport.submitted == ["prompt-1"]
     rows = {row.profile: row for row in _item_rows(tmp_path)}
     assert rows[_PROFILE].status == "done"
-    assert rows[_PROFILE_B].status == "done"
+    assert rows[_PROFILE_B].status == "downloaded"
 
 
-def test_downloaded_source_skips_the_server_and_finishes_postprocessing(
+def test_downloaded_source_skips_the_server_and_waits_for_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     make_profile(tmp_path / "profiles")
@@ -551,7 +588,7 @@ def test_downloaded_source_skips_the_server_and_finishes_postprocessing(
     source.write_bytes(b"source")
     _journal(tmp_path).downloaded(_RUN_ID, _PROFILE, _FILE, str(source))
     factory_calls: list[Any] = []
-    _patch_media(monkeypatch, [])
+    _patch_store(monkeypatch)
 
     def factory(connection: Any) -> _Transport:
         factory_calls.append(connection)
@@ -562,26 +599,62 @@ def test_downloaded_source_skips_the_server_and_finishes_postprocessing(
     assert outcomes[0].status == "done", _item_rows(tmp_path)[0].error
     assert factory_calls == []
     assert source.read_bytes() == b"source"
-    assert (_run_dir(tmp_path) / "final" / _FILE).is_file()
-    assert _item_rows(tmp_path)[0].status == "done"
+    assert not (_run_dir(tmp_path) / "final" / _FILE).exists()
+    assert not (tmp_path / "content" / "dating" / "ru" / _FILE).exists()
+    assert _item_rows(tmp_path)[0].status == "downloaded"
 
 
-def test_recorded_final_is_published_without_postprocessing_again(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_downloaded_source_needs_no_clef_preflight(tmp_path: Path) -> None:
+    make_profile(tmp_path / "profiles")
+    _start_run(tmp_path, (_item(_FILE),))
+    source = _run_dir(tmp_path) / "source" / _FILE
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"source")
+    _journal(tmp_path).downloaded(_RUN_ID, _PROFILE, _FILE, str(source))
+
+    class _Checker:
+        def preflight(self) -> None:
+            raise AssertionError("a downloaded source needs no safety preflight")
+
+        def verify(self, item: object, path: Path, attempt: int) -> str | None:
+            del item, path, attempt
+            raise AssertionError("a downloaded source needs no safety check")
+
+    connection = _connection(tmp_path)
+    try:
+        outcomes = resume.resume_unfinished(
+            connection,
+            data_dir=tmp_path,
+            settings=GeneratorSettings(
+                output_dir=tmp_path / "generated",
+                safety_enabled=True,
+            ),
+            provider=_Provider(),  # type: ignore[arg-type]
+            journal=_journal(tmp_path),
+            client_factory=lambda connection: (_ for _ in ()).throw(AssertionError("no network")),
+            checker=_Checker(),  # type: ignore[arg-type]
+            rng=random.Random(1),
+        )
+    finally:
+        connection.close()
+
+    assert outcomes[0].status == "done"
+    assert _item_rows(tmp_path)[0].status == "downloaded"
+
+
+def test_legacy_postprocessing_row_waits_for_assembly_without_publishing(
+    tmp_path: Path,
 ) -> None:
     make_profile(tmp_path / "profiles")
     _start_run(tmp_path, (_item(_FILE),))
+    source = _run_dir(tmp_path) / "source" / _FILE
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"source")
     final = _run_dir(tmp_path) / "final" / _FILE
     final.parent.mkdir(parents=True)
     final.write_bytes(b"final")
+    _journal(tmp_path).downloaded(_RUN_ID, _PROFILE, _FILE, str(source))
     _journal(tmp_path).postprocessing(_RUN_ID, _PROFILE, _FILE, str(final))
-    mixes: list[Any] = []
-
-    def mix(*args: Any, **kwargs: Any) -> None:
-        mixes.append((args, kwargs))
-        raise AssertionError("the recorded final must not be rendered again")
-
-    monkeypatch.setattr(batch.overlay, "mix", mix)
 
     outcomes = _resume(
         tmp_path,
@@ -590,14 +663,13 @@ def test_recorded_final_is_published_without_postprocessing_again(
     )
 
     assert outcomes[0].status == "done"
-    assert mixes == []
-    assert _item_rows(tmp_path)[0].status == "done"
+    assert _item_rows(tmp_path)[0].status == "postprocessing"
     stock = tmp_path / "content" / "dating" / "ru" / _FILE
-    assert stock.read_bytes() == b"final"
-    assert [path.name for path in stock.parent.iterdir()] == [_FILE]
+    assert not stock.exists()
+    assert not stock.parent.exists()
 
 
-def test_published_item_is_reconciled_and_the_cursor_does_not_move_back(
+def test_legacy_postprocessing_item_keeps_the_cursor_and_the_stock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     make_profile(tmp_path / "profiles")
@@ -631,8 +703,6 @@ def test_published_item_is_reconciled_and_the_cursor_does_not_move_back(
         encoding="utf-8",
     )
     writer = _Writer()
-    audios: list[Path | None] = []
-    _patch_media(monkeypatch, audios)
 
     outcomes = _resume(
         tmp_path,
@@ -643,10 +713,9 @@ def test_published_item_is_reconciled_and_the_cursor_does_not_move_back(
 
     assert outcomes[0].status == "done"
     assert writer.calls == 0
-    assert audios == []
     assert stock.read_bytes() == b"final"
     assert json.loads(cursor.read_text(encoding="utf-8"))["last_look_id"] == "c02"
-    assert _item_rows(tmp_path)[0].status == "done"
+    assert _item_rows(tmp_path)[0].status == "postprocessing"
 
 
 def test_lost_server_fails_the_run_without_renting_again(
@@ -682,7 +751,7 @@ def test_lost_server_fails_the_run_without_renting_again(
     assert server.status == generator_servers.LOST
 
 
-def test_destroyed_server_leaves_downloaded_items_to_postprocessing(
+def test_destroyed_server_leaves_downloaded_items_to_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     make_profile(tmp_path / "profiles")
@@ -696,7 +765,7 @@ def test_destroyed_server_leaves_downloaded_items_to_postprocessing(
     journal.downloaded(_RUN_ID, _PROFILE, _FILE, str(source))
     journal.submitted(_RUN_ID, _PROFILE, failed_file, "gone", 1, "c1")
     _destroy_server(tmp_path, server_id)
-    _patch_media(monkeypatch, [])
+    _patch_store(monkeypatch)
 
     outcomes = _resume(
         tmp_path,
@@ -705,11 +774,11 @@ def test_destroyed_server_leaves_downloaded_items_to_postprocessing(
     )
 
     rows = {row.file: row for row in _item_rows(tmp_path)}
-    assert rows[_FILE].status == "done"
+    assert rows[_FILE].status == "downloaded"
     assert rows[failed_file].status == "failed"
     assert rows[failed_file].error == "сервер профиля уничтожен до завершения элемента"
     assert (outcomes[0].generated, outcomes[0].failed) == (1, 1)
-    assert (tmp_path / "content" / "dating" / "ru" / _FILE).is_file()
+    assert not (tmp_path / "content" / "dating" / "ru" / _FILE).exists()
 
 
 def test_destroyed_chunk_server_does_not_fail_a_live_chunk(
@@ -729,7 +798,7 @@ def test_destroyed_chunk_server_does_not_fail_a_live_chunk(
     _destroy_server(tmp_path, destroyed_server)
     transport = _Transport()
     provider = _Provider(["c2"])
-    _patch_media(monkeypatch, [])
+    _patch_store(monkeypatch)
 
     outcomes = _resume(
         tmp_path,
@@ -740,7 +809,7 @@ def test_destroyed_chunk_server_does_not_fail_a_live_chunk(
     rows = {row.file: row for row in _item_rows(tmp_path)}
     assert rows[failed_file].status == "failed"
     assert rows[failed_file].error == "сервер профиля уничтожен до завершения элемента"
-    assert rows[live_file].status == "done"
+    assert rows[live_file].status == "downloaded"
     assert (outcomes[0].generated, outcomes[0].failed) == (1, 1)
     assert transport.submitted == ["prompt-1"]
     assert provider.destroyed == ["c2"]
@@ -814,14 +883,12 @@ def test_rebuilt_report_keeps_every_item_and_the_usual_run_shape(
     failed_file = f"{_SLUG}_{_RUN_ID}_002.mp4"
     _start_run(tmp_path, (_item(_FILE), _item(failed_file, look_id="c02")))
     run_dir = _run_dir(tmp_path)
-    final = run_dir / "final" / _FILE
-    final.parent.mkdir(parents=True)
-    final.write_bytes(b"final")
+    source = run_dir / "source" / _FILE
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"source")
     journal = _journal(tmp_path)
-    journal.postprocessing(_RUN_ID, _PROFILE, _FILE, str(final))
-    journal.published(_RUN_ID, _PROFILE, _FILE)
+    journal.downloaded(_RUN_ID, _PROFILE, _FILE, str(source))
     journal.failed(_RUN_ID, _PROFILE, failed_file, "нет результата")
-    _patch_media(monkeypatch, [])
 
     outcomes = _resume(
         tmp_path,
@@ -836,5 +903,5 @@ def test_rebuilt_report_keeps_every_item_and_the_usual_run_shape(
     assert report["count"] == 1
     assert [item["file"] for item in report["items"]] == [_FILE, failed_file]
     assert [item["status"] for item in report["items"]] == ["done", "failed"]
-    assert report["totals"] == {"generated": 1, "failed": 1, "bytes": 5}
+    assert report["totals"] == {"generated": 1, "failed": 1, "bytes": 6}
     assert report["finished_at"] is not None

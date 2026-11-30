@@ -365,7 +365,7 @@ def test_vast_produces_the_group_and_reads_its_report(
     ]
     artifact = artifacts[0]
     assert artifact.item == f"dating_profile_2_{_RUN_ID}_001.mp4"
-    assert artifact.meta["status"] == "done"
+    assert artifact.meta["status"] == "downloaded"
     assert artifact.meta["look_id"] == "c01"
     assert artifact.meta["server"] == {
         "contract_id": "42",
@@ -474,7 +474,7 @@ def test_vast_rejects_report_items_of_another_profile(
     assert artifact.profile == "dating/profile_2"
     assert artifact.item == f"dating_profile_2_{_RUN_ID}_001.mp4"
     assert artifact.path == (
-        tmp_path / "generated" / "ru" / "dating_profile_2" / _RUN_ID / "final" / artifact.item
+        tmp_path / "generated" / "ru" / "dating_profile_2" / _RUN_ID / "source" / artifact.item
     )
     assert artifact.meta["status"] == "failed"
     assert artifact.meta["error"] == "нет отчёта генератора"
@@ -505,7 +505,7 @@ def test_vast_never_takes_a_file_path_from_the_report(
     artifact = artifacts[0]
     assert artifact.item == f"dating_profile_2_{_RUN_ID}_001.mp4"
     assert artifact.path.parent == (
-        tmp_path / "generated" / "ru" / "dating_profile_2" / _RUN_ID / "final"
+        tmp_path / "generated" / "ru" / "dating_profile_2" / _RUN_ID / "source"
     )
     assert artifact.meta["status"] == "failed"
     assert artifact.meta["error"] == "нет отчёта генератора"

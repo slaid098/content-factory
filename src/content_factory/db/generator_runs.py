@@ -29,12 +29,23 @@ PLANNED = "planned"
 QUEUED = "queued"
 DOWNLOADED = "downloaded"
 POSTPROCESSING = "postprocessing"
+TEXT_RUNNING = "text_running"
+TEXT_READY = "text_ready"
+ASSEMBLING = "assembling"
 ITEM_DONE = "done"
 ITEM_FAILED = "failed"
 
 _UNFINISHED_RUN_STATUSES = (RUNNING,)
 TERMINAL_ITEM_STATUSES = (ITEM_DONE, ITEM_FAILED)
 PENDING_ITEM_STATUSES = (PLANNED, QUEUED)
+GENERATION_DONE_STATUSES = (
+    DOWNLOADED,
+    POSTPROCESSING,
+    TEXT_RUNNING,
+    TEXT_READY,
+    ASSEMBLING,
+    ITEM_DONE,
+)
 
 _RUN_COLUMNS = (
     "run_id, status, profiles, count, content_type, started_at, updated_at, finished_at, error"
@@ -104,6 +115,42 @@ _REQUEUE = """
 UPDATE generator_items
 SET status = ?, source_path = NULL, error = NULL, updated_at = ?
 WHERE run_id = ? AND profile = ? AND file = ?
+"""
+
+_CLAIM = """
+UPDATE generator_items
+SET status = ?, error = NULL, updated_at = ?
+WHERE run_id = ? AND profile = ? AND file = ? AND status = ?
+"""
+
+_RELEASE = """
+UPDATE generator_items
+SET status = ?, error = ?, updated_at = ?
+WHERE run_id = ? AND profile = ? AND file = ? AND status = ?
+"""
+
+_TEXT_READY = """
+UPDATE generator_items
+SET status = ?, error = NULL, updated_at = ?
+WHERE run_id = ? AND profile = ? AND file = ? AND status = ?
+"""
+
+_ASSEMBLED = """
+UPDATE generator_items
+SET status = ?, final_path = ?, error = NULL, updated_at = ?
+WHERE run_id = ? AND profile = ? AND file = ? AND status = ?
+"""
+
+_RELEASE_STALE_TEXT = """
+UPDATE generator_items
+SET status = ?, error = ?, updated_at = ?
+WHERE status = ? AND updated_at < ?
+"""
+
+_RELEASE_STALE_ASSEMBLY = """
+UPDATE generator_items
+SET status = ?, error = ?, updated_at = ?
+WHERE status = ? AND updated_at < ?
 """
 
 
@@ -230,6 +277,121 @@ def mark_downloaded(
     )
 
 
+def claim_text(
+    connection: Connection,
+    *,
+    run_id: str,
+    profile: str,
+    file: str,
+    now: str,
+) -> bool:
+    """Take one downloaded item for the text step.
+
+    The status check lives inside the ``UPDATE``: two processes cannot claim
+    the same item, and the second one gets ``False``.
+
+    Returns:
+        ``True`` when this call moved the item from ``downloaded`` to
+        ``text_running``.
+    """
+    return _claimed(
+        connection,
+        run_id=run_id,
+        profile=profile,
+        file=file,
+        expected=DOWNLOADED,
+        status=TEXT_RUNNING,
+        now=now,
+    )
+
+
+def mark_text_ready(
+    connection: Connection,
+    *,
+    run_id: str,
+    profile: str,
+    file: str,
+    now: str,
+) -> bool:
+    """Move a claimed item from ``text_running`` to ``text_ready``."""
+    return _transition(
+        connection,
+        _TEXT_READY,
+        (TEXT_READY, now, run_id, profile, file, TEXT_RUNNING),
+    )
+
+
+def release_text(
+    connection: Connection,
+    *,
+    run_id: str,
+    profile: str,
+    file: str,
+    error: str,
+    now: str,
+) -> bool:
+    """Return a claimed text item to ``downloaded`` for the next tick."""
+    return _transition(
+        connection,
+        _RELEASE,
+        (DOWNLOADED, error, now, run_id, profile, file, TEXT_RUNNING),
+    )
+
+
+def claim_assembly(
+    connection: Connection,
+    *,
+    run_id: str,
+    profile: str,
+    file: str,
+    now: str,
+) -> bool:
+    """Take one text-ready item for the assembly step."""
+    return _claimed(
+        connection,
+        run_id=run_id,
+        profile=profile,
+        file=file,
+        expected=TEXT_READY,
+        status=ASSEMBLING,
+        now=now,
+    )
+
+
+def mark_assembled(
+    connection: Connection,
+    *,
+    run_id: str,
+    profile: str,
+    file: str,
+    final_path: str,
+    now: str,
+) -> bool:
+    """Move a claimed item from ``assembling`` to ``done`` with its final path."""
+    return _transition(
+        connection,
+        _ASSEMBLED,
+        (ITEM_DONE, final_path, now, run_id, profile, file, ASSEMBLING),
+    )
+
+
+def release_assembly(
+    connection: Connection,
+    *,
+    run_id: str,
+    profile: str,
+    file: str,
+    error: str,
+    now: str,
+) -> bool:
+    """Return a claimed assembly item to ``text_ready`` for the next tick."""
+    return _transition(
+        connection,
+        _RELEASE,
+        (TEXT_READY, error, now, run_id, profile, file, ASSEMBLING),
+    )
+
+
 def mark_postprocessing(
     connection: Connection,
     *,
@@ -283,6 +445,85 @@ def requeue(
     connection.execute(_REQUEUE, (QUEUED, now, run_id, profile, file))
 
 
+def release_stale(
+    connection: Connection,
+    *,
+    now: str,
+    stale_before: str,
+    error: str,
+) -> int:
+    """Release claims left by a killed tick.
+
+    ``text_running`` items return to ``downloaded`` and ``assembling`` items
+    return to ``text_ready`` when their claim is older than *stale_before*.
+    The error explains the release until the next successful step clears it.
+
+    Returns:
+        Number of released items across both queues.
+    """
+    released = 0
+    released += connection.execute(
+        _RELEASE_STALE_TEXT,
+        (DOWNLOADED, error, now, TEXT_RUNNING, stale_before),
+    ).rowcount
+    released += connection.execute(
+        _RELEASE_STALE_ASSEMBLY,
+        (TEXT_READY, error, now, ASSEMBLING, stale_before),
+    ).rowcount
+    return released
+
+
+def list_by_status(
+    connection: Connection,
+    status: str,
+    limit: int,
+    *,
+    profile: str | None = None,
+) -> list[GeneratorItemRow]:
+    """Return the oldest items of one status and, optionally, one profile.
+
+    Args:
+        connection: Open connection to the operational database.
+        status: Item status to select.
+        limit: Maximum number of rows; a non-positive limit selects nothing.
+        profile: Profile id to narrow the queue; every profile when omitted.
+
+    Returns:
+        Rows ordered by ``updated_at`` and their identity.
+    """
+    if limit <= 0:
+        return []
+    params: list[object] = [status]
+    condition = "status = ?"
+    if profile is not None:
+        condition += " AND profile = ?"
+        params.append(profile)
+    params.append(limit)
+    rows = connection.execute(
+        f"""
+        SELECT {_ITEM_COLUMNS} FROM generator_items
+        WHERE {condition}
+        ORDER BY updated_at, run_id, profile, file
+        LIMIT ?
+        """,
+        tuple(params),
+    ).fetchall()
+    return [_item_row(row) for row in rows]
+
+
+def list_profiles_by_status(connection: Connection, status: str) -> list[str]:
+    """Return the profiles that have at least one item of *status*."""
+    rows = connection.execute(
+        """
+        SELECT DISTINCT profile FROM generator_items
+        WHERE status = ?
+        ORDER BY profile
+        """,
+        (status,),
+    ).fetchall()
+    return [str(row["profile"]) for row in rows]
+
+
 def finish_run(
     connection: Connection,
     run_id: str,
@@ -331,6 +572,33 @@ def list_items(connection: Connection, run_id: str) -> list[GeneratorItemRow]:
     return [_item_row(row) for row in rows]
 
 
+def _claimed(
+    connection: Connection,
+    *,
+    run_id: str,
+    profile: str,
+    file: str,
+    expected: str,
+    status: str,
+    now: str,
+) -> bool:
+    """Move one item from *expected* to *status* when the row still has it."""
+    return _transition(
+        connection,
+        _CLAIM,
+        (status, now, run_id, profile, file, expected),
+    )
+
+
+def _transition(
+    connection: Connection,
+    statement: str,
+    params: tuple[object, ...],
+) -> bool:
+    """Run one status transition and report whether it changed a row."""
+    return connection.execute(statement, params).rowcount > 0
+
+
 def _run_row(row: Row) -> GeneratorRunRow:
     """Build one run row from a database row."""
     raw = json.loads(str(row["profiles"]))
@@ -371,9 +639,11 @@ def _item_row(row: Row) -> GeneratorItemRow:
 
 
 __all__ = [
+    "ASSEMBLING",
     "DONE",
     "DOWNLOADED",
     "FAILED",
+    "GENERATION_DONE_STATUSES",
     "ITEM_DONE",
     "ITEM_FAILED",
     "PENDING_ITEM_STATUSES",
@@ -382,18 +652,29 @@ __all__ = [
     "QUEUED",
     "RUNNING",
     "TERMINAL_ITEM_STATUSES",
+    "TEXT_READY",
+    "TEXT_RUNNING",
     "GeneratorItemRow",
     "GeneratorRunRow",
+    "claim_assembly",
+    "claim_text",
     "finish_run",
     "get_run",
     "insert_plan",
     "insert_run",
+    "list_by_status",
     "list_items",
+    "list_profiles_by_status",
     "list_unfinished_runs",
+    "mark_assembled",
     "mark_downloaded",
     "mark_failed",
     "mark_postprocessing",
     "mark_published",
     "mark_submitted",
+    "mark_text_ready",
+    "release_assembly",
+    "release_stale",
+    "release_text",
     "requeue",
 ]

@@ -15,6 +15,7 @@ from enum import StrEnum
 from content_factory.schemas.config.runtime import GeneratorConfig
 
 DEFAULT_LIMIT = 1
+DEFAULT_QUEUE_LIMIT = 5
 DEFAULT_MAX_ERRORS = 3
 DEFAULT_MAX_IDLE_TICKS = 6
 
@@ -26,6 +27,11 @@ class StepName(StrEnum):
     """
 
     GENERATION = "generation"
+    TEXT = "text"
+    ASSEMBLY = "assembly"
+
+
+_QUEUE_STEPS = frozenset({StepName.TEXT, StepName.ASSEMBLY})
 
 
 class StepMode(StrEnum):
@@ -98,23 +104,26 @@ def default_settings(
 ) -> StepSettings:
     """Return the settings of a profile without a stored row.
 
-    The step starts paused, follows the global generator goal and threshold
-    and keeps photo refill off. The guard limits are the project defaults.
+    The generation step starts paused and takes one item per tick. Text and
+    assembly are local queue ticks: they start automatically and take a small
+    batch. Every step follows the global generator goal and threshold and
+    keeps photo refill off. The guard limits are the project defaults.
 
     Args:
         profile_id: Profile identifier such as ``dating/profile_2``.
         step: Production step the settings belong to.
         config: Global generator goal and refill threshold.
     """
+    queued = step in _QUEUE_STEPS
     return StepSettings(
         profile_id=profile_id,
         step=step,
-        mode=StepMode.MANUAL,
+        mode=StepMode.AUTO if queued else StepMode.MANUAL,
         target=config.target,
         refill_at=config.refill_at,
         photo_target=0,
         photo_refill_at=0,
-        limit=DEFAULT_LIMIT,
+        limit=DEFAULT_QUEUE_LIMIT if queued else DEFAULT_LIMIT,
         max_errors=DEFAULT_MAX_ERRORS,
         max_idle_ticks=DEFAULT_MAX_IDLE_TICKS,
     )
@@ -124,6 +133,7 @@ __all__ = [
     "DEFAULT_LIMIT",
     "DEFAULT_MAX_ERRORS",
     "DEFAULT_MAX_IDLE_TICKS",
+    "DEFAULT_QUEUE_LIMIT",
     "EMPTY_STATE",
     "StepMode",
     "StepName",
