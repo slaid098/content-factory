@@ -3,8 +3,10 @@
 The migration creates ``step_settings`` and ``step_state`` and replaces
 ``profile_settings``. Every old row becomes the ``generation`` step of its
 profile: ``refill_enabled = 1`` maps to ``auto``, everything else to
-``manual``. The old table is dropped only after the copy, and a database that
-never had it passes through untouched.
+``manual``. A disabled goal (``NULL`` or zero) also zeroes its threshold, so
+every migrated row satisfies the ``target = 0`` implies ``refill_at = 0``
+invariant of the API. The old table is dropped only after the copy, and a
+database that never had it passes through untouched.
 """
 
 from __future__ import annotations
@@ -56,7 +58,10 @@ INSERT INTO step_settings (
 )
 SELECT profile_id, 'generation',
        CASE WHEN refill_enabled = 1 THEN 'auto' ELSE 'manual' END,
-       COALESCE(target, 0), COALESCE(refill_at, 0), {photo_target}, {photo_refill_at},
+       COALESCE(target, 0),
+       CASE WHEN COALESCE(target, 0) = 0 THEN 0 ELSE COALESCE(refill_at, 0) END,
+       {photo_target},
+       CASE WHEN {photo_target} = 0 THEN 0 ELSE {photo_refill_at} END,
        1, 3, 6, updated_at
 FROM profile_settings
 WHERE TRUE

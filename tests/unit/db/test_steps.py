@@ -193,6 +193,8 @@ def test_migration_moves_legacy_profile_settings(tmp_path: Path) -> None:
                 ("dating/profile_1", 1, 5, 1, 10, 4, _NOW),
                 ("dating/profile_2", 0, 7, 2, None, None, _NOW),
                 ("dating/profile_3", 1, None, None, 0, 0, _NOW),
+                ("dating/profile_4", 0, None, 3, 0, 0, _NOW),
+                ("dating/profile_5", 1, 0, 4, 0, 0, _NOW),
             ],
         )
         legacy.commit()
@@ -205,6 +207,8 @@ def test_migration_moves_legacy_profile_settings(tmp_path: Path) -> None:
         first = get_settings(connection, "dating/profile_1", StepName.GENERATION, _CONFIG)
         second = get_settings(connection, "dating/profile_2", StepName.GENERATION, _CONFIG)
         third = get_settings(connection, "dating/profile_3", StepName.GENERATION, _CONFIG)
+        fourth = get_settings(connection, "dating/profile_4", StepName.GENERATION, _CONFIG)
+        fifth = get_settings(connection, "dating/profile_5", StepName.GENERATION, _CONFIG)
         assert first.mode is StepMode.AUTO
         assert (first.target, first.refill_at) == (5, 1)
         assert (first.photo_target, first.photo_refill_at) == (10, 4)
@@ -213,5 +217,9 @@ def test_migration_moves_legacy_profile_settings(tmp_path: Path) -> None:
         assert (second.photo_target, second.photo_refill_at) == (0, 0)
         assert third.mode is StepMode.AUTO
         assert (third.target, third.refill_at) == (0, 0)
+        assert fourth.mode is StepMode.MANUAL
+        assert (fourth.target, fourth.refill_at) == (0, 0)
+        assert fifth.mode is StepMode.AUTO
+        assert (fifth.target, fifth.refill_at) == (0, 0)
     finally:
         connection.close()
