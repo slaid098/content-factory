@@ -52,6 +52,10 @@ from content_factory.services.titles.text import (
 
 _NOW = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
 _SECRET = "test-secret"
+_CYRILLIC_TAG = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "абвгдежзийклмнопрстуфхцчшщ",
+)
 
 
 def _settings(**overrides: object) -> TitlesSettings:
@@ -872,6 +876,10 @@ def test_titles_settings_error_does_not_repeat_key(monkeypatch: pytest.MonkeyPat
 # --- assign_titles ----------------------------------------------------------
 
 
+def _cyrillic_tag(tag: str) -> str:
+    return tag[:6].translate(_CYRILLIC_TAG)
+
+
 def _patch_generation(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -907,7 +915,7 @@ def _patch_generation(
         if variants is not None:
             return variants[tag]
         if language in {"ru", "uk", "kk", "bg", "sr", "mk", "be"}:
-            return (f"Свет кадра {tag[:6]}",)
+            return (f"Свет кадра {_cyrillic_tag(tag)}",)
         return (f"Morning light {tag[:6]}",)
 
     monkeypatch.setattr(titles_service, "extract_frames", fake_extract)
@@ -1020,14 +1028,14 @@ def test_assign_titles_takes_first_free_valid_variant(
     sha256 = "a" * 64
     _patch_generation(
         monkeypatch,
-        variants={sha256: ("Коротко", "Свет кадра aaaaaa")},
+        variants={sha256: ("Коротко", "Свет кадра аааааа")},
     )
     _stock(tmp_path, "ru", sha256)
 
     result = assign_titles(tmp_path, _settings(), now=_NOW)
 
     assert result == TitlePassResult(candidates=1, titled=1, skipped=0)
-    assert load_titles(_db_path(tmp_path), [sha256]) == {sha256: "Свет кадра aaaaaa"}
+    assert load_titles(_db_path(tmp_path), [sha256]) == {sha256: "Свет кадра аааааа"}
 
 
 def test_assign_titles_skips_title_equal_to_description(
@@ -1096,10 +1104,10 @@ def test_assign_titles_moves_to_next_variant_on_norm_collision(
 ) -> None:
     sha256 = "a" * 64
     db_path = _db_path(tmp_path)
-    add_title(db_path, "c" * 64, "Свет кадра aaaaaa")
+    add_title(db_path, "c" * 64, "Свет кадра аааааа")
     _patch_generation(
         monkeypatch,
-        variants={sha256: ("Свет кадра aaaaaa", "Новое название утра")},
+        variants={sha256: ("Свет кадра аааааа", "Новое название утра")},
     )
     _stock(tmp_path, "ru", sha256)
 
@@ -1115,8 +1123,8 @@ def test_assign_titles_skips_when_every_variant_is_taken(
 ) -> None:
     sha256 = "a" * 64
     db_path = _db_path(tmp_path)
-    add_title(db_path, "c" * 64, "Свет кадра aaaaaa")
-    _patch_generation(monkeypatch, variants={sha256: ("Свет кадра aaaaaa",)})
+    add_title(db_path, "c" * 64, "Свет кадра аааааа")
+    _patch_generation(monkeypatch, variants={sha256: ("Свет кадра аааааа",)})
     file_path = _stock(tmp_path, "ru", sha256)[0]
 
     result = assign_titles(tmp_path, _settings(), now=_NOW)
@@ -1161,7 +1169,7 @@ def test_assign_titles_continues_after_one_file_error(
     result = assign_titles(tmp_path, _settings(), now=_NOW)
 
     assert result == TitlePassResult(candidates=2, titled=1, skipped=1)
-    assert load_titles(_db_path(tmp_path), ["a" * 64, "b" * 64]) == {"b" * 64: "Свет кадра bbbbbb"}
+    assert load_titles(_db_path(tmp_path), ["a" * 64, "b" * 64]) == {"b" * 64: "Свет кадра бббббб"}
 
 
 def test_assign_titles_skips_unnormalizable_option(
@@ -1170,7 +1178,7 @@ def test_assign_titles_skips_unnormalizable_option(
     log_records: list[dict[str, Any]],
 ) -> None:
     sha256 = "a" * 64
-    _patch_generation(monkeypatch, variants={sha256: ("Свет кадра aaaaaa",)})
+    _patch_generation(monkeypatch, variants={sha256: ("Свет кадра аааааа",)})
     _stock(tmp_path, "ru", sha256)
 
     def broken_key(title: str) -> str:
@@ -1232,7 +1240,7 @@ def test_assign_titles_updates_recent_titles_during_pass(
     assign_titles(tmp_path, _settings(), now=_NOW)
 
     assert calls[0]["recent"] == []
-    assert calls[1]["recent"] == ["Свет кадра aaaaaa"]
+    assert calls[1]["recent"] == ["Свет кадра аааааа"]
 
 
 def test_assign_titles_does_not_swallow_database_errors(
