@@ -21,6 +21,7 @@ import yaml
 
 from content_factory.exceptions.generator import GeneratorError, ProfileError
 from content_factory.schemas.generator.pipeline import Layer, RecipeProfile
+from content_factory.schemas.generator.server import RentOptions as _RentOptions
 from content_factory.services import production
 from content_factory.utils.profiles import (
     read_profile_language,
@@ -59,17 +60,6 @@ class _Look:
     id: str
     values: Mapping[str, object]
     prompt: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _RentOptions:
-    """Vast.ai offer filters of one profile."""
-
-    disk_space: int = 80
-    gpu_ram: int = 30
-    inet_down: int = 500
-    inet_up_cost: float = 0.004
-    inet_down_cost: float = 0.004
 
 
 @dataclass(frozen=True, slots=True)

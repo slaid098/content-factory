@@ -422,7 +422,7 @@ def test_prefect_profile_refill_deployment_contract() -> None:
     assert callable(module.profile_refill)
 
 
-def test_prefect_declares_six_deployments() -> None:
+def test_prefect_declares_seven_deployments() -> None:
     names = [deployment["name"] for deployment in _load("prefect.yaml")["deployments"]]
 
     assert names == [
@@ -430,6 +430,7 @@ def test_prefect_declares_six_deployments() -> None:
         "titles",
         "profile_refill",
         "generate_batch",
+        "overlay_batch",
         "profiles_describe",
         "generator_recovery",
     ]
