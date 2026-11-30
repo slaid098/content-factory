@@ -18,27 +18,29 @@ from pathlib import Path
 from loguru import logger
 
 from content_factory.config.settings import GeneratorSettings, load_generator_settings
-from content_factory.constants import DB_DIR, DB_FILENAME, GENERATED_DIR, PROFILES_DIR
-from content_factory.db.server_journal import ServerJournal
+from content_factory.constants import GENERATED_DIR, PROFILES_DIR
 from content_factory.exceptions.generator import GeneratorError
-from content_factory.schemas.generator.overlay import OverlayPlan, OverlayPlanItem, OverlayRun
+from content_factory.schemas.generator.overlay import (
+    OverlayPlan,
+    OverlayPlanItem,
+    OverlayProfile,
+    OverlayRun,
+)
+from content_factory.schemas.generator.server import RentProfile
 from content_factory.services.generator import comfy, media
 from content_factory.services.generator.comfy import _ClientFactory, _ServerSession
-from content_factory.services.generator.overlay_pack import package_overlays
+from content_factory.services.generator.overlay_archive import package_overlays
 from content_factory.services.generator.overlay_plan import (
     build_overlay_workflow,
     plan_overlay,
 )
-from content_factory.services.generator.overlay_profiles import (
-    OverlayProfile,
-    load_overlay_profile,
-)
+from content_factory.services.generator.overlay_profiles import load_overlay_profile
 from content_factory.services.generator.overlay_quality import bright_share, rejection_reason
 from content_factory.services.generator.plan import _PlannedItem, attempt_seed
 from content_factory.services.generator.profiles import _Look
-from content_factory.services.generator.vast import VastSession
+from content_factory.services.generator.session_factory import _production_sessions
 
-_SessionFactory = Callable[[OverlayProfile, GeneratorSettings], _ServerSession]
+_SessionFactory = Callable[[RentProfile, GeneratorSettings], _ServerSession]
 _QA_ATTEMPTS = 3
 _REPORT = "run.json"
 
@@ -80,38 +82,21 @@ def generate_overlays(
     profile = load_overlay_profile(profile_name, data_dir / PROFILES_DIR)
     plan = plan_overlay(profile, _run_id())
     videos_dir = profile.dir / "videos"
-    if not dry_run:
-        videos_dir.mkdir(parents=True, exist_ok=True)
+    if dry_run:
+        return _dry_run(profile, plan, videos_dir, force=force)
+    videos_dir.mkdir(parents=True, exist_ok=True)
     existing, _ = _scan_existing(profile, plan, videos_dir, force=force)
     missing = tuple(item for item in plan.items if (videos_dir / item.filename) not in existing)
-    if dry_run:
-        return OverlayRun(
-            plan=plan,
-            accepted=existing,
-            rejected=_scan_existing(profile, plan, videos_dir, force=False)[1],
-            skipped=(),
-            densities=_densities(profile, plan),
-            dry_run=True,
-        )
-    failures: list[tuple[Path, str]] = []
-    if missing:
-        (data_dir / GENERATED_DIR).mkdir(parents=True, exist_ok=True)
-        media.ensure_free_space(data_dir / GENERATED_DIR)
-        run_settings = settings or load_generator_settings()
-        session = _session_factory(data_dir, plan, session_factory)(profile, run_settings)
-        results = _run_missing(
-            profile,
-            plan,
-            missing,
-            videos_dir,
-            session,
-            run_settings,
-            client_factory,
-        )
-        for item in missing:
-            result = _result_of(results, item)
-            if result is not None and result.error:
-                failures.append((videos_dir / item.filename, result.error))
+    failures = _generate_missing(
+        profile,
+        plan,
+        missing,
+        videos_dir,
+        data_dir,
+        settings,
+        session_factory,
+        client_factory,
+    )
     accepted, rejected = _scan_existing(profile, plan, videos_dir, force=False)
     rejected = (*rejected, *failures)
     densities = _densities(profile, plan)
@@ -136,6 +121,60 @@ def generate_overlays(
         archive=str(package.archive),
     ).info("Overlay-партия упакована")
     return run
+
+
+def _dry_run(
+    profile: OverlayProfile,
+    plan: OverlayPlan,
+    videos_dir: Path,
+    *,
+    force: bool,
+) -> OverlayRun:
+    """Measure the clips already on disk and return the plan without network."""
+    accepted, _ = _scan_existing(profile, plan, videos_dir, force=force)
+    _, rejected = _scan_existing(profile, plan, videos_dir, force=False)
+    return OverlayRun(
+        plan=plan,
+        accepted=accepted,
+        rejected=rejected,
+        skipped=(),
+        densities=_densities(profile, plan),
+        dry_run=True,
+    )
+
+
+def _generate_missing(
+    profile: OverlayProfile,
+    plan: OverlayPlan,
+    missing: Sequence[OverlayPlanItem],
+    videos_dir: Path,
+    data_dir: Path,
+    settings: GeneratorSettings | None,
+    session_factory: _SessionFactory | None,
+    client_factory: _ClientFactory | None,
+) -> list[tuple[Path, str]]:
+    """Generate *missing* clips on one server and return their failures."""
+    if not missing:
+        return []
+    (data_dir / GENERATED_DIR).mkdir(parents=True, exist_ok=True)
+    media.ensure_free_space(data_dir / GENERATED_DIR)
+    run_settings = settings or load_generator_settings()
+    session = _session_factory(data_dir, plan, session_factory)(profile, run_settings)
+    results = _run_missing(
+        profile,
+        plan,
+        missing,
+        videos_dir,
+        session,
+        run_settings,
+        client_factory,
+    )
+    failures: list[tuple[Path, str]] = []
+    for item in missing:
+        result = _result_of(results, item)
+        if result is not None and result.error:
+            failures.append((videos_dir / item.filename, result.error))
+    return failures
 
 
 def _run_missing(
@@ -196,12 +235,7 @@ def _session_factory(
     """Return the injected factory or the journal-backed Vast.ai factory."""
     if injected is not None:
         return injected
-    journal = ServerJournal(data_dir / DB_DIR / DB_FILENAME)
-
-    def create(profile: OverlayProfile, settings: GeneratorSettings) -> VastSession:
-        return VastSession(profile, settings, journal=journal, run_id=plan.run_id)
-
-    return create
+    return _production_sessions(data_dir, plan.run_id)
 
 
 def _store_source(path: Path, content: bytes) -> None:

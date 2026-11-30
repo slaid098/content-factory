@@ -7,9 +7,13 @@ reach the delivery API, the archive or the partner stock.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
+
+from content_factory.schemas.generator.server import RentOptions
 
 
 class DensityClass(StrEnum):
@@ -38,6 +42,44 @@ class PromptConflict:
     other_line: int
     ratio: float
     blocking: bool
+
+
+@dataclass(frozen=True, slots=True)
+class OverlayProfile:
+    """Validated overlay profile, ready to plan and generate clips.
+
+    The fields ``name``, ``gpu``, ``image``, ``max_cost`` and ``rent`` are
+    exactly what :class:`~content_factory.services.generator.vast.VastSession`
+    reads, so the same rental, journal and teardown code serves overlays.
+    """
+
+    name: str
+    dir: Path
+    count: int
+    width: int
+    height: int
+    frames: int
+    frames_jitter: int
+    fps: int
+    image: str
+    gpu: str
+    max_cost: float
+    rent: RentOptions
+    workflow: Mapping[str, Any]
+    prompts: tuple[str, ...]
+    min_density: float
+    negative_prompt: str | None = None
+    cfg: float | None = None
+
+    @property
+    def seconds(self) -> float:
+        """Return the nominal clip length in seconds."""
+        return self.frames / self.fps
+
+    @property
+    def slug(self) -> str:
+        """Return the name safe for a file name, such as ``overlay_profile_17``."""
+        return self.name.replace("/", "_")
 
 
 @dataclass(frozen=True, slots=True)

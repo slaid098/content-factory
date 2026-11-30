@@ -15,17 +15,16 @@ from pathlib import Path
 
 from content_factory.constants import GENERATED_DIR
 from content_factory.exceptions.generator import GeneratorError
-from content_factory.schemas.generator.overlay import OverlayPackage
+from content_factory.schemas.generator.overlay import OverlayPackage, OverlayProfile
 from content_factory.services.generator import media
-from content_factory.services.generator.overlay_profiles import OverlayProfile
 
 OUT_WIDTH = 1080
 OUT_HEIGHT = 1920
-PREVIEW_WIDTH = 540
-PREVIEW_HEIGHT = 960
-CRF = "20"
-PREVIEW_CRF = "23"
-PREVIEW_SECONDS = 1.0
+_PREVIEW_WIDTH = 540
+_PREVIEW_HEIGHT = 960
+_CRF = "20"
+_PREVIEW_CRF = "23"
+_PREVIEW_SECONDS = 1.0
 _WORKERS = 2
 
 
@@ -91,7 +90,7 @@ def _upscale_one(source: Path, target: Path) -> None:
             "-c:v",
             "libx264",
             "-crf",
-            CRF,
+            _CRF,
             "-preset",
             "medium",
             "-pix_fmt",
@@ -134,15 +133,15 @@ def _write_preview(clips: Sequence[Path], directory: Path) -> Path:
                 "-ss",
                 "1",
                 "-t",
-                f"{PREVIEW_SECONDS:g}",
+                f"{_PREVIEW_SECONDS:g}",
                 "-i",
                 str(source),
                 "-vf",
-                f"scale={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}:flags=lanczos",
+                f"scale={_PREVIEW_WIDTH}:{_PREVIEW_HEIGHT}:flags=lanczos",
                 "-c:v",
                 "libx264",
                 "-crf",
-                PREVIEW_CRF,
+                _PREVIEW_CRF,
                 "-preset",
                 "veryfast",
                 "-pix_fmt",

@@ -11,75 +11,39 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from content_factory.exceptions.generator import ProfileError
+from content_factory.schemas.generator.overlay import OverlayProfile
+from content_factory.schemas.generator.server import RentOptions
 from content_factory.services.generator.overlay_prompts import read_prompts, validate_prompts
 from content_factory.services.generator.profiles import (
     _SHARED_DIR,
     _WORKFLOWS_DIR,
-    _RentOptions,
+    _optional_text,
+    _read_yaml,
     profile_dir,
 )
 
 OVERLAY_CATEGORY = "overlay"
-OVERLAY_WORKFLOW = "workflow-overlay.json"
 DEFAULT_MIN_DENSITY = 3.0
-DEFAULT_WIDTH = 384
-DEFAULT_HEIGHT = 672
-DEFAULT_FRAMES = 89
-DEFAULT_FPS = 18
-DEFAULT_GPU = "L40S"
-DEFAULT_IMAGE = "ghcr.io/slaid099/video-gen-2:ltx-2.5"
-DEFAULT_MAX_COST = 1.0
+_OVERLAY_WORKFLOW = "workflow-overlay.json"
+_DEFAULT_WIDTH = 384
+_DEFAULT_HEIGHT = 672
+_DEFAULT_FRAMES = 89
+_DEFAULT_FPS = 18
+_DEFAULT_GPU = "L40S"
+_DEFAULT_IMAGE = "ghcr.io/slaid099/video-gen-2:ltx-2.5"
+_DEFAULT_MAX_COST = 1.0
 
 _MAX_SIDE = 8192
 _MAX_PIXELS = 16_777_216
 _NAME_RE = re.compile(r"^(?P<category>[a-z0-9_]+)/profile_(?P<number>\d+)$")
 _REQUIRED = ("count", "width", "height", "frames", "fps", "image", "gpu", "max_cost")
 _WORKFLOW_NODES = ("5", "8", "9", "10", "11", "15")
-
-
-@dataclass(frozen=True, slots=True)
-class OverlayProfile:
-    """Validated overlay profile, ready to plan and generate clips.
-
-    The fields ``name``, ``gpu``, ``image``, ``max_cost`` and ``rent`` are
-    exactly what :class:`~content_factory.services.generator.vast.VastSession`
-    reads, so the same rental, journal and teardown code serves overlays.
-    """
-
-    name: str
-    dir: Path
-    count: int
-    width: int
-    height: int
-    frames: int
-    frames_jitter: int
-    fps: int
-    image: str
-    gpu: str
-    max_cost: float
-    rent: _RentOptions
-    workflow: Mapping[str, Any]
-    prompts: tuple[str, ...]
-    min_density: float = DEFAULT_MIN_DENSITY
-    negative_prompt: str | None = None
-    cfg: float | None = None
-
-    @property
-    def seconds(self) -> float:
-        """Return the nominal clip length in seconds."""
-        return self.frames / self.fps
-
-    @property
-    def slug(self) -> str:
-        """Return the name safe for a file name, such as ``overlay_profile_17``."""
-        return self.name.replace("/", "_")
 
 
 def load_overlay_profile(name: str, root: Path) -> OverlayProfile:
@@ -182,17 +146,6 @@ def next_profile_name(root: Path) -> str:
     return f"{OVERLAY_CATEGORY}/profile_{max(numbers, default=0) + 1}"
 
 
-def _read_yaml(path: Path) -> dict[str, Any]:
-    """Read a profile YAML or raise a domain error."""
-    try:
-        payload = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as ex:
-        raise ProfileError(f"не удалось прочитать {path}: {ex}") from ex
-    if not isinstance(payload, dict):
-        raise ProfileError(f"в {path} ожидался словарь")
-    return payload
-
-
 def _write_yaml(path: Path, payload: Mapping[str, Any]) -> None:
     """Write a profile YAML with stable key order and UTF-8 text."""
     path.write_text(
@@ -205,14 +158,14 @@ def _profile_yaml(count: int) -> dict[str, Any]:
     """Return the parameters of a new overlay profile."""
     return {
         "count": count,
-        "width": DEFAULT_WIDTH,
-        "height": DEFAULT_HEIGHT,
-        "frames": DEFAULT_FRAMES,
+        "width": _DEFAULT_WIDTH,
+        "height": _DEFAULT_HEIGHT,
+        "frames": _DEFAULT_FRAMES,
         "frames_jitter": 0,
-        "fps": DEFAULT_FPS,
-        "gpu": DEFAULT_GPU,
-        "image": DEFAULT_IMAGE,
-        "max_cost": DEFAULT_MAX_COST,
+        "fps": _DEFAULT_FPS,
+        "gpu": _DEFAULT_GPU,
+        "image": _DEFAULT_IMAGE,
+        "max_cost": _DEFAULT_MAX_COST,
         "disk_space": 80,
         "gpu_ram": 30,
         "inet_down": 500,
@@ -221,7 +174,8 @@ def _profile_yaml(count: int) -> dict[str, Any]:
         "min_density": DEFAULT_MIN_DENSITY,
         "title": f"Оверлеи: {count} клипов плотных частиц на чёрном фоне",
         "summary": (
-            f"{count} беззвучных клипов 384x672 на {DEFAULT_FRAMES} кадров при {DEFAULT_FPS} fps: "
+            f"{count} беззвучных клипов 384x672 на {_DEFAULT_FRAMES} кадров "
+            f"при {_DEFAULT_FPS} fps: "
             "частицы заполняют кадр, фон чистый чёрный."
         ),
     }
@@ -251,7 +205,7 @@ def _parse_name(name: str) -> tuple[str, int]:
 
 def _read_workflow(root: Path) -> Mapping[str, Any]:
     """Read the shared overlay graph and require every node the builder edits."""
-    path = root / _SHARED_DIR / _WORKFLOWS_DIR / OVERLAY_WORKFLOW
+    path = root / _SHARED_DIR / _WORKFLOWS_DIR / _OVERLAY_WORKFLOW
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as ex:
@@ -264,9 +218,9 @@ def _read_workflow(root: Path) -> Mapping[str, Any]:
     return payload
 
 
-def _rent(data: Mapping[str, Any], name: str) -> _RentOptions:
+def _rent(data: Mapping[str, Any], name: str) -> RentOptions:
     """Read the Vast.ai offer filters of an overlay profile."""
-    return _RentOptions(
+    return RentOptions(
         disk_space=_non_negative_int(data, "disk_space", name, 80),
         gpu_ram=_non_negative_int(data, "gpu_ram", name, 30),
         inet_down=_non_negative_int(data, "inet_down", name, 500),
@@ -335,14 +289,6 @@ def _optional_float(data: Mapping[str, Any], key: str) -> float | None:
     return float(value)
 
 
-def _optional_text(path: Path) -> str | None:
-    """Return the stripped file text when the file exists and is non-empty."""
-    if not path.is_file():
-        return None
-    text = path.read_text(encoding="utf-8").strip()
-    return text or None
-
-
 def _validate_size(name: str, width: int, height: int) -> None:
     """Reject an overlay size that could exhaust memory in ffmpeg or ComfyUI."""
     if width > _MAX_SIDE or height > _MAX_SIDE or width * height > _MAX_PIXELS:
@@ -352,7 +298,6 @@ def _validate_size(name: str, width: int, height: int) -> None:
 __all__ = [
     "DEFAULT_MIN_DENSITY",
     "OVERLAY_CATEGORY",
-    "OverlayProfile",
     "create_overlay_profile",
     "load_overlay_profile",
     "next_profile_name",

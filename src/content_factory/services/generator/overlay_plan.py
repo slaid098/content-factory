@@ -15,13 +15,13 @@ import random
 from collections.abc import Callable
 from typing import Any
 
-from content_factory.schemas.generator.overlay import OverlayPlan, OverlayPlanItem
-from content_factory.services.generator.overlay_profiles import OverlayProfile
-from content_factory.services.generator.plan import attempt_seed
+from content_factory.schemas.generator.overlay import OverlayPlan, OverlayPlanItem, OverlayProfile
+from content_factory.services.generator.plan import (
+    _jitter_frames,
+    _unique_seeds,
+    attempt_seed,
+)
 from content_factory.services.generator.workflow import _update
-
-_JITTER_STRIDE = 4
-_MAX_SEED = 2**48
 
 
 def plan_overlay(profile: OverlayProfile, run_id: str) -> OverlayPlan:
@@ -116,26 +116,6 @@ def _seed_from(prompts: tuple[str, ...]) -> int:
     """Derive a stable random seed from the prompt list."""
     digest = hashlib.sha256("\n".join(prompts).encode("utf-8")).digest()
     return int.from_bytes(digest[:8], "big")
-
-
-def _unique_seeds(count: int, rng: random.Random) -> list[int]:
-    """Return *count* different seeds in ``1..2**48-1``."""
-    seeds: list[int] = []
-    seen: set[int] = set()
-    while len(seeds) < count:
-        seed = rng.randrange(1, _MAX_SEED)
-        if seed not in seen:
-            seen.add(seed)
-            seeds.append(seed)
-    return seeds
-
-
-def _jitter_frames(base: int, jitter: int, rng: random.Random) -> int:
-    """Return a length of ``base ± steps*4`` frames, never above zero."""
-    steps = max(0, int(jitter)) // _JITTER_STRIDE
-    if steps == 0:
-        return base
-    return max(1, base + _JITTER_STRIDE * rng.randint(-steps, steps))
 
 
 __all__ = ["build_overlay_workflow", "overlay_builder", "plan_overlay"]

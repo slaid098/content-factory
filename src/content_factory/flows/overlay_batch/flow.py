@@ -10,7 +10,7 @@ from content_factory.constants import DB_DIR
 from content_factory.db.lock import GENERATOR_LOCK, lock_path, try_acquire
 from content_factory.exceptions.generator import GeneratorBusyError
 from content_factory.schemas.generator.overlay import OverlayRun
-from content_factory.services.generator.overlay_batch import generate_overlays
+from content_factory.services.generator import generate_overlays
 
 _FLOW = "overlay_batch"
 

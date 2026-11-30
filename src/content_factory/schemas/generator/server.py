@@ -1,8 +1,49 @@
-"""Connection details and price of one rented generator server."""
+"""Connection details, rental filters and price of one rented generator server."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Protocol
+
+
+@dataclass(frozen=True, slots=True)
+class RentOptions:
+    """Vast.ai offer filters of one generator profile."""
+
+    disk_space: int = 80
+    gpu_ram: int = 30
+    inet_down: int = 500
+    inet_up_cost: float = 0.004
+    inet_down_cost: float = 0.004
+
+
+class RentProfile(Protocol):
+    """Profile fields a rented server reads, shared by dating and overlays."""
+
+    @property
+    def name(self) -> str:
+        """Profile name used in logs."""
+        ...
+
+    @property
+    def gpu(self) -> str:
+        """GPU name required by the offers."""
+        ...
+
+    @property
+    def image(self) -> str:
+        """Docker image with ComfyUI."""
+        ...
+
+    @property
+    def max_cost(self) -> float:
+        """Hourly price ceiling of the profile."""
+        ...
+
+    @property
+    def rent(self) -> RentOptions:
+        """Disk and network filters of the offers."""
+        ...
 
 
 @dataclass(frozen=True, slots=True)

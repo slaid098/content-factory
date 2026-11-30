@@ -296,3 +296,17 @@ reason = "миграция подключается по строке из MIGRA
 check_id = "orm_in_core"
 path = "src/content_factory/services/generator/resume.py"
 reason = "адаптер восстановления: читает журнал через db-репозитории, ORM-моделей нет"
+
+# overlay_cli — отдельный CLI-вход партии оверлеев: имя следующего профиля и
+# отчёт печатаются в stdout, это контракт для агента и shell, а не лог.
+[[tool.audit.ignore]]
+check_id = "logging_style"
+path = "src/content_factory/services/generator/overlay_cli.py"
+reason = "CLI партии оверлеев: stdout — контракт вывода для агента/шелла, не логи"
+
+# Тот же CLI берёт общий generator lock через db.lock (fcntl), ORM-моделей
+# в капсуле нет: блокировка файловая, как в delivery/jobs.py и delivery/queries.py.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/generator/overlay_cli.py"
+reason = "CLI берёт общий generator lock через db.lock (fcntl); ORM-моделей нет"
