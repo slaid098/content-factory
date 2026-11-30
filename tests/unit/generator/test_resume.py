@@ -384,6 +384,42 @@ def test_resume_download_moves_the_rotation_cursor(
     assert payload["run_id"] == _RUN_ID
 
 
+def test_done_item_moves_the_cursor_past_an_earlier_downloaded_item(
+    tmp_path: Path,
+) -> None:
+    make_profile(tmp_path / "profiles")
+    done_file = _FILE
+    downloaded_file = f"{_SLUG}_{_RUN_ID}_002.mp4"
+    _start_run(
+        tmp_path,
+        (
+            _item(done_file, look_id="c03"),
+            _item(downloaded_file, look_id="c02"),
+        ),
+        count=2,
+    )
+    _journal(tmp_path).published(_RUN_ID, _PROFILE, done_file)
+    source = _run_dir(tmp_path) / "source" / downloaded_file
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"source")
+    _journal(tmp_path).downloaded(_RUN_ID, _PROFILE, downloaded_file, str(source))
+    cursor = _settings(tmp_path).output_dir / "ru" / _SLUG / "rotation.json"
+    cursor.parent.mkdir(parents=True, exist_ok=True)
+    cursor.write_text(
+        json.dumps({"last_look_id": "c01", "run_id": "old-run", "updated_at": _NOW}),
+        encoding="utf-8",
+    )
+
+    outcomes = _resume(
+        tmp_path,
+        provider=_Provider(),
+        client_factory=lambda connection: (_ for _ in ()).throw(AssertionError("no network")),
+    )
+
+    assert outcomes[0].status == "done"
+    assert json.loads(cursor.read_text(encoding="utf-8"))["last_look_id"] == "c03"
+
+
 def test_lost_prompt_is_resubmitted_with_the_next_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

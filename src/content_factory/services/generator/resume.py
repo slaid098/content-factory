@@ -300,11 +300,7 @@ def _resume_videos(
         settings.output_dir, profile.language, profile_slug(profile), run.run_id
     )
     pending = _video_results(
-        profile,
-        video_rows,
-        journal,
-        run.run_id,
-        output_dir=settings.output_dir,
+        profile, video_rows, journal, run.run_id, output_dir=settings.output_dir
     )
     results: list[comfy._JobResult] = []
     if pending:
@@ -341,6 +337,9 @@ def _video_results(
     """Journal rows whose source is still there and return the ones to regenerate."""
     pending: list[generator_runs.GeneratorItemRow] = []
     for row in rows:
+        if row.status == generator_runs.ITEM_DONE:
+            _advance_cursor(profile, output_dir, run_id, row.look_id)
+            continue
         if row.status in generator_runs.TERMINAL_ITEM_STATUSES:
             continue
         source = _source(row)
