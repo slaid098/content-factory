@@ -4,8 +4,21 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Mapping
 
-_CYRILLIC_LANGUAGES = frozenset({"ru", "uk", "kk", "bg", "sr", "mk", "be"})
+_CYRILLIC_SCRIPTS = frozenset({"CYRILLIC"})
+_LATIN_SCRIPTS = frozenset({"LATIN"})
+# Only Cyrillic languages need an entry: any other code, known or unknown,
+# expects Latin and is rejected for a Cyrillic letter.
+_LANGUAGE_SCRIPTS: Mapping[str, frozenset[str]] = {
+    "ru": _CYRILLIC_SCRIPTS,
+    "uk": _CYRILLIC_SCRIPTS,
+    "kk": _CYRILLIC_SCRIPTS,
+    "bg": _CYRILLIC_SCRIPTS,
+    "sr": _CYRILLIC_SCRIPTS,
+    "mk": _CYRILLIC_SCRIPTS,
+    "be": _CYRILLIC_SCRIPTS,
+}
 _FORBIDDEN_WORDS = frozenset({"видео", "video", "ролик", "shorts", "клип", "clip"})
 _ALLOWED_PUNCTUATION = frozenset(".,!?—:-…")
 _LINK = re.compile(
@@ -83,9 +96,10 @@ def validate_title(title: str, language: str) -> bool:
 
     A valid title is 15–70 characters long, has 2–7 words and at least one
     letter. It contains no hashtags, mentions, links, quotes or emoji, no
-    generic words such as ``видео``/``video``, and uses the script expected by
-    the language: Cyrillic for ``ru``, ``uk``, ``kk``, ``bg``, ``sr``, ``mk``
-    and ``be``, Latin for every other code.
+    generic words such as ``видео``/``video``, and every letter uses the
+    script expected by the language: Cyrillic for ``ru``, ``uk``, ``kk``,
+    ``bg``, ``sr``, ``mk`` and ``be``, Latin for every other code. A title
+    mixing scripts, including a brand name in a Cyrillic title, is rejected.
 
     Args:
         title: Candidate title text.
@@ -120,12 +134,14 @@ def _has_forbidden_word(title: str) -> bool:
 
 
 def _matches_language(title: str, language: str) -> bool:
-    """Check the script requirements of the language."""
-    has_cyrillic = any(_script(char) == "CYRILLIC" for char in title)
-    has_latin = any(_script(char) == "LATIN" for char in title)
-    if language in _CYRILLIC_LANGUAGES:
-        return has_cyrillic
-    return has_latin and not has_cyrillic
+    """Return whether every letter uses the script expected by the language.
+
+    Codes without an entry in ``_LANGUAGE_SCRIPTS`` expect Latin, so an
+    unknown code keeps the previous behaviour. Digits, spaces and punctuation
+    are not letters and do not affect the result.
+    """
+    expected = _LANGUAGE_SCRIPTS.get(language, _LATIN_SCRIPTS)
+    return all(_script(char) in expected for char in title if char.isalpha())
 
 
 def _script(char: str) -> str | None:
