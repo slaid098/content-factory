@@ -1,4 +1,4 @@
-"""Scheduled profile refill flow: defaults, stock counting and outcomes."""
+"""Scheduled profile refill flow: modes, stock counting, guard outcomes."""
 
 from __future__ import annotations
 
@@ -13,19 +13,24 @@ from tests.unit.common.profile_helpers import add_profile_photo
 
 from content_factory.db.connection import connect
 from content_factory.db.lock import GENERATOR_LOCK, lock_path, try_acquire
-from content_factory.db.profiles import upsert_refill
+from content_factory.db.steps import get_settings, get_state, upsert_settings
 from content_factory.flows.profile_refill.flow import profile_refill
+from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.content.delivery import ContentType
-from content_factory.schemas.profiles.refill import ProfileRefill
+from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings
+from content_factory.services.steps import reset_step
 
 _NOW = datetime(2026, 11, 24, 12, 0, tzinfo=UTC).isoformat()
-_VIDEO = _PHOTO = frozenset({ContentType.VIDEO})
 
 
 @pytest.fixture(autouse=True)
 def _flow_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Point the flow at an isolated data directory."""
+    """Point the flow at an isolated data directory and silence alerts."""
     monkeypatch.setenv("CONTENT_FACTORY_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        "content_factory.services.steps.service._send_trip_alert",
+        lambda _connection, _text, now: now,
+    )
 
 
 def _make_profile(
@@ -52,10 +57,34 @@ def _make_profile(
     )
 
 
-def _set_refill(root: Path, profile_id: str, refill: ProfileRefill) -> None:
+def _set_step(
+    root: Path,
+    profile_id: str,
+    *,
+    mode: StepMode = StepMode.AUTO,
+    target: int = 20,
+    refill_at: int = 2,
+    photo_target: int = 0,
+    photo_refill_at: int = 0,
+) -> None:
     connection = connect(root / "db" / "db.sqlite3")
     try:
-        upsert_refill(connection, profile_id, refill, _NOW)
+        upsert_settings(
+            connection,
+            StepSettings(
+                profile_id=profile_id,
+                step=StepName.GENERATION,
+                mode=mode,
+                target=target,
+                refill_at=refill_at,
+                photo_target=photo_target,
+                photo_refill_at=photo_refill_at,
+                limit=1,
+                max_errors=3,
+                max_idle_ticks=6,
+            ),
+            _NOW,
+        )
         connection.commit()
     finally:
         connection.close()
@@ -90,6 +119,31 @@ def _recorder(calls: list[tuple[str, int, str]]) -> Callable[[str, int, ContentT
     return start
 
 
+def _state(root: Path, profile_id: str = "dating/profile_2") -> Any:
+    connection = connect(root / "db" / "db.sqlite3")
+    try:
+        return get_state(connection, profile_id, StepName.GENERATION)
+    finally:
+        connection.close()
+
+
+def _mode(root: Path, profile_id: str = "dating/profile_2") -> StepMode:
+    connection = connect(root / "db" / "db.sqlite3")
+    try:
+        return get_settings(
+            connection,
+            profile_id,
+            StepName.GENERATION,
+            config=_config(),
+        ).mode
+    finally:
+        connection.close()
+
+
+def _config() -> GeneratorConfig:
+    return GeneratorConfig(target=20, refill_at=2)
+
+
 def test_flow_is_callable_and_named() -> None:
     assert callable(profile_refill)
     assert profile_refill.name == "profile_refill"
@@ -105,22 +159,34 @@ def test_all_profiles_disabled_start_nothing(tmp_path: Path) -> None:
     assert calls == []
 
 
+def test_manual_profile_of_the_registry_is_disabled(tmp_path: Path) -> None:
+    _make_profile(tmp_path)
+    _set_step(tmp_path, "dating/profile_2", mode=StepMode.MANUAL)
+    calls: list[tuple[str, int, str]] = []
+
+    outcome = profile_refill.fn(starter=_recorder(calls))
+
+    assert outcome == "disabled"
+    assert calls == []
+
+
 def test_enabled_profile_starts_exactly_one_batch(tmp_path: Path) -> None:
     _make_profile(tmp_path)
-    _set_refill(tmp_path, "dating/profile_2", ProfileRefill(True, 3, 1))
+    _set_step(tmp_path, "dating/profile_2", target=3, refill_at=1)
     calls: list[tuple[str, int, str]] = []
 
     outcome = profile_refill.fn(starter=_recorder(calls))
 
     assert outcome == "started:dating/profile_2"
     assert calls == [("dating/profile_2", 3, "video")]
+    assert _state(tmp_path).last_success_at is not None
 
 
 def test_only_first_profile_by_id_is_started(tmp_path: Path) -> None:
     _make_profile(tmp_path, "z", "profile_1")
     _make_profile(tmp_path, "a", "profile_1")
-    _set_refill(tmp_path, "z/profile_1", ProfileRefill(True, 2, 0))
-    _set_refill(tmp_path, "a/profile_1", ProfileRefill(True, 4, 0))
+    _set_step(tmp_path, "z/profile_1", target=2, refill_at=0)
+    _set_step(tmp_path, "a/profile_1", target=4, refill_at=0)
     calls: list[tuple[str, int, str]] = []
 
     outcome = profile_refill.fn(starter=_recorder(calls))
@@ -131,7 +197,7 @@ def test_only_first_profile_by_id_is_started(tmp_path: Path) -> None:
 
 def test_profile_with_enough_stock_is_idle(tmp_path: Path) -> None:
     _make_profile(tmp_path)
-    _set_refill(tmp_path, "dating/profile_2", ProfileRefill(True, 3, 2))
+    _set_step(tmp_path, "dating/profile_2", target=3, refill_at=2)
     _touch_stock(tmp_path, 3)
     calls: list[tuple[str, int, str]] = []
 
@@ -139,11 +205,12 @@ def test_profile_with_enough_stock_is_idle(tmp_path: Path) -> None:
 
     assert outcome == "idle"
     assert calls == []
+    assert _state(tmp_path).last_progress_at is not None
 
 
 def test_profile_at_threshold_refills_only_the_deficit(tmp_path: Path) -> None:
     _make_profile(tmp_path)
-    _set_refill(tmp_path, "dating/profile_2", ProfileRefill(True, 3, 2))
+    _set_step(tmp_path, "dating/profile_2", target=3, refill_at=2)
     _touch_stock(tmp_path, 2)
     calls: list[tuple[str, int, str]] = []
 
@@ -153,15 +220,15 @@ def test_profile_at_threshold_refills_only_the_deficit(tmp_path: Path) -> None:
     assert calls == [("dating/profile_2", 1, "video")]
 
 
-def test_zero_threshold_with_empty_stock_uses_global_target(tmp_path: Path) -> None:
+def test_zero_target_profile_is_not_started(tmp_path: Path) -> None:
     _make_profile(tmp_path)
-    _set_refill(tmp_path, "dating/profile_2", ProfileRefill(True, None, 0))
+    _set_step(tmp_path, "dating/profile_2", target=0, refill_at=0)
     calls: list[tuple[str, int, str]] = []
 
     outcome = profile_refill.fn(starter=_recorder(calls))
 
-    assert outcome == "started:dating/profile_2"
-    assert calls == [("dating/profile_2", 20, "video")]
+    assert outcome == "disabled"
+    assert calls == []
 
 
 def test_photo_deficit_starts_a_photo_batch(tmp_path: Path) -> None:
@@ -169,7 +236,7 @@ def test_photo_deficit_starts_a_photo_batch(tmp_path: Path) -> None:
         tmp_path,
         production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
     )
-    _set_refill(tmp_path, "dating/profile_2", ProfileRefill(True, None, None, 10, 4))
+    _set_step(tmp_path, "dating/profile_2", photo_target=10, photo_refill_at=4)
     _touch_photos(tmp_path, 4)
     calls: list[tuple[str, int, str]] = []
 
@@ -187,7 +254,7 @@ def test_mixed_profile_fills_video_before_photo(tmp_path: Path) -> None:
             {"producer": "card", "type": "photo", "qa": ["image"]},
         ],
     )
-    _set_refill(tmp_path, "dating/profile_2", ProfileRefill(True, None, None, 10, 1))
+    _set_step(tmp_path, "dating/profile_2", photo_target=10, photo_refill_at=1)
     calls: list[tuple[str, int, str]] = []
 
     outcome = profile_refill.fn(starter=_recorder(calls))
@@ -204,7 +271,7 @@ def test_mixed_profile_with_full_video_fills_photo(tmp_path: Path) -> None:
             {"producer": "card", "type": "photo", "qa": ["image"]},
         ],
     )
-    _set_refill(tmp_path, "dating/profile_2", ProfileRefill(True, None, None, 10, 4))
+    _set_step(tmp_path, "dating/profile_2", photo_target=10, photo_refill_at=4)
     _touch_stock(tmp_path, 20)
     _touch_photos(tmp_path, 4)
     calls: list[tuple[str, int, str]] = []
@@ -227,8 +294,8 @@ def test_photo_of_first_profile_is_not_blocked_by_video_of_second(tmp_path: Path
         "profile_1",
         production=[{"producer": "vast", "type": "video", "qa": ["mp4", "clef"]}],
     )
-    _set_refill(tmp_path, "a/profile_1", ProfileRefill(True, None, None, 10, 0))
-    _set_refill(tmp_path, "b/profile_1", ProfileRefill(True, None, None))
+    _set_step(tmp_path, "a/profile_1", photo_target=10, photo_refill_at=0)
+    _set_step(tmp_path, "b/profile_1")
     calls: list[tuple[str, int, str]] = []
 
     first = profile_refill.fn(starter=_recorder(calls))
@@ -250,7 +317,7 @@ def test_photo_refill_with_zero_target_is_idle(tmp_path: Path) -> None:
         tmp_path,
         production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
     )
-    _set_refill(tmp_path, "dating/profile_2", ProfileRefill(True, None, None, 0, 0))
+    _set_step(tmp_path, "dating/profile_2", photo_target=0, photo_refill_at=0)
     calls: list[tuple[str, int, str]] = []
 
     outcome = profile_refill.fn(starter=_recorder(calls))
@@ -261,7 +328,7 @@ def test_photo_refill_with_zero_target_is_idle(tmp_path: Path) -> None:
 
 def test_busy_generator_skips_the_tick(tmp_path: Path) -> None:
     _make_profile(tmp_path)
-    _set_refill(tmp_path, "dating/profile_2", ProfileRefill(True, 2, 0))
+    _set_step(tmp_path, "dating/profile_2", target=2, refill_at=0)
     lock = try_acquire(lock_path(tmp_path / "db", GENERATOR_LOCK))
     assert lock is not None
     calls: list[tuple[str, int, str]] = []
@@ -272,6 +339,8 @@ def test_busy_generator_skips_the_tick(tmp_path: Path) -> None:
 
     assert outcome == "generator_busy"
     assert calls == []
+    assert _state(tmp_path).last_tick_at is not None
+    assert _state(tmp_path).error_streak == 0
 
 
 def test_starter_failure_returns_start_failed(
@@ -279,7 +348,7 @@ def test_starter_failure_returns_start_failed(
     log_records: list[dict[str, Any]],
 ) -> None:
     _make_profile(tmp_path)
-    _set_refill(tmp_path, "dating/profile_2", ProfileRefill(True, 2, 0))
+    _set_step(tmp_path, "dating/profile_2", target=2, refill_at=0)
 
     def failing(profile_id: str, count: int, content_type: ContentType) -> None:
         raise RuntimeError("prefect down")
@@ -287,18 +356,121 @@ def test_starter_failure_returns_start_failed(
     outcome = profile_refill.fn(starter=failing)
 
     assert outcome == "start_failed"
+    assert _state(tmp_path).error_streak == 1
     assert any(
         record["level"].name == "ERROR" and "prefect down" in record["message"]
         for record in log_records
     )
 
 
+def test_repeated_start_failures_trip_the_step(tmp_path: Path) -> None:
+    _make_profile(tmp_path)
+    _set_step(tmp_path, "dating/profile_2", target=2, refill_at=0)
+
+    def failing(profile_id: str, count: int, content_type: ContentType) -> None:
+        raise RuntimeError("prefect down")
+
+    assert profile_refill.fn(starter=failing) == "start_failed"
+    assert profile_refill.fn(starter=failing) == "start_failed"
+    outcome = profile_refill.fn(starter=failing)
+
+    state = _state(tmp_path)
+    assert outcome == "trip:dating/profile_2"
+    assert state.error_streak == 3
+    assert state.trip_reason is not None
+    assert _mode(tmp_path) is StepMode.MANUAL
+
+
+def test_reset_after_trip_returns_the_step_to_auto_and_starts_again(tmp_path: Path) -> None:
+    _make_profile(tmp_path)
+    _set_step(tmp_path, "dating/profile_2", target=2, refill_at=0)
+
+    def failing(profile_id: str, count: int, content_type: ContentType) -> None:
+        raise RuntimeError("prefect down")
+
+    for _ in range(3):
+        profile_refill.fn(starter=failing)
+    assert _mode(tmp_path) is StepMode.MANUAL
+
+    reset_step(
+        tmp_path,
+        "dating/profile_2",
+        StepName.GENERATION,
+        config=_config(),
+    )
+    calls: list[tuple[str, int, str]] = []
+    outcome = profile_refill.fn(starter=_recorder(calls))
+
+    assert outcome == "started:dating/profile_2"
+    assert calls == [("dating/profile_2", 2, "video")]
+    assert _mode(tmp_path) is StepMode.AUTO
+    assert _state(tmp_path).trip_reason is None
+
+
+def test_started_batch_without_new_stock_counts_as_idle_and_trips(tmp_path: Path) -> None:
+    _make_profile(tmp_path)
+    _set_step(tmp_path, "dating/profile_2", target=2, refill_at=0)
+    calls: list[tuple[str, int, str]] = []
+
+    assert profile_refill.fn(starter=_recorder(calls)) == "started:dating/profile_2"
+
+    outcomes = [profile_refill.fn(starter=_recorder(calls)) for _ in range(6)]
+
+    assert outcomes[:-1] == ["started:dating/profile_2"] * 5
+    assert outcomes[-1] == "trip:dating/profile_2"
+    state = _state(tmp_path)
+    assert state.idle_ticks == 6
+    assert state.trip_reason is not None
+    assert _mode(tmp_path) is StepMode.MANUAL
+    assert profile_refill.fn(starter=_recorder(calls)) == "disabled"
+
+
+def test_idle_tick_does_not_trip_before_the_limit(tmp_path: Path) -> None:
+    _make_profile(tmp_path)
+    _set_step(tmp_path, "dating/profile_2", target=2, refill_at=0)
+
+    profile_refill.fn(starter=_recorder([]))
+    outcome = profile_refill.fn(starter=_recorder([]))
+
+    assert outcome == "started:dating/profile_2"
+    assert _state(tmp_path).idle_ticks == 1
+    assert _state(tmp_path).trip_reason is None
+    assert _mode(tmp_path) is StepMode.AUTO
+
+
+def test_manual_profile_does_not_take_part(tmp_path: Path) -> None:
+    _make_profile(tmp_path, "a", "profile_1")
+    _make_profile(tmp_path, "b", "profile_1")
+    _set_step(tmp_path, "a/profile_1", mode=StepMode.MANUAL, target=5, refill_at=0)
+    _set_step(tmp_path, "b/profile_1", target=4, refill_at=0)
+    calls: list[tuple[str, int, str]] = []
+
+    outcome = profile_refill.fn(starter=_recorder(calls))
+
+    assert outcome == "started:b/profile_1"
+    assert calls == [("b/profile_1", 4, "video")]
+
+
 def test_profile_without_settings_row_is_ignored(tmp_path: Path) -> None:
     _make_profile(tmp_path)
-    _set_refill(tmp_path, "deleted/profile_1", ProfileRefill(True, 2, 0))
+    _set_step(tmp_path, "deleted/profile_1", target=2, refill_at=0)
     calls: list[tuple[str, int, str]] = []
 
     outcome = profile_refill.fn(starter=_recorder(calls))
 
     assert outcome == "disabled"
     assert calls == []
+
+
+def test_new_stock_since_the_last_sync_counts_as_success(tmp_path: Path) -> None:
+    _make_profile(tmp_path)
+    _set_step(tmp_path, "dating/profile_2", target=2, refill_at=1)
+
+    profile_refill.fn(starter=_recorder([]))
+    _touch_stock(tmp_path, 1)
+    outcome = profile_refill.fn(starter=_recorder([]))
+
+    assert outcome == "started:dating/profile_2"
+    state = _state(tmp_path)
+    assert state.idle_ticks == 0
+    assert state.error_streak == 0

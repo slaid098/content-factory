@@ -6,7 +6,7 @@ Usage::
 
 The source is opened read-only; the destination is the database selected by
 ``CONTENT_FACTORY_DATABASE_URL`` (PostgreSQL) or the default SQLite file. The
-copy covers the seven operational tables and runs in one transaction, so a
+copy covers the eight operational tables and runs in one transaction, so a
 failure leaves the destination untouched. Every insert uses
 ``ON CONFLICT DO NOTHING``, which makes a repeated import harmless and keeps
 the delivery history of rows that already exist.
@@ -34,7 +34,8 @@ from content_factory.exceptions.errors import ConfigError
 TABLES = (
     "stock_items",
     "titles",
-    "profile_settings",
+    "step_settings",
+    "step_state",
     "runtime_state",
     "alert_cooldowns",
     "videos",
@@ -91,7 +92,7 @@ def _copy(source: sqlite3.Connection, destination: Connection) -> dict[str, int]
         if not columns:
             counts[table] = 0
             continue
-        names = ", ".join(sorted(columns))
+        names = ", ".join(_quote(column) for column in sorted(columns))
         placeholders = ", ".join("?" for _ in columns)
         statement = f"INSERT INTO {table} ({names}) VALUES ({placeholders}) ON CONFLICT DO NOTHING"
         cursor = source.execute(f"SELECT {names} FROM {table}")
@@ -104,6 +105,11 @@ def _copy(source: sqlite3.Connection, destination: Connection) -> dict[str, int]
             inserted += destination.executemany(statement, batch).rowcount
         counts[table] = inserted
     return counts
+
+
+def _quote(identifier: str) -> str:
+    """Quote a column name that may be an SQL keyword, such as ``limit``."""
+    return f'"{identifier}"'
 
 
 def _has_source_table(source: sqlite3.Connection, table: str) -> bool:

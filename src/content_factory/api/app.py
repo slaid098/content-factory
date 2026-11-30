@@ -16,6 +16,7 @@ from content_factory.api.v1.routes.content import content_router
 from content_factory.api.v1.routes.profiles import profiles_router
 from content_factory.api.v1.routes.queries import queries_router
 from content_factory.api.v1.routes.settings import settings_router
+from content_factory.api.v1.routes.steps import steps_router
 from content_factory.api.v1.routes.stock import stock_router
 from content_factory.api.v1.version import version_router
 from content_factory.config.settings import Settings
@@ -55,6 +56,7 @@ def create_app() -> FastAPI:
     app.include_router(profiles_router, prefix="/api/v1", tags=["content"])
     app.include_router(queries_router, prefix="/api/v1", tags=["content"])
     app.include_router(settings_router, prefix="/api/v1", tags=["content"])
+    app.include_router(steps_router, prefix="/api/v1", tags=["production"])
     app.include_router(join_router)
     app.include_router(ui_router)
     app.mount("/ui", StaticFiles(directory=UI_DIR, check_dir=False), name="ui")

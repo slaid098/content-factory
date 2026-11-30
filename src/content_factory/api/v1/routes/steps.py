@@ -1,0 +1,164 @@
+"""Production step endpoints."""
+
+from __future__ import annotations
+
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import Path as PathParam
+from loguru import logger
+
+from content_factory.api.v1.routes.content import (
+    require_delivery_token,
+    require_safe_profile_id,
+)
+from content_factory.config.runtime import load_runtime_config
+from content_factory.config.settings import Settings
+from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME
+from content_factory.exceptions.errors import ConfigError, ProfileStorageError
+from content_factory.exceptions.generator import ProfileError
+from content_factory.schemas.config.runtime import GeneratorConfig
+from content_factory.schemas.steps.api import StepModeRequest, StepsResponse, StepView
+from content_factory.schemas.steps.settings import StepName
+from content_factory.services.steps import list_step_views, reset_step, update_step_mode
+from content_factory.utils.storage import log_storage_failure
+
+steps_router = APIRouter()
+
+_AUTH_RESPONSES: dict[int | str, dict[str, str]] = {
+    status.HTTP_401_UNAUTHORIZED: {"description": "Missing or invalid token"},
+    status.HTTP_503_SERVICE_UNAVAILABLE: {"description": "Delivery is disabled"},
+}
+
+
+@steps_router.get(
+    "/production/steps",
+    response_model=StepsResponse,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "Steps cannot be read"},
+    },
+)
+def list_steps(
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> StepsResponse:
+    """Return every profile and step with its effective settings and guard state."""
+    global_config = _context(settings)
+    try:
+        return StepsResponse(steps=list_step_views(settings.data_dir, global_config))
+    except ProfileStorageError as ex:
+        log_storage_failure(ex, "прочитать", subject="настройки шагов")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="steps unavailable",
+        ) from ex
+
+
+@steps_router.put(
+    "/production/steps/{category}/{name}/{step}",
+    response_model=StepView,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {
+            "description": "Unsafe id, missing profile, unknown step or invalid mode"
+        },
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The mode cannot be written"},
+    },
+)
+def put_step_mode(
+    category: Annotated[str, PathParam(min_length=1, max_length=100)],
+    name: Annotated[str, PathParam(min_length=1, max_length=100)],
+    step: StepName,
+    payload: StepModeRequest,
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> StepView:
+    """Switch one profile and step between ``manual`` and ``auto``."""
+    profile_id = _profile_id(category, name)
+    global_config = _context(settings)
+    try:
+        return update_step_mode(
+            settings.data_dir,
+            profile_id,
+            step,
+            payload.mode,
+            config=global_config,
+        )
+    except ProfileError as ex:
+        raise _missing_profile(ex, profile_id) from ex
+    except ProfileStorageError as ex:
+        log_storage_failure(ex, "сохранить", subject="настройки шагов")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="step write failed",
+        ) from ex
+
+
+@steps_router.post(
+    "/production/steps/{category}/{name}/{step}/reset",
+    response_model=StepView,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Unsafe id, missing profile or step"},
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The step cannot be reset"},
+    },
+)
+def post_step_reset(
+    category: Annotated[str, PathParam(min_length=1, max_length=100)],
+    name: Annotated[str, PathParam(min_length=1, max_length=100)],
+    step: StepName,
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> StepView:
+    """Clear the guard counters of one profile and step and return it to auto."""
+    profile_id = _profile_id(category, name)
+    global_config = _context(settings)
+    try:
+        return reset_step(settings.data_dir, profile_id, step, config=global_config)
+    except ProfileError as ex:
+        raise _missing_profile(ex, profile_id) from ex
+    except ProfileStorageError as ex:
+        log_storage_failure(ex, "сбросить", subject="настройки шагов")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="step reset failed",
+        ) from ex
+
+
+def _profile_id(category: str, name: str) -> str:
+    """Build and validate a profile id from two path segments."""
+    profile_id = f"{category}/{name}"
+    require_safe_profile_id(profile_id)
+    return profile_id
+
+
+def _missing_profile(ex: ProfileError, profile_id: str) -> HTTPException:
+    """Map a missing or broken profile to 422 without exposing details."""
+    logger.bind(
+        profile_id=profile_id,
+        error=ex,
+        error_type=type(ex).__name__,
+    ).warning("Профиль шага недоступен")
+    return HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail="profile not found",
+    )
+
+
+def _context(settings: Settings) -> GeneratorConfig:
+    """Read the global generator goal and threshold of the runtime config."""
+    try:
+        runtime = load_runtime_config(
+            settings.data_dir / CONFIG_DIR / CONFIG_FILENAME,
+            seed=False,
+        )
+    except ConfigError as ex:
+        logger.bind(error=ex, error_type=type(ex).__name__).error(
+            "Не удалось прочитать настройки шагов"
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="steps unavailable",
+        ) from ex
+    return runtime.generator
+
+
+__all__ = ["steps_router"]

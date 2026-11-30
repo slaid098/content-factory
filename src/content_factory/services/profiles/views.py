@@ -21,12 +21,16 @@ from content_factory.schemas.profiles.api import (
     ProfileTextSettings,
     ProfileVideoSettings,
 )
-from content_factory.schemas.profiles.refill import ProfileRefill
 from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.steps.settings import (
+    EMPTY_STATE,
+    StepName,
+    StepSettings,
+    StepState,
+    default_settings,
+)
 from content_factory.services import production
 from content_factory.services.profiles.reports import latest_run
-
-_DISABLED = ProfileRefill(False, None, None)
 
 
 def select_profiles(
@@ -47,7 +51,8 @@ def _views(
     profiles: tuple[ProfileInfo, ...],
     stock: dict[str, int],
     photo_stock: dict[str, int],
-    refills: dict[str, ProfileRefill],
+    settings: dict[str, StepSettings],
+    states: dict[str, StepState],
     cards: dict[str, int | None],
     *,
     output_dir: Path,
@@ -59,10 +64,13 @@ def _views(
             profile,
             stock.get(profile.id, 0),
             photo_stock.get(profile.id, 0),
-            refills.get(profile.id, _DISABLED),
+            settings.get(
+                profile.id,
+                default_settings(profile.id, StepName.GENERATION, global_config),
+            ),
+            states.get(profile.id, EMPTY_STATE),
             cards.get(profile.id),
             output_dir,
-            global_config,
         )
         for profile in profiles
     )
@@ -85,10 +93,10 @@ def _view(
     profile: ProfileInfo,
     stock: int,
     photo_stock: int,
-    refill: ProfileRefill,
+    settings: StepSettings,
+    state: StepState,
     cards: int | None,
     output_dir: Path,
-    global_config: GeneratorConfig,
 ) -> ProfileResponse:
     """Build the API response of one profile."""
     return ProfileResponse(
@@ -111,13 +119,12 @@ def _view(
         ),
         stock=stock,
         photo_stock=photo_stock,
-        target=refill.target if refill.target is not None else global_config.target,
-        refill_at=(refill.refill_at if refill.refill_at is not None else global_config.refill_at),
-        refill_enabled=refill.enabled,
-        target_override=refill.target,
-        refill_at_override=refill.refill_at,
-        photo_target=refill.photo_target,
-        photo_refill_at=refill.photo_refill_at,
+        target=settings.target,
+        refill_at=settings.refill_at,
+        mode=settings.mode,
+        trip_reason=state.trip_reason,
+        photo_target=settings.photo_target,
+        photo_refill_at=settings.photo_refill_at,
         preview_url=f"/api/v1/content/profiles/{profile.category}/{profile.name}/preview",
         last_run=latest_run(output_dir, profile),
     )

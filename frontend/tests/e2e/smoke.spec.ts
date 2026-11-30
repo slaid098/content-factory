@@ -37,9 +37,8 @@ const PROFILE = {
   refill_at: 5,
   photo_target: 30,
   photo_refill_at: 5,
-  refill_enabled: false,
-  target_override: null,
-  refill_at_override: null,
+  mode: "manual",
+  trip_reason: null,
   preview_url: "/api/v1/content/profiles/dating/profile_1/preview.png",
   last_run: null,
 };
@@ -547,16 +546,18 @@ test.describe("profiles", () => {
     ).toBeFocused();
   });
 
-  test("toggles refill from the list and keeps the row in sync", async ({ page }) => {
+  test("toggles the step mode from the list and keeps the row in sync", async ({ page }) => {
     await mockStock(page);
     await mockProfiles(page);
     await mockProfileDetail(page);
     await page.goto("/");
 
     await page.getByRole("tab", { name: "Профили" }).click();
-    await page.getByRole("button", { name: "Включить добор dating/profile_1" }).click();
+    await page.getByRole("button", { name: "Включить авто dating/profile_1" }).click();
 
-    await expect(page.getByRole("button", { name: "Пауза добора dating/profile_1" })).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Поставить на паузу dating/profile_1" }),
+    ).toBeVisible();
   });
 
   test("shows the photo prompt and read-only settings tabs", async ({ page }) => {

@@ -1,17 +1,16 @@
-"""Pure profile refill decision: order, overrides and edge cases."""
+"""Pure profile refill decision: modes, targets and edge cases."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
 
-from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.content.delivery import ContentType
-from content_factory.schemas.profiles.refill import ProfileRefill, RefillDecision
+from content_factory.schemas.profiles.decision import RefillDecision
 from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings
 from content_factory.services.profiles.refill import decide_refill
 
-_GLOBAL = GeneratorConfig(target=20, refill_at=2)
 _VIDEO = frozenset({ContentType.VIDEO})
 _PHOTO = frozenset({ContentType.PHOTO})
 _BOTH = frozenset({ContentType.VIDEO, ContentType.PHOTO})
@@ -36,20 +35,59 @@ def _profile(
     )
 
 
-def test_disabled_profile_is_not_chosen() -> None:
+def _settings(
+    profile_id: str,
+    *,
+    mode: StepMode = StepMode.AUTO,
+    target: int = 20,
+    refill_at: int = 2,
+    photo_target: int = 0,
+    photo_refill_at: int = 0,
+) -> StepSettings:
+    return StepSettings(
+        profile_id=profile_id,
+        step=StepName.GENERATION,
+        mode=mode,
+        target=target,
+        refill_at=refill_at,
+        photo_target=photo_target,
+        photo_refill_at=photo_refill_at,
+        limit=1,
+        max_errors=3,
+        max_idle_ticks=6,
+    )
+
+
+def test_profile_without_settings_is_not_chosen() -> None:
     profile = _profile("dating/profile_2")
 
-    assert decide_refill([profile], {}, {"dating/profile_2": 0}, {}, _GLOBAL) is None
-    assert (
-        decide_refill(
-            [profile],
-            {"dating/profile_2": ProfileRefill(False, None, None)},
-            {"dating/profile_2": 0},
-            {},
-            _GLOBAL,
-        )
-        is None
+    assert decide_refill([profile], {}, {"dating/profile_2": 0}, {}) is None
+
+
+def test_manual_profile_is_not_chosen() -> None:
+    profile = _profile("dating/profile_2")
+
+    decision = decide_refill(
+        [profile],
+        {"dating/profile_2": _settings("dating/profile_2", mode=StepMode.MANUAL)},
+        {"dating/profile_2": 0},
+        {},
     )
+
+    assert decision is None
+
+
+def test_auto_profile_with_zero_target_is_not_chosen() -> None:
+    profile = _profile("dating/profile_2")
+
+    decision = decide_refill(
+        [profile],
+        {"dating/profile_2": _settings("dating/profile_2", target=0, refill_at=0)},
+        {"dating/profile_2": 0},
+        {},
+    )
+
+    assert decision is None
 
 
 def test_enough_stock_is_idle() -> None:
@@ -57,10 +95,9 @@ def test_enough_stock_is_idle() -> None:
 
     decision = decide_refill(
         [profile],
-        {"dating/profile_2": ProfileRefill(True, None, None)},
+        {"dating/profile_2": _settings("dating/profile_2")},
         {"dating/profile_2": 3},
         {},
-        _GLOBAL,
     )
 
     assert decision is None
@@ -71,10 +108,9 @@ def test_stock_at_target_is_idle() -> None:
 
     decision = decide_refill(
         [profile],
-        {"dating/profile_2": ProfileRefill(True, None, None)},
+        {"dating/profile_2": _settings("dating/profile_2")},
         {"dating/profile_2": 20},
         {},
-        _GLOBAL,
     )
 
     assert decision is None
@@ -85,24 +121,22 @@ def test_target_below_stock_is_idle() -> None:
 
     decision = decide_refill(
         [profile],
-        {"dating/profile_2": ProfileRefill(True, 3, 1)},
+        {"dating/profile_2": _settings("dating/profile_2", target=3, refill_at=1)},
         {"dating/profile_2": 5},
         {},
-        _GLOBAL,
     )
 
     assert decision is None
 
 
-def test_zero_stock_refills_to_global_target() -> None:
+def test_zero_stock_refills_to_the_stored_target() -> None:
     profile = _profile("dating/profile_2")
 
     decision = decide_refill(
         [profile],
-        {"dating/profile_2": ProfileRefill(True, None, None)},
+        {"dating/profile_2": _settings("dating/profile_2")},
         {},
         {},
-        _GLOBAL,
     )
 
     assert decision == RefillDecision(
@@ -119,25 +153,23 @@ def test_stock_at_threshold_refills_the_deficit() -> None:
 
     decision = decide_refill(
         [profile],
-        {"dating/profile_2": ProfileRefill(True, None, None)},
+        {"dating/profile_2": _settings("dating/profile_2")},
         {"dating/profile_2": 2},
         {},
-        _GLOBAL,
     )
 
     assert decision is not None
     assert decision.count == 18
 
 
-def test_profile_overrides_replace_global_values() -> None:
+def test_stored_target_and_threshold_are_used() -> None:
     profile = _profile("dating/profile_2")
 
     decision = decide_refill(
         [profile],
-        {"dating/profile_2": ProfileRefill(True, 5, 0)},
+        {"dating/profile_2": _settings("dating/profile_2", target=5, refill_at=0)},
         {"dating/profile_2": 0},
         {},
-        _GLOBAL,
     )
 
     assert decision == RefillDecision(
@@ -149,31 +181,15 @@ def test_profile_overrides_replace_global_values() -> None:
     )
 
 
-def test_null_override_keeps_global_value() -> None:
-    profile = _profile("dating/profile_2")
-
-    decision = decide_refill(
-        [profile],
-        {"dating/profile_2": ProfileRefill(True, None, 0)},
-        {"dating/profile_2": 0},
-        {},
-        _GLOBAL,
-    )
-
-    assert decision is not None
-    assert decision.target == 20
-    assert decision.refill_at == 0
-
-
 def test_first_profile_by_id_is_chosen() -> None:
     profiles = [_profile("z/profile_1"), _profile("b/profile_1"), _profile("a/profile_1")]
     settings = {
-        "z/profile_1": ProfileRefill(True, 5, 0),
-        "b/profile_1": ProfileRefill(True, 4, 0),
-        "a/profile_1": ProfileRefill(True, 3, 0),
+        "z/profile_1": _settings("z/profile_1", target=5, refill_at=0),
+        "b/profile_1": _settings("b/profile_1", target=4, refill_at=0),
+        "a/profile_1": _settings("a/profile_1", target=3, refill_at=0),
     }
 
-    decision = decide_refill(profiles, settings, {}, {}, _GLOBAL)
+    decision = decide_refill(profiles, settings, {}, {})
 
     assert decision is not None
     assert decision.profile_id == "a/profile_1"
@@ -185,11 +201,11 @@ def test_profile_with_invalid_settings_is_skipped(
 ) -> None:
     profiles = [_profile("a/profile_1"), _profile("b/profile_1")]
     settings = {
-        "a/profile_1": ProfileRefill(True, 5, 5),
-        "b/profile_1": ProfileRefill(True, 4, 1),
+        "a/profile_1": _settings("a/profile_1", target=5, refill_at=5),
+        "b/profile_1": _settings("b/profile_1", target=4, refill_at=1),
     }
 
-    decision = decide_refill(profiles, settings, {}, {}, _GLOBAL)
+    decision = decide_refill(profiles, settings, {}, {})
 
     assert decision is not None
     assert decision.profile_id == "b/profile_1"
@@ -199,15 +215,14 @@ def test_profile_with_invalid_settings_is_skipped(
     )
 
 
-def test_enabled_profile_without_stock_entry_counts_as_zero() -> None:
+def test_auto_profile_without_stock_entry_counts_as_zero() -> None:
     profile = _profile("dating/profile_2")
 
     decision = decide_refill(
         [profile],
-        {"dating/profile_2": ProfileRefill(True, 2, 1)},
+        {"dating/profile_2": _settings("dating/profile_2", target=2, refill_at=1)},
         {"other/profile_1": 100},
         {},
-        _GLOBAL,
     )
 
     assert decision is not None
@@ -219,10 +234,9 @@ def test_photo_deficit_is_filled_when_video_stock_is_full() -> None:
 
     decision = decide_refill(
         [profile],
-        {"dating/profile_2": ProfileRefill(True, None, None, 10, 4)},
+        {"dating/profile_2": _settings("dating/profile_2", photo_target=10, photo_refill_at=4)},
         {"dating/profile_2": 20},
         {"dating/profile_2": 4},
-        _GLOBAL,
     )
 
     assert decision == RefillDecision(
@@ -239,10 +253,9 @@ def test_video_is_chosen_before_photo_when_both_are_low() -> None:
 
     decision = decide_refill(
         [profile],
-        {"dating/profile_2": ProfileRefill(True, None, None, 10, 0)},
+        {"dating/profile_2": _settings("dating/profile_2", photo_target=10, photo_refill_at=0)},
         {"dating/profile_2": 0},
         {"dating/profile_2": 0},
-        _GLOBAL,
     )
 
     assert decision is not None
@@ -255,10 +268,17 @@ def test_photo_only_profile_never_gets_a_video_batch() -> None:
 
     decision = decide_refill(
         [profile],
-        {"dating/profile_2": ProfileRefill(True, 5, 0, 10, 0)},
+        {
+            "dating/profile_2": _settings(
+                "dating/profile_2",
+                target=5,
+                refill_at=0,
+                photo_target=10,
+                photo_refill_at=0,
+            )
+        },
         {"dating/profile_2": 0},
         {"dating/profile_2": 0},
-        _GLOBAL,
     )
 
     assert decision is not None
@@ -271,10 +291,9 @@ def test_video_only_profile_never_gets_a_photo_batch() -> None:
 
     decision = decide_refill(
         [profile],
-        {"dating/profile_2": ProfileRefill(True, None, None, 10, 0)},
+        {"dating/profile_2": _settings("dating/profile_2", photo_target=10, photo_refill_at=0)},
         {"dating/profile_2": 20},
         {"dating/profile_2": 0},
-        _GLOBAL,
     )
 
     assert decision is None
@@ -285,10 +304,9 @@ def test_zero_photo_target_disables_photo_refill() -> None:
 
     decision = decide_refill(
         [profile],
-        {"dating/profile_2": ProfileRefill(True, None, None, 0, 0)},
+        {"dating/profile_2": _settings("dating/profile_2")},
         {},
         {"dating/profile_2": 0},
-        _GLOBAL,
     )
 
     assert decision is None
@@ -299,10 +317,9 @@ def test_photo_stock_above_threshold_is_idle() -> None:
 
     decision = decide_refill(
         [profile],
-        {"dating/profile_2": ProfileRefill(True, None, None, 10, 4)},
+        {"dating/profile_2": _settings("dating/profile_2", photo_target=10, photo_refill_at=4)},
         {},
         {"dating/profile_2": 5},
-        _GLOBAL,
     )
 
     assert decision is None
@@ -315,10 +332,9 @@ def test_photo_threshold_not_below_target_is_skipped(
 
     decision = decide_refill(
         [profile],
-        {"dating/profile_2": ProfileRefill(True, None, None, 5, 5)},
+        {"dating/profile_2": _settings("dating/profile_2", photo_target=5, photo_refill_at=5)},
         {},
         {"dating/profile_2": 0},
-        _GLOBAL,
     )
 
     assert decision is None
@@ -335,10 +351,9 @@ def test_zero_photo_target_with_nonzero_threshold_is_logged(
 
     decision = decide_refill(
         [profile],
-        {"dating/profile_2": ProfileRefill(True, None, None, 0, 3)},
+        {"dating/profile_2": _settings("dating/profile_2", photo_target=0, photo_refill_at=3)},
         {},
         {"dating/profile_2": 0},
-        _GLOBAL,
     )
 
     assert decision is None
@@ -350,11 +365,11 @@ def test_zero_photo_target_with_nonzero_threshold_is_logged(
 def test_photo_candidates_follow_profile_id_order() -> None:
     profiles = [_profile("z/profile_1", _PHOTO), _profile("a/profile_1", _PHOTO)]
     settings = {
-        "z/profile_1": ProfileRefill(True, None, None, 10, 0),
-        "a/profile_1": ProfileRefill(True, None, None, 4, 0),
+        "z/profile_1": _settings("z/profile_1", photo_target=10, photo_refill_at=0),
+        "a/profile_1": _settings("a/profile_1", photo_target=4, photo_refill_at=0),
     }
 
-    decision = decide_refill(profiles, settings, {}, {}, _GLOBAL)
+    decision = decide_refill(profiles, settings, {}, {})
 
     assert decision is not None
     assert decision.profile_id == "a/profile_1"
@@ -365,13 +380,13 @@ def test_photo_candidates_follow_profile_id_order() -> None:
 def test_photo_is_not_starved_by_video_shortage_of_another_profile() -> None:
     profiles = [_profile("b/profile_1", _BOTH), _profile("a/profile_1", _BOTH)]
     settings = {
-        "a/profile_1": ProfileRefill(True, None, None, 10, 0),
-        "b/profile_1": ProfileRefill(True, None, None, 10, 0),
+        "a/profile_1": _settings("a/profile_1", photo_target=10, photo_refill_at=0),
+        "b/profile_1": _settings("b/profile_1", photo_target=10, photo_refill_at=0),
     }
     video = {"a/profile_1": 0, "b/profile_1": 0}
     photo = {"a/profile_1": 0, "b/profile_1": 0}
 
-    first = decide_refill(profiles, settings, video, photo, _GLOBAL)
+    first = decide_refill(profiles, settings, video, photo)
 
     assert first == RefillDecision(
         profile_id="a/profile_1",
@@ -382,7 +397,7 @@ def test_photo_is_not_starved_by_video_shortage_of_another_profile() -> None:
     )
 
     filled_video = {"a/profile_1": 20, "b/profile_1": 0}
-    second = decide_refill(profiles, settings, filled_video, photo, _GLOBAL)
+    second = decide_refill(profiles, settings, filled_video, photo)
 
     assert second == RefillDecision(
         profile_id="a/profile_1",

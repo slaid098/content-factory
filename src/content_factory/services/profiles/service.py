@@ -1,4 +1,4 @@
-"""Profile refill settings, counters and preview orchestration."""
+"""Profile step settings, counters and preview orchestration."""
 
 from __future__ import annotations
 
@@ -11,12 +11,8 @@ from loguru import logger
 from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
-from content_factory.db.profiles import get_refill, upsert_refill
+from content_factory.db.steps import get_state, list_settings
 from content_factory.db.stock import count_by_profile
-from content_factory.exceptions.errors import (
-    ProfileStorageError,
-    ProfileValidationError,
-)
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.profiles.api import (
@@ -26,8 +22,13 @@ from content_factory.schemas.profiles.api import (
     ProfileUpdateRequest,
 )
 from content_factory.schemas.profiles.preview import ProfilePreview
-from content_factory.schemas.profiles.refill import ProfileRefill
 from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.steps.settings import (
+    EMPTY_STATE,
+    StepName,
+    StepSettings,
+    StepState,
+)
 from content_factory.services.generator import load_profile
 from content_factory.services.profiles.preview import profile_preview
 from content_factory.services.profiles.prompts import (
@@ -42,8 +43,13 @@ from content_factory.services.profiles.registry import (
     is_safe_profile_id,
     list_profiles,
 )
+from content_factory.services.profiles.settings import (
+    read_settings,
+    settings_defaults,
+    updated_settings,
+    write_settings,
+)
 from content_factory.services.profiles.views import (
-    _DISABLED,
     _language_options,
     _production,
     _settings,
@@ -53,9 +59,6 @@ from content_factory.services.profiles.views import (
 )
 from content_factory.services.stock import sync_stock
 
-_TARGET_MIN = 1
-_TARGET_MAX = 1000
-_PHOTO_REFILL_MAX = 999
 _LOOKS_FILENAME = "looks.yaml"
 
 
@@ -67,7 +70,7 @@ def list_profile_views(
     language: str | None = None,
     niche: str | None = None,
 ) -> tuple[ProfileResponse, ...]:
-    """Return registry profiles with stock and refill settings.
+    """Return registry profiles with stock and generation step settings.
 
     Args:
         data_dir: Root of the runtime data directory, usually ``app_data``.
@@ -81,12 +84,13 @@ def list_profile_views(
     """
     profiles = list_profiles(data_dir)
     selected = select_profiles(profiles, language, niche)
-    stock, photo_stock, refills = _counters(data_dir, selected)
+    stock, photo_stock, settings, states = _counters(data_dir, selected, global_config)
     return _views(
         selected,
         stock,
         photo_stock,
-        refills,
+        settings,
+        states,
         _cards(selected),
         output_dir=output_dir,
         global_config=global_config,
@@ -119,13 +123,14 @@ def list_profiles_response(
     """
     profiles = list_profiles(data_dir)
     selected = select_profiles(profiles, language, niche)
-    stock, photo_stock, refills = _counters(data_dir, selected)
+    stock, photo_stock, settings, states = _counters(data_dir, selected, global_config)
     return ProfilesResponse(
         profiles=_views(
             selected,
             stock,
             photo_stock,
-            refills,
+            settings,
+            states,
             _cards(selected),
             output_dir=output_dir,
             global_config=global_config,
@@ -143,7 +148,7 @@ def get_profile_view(
     output_dir: Path,
     global_config: GeneratorConfig,
 ) -> ProfileResponse:
-    """Return one profile with stock and refill settings.
+    """Return one profile with stock and generation step settings.
 
     Args:
         data_dir: Root of the runtime data directory, usually ``app_data``.
@@ -155,15 +160,15 @@ def get_profile_view(
         ProfileError: The id is unsafe, the profile is missing or malformed.
     """
     profile = get_profile(data_dir, profile_id)
-    stock, photo_stock, refills = _counters(data_dir, (profile,))
+    stock, photo_stock, settings, states = _counters(data_dir, (profile,), global_config)
     return _view(
         profile,
         stock.get(profile.id, 0),
         photo_stock.get(profile.id, 0),
-        refills.get(profile.id, _DISABLED),
+        settings.get(profile.id, settings_defaults(profile.id, global_config)),
+        states.get(profile.id, EMPTY_STATE),
         _card_count(profile),
         output_dir,
-        global_config,
     )
 
 
@@ -189,15 +194,15 @@ def get_profile_detail(
         ProfileError: The id is unsafe, the profile is missing or malformed.
     """
     info = get_profile(data_dir, profile_id)
-    stock, photo_stock, refills = _counters(data_dir, (info,))
+    stock, photo_stock, settings, states = _counters(data_dir, (info,), global_config)
     view = _view(
         info,
         stock.get(info.id, 0),
         photo_stock.get(info.id, 0),
-        refills.get(info.id, _DISABLED),
+        settings.get(info.id, settings_defaults(info.id, global_config)),
+        states.get(info.id, EMPTY_STATE),
         _card_count(info),
         output_dir,
-        global_config,
     )
     loaded = load_profile(profile_id, data_dir / PROFILES_DIR)
     return ProfileDetailResponse(
@@ -216,13 +221,14 @@ def update_profile_settings(
     global_config: GeneratorConfig,
     now: datetime | None = None,
 ) -> ProfileResponse:
-    """Apply a partial update of the per-profile refill settings.
+    """Apply a partial update of the per-profile generation step settings.
 
-    A missing field keeps its value and an explicit ``null`` clears the
-    override. The resulting effective pair must satisfy
-    ``0 <= refill_at < target`` and ``1 <= target <= 1000``. The photo pair
-    has no fallback: ``0 <= photo_target <= 1000``, ``0 <= photo_refill_at
-    <= 999``, and either both are zero or ``photo_refill_at < photo_target``.
+    A missing field keeps its value. The resulting pair must satisfy
+    ``0 <= target <= 1000`` and, for a positive target,
+    ``0 <= refill_at < target``; ``target = 0`` requires ``refill_at = 0``.
+    The photo pair has no fallback: ``0 <= photo_target <= 1000``,
+    ``0 <= photo_refill_at <= 999``, and either both are zero or
+    ``photo_refill_at < photo_target``.
 
     Args:
         data_dir: Root of the runtime data directory, usually ``app_data``.
@@ -242,18 +248,18 @@ def update_profile_settings(
     """
     profile = get_profile(data_dir, profile_id)
     moment = now or datetime.now(UTC)
-    current = _read_refill(data_dir, profile.id)
-    updated = _updated_refill(payload, current, global_config)
-    _write_refill(data_dir, profile.id, updated, moment)
-    stock, photo_stock, refills = _counters(data_dir, (profile,))
+    current = read_settings(data_dir, profile.id, global_config)
+    updated = updated_settings(payload, current)
+    write_settings(data_dir, updated, moment)
+    stock, photo_stock, settings, states = _counters(data_dir, (profile,), global_config)
     return _view(
         profile,
         stock.get(profile.id, 0),
         photo_stock.get(profile.id, 0),
-        refills.get(profile.id, updated),
+        settings.get(profile.id, updated),
+        states.get(profile.id, EMPTY_STATE),
         _card_count(profile),
         output_dir,
-        global_config,
     )
 
 
@@ -278,10 +284,16 @@ def preview_for_profile(data_dir: Path, profile_id: str) -> ProfilePreview | Non
 def _counters(
     data_dir: Path,
     profiles: tuple[ProfileInfo, ...],
-) -> tuple[dict[str, int], dict[str, int], dict[str, ProfileRefill]]:
-    """Synchronize the stock index and read video, photo and refill values.
+    global_config: GeneratorConfig,
+) -> tuple[
+    dict[str, int],
+    dict[str, int],
+    dict[str, StepSettings],
+    dict[str, StepState],
+]:
+    """Synchronize the stock index and read stock, step settings and state.
 
-    A database failure is logged and yields zeros with disabled settings:
+    A database failure is logged and yields zeros with default settings:
     the list of profiles stays available even when accounting is broken.
     """
     try:
@@ -292,7 +304,7 @@ def _counters(
             error=ex,
             error_type=type(ex).__name__,
         ).warning("Не удалось синхронизировать индекс стока")
-        return {}, {}, {}
+        return {}, {}, {}, {}
     try:
         connection = connect(data_dir / DB_DIR / DB_FILENAME)
     except (OSError, DatabaseError) as ex:
@@ -301,24 +313,33 @@ def _counters(
             error=ex,
             error_type=type(ex).__name__,
         ).warning("Не удалось прочитать настройки профилей")
-        return {}, {}, {}
+        return {}, {}, {}, {}
     try:
         stock = {profile.id: count_by_profile(connection, profile.id) for profile in profiles}
         photo_stock = {
             profile.id: count_by_profile(connection, profile.id, content_type=ContentType.PHOTO)
             for profile in profiles
         }
-        refills = {profile.id: get_refill(connection, profile.id) for profile in profiles}
+        settings = list_settings(
+            connection,
+            (profile.id for profile in profiles),
+            StepName.GENERATION,
+            global_config,
+        )
+        states = {
+            profile.id: get_state(connection, profile.id, StepName.GENERATION)
+            for profile in profiles
+        }
     except DatabaseError as ex:
         logger.bind(
             path=str(data_dir / DB_DIR / DB_FILENAME),
             error=ex,
             error_type=type(ex).__name__,
         ).warning("Не удалось прочитать настройки профилей")
-        return {}, {}, {}
+        return {}, {}, {}, {}
     finally:
         connection.close()
-    return stock, photo_stock, refills
+    return stock, photo_stock, settings, states
 
 
 def _cards(profiles: tuple[ProfileInfo, ...]) -> dict[str, int | None]:
@@ -349,116 +370,6 @@ def _card_count(profile: ProfileInfo) -> int | None:
         )
         return None
     return len(items)
-
-
-def _updated_refill(
-    payload: ProfileUpdateRequest,
-    current: ProfileRefill,
-    global_config: GeneratorConfig,
-) -> ProfileRefill:
-    """Merge a partial request with the stored settings and validate it."""
-    fields = payload.model_fields_set
-    enabled = payload.refill_enabled if "refill_enabled" in fields else current.enabled
-    target = payload.target if "target" in fields else current.target
-    refill_at = payload.refill_at if "refill_at" in fields else current.refill_at
-    photo_target = payload.photo_target
-    if "photo_target" not in fields or photo_target is None:
-        photo_target = current.photo_target
-    photo_refill_at = payload.photo_refill_at
-    if "photo_refill_at" not in fields or photo_refill_at is None:
-        photo_refill_at = current.photo_refill_at
-    effective_target = target if target is not None else global_config.target
-    effective_refill_at = refill_at if refill_at is not None else global_config.refill_at
-    if not _TARGET_MIN <= effective_target <= _TARGET_MAX:
-        raise ProfileValidationError(
-            f"target должен быть в диапазоне {_TARGET_MIN}..{_TARGET_MAX}: {effective_target}"
-        )
-    if effective_refill_at < 0 or effective_refill_at >= effective_target:
-        raise ProfileValidationError(
-            f"refill_at должен быть меньше target: {effective_refill_at} >= {effective_target}"
-        )
-    _validate_photo(photo_target, photo_refill_at)
-    return ProfileRefill(
-        enabled=bool(enabled),
-        target=target,
-        refill_at=refill_at,
-        photo_target=photo_target,
-        photo_refill_at=photo_refill_at,
-    )
-
-
-def _validate_photo(target: int, refill_at: int) -> None:
-    """Validate the photo goal and threshold pair.
-
-    Raises:
-        ProfileValidationError: A value is out of range, a zero goal has a
-            non-zero threshold, or a non-zero threshold is not below the goal.
-    """
-    if not 0 <= target <= _TARGET_MAX:
-        raise ProfileValidationError(
-            f"photo_target должен быть в диапазоне 0..{_TARGET_MAX}: {target}"
-        )
-    if not 0 <= refill_at <= _PHOTO_REFILL_MAX:
-        raise ProfileValidationError(
-            f"photo_refill_at должен быть в диапазоне 0..{_PHOTO_REFILL_MAX}: {refill_at}"
-        )
-    if target == 0:
-        if refill_at != 0:
-            raise ProfileValidationError(
-                f"при photo_target=0 photo_refill_at должен быть 0: {refill_at}"
-            )
-        return
-    if refill_at >= target:
-        raise ProfileValidationError(
-            f"photo_refill_at должен быть меньше photo_target: {refill_at} >= {target}"
-        )
-
-
-def _read_refill(data_dir: Path, profile_id: str) -> ProfileRefill:
-    """Read the stored settings of one profile."""
-    try:
-        connection = connect(data_dir / DB_DIR / DB_FILENAME)
-    except (OSError, DatabaseError) as ex:
-        _storage_failure(profile_id, ex, "прочитать")
-        raise ProfileStorageError("не удалось прочитать настройки профиля") from ex
-    try:
-        return get_refill(connection, profile_id)
-    except DatabaseError as ex:
-        _storage_failure(profile_id, ex, "прочитать")
-        raise ProfileStorageError("не удалось прочитать настройки профиля") from ex
-    finally:
-        connection.close()
-
-
-def _write_refill(
-    data_dir: Path,
-    profile_id: str,
-    refill: ProfileRefill,
-    moment: datetime,
-) -> None:
-    """Persist the settings of one profile."""
-    try:
-        connection = connect(data_dir / DB_DIR / DB_FILENAME)
-    except (OSError, DatabaseError) as ex:
-        _storage_failure(profile_id, ex, "сохранить")
-        raise ProfileStorageError("не удалось сохранить настройки профиля") from ex
-    try:
-        upsert_refill(connection, profile_id, refill, moment.isoformat())
-        connection.commit()
-    except DatabaseError as ex:
-        _storage_failure(profile_id, ex, "сохранить")
-        raise ProfileStorageError("не удалось сохранить настройки профиля") from ex
-    finally:
-        connection.close()
-
-
-def _storage_failure(profile_id: str, ex: BaseException, action: str) -> None:
-    """Log a failed settings access without the stored values."""
-    logger.bind(
-        profile_id=profile_id,
-        error=ex,
-        error_type=type(ex).__name__,
-    ).error("Не удалось {} настройки профиля {}", action, profile_id)
 
 
 __all__ = [

@@ -12,8 +12,8 @@ import yaml
 
 from content_factory.constants import CONTENT_DIR, DB_DIR, DB_FILENAME, PROFILES_DIR
 from content_factory.db.connection import connect
-from content_factory.db.profiles import upsert_refill
-from content_factory.schemas.profiles.refill import ProfileRefill
+from content_factory.db.steps import upsert_settings
+from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings
 from content_factory.services.stock.layout import photo_sidecar
 
 _FINISHED = datetime(2026, 5, 1, 12, 30, tzinfo=UTC)
@@ -125,28 +125,32 @@ def write_run_report(
     return path
 
 
-def set_profile_refill(
+def set_profile_step(
     data_dir: Path,
     profile_id: str,
     *,
-    enabled: bool,
-    target: int | None = None,
-    refill_at: int | None = None,
+    mode: StepMode = StepMode.AUTO,
+    target: int = 20,
+    refill_at: int = 2,
     photo_target: int = 0,
     photo_refill_at: int = 0,
 ) -> None:
-    """Persist one profile settings row in the operational database."""
+    """Persist one generation step settings row in the operational database."""
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
-        upsert_refill(
+        upsert_settings(
             connection,
-            profile_id,
-            ProfileRefill(
-                enabled=enabled,
+            StepSettings(
+                profile_id=profile_id,
+                step=StepName.GENERATION,
+                mode=mode,
                 target=target,
                 refill_at=refill_at,
                 photo_target=photo_target,
                 photo_refill_at=photo_refill_at,
+                limit=1,
+                max_errors=3,
+                max_idle_ticks=6,
             ),
             _STARTED.isoformat(),
         )

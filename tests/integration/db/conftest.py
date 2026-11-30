@@ -26,7 +26,8 @@ from content_factory.db.connection import connect
 ALL_TABLES = (
     "stock_items",
     "titles",
-    "profile_settings",
+    "step_settings",
+    "step_state",
     "runtime_state",
     "alert_cooldowns",
     "videos",
