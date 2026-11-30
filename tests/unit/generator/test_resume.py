@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageFont
 from tests.unit.generator.helpers import make_profile
 
 from content_factory.config.settings import GeneratorSettings
@@ -20,7 +20,7 @@ from content_factory.exceptions.generator import RentError
 from content_factory.schemas.generator.journal import JournalPlanItem
 from content_factory.schemas.generator.run import RunReport
 from content_factory.schemas.generator.server import ServerConnection, ServerInfo
-from content_factory.services.generator import comfy, postprocess, resume
+from content_factory.services.generator import comfy, load_profile, postprocess, resume
 from content_factory.utils.run_id import profile_run_dir
 
 _RUN_ID = "20260101T000000Z"
@@ -162,6 +162,23 @@ def _item_rows(tmp_path: Path) -> list[generator_runs.GeneratorItemRow]:
 
 def _run_dir(tmp_path: Path) -> Path:
     return profile_run_dir(_settings(tmp_path).output_dir, "ru", _SLUG, _RUN_ID)
+
+
+def _patch_font(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace the fixture font file with a real built-in font."""
+    monkeypatch.setattr(
+        postprocess.overlay,
+        "_load_font",
+        lambda path, size: ImageFont.load_default(size=size),
+    )
+
+
+class _ForbiddenWriter:
+    """Text model fake that fails when the saved text is ignored."""
+
+    def write(self, system_prompt: str, user_prompt: str = "") -> str:
+        del system_prompt, user_prompt
+        raise AssertionError("a saved text must be reused")
 
 
 class _Provider:
@@ -1028,6 +1045,114 @@ def test_photo_pair_is_completed_after_a_restart_between_publishes(
         _PHOTO,
         f"{Path(_PHOTO).stem}.json",
     ]
+    assert provider.queries == 0
+
+
+@pytest.mark.parametrize("text_state", ["missing", "broken"])
+def test_legacy_photo_pair_without_text_is_published_as_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text_state: str
+) -> None:
+    make_profile(
+        tmp_path / "profiles",
+        width=544,
+        height=960,
+        extra={"production": [{"producer": "card", "type": "photo"}]},
+    )
+    _start_run(
+        tmp_path,
+        (_item(_PHOTO, producer="card", type="photo", look_id=None, seed=None, frames=None),),
+        content_type="photo",
+    )
+    run_dir = _run_dir(tmp_path)
+    final = run_dir / "final" / _PHOTO
+    final.parent.mkdir(parents=True)
+    Image.new("RGB", (544, 960), "white").save(final, format="JPEG")
+    caption = json.dumps({"text": "Старый текст"}, ensure_ascii=False, indent=2) + "\n"
+    final.with_suffix(".json").write_text(caption, encoding="utf-8")
+    published_text = tmp_path / "content" / "dating" / "ru" / f"{Path(_PHOTO).stem}.json"
+    published_text.parent.mkdir(parents=True)
+    published_text.write_text(caption, encoding="utf-8")
+    if text_state == "broken":
+        saved = run_dir / "text" / f"{Path(_PHOTO).stem}.json"
+        saved.parent.mkdir(parents=True)
+        saved.write_text("{broken", encoding="utf-8")
+    _journal(tmp_path).postprocessing(_RUN_ID, _PROFILE, _PHOTO, str(final))
+
+    def forbidden(*args: object, **kwargs: object) -> Image.Image:
+        del args, kwargs
+        raise AssertionError("a complete pair without text must not be rendered again")
+
+    monkeypatch.setattr(postprocess.overlay, "render_card", forbidden)
+    provider = _Provider()
+
+    outcomes = _resume(
+        tmp_path,
+        provider=provider,
+        client_factory=lambda connection: (_ for _ in ()).throw(AssertionError("no network")),
+    )
+
+    stock = tmp_path / "content" / "dating" / "ru"
+    assert outcomes[0].status == "done"
+    assert _item_rows(tmp_path)[0].status == "done"
+    assert (stock / _PHOTO).read_bytes() == final.read_bytes()
+    assert published_text.read_text(encoding="utf-8") == caption
+    assert provider.queries == 0
+
+
+def test_legacy_photo_oserror_returns_the_item_to_the_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_profile(
+        tmp_path / "profiles",
+        width=544,
+        height=960,
+        extra={"production": [{"producer": "card", "type": "photo"}]},
+    )
+    _start_run(
+        tmp_path,
+        (_item(_PHOTO, producer="card", type="photo", look_id=None, seed=None, frames=None),),
+        content_type="photo",
+    )
+    run_dir = _run_dir(tmp_path)
+    final = run_dir / "final" / _PHOTO
+    saved = run_dir / "text" / f"{Path(_PHOTO).stem}.json"
+    saved.parent.mkdir(parents=True)
+    saved.write_text(
+        json.dumps({"blocks": [{"lines": ["Текст поста"]}]}),
+        encoding="utf-8",
+    )
+    _journal(tmp_path).postprocessing(_RUN_ID, _PROFILE, _PHOTO, str(final))
+    _patch_font(monkeypatch)
+    original = postprocess._write_sidecar
+
+    def broken_sidecar(path: Path, caption: str) -> None:
+        del path, caption
+        raise OSError("диск недоступен")
+
+    monkeypatch.setattr(postprocess, "_write_sidecar", broken_sidecar)
+    provider = _Provider()
+
+    outcomes = _resume(
+        tmp_path,
+        provider=provider,
+        client_factory=lambda connection: (_ for _ in ()).throw(AssertionError("no network")),
+    )
+
+    assert outcomes[0].status == "done"
+    assert _run_row(tmp_path).status == "done"
+    row = _item_rows(tmp_path)[0]
+    assert row.status == "downloaded"
+
+    monkeypatch.setattr(postprocess, "_write_sidecar", original)
+    profile = load_profile(_PROFILE, tmp_path / "profiles")
+    postprocess.write_text(profile, row, run_dir, _ForbiddenWriter(), None, random.Random(1))
+    postprocess.assemble_photo(profile, row, run_dir, tmp_path)
+
+    stock = tmp_path / "content" / "dating" / "ru"
+    assert (stock / _PHOTO).is_file()
+    assert json.loads((stock / f"{Path(_PHOTO).stem}.json").read_text(encoding="utf-8")) == {
+        "text": "Текст поста"
+    }
     assert provider.queries == 0
 
 

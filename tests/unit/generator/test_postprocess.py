@@ -596,6 +596,37 @@ def test_assemble_photo_reports_a_missing_recorded_source(tmp_path: Path) -> Non
         postprocess.assemble_photo(profile, item, run_dir, tmp_path)
 
 
+@pytest.mark.parametrize("sidecar_state", ["missing", "other"])
+def test_assemble_photo_redraws_a_final_when_the_pair_does_not_match_the_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sidecar_state: str
+) -> None:
+    profile = _photo_profile(tmp_path)
+    run_dir = _run_dir(tmp_path)
+    item = _photo_item(_photo_source(tmp_path))
+    final = run_dir / "final" / _PHOTO
+    final.parent.mkdir(parents=True)
+    Image.new("RGB", (544, 960), "red").save(final, format="JPEG")
+    old = final.read_bytes()
+    if sidecar_state == "other":
+        final.with_suffix(".json").write_text(
+            json.dumps({"text": "Старый текст"}),
+            encoding="utf-8",
+        )
+    _patch_font(monkeypatch)
+
+    postprocess.write_text(profile, item, run_dir, _Writer(), None, random.Random(1))
+    postprocess.assemble_photo(profile, item, run_dir, tmp_path)
+
+    assert final.read_bytes() != old
+    sidecar = final.with_suffix(".json")
+    assert json.loads(sidecar.read_text(encoding="utf-8")) == {"text": "Текст карточки\nнапиши мне"}
+    stock = tmp_path / "content" / "dating" / "ru"
+    assert (stock / _PHOTO).read_bytes() == final.read_bytes()
+    assert (stock / f"{Path(_PHOTO).stem}.json").read_text(encoding="utf-8") == (
+        sidecar.read_text(encoding="utf-8")
+    )
+
+
 def test_assemble_photo_requires_the_saved_text(tmp_path: Path) -> None:
     profile = _photo_profile(tmp_path)
 

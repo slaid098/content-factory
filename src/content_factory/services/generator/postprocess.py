@@ -225,9 +225,10 @@ def assemble_photo(
 
     The caption of the sidecar is the same saved text the card is drawn from,
     so the assembly never calls the model. A background source is optional: a
-    profile without one gets the opaque canvas of its style. A final JPEG with
-    its sidecar that already passes the image check is reused, and publication
-    is idempotent.
+    profile without one gets the opaque canvas of its style. A final JPEG whose
+    sidecar matches the saved text is reused; a complete pair without the saved
+    text is accepted as is, because the sidecar already describes the image.
+    Publication is idempotent.
 
     Args:
         profile: Loaded photo profile with frame size, style and QA checks.
@@ -240,23 +241,23 @@ def assemble_photo(
 
     Raises:
         MissingSource: The recorded background source is gone.
-        GeneratorError: The text is missing, the card cannot be rendered or
-            the publication failed.
+        GeneratorError: The text is missing and the final pair is incomplete,
+            the card cannot be rendered or the publication failed.
         QaError: The image check rejected the final photo.
     """
     text_path = _text_path(run_dir, item.file)
     card = texts.load_overlay(text_path)
-    if card is None:
-        raise GeneratorError(f"нет текста фото {item.file}: {text_path}")
-    caption = _checked_caption(card)
+    caption = None if card is None else _checked_caption(card)
     final = run_dir / _FINAL_DIR / item.file
-    if not _photo_is_reusable(profile, final):
+    if not _photo_pair_is_reusable(profile, final, caption):
+        if card is None or caption is None:
+            raise GeneratorError(f"нет текста фото {item.file}: {text_path}")
         background = _photo_background(profile, item)
         _render_photo(profile, card, background, final)
-    _write_sidecar(final, caption)
-    reason = qa.check_image(final, profile.width, profile.height)
-    if reason is not None:
-        raise QaError(reason)
+        _write_sidecar(final, caption)
+        reason = qa.check_image(final, profile.width, profile.height)
+        if reason is not None:
+            raise QaError(reason)
     publish_photo(profile, final, data_root)
     logger.bind(file=item.file).info("Фото собрано")
     return final
@@ -346,6 +347,45 @@ def _photo_is_reusable(profile: _Profile, final: Path) -> bool:
         "Готовое фото не прошло проверку — будет собрано заново"
     )
     return False
+
+
+def _photo_pair_is_reusable(
+    profile: _Profile,
+    final: Path,
+    caption: str | None,
+) -> bool:
+    """Return True when the JPEG and sidecar already form the desired pair.
+
+    ``caption=None`` means the saved text is gone: a complete pair is accepted
+    as is, because its sidecar already describes the image. A missing or
+    unreadable sidecar, or a caption different from the saved text, forces a
+    new render so the JPEG never keeps old text under a new caption.
+    """
+    if not _photo_is_reusable(profile, final):
+        return False
+    saved = _sidecar_caption(final)
+    if saved is None:
+        logger.bind(file=final.name).warning("У готового фото нет подписи — будет собрано заново")
+        return False
+    if caption is not None and saved != caption:
+        logger.bind(file=final.name).warning(
+            "Подпись не совпадает с сохранённым текстом — фото будет собрано заново"
+        )
+        return False
+    return True
+
+
+def _sidecar_caption(final: Path) -> str | None:
+    """Return the caption stored next to *final*, or None when it is unreadable."""
+    sidecar = final.with_suffix(".json")
+    try:
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    text = payload.get("text")
+    return text if isinstance(text, str) else None
 
 
 def _photo_background(profile: _Profile, item: QueueItem) -> Image.Image:

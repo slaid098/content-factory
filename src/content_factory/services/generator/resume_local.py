@@ -16,7 +16,7 @@ from content_factory.schemas.generator.journal import RunJournal
 from content_factory.schemas.generator.pipeline import PipelineContext
 from content_factory.schemas.generator.queue import QueueItem
 from content_factory.services import production
-from content_factory.services.generator.postprocess import _text_path, assemble_photo
+from content_factory.services.generator.postprocess import assemble_photo
 from content_factory.services.generator.profiles import _Profile, profile_slug
 from content_factory.services.generator.script import ScriptProducer
 from content_factory.utils.clock import start_moment
@@ -146,21 +146,18 @@ def _finish_legacy_photo(
     """Complete a photo pair left in ``postprocessing`` by the old path.
 
     Assembly and publication are idempotent, so a sidecar published before the
-    crash is accepted and only the missing JPEG is placed. A missing or broken
-    text file sends the row back to ``downloaded`` for the normal text step.
+    crash is accepted and only the missing JPEG is placed. A complete pair is
+    published as is even when the saved text is gone; without such a pair the
+    row returns to ``downloaded`` for the normal text and assembly steps.
     """
-    if not _text_path(run_dir, row.file).is_file():
-        journal.downloaded(row.run_id, row.profile, row.file, row.source_path or "")
-        return
     try:
         assemble_photo(profile, row, run_dir, data_dir)
-    except GeneratorError as ex:
+        journal.published(row.run_id, row.profile, row.file)
+    except (GeneratorError, OSError) as ex:
         logger.bind(file=row.file, error=str(ex), error_type=type(ex).__name__).warning(
             "Старое фото не собрано — верну в очередь"
         )
         journal.downloaded(row.run_id, row.profile, row.file, row.source_path or "")
-        return
-    journal.published(row.run_id, row.profile, row.file)
 
 
 def _context(
