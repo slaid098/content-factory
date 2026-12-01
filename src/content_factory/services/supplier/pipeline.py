@@ -155,7 +155,7 @@ def _filter_pending(
         return None
     if _expired(deadline):
         return StopReason.DURATION_EXCEEDED
-    filter_result = filter_stage.filter(limit=budget.filters)
+    filter_result = filter_stage.filter(limit=budget.filters, deadline=deadline)
     counters.absorb_filter(filter_result)
     budget.filters -= len(pending)
     return None

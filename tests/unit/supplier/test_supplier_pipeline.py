@@ -333,7 +333,7 @@ def test_description_check_runs_when_the_filter_budget_is_spent(
     filter_calls: list[int] = []
 
     class _Filter:
-        def filter(self, limit: int) -> FilterResult:
+        def filter(self, limit: int, deadline: float | None = None) -> FilterResult:
             filter_calls.append(limit)
             return FilterResult()
 
