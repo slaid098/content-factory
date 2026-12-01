@@ -157,6 +157,32 @@ def test_click_requires_target() -> None:
         _session().click()
 
 
+def test_type_text_by_selector(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests = _patch_urlopen(monkeypatch, {})
+    _session().type_text("query", selector='input[name="q"]')
+    _assert_request(requests[0], "POST", "/api/v1/sessions/p/type")
+    assert _body(requests[0]) == {"text": "query", "selector": 'input[name="q"]', "clear": True}
+
+
+def test_type_text_by_ref_without_clear(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests = _patch_urlopen(monkeypatch, {})
+    _session().type_text("query", ref="e1", clear=False)
+    _assert_request(requests[0], "POST", "/api/v1/sessions/p/type")
+    assert _body(requests[0]) == {"text": "query", "ref": "e1", "clear": False}
+
+
+def test_type_text_requires_target() -> None:
+    with pytest.raises(ValueError, match="ref or selector"):
+        _session().type_text("query")
+
+
+def test_press_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests = _patch_urlopen(monkeypatch, {})
+    _session().press_key("Enter")
+    _assert_request(requests[0], "POST", "/api/v1/sessions/p/press_key")
+    assert _body(requests[0]) == {"key": "Enter"}
+
+
 def test_text(monkeypatch: pytest.MonkeyPatch) -> None:
     requests = _patch_urlopen(monkeypatch, {"text": "673"})
     assert _session().text("body") == "673"

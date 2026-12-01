@@ -35,11 +35,13 @@ class SessionConfig:
 class SearchConfig:
     """Search stage limits and pacing.
 
-    ``max_queries`` is a run-wide budget shared by all languages.
+    ``max_queries`` is a run-wide budget shared by all languages;
+    ``scrolls`` caps the feed scrolls inside one search request.
     """
 
     max_queries: int
     pause: float
+    scrolls: int
 
 
 @dataclass(frozen=True, slots=True)

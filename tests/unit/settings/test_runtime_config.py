@@ -40,6 +40,7 @@ _LEAF_KEYS = (
     "duration",
     "max_queries",
     "pause",
+    "scrolls",
     "max",
     "workers",
     "streak",
@@ -64,7 +65,7 @@ def test_seeded_file_comments_every_key(tmp_path: Path) -> None:
         if line.strip().startswith(tuple(f"{key}:" for key in _LEAF_KEYS))
     ]
 
-    assert len(key_lines) == 23
+    assert len(key_lines) == 24
     for index, line in key_lines:
         assert lines[index - 1].strip().startswith("#"), f"нет комментария: {line.strip()}"
 
@@ -146,6 +147,7 @@ def test_partial_file_merges_defaults(tmp_path: Path) -> None:
 
     assert config.run.batch == 5
     assert config.run.interval == default_config().run.interval
+    assert config.search.scrolls == 8
     assert config.languages == default_config().languages
 
 
@@ -164,6 +166,7 @@ session:
 search:
   max_queries: 10
   pause: "5s"
+  scrolls: 6
 filter:
   max: 11
   pause: "6s"
@@ -198,6 +201,7 @@ languages:
     assert config.session.duration == 600.0
     assert config.search.max_queries == 10
     assert config.search.pause == 5.0
+    assert config.search.scrolls == 6
     assert config.filter.max == 11
     assert config.filter.pause == 6.0
     assert config.download.workers == 1
@@ -235,6 +239,7 @@ languages:
             "pause_between_languages",
         ),
         ("search:\n  max_queries: 0\n", "search.max_queries"),
+        ("search:\n  scrolls: 0\n", "search.scrolls"),
         ("session:\n  queries: 0\n", "session.queries"),
         ('session:\n  duration: "46m"\n', "session.duration"),
         ("filter:\n  max: 0\n", "filter.max"),
@@ -335,6 +340,7 @@ def test_validate_runtime_config_rejects_unknown_key() -> None:
     [
         ("run:\n  batch: 1001\n", "run.batch"),
         ("search:\n  max_queries: 501\n", "search.max_queries"),
+        ("search:\n  scrolls: 51\n", "search.scrolls"),
         ("session:\n  queries: 501\n", "session.queries"),
         ("filter:\n  max: 10001\n", "filter.max"),
         ("download:\n  workers: 9\n", "download.workers"),

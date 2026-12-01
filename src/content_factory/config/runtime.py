@@ -161,6 +161,7 @@ def _build(data: Mapping[str, Any]) -> RuntimeConfig:
                 maximum=500,
             ),
             pause=_duration(search, "pause", "search.pause"),
+            scrolls=_int(search, "scrolls", "search.scrolls", minimum=1, maximum=50),
         ),
         filter=FilterConfig(
             max=_int(filter_section, "max", "filter.max", minimum=1, maximum=10000),

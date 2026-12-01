@@ -56,8 +56,6 @@ _SUPPLIER_ENV_NAMES = (
     "SUPPLIER_MAX_VIDEO_DURATION",
     "SUPPLIER_MIN_AGE_DAYS",
     "SUPPLIER_MAX_VIDEOS_PER_AUTHOR",
-    "SUPPLIER_SCROLLS_MIN",
-    "SUPPLIER_SCROLLS_MAX",
     "SUPPLIER_PAUSE_SCROLL_MIN",
     "SUPPLIER_PAUSE_SCROLL_MAX",
     "SUPPLIER_PAGE_SETTLE_MIN",
@@ -286,8 +284,11 @@ def test_supplier_duration_order_is_rejected(monkeypatch: pytest.MonkeyPatch) ->
 @pytest.mark.parametrize(
     ("minimum", "maximum", "label"),
     [
-        ("SUPPLIER_SCROLLS_MIN", "SUPPLIER_SCROLLS_MAX", "SUPPLIER_SCROLLS"),
-        ("SUPPLIER_PAUSE_SCROLL_MIN", "SUPPLIER_PAUSE_SCROLL_MAX", "SUPPLIER_PAUSE_SCROLL"),
+        (
+            "SUPPLIER_PAUSE_SCROLL_MIN",
+            "SUPPLIER_PAUSE_SCROLL_MAX",
+            "SUPPLIER_PAUSE_SCROLL",
+        ),
         ("SUPPLIER_PAGE_SETTLE_MIN", "SUPPLIER_PAGE_SETTLE_MAX", "SUPPLIER_PAGE_SETTLE"),
         (
             "SUPPLIER_CAPTCHA_COOLDOWN_MIN",
@@ -400,7 +401,7 @@ def test_build_supplier_config_merges_env_runtime_and_paths(tmp_path: Path) -> N
             pause_between_languages=1.0,
         ),
         session=SessionConfig(queries=7, duration=300.0),
-        search=SearchConfig(max_queries=7, pause=2.0),
+        search=SearchConfig(max_queries=7, pause=2.0, scrolls=8),
         filter=FilterConfig(max=11, pause=0.5),
         download=DownloadConfig(workers=3, pause=0.25),
         captcha=CaptchaConfig(streak=3, pause=1800.0, long_pause=21600.0),
@@ -422,6 +423,7 @@ def test_build_supplier_config_merges_env_runtime_and_paths(tmp_path: Path) -> N
     assert cfg.bitbrowser_url == "http://bb:54529"
     assert cfg.max_duration == 90
     assert cfg.max_queries == 7
+    assert cfg.scrolls == 8
     assert cfg.session_queries == 7
     assert cfg.session_duration == 300.0
     assert cfg.search_pause == 2.0

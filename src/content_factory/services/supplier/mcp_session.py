@@ -71,6 +71,28 @@ class McpSession:
             payload["selector"] = selector
         self._transport.request("POST", self._path("click"), payload)
 
+    def type_text(
+        self,
+        text: str,
+        *,
+        selector: str | None = None,
+        ref: str | None = None,
+        clear: bool = True,
+    ) -> None:
+        """Ввести текст в поле, заданное через selector или ref."""
+        if selector is None and ref is None:
+            raise ValueError("type_text requires ref or selector")
+        payload: dict[str, object] = {"text": text, "clear": clear}
+        if selector is not None:
+            payload["selector"] = selector
+        if ref is not None:
+            payload["ref"] = ref
+        self._transport.request("POST", self._path("type"), payload)
+
+    def press_key(self, key: str) -> None:
+        """Нажать клавишу в сессии."""
+        self._transport.request("POST", self._path("press_key"), {"key": key})
+
     def get_dom(
         self,
         *,

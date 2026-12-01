@@ -7,7 +7,6 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 from pydantic import SecretStr
@@ -111,10 +110,6 @@ class FakeMcp:
         del wait_until, timeout_ms
         self.calls.append(("navigate", url))
         self.current_url = url
-        query = parse_qs(urlsplit(url).query).get("q", [""])[0]
-        self.current_dom = (
-            self.ru_dom if re.search(r"[\u0400-\u04FF]", unquote(query)) else self.en_dom
-        )
 
     def wait_for_selector(
         self,
@@ -123,6 +118,30 @@ class FakeMcp:
     ) -> None:
         del selector, timeout_ms
         self.calls.append(("wait_for_selector",))
+
+    def click(
+        self,
+        ref: str | None = None,
+        selector: str | None = None,
+    ) -> None:
+        del ref, selector
+        self.calls.append(("click",))
+
+    def type_text(
+        self,
+        text: str,
+        *,
+        selector: str | None = None,
+        ref: str | None = None,
+        clear: bool = True,
+    ) -> None:
+        del selector, ref, clear
+        self.calls.append(("type_text", text))
+        self.current_dom = self.ru_dom if re.search(r"[\u0400-\u04FF]", text) else self.en_dom
+
+    def press_key(self, key: str) -> None:
+        del key
+        self.calls.append(("press_key",))
 
     def get_dom(self, **kwargs: object) -> str:
         del kwargs
@@ -546,7 +565,7 @@ def test_run_budget_is_shared_between_languages(
         tmp_path,
         {"ru": 1, "en": 1},
         runtime=make_runtime(
-            search=SearchConfig(max_queries=8, pause=0.0),
+            search=SearchConfig(max_queries=8, pause=0.0, scrolls=0),
             session=SessionConfig(queries=10, duration=900.0),
         ),
     )
@@ -565,7 +584,7 @@ def test_run_budget_starves_later_language_when_exhausted(
     result = _produce(
         tmp_path,
         {"ru": 1, "en": 1},
-        runtime=make_runtime(search=SearchConfig(max_queries=5, pause=0.0)),
+        runtime=make_runtime(search=SearchConfig(max_queries=5, pause=0.0, scrolls=0)),
     )
 
     assert result.produced_by_language == {"ru": 1, "en": 0}
@@ -602,7 +621,7 @@ def test_session_query_limit_is_shared_across_languages(
         tmp_path,
         {"ru": 10, "en": 10},
         runtime=make_runtime(
-            search=SearchConfig(max_queries=30, pause=0.0),
+            search=SearchConfig(max_queries=30, pause=0.0, scrolls=0),
             session=SessionConfig(queries=5, duration=900.0),
         ),
     )
