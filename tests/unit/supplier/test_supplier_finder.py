@@ -257,6 +257,23 @@ def test_parse_search_dom_keeps_cards_and_ignores_like_counts() -> None:
     assert cards[2].is_video is False
 
 
+def test_parse_search_dom_accepts_hex_element_references() -> None:
+    dom = """
+    <a class="AVideoContainer" href="/@alice/video/1" [944c15908e28d637fa972b3fd6cc6377]
+    <strong class="video-count" [95d01f5357045cd5aa82d52e2d394258] "999K"
+    <a class="AVideoContainer" href="/@carol/photo/3" [186cd604a7ae3c7edf4fcecfa7ef8f90]
+    <strong class="video-count" [1a61e68a4c9c2e2a653653b6c42f3e2c] "1"
+    """
+    cards = parse_search_dom(dom)
+
+    assert [card.ref for card in cards] == [
+        "944c15908e28d637fa972b3fd6cc6377",
+        "186cd604a7ae3c7edf4fcecfa7ef8f90",
+    ]
+    assert cards[0].is_video is True
+    assert cards[1].is_video is False
+
+
 def test_parse_search_dom_flushes_card_without_count() -> None:
     dom = """
     <a class="AVideoContainer" href="https://www.tiktok.com/@alice/video/111..." [r2]
