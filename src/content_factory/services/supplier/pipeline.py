@@ -33,11 +33,9 @@ from content_factory.services.supplier.filter import Filter
 from content_factory.services.supplier.finder import Finder
 from content_factory.services.supplier.mcp import McpClient
 from content_factory.services.supplier.planning import plan_candidates
+from content_factory.services.supplier.quarantine import quarantine_path
 from content_factory.services.supplier.repository import Repository
 from content_factory.services.titles import extract_frames
-
-_QUARANTINE_DIR = "quarantine"
-_QUARANTINE_SUPPLIER = "supplier"
 
 
 def _expired(deadline: float) -> bool:
@@ -228,13 +226,7 @@ def _frame_rejection(
 
 def _quarantine(cfg: SupplierConfig, path: Path) -> Path | None:
     """Move a file outside the content root so the stock never sees it."""
-    destination = (
-        cfg.db_path.parent.parent
-        / _QUARANTINE_DIR
-        / _QUARANTINE_SUPPLIER
-        / cfg.language
-        / path.name
-    )
+    destination = quarantine_path(cfg.db_path, cfg.language, path.name)
     try:
         destination.parent.mkdir(parents=True, exist_ok=True)
         path.replace(destination)

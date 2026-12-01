@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -35,6 +36,7 @@ from content_factory.schemas.state.state import RuntimeState
 from content_factory.schemas.supplier.results import ProduceResult, StopReason
 from content_factory.services.planner.service import plan_production
 from content_factory.services.stock.service import count_general_stock
+from content_factory.services.supplier import QUARANTINE_MAX_AGE_SECONDS, sweep_quarantine
 from content_factory.services.supplier.service import produce
 
 
@@ -58,6 +60,20 @@ def stock_topup() -> str:
 
 def _tick(settings: Settings, runtime: RuntimeConfig, *, now: datetime) -> str:
     """Claim a session in a short connection, produce, then save the result."""
+    try:
+        files, freed = sweep_quarantine(
+            settings.data_dir / DB_DIR / DB_FILENAME,
+            now=time.time(),
+            max_age_seconds=QUARANTINE_MAX_AGE_SECONDS,
+        )
+        if files:
+            logger.bind(files=files, bytes=freed).info(
+                "Карантин: удалено {} файлов, {} байт",
+                files,
+                freed,
+            )
+    except Exception as ex:
+        logger.bind(error=ex, error_type=type(ex).__name__).warning("Уборка карантина не удалась")
     prepared = _prepare(settings, runtime, now=now)
     if isinstance(prepared, str):
         return prepared
