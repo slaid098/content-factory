@@ -128,7 +128,8 @@ def pick_queries(
               AND q.status = ?
               AND (q.cooldown_until IS NULL OR q.cooldown_until <= ?)
             ORDER BY (COALESCE(f.downloaded, 0) + 1.0) / (q.attempts + 2.0) DESC,
-                     COALESCE(q.last_used_at, '') ASC,
+                     CASE WHEN q.last_used_at IS NULL THEN 1 ELSE 0 END,
+                     q.last_used_at ASC,
                      q.query ASC
             LIMIT ?
             """,
