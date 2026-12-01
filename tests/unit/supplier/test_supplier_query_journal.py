@@ -12,6 +12,7 @@ from content_factory.schemas.supplier.video import DownloadedVideo
 from content_factory.services.supplier.query_journal import (
     pick_queries,
     query_stats,
+    recent_queries,
     record_attempts,
     refresh_states,
     sync_seed_queries,
@@ -121,6 +122,20 @@ def test_downloaded_query_scores_above_an_empty_one(tmp_path: Path) -> None:
     assert stats["первый"].downloaded == 1
     assert stats["первый"].score > stats["второй"].score
     assert pick_queries(db_path, "ru", 10, _NOW) == ["первый", "второй"]
+
+
+def test_recent_queries_follow_last_use_not_score(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    sync_seed_queries(db_path, "ru", ["старый", "новый", "без попыток"], _NOW)
+    record_attempts(db_path, "ru", ["старый"], _NOW)
+    record_attempts(db_path, "ru", ["новый"], _NOW + _DAY)
+    _download(db_path, "старый")
+
+    stats = {item.query: item for item in query_stats(db_path, "ru")}
+
+    assert stats["старый"].score > stats["новый"].score
+    assert recent_queries(db_path, "ru", 10) == ["новый", "старый", "без попыток"]
+    assert recent_queries(db_path, "ru", 2) == ["новый", "старый"]
 
 
 def test_record_attempts_sets_the_last_used_moment(tmp_path: Path) -> None:

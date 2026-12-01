@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -47,7 +48,11 @@ from content_factory.services.supplier import (
     query_cycle,
     service,
 )
-from content_factory.services.supplier.query_journal import query_stats
+from content_factory.services.supplier.query_journal import (
+    query_stats,
+    record_attempts,
+    sync_seed_queries,
+)
 from content_factory.services.supplier.repository import Repository
 
 RU_URL = "https://www.tiktok.com/@alice/video/111"
@@ -1240,6 +1245,52 @@ def test_short_journal_is_topped_up_by_generated_queries(
         "третий запрос",
         "четвёртый запрос",
     }
+
+
+def test_generator_receives_recent_queries_by_last_use(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(service, "McpClient", FakeMcp)
+    _write_seeds(tmp_path, "старый запрос\nновый запрос\n")
+    db_path = tmp_path / DB_DIR / DB_FILENAME
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    sync_seed_queries(db_path, "ru", ["старый запрос", "новый запрос"], start)
+    record_attempts(db_path, "ru", ["старый запрос"], start)
+    record_attempts(db_path, "ru", ["новый запрос"], start + timedelta(days=1))
+    repo = Repository(db_path)
+    video = make_video("old-1", "author-old", query="старый запрос")
+    assert repo.add_found(video)
+    repo.save_download(
+        DownloadedVideo(video=video, path="videos/old-1.mp4", sha256="old-1", size=1)
+    )
+    stats = {item.query: item for item in query_stats(db_path, "ru")}
+    assert stats["старый запрос"].score > stats["новый запрос"].score
+    settings = QueryGeneratorSettings(
+        OPENAI_API_KEY=SecretStr("key"),
+        OPENAI_BASE_URL="https://llm.test/v1",
+    )
+    monkeypatch.setattr(service, "load_query_settings", lambda: settings)
+    recent_seen: list[list[str]] = []
+
+    def fake_generate(
+        language: str,
+        count: int,
+        recent: list[str],
+        stats: list[object],
+        cfg: QueryGeneratorSettings,
+    ) -> list[str]:
+        del language, count, stats, cfg
+        recent_seen.append(list(recent))
+        return []
+
+    monkeypatch.setattr(query_cycle, "generate_queries", fake_generate)
+    monkeypatch.setattr(query_cycle, "validate_queries", lambda *args, **kwargs: [])
+    _capture_queries(monkeypatch)
+
+    _produce(tmp_path, {"ru": 1}, runtime=_short_runtime())
+
+    assert recent_seen == [["новый запрос", "старый запрос"]]
 
 
 def test_generator_failure_keeps_the_session_on_seed_queries(

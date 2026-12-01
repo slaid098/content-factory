@@ -244,9 +244,47 @@ def query_stats(db_path: Path, language: str) -> list[QueryStat]:
     return _statistics(language, rows, funnel)
 
 
+def recent_queries(db_path: Path, language: str, limit: int) -> list[str]:
+    """Return the most recently used queries of one language.
+
+    The order is by ``last_used_at`` descending; queries that were never used
+    go last, ordered by creation time. This is the generator context, not the
+    selection order: a high score does not make a query recent.
+
+    Args:
+        db_path: Path to the operational database.
+        language: Language code of the queries.
+        limit: Maximum number of queries.
+
+    Returns:
+        Queries from the most recently used to the least recent one.
+
+    Raises:
+        SupplierError: The journal cannot be read.
+    """
+    if limit <= 0:
+        return []
+    with _journal(db_path) as connection:
+        rows = connection.execute(
+            """
+            SELECT query
+            FROM supplier_queries
+            WHERE language = ?
+            ORDER BY CASE WHEN last_used_at IS NULL THEN 1 ELSE 0 END,
+                     last_used_at DESC,
+                     created_at DESC,
+                     query ASC
+            LIMIT ?
+            """,
+            (language, limit),
+        ).fetchall()
+    return [str(row["query"]) for row in rows]
+
+
 __all__ = [
     "pick_queries",
     "query_stats",
+    "recent_queries",
     "record_attempts",
     "refresh_states",
     "sync_seed_queries",

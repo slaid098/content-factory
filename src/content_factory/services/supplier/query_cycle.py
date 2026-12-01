@@ -22,11 +22,14 @@ from content_factory.services.supplier.queries import read_language_queries
 from content_factory.services.supplier.query_journal import (
     pick_queries,
     query_stats,
+    recent_queries,
     record_attempts,
     refresh_states,
     sync_seed_queries,
 )
 from content_factory.services.supplier.querygen import generate_queries, validate_queries
+
+_RECENT_LIMIT = 50
 
 
 def language_queries(
@@ -154,7 +157,7 @@ def _top_up_queries(
         )
         return pick_queries(db_path, language, limit, now)
     stats = query_stats(db_path, language)
-    recent = [item.query for item in stats][-50:]
+    recent = recent_queries(db_path, language, _RECENT_LIMIT)
     try:
         candidates = generate_queries(language, max(10, limit * 2), recent, stats, settings)
         accepted = validate_queries(language, candidates, recent, settings)
