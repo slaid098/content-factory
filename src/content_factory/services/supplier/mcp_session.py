@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from content_factory.exceptions.errors import SupplierError
 from content_factory.services.supplier.mcp_transport import McpTransport
 
 
@@ -62,7 +63,9 @@ class McpSession:
             payload["ref"] = ref
         if selector is not None:
             payload["selector"] = selector
-        self._transport.request("POST", self._path("click"), payload)
+        response = self._transport.request("POST", self._path("click"), payload)
+        if response.get("success") is False:
+            raise SupplierError(f"MCP click failed: {selector or ref}")
 
     def type_text(
         self,
@@ -80,7 +83,9 @@ class McpSession:
             payload["selector"] = selector
         if ref is not None:
             payload["ref"] = ref
-        self._transport.request("POST", self._path("type"), payload)
+        response = self._transport.request("POST", self._path("type"), payload)
+        if response.get("success") is False:
+            raise SupplierError(f"MCP type failed: {selector or ref}")
 
     def press_key(self, key: str) -> None:
         """Нажать клавишу в сессии."""
@@ -136,7 +141,13 @@ class McpSession:
         payload: dict[str, object] = {"selector": selector}
         if timeout_ms is not None:
             payload["timeout_ms"] = timeout_ms
-        self._transport.request("POST", self._path("wait_for_selector"), payload)
+        response = self._transport.request(
+            "POST",
+            self._path("wait_for_selector"),
+            payload,
+        )
+        if response.get("found") is False:
+            raise SupplierError(f"MCP wait_for_selector not found: {selector}")
 
     def text(self, selector: str) -> str:
         """Вернуть текст первого подходящего элемента."""
