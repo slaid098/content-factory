@@ -104,6 +104,8 @@ def resolve_proxy(cfg: SupplierConfig) -> str:
     Raises:
         ConfigError: Нет ни явного прокси, ни пригодного прокси профиля.
     """
+    if cfg.http_direct:
+        return ""
     if cfg.proxy:
         return cfg.proxy
     if not cfg.profile_id:

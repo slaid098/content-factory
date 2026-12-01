@@ -142,6 +142,9 @@ class SupplierSettings(BaseSettings):
     captcha_cooldown_max: int = Field(default=1800, ge=0)
     probe_workers: int = Field(default=8, ge=1)
     proxy: str = ""
+    # Читать страницы видео и скачивать в обход прокси: прокси профиля может
+    # быть привязан к IP браузера и отвечать 407 на других хостах.
+    http_direct: bool = False
     headless: bool = False
     mcp_timeout: int = Field(default=90, ge=1)
     close_profile_after_crawl: bool = True
@@ -553,4 +556,5 @@ def build_supplier_config(
         content_dir=content_dir,
         proxy=supplier.proxy.strip(),
         language=language,
+        http_direct=supplier.http_direct,
     )

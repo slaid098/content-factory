@@ -5,6 +5,10 @@ from __future__ import annotations
 from content_factory.exceptions.errors import SupplierError
 
 
+class PermanentVideoError(SupplierError):
+    """Raised when the source video is gone for good and retrying is useless."""
+
+
 class LlmError(SupplierError):
     """Raised when an LLM endpoint fails or returns an unusable response.
 
@@ -13,4 +17,4 @@ class LlmError(SupplierError):
     """
 
 
-__all__ = ["LlmError"]
+__all__ = ["LlmError", "PermanentVideoError"]

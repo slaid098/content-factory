@@ -64,6 +64,7 @@ _SUPPLIER_ENV_NAMES = (
     "SUPPLIER_CAPTCHA_COOLDOWN_MAX",
     "SUPPLIER_PROBE_WORKERS",
     "SUPPLIER_PROXY",
+    "SUPPLIER_HTTP_DIRECT",
     "SUPPLIER_HEADLESS",
     "SUPPLIER_MCP_TIMEOUT",
     "SUPPLIER_CLOSE_PROFILE_AFTER_CRAWL",
@@ -254,6 +255,7 @@ def test_supplier_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.max_video_duration == 60
     assert settings.max_videos_per_author == 1
     assert settings.proxy == ""
+    assert settings.http_direct is False
     assert settings.close_profile_after_crawl is True
 
 
@@ -261,6 +263,7 @@ def test_supplier_environment_overrides(monkeypatch: pytest.MonkeyPatch) -> None
     _clear_supplier_env(monkeypatch)
     monkeypatch.setenv("SUPPLIER_PROFILE_ID", "profile-9")
     monkeypatch.setenv("SUPPLIER_PROXY", "socks5://proxy:1080")
+    monkeypatch.setenv("SUPPLIER_HTTP_DIRECT", "true")
     monkeypatch.setenv("SUPPLIER_MAX_VIDEO_DURATION", "120")
     monkeypatch.setenv("SUPPLIER_MAX_VIEWS", "5000")
 
@@ -268,6 +271,7 @@ def test_supplier_environment_overrides(monkeypatch: pytest.MonkeyPatch) -> None
 
     assert settings.profile_id == "profile-9"
     assert settings.proxy == "socks5://proxy:1080"
+    assert settings.http_direct is True
     assert settings.max_video_duration == 120
     assert settings.max_views == 5000
 

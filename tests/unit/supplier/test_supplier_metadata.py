@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from content_factory.exceptions.errors import SupplierError
+from content_factory.exceptions.supplier import PermanentVideoError
 from content_factory.services.supplier import metadata
 
 FIXTURE = Path(__file__).parent / "fixtures" / "tiktok_video_page.json"
@@ -196,7 +197,7 @@ def test_fetch_video_metadata_http_error(monkeypatch: pytest.MonkeyPatch) -> Non
         text = "not found"
 
     monkeypatch.setattr(metadata.requests, "get", lambda *args, **kwargs: Response())
-    with pytest.raises(SupplierError, match="HTTP 404"):
+    with pytest.raises(PermanentVideoError, match="HTTP 404"):
         metadata.fetch_video_metadata("https://tiktok.test/video/1")
 
 

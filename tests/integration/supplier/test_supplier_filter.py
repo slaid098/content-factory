@@ -8,6 +8,7 @@ import pytest
 from tests.unit.supplier.supplier_helpers import make_config, make_metadata, make_video
 
 from content_factory.exceptions.errors import ConfigError, SupplierError
+from content_factory.exceptions.supplier import PermanentVideoError
 from content_factory.schemas.supplier.results import FilterDecision, FilterResult
 from content_factory.schemas.supplier.settings import SupplierConfig
 from content_factory.schemas.supplier.video import STATUS_APPROVED, Video, VideoMetadata
@@ -213,7 +214,31 @@ def test_probe_failure_after_two_attempts() -> None:
 
     assert result.approved == ()
     assert result.failed == 1
-    assert sink.failures == [(video, "metadata_error")]
+    # Сбой сети не помечает видео failed: оно повторится на следующем тике.
+    assert sink.failures == []
+
+
+def test_gone_video_fails_once_without_retry() -> None:
+    video = make_video("1")
+    sink = FakeSink()
+    calls: list[str] = []
+
+    def probe(url: str) -> VideoMetadata:
+        calls.append(url)
+        raise PermanentVideoError("HTTP 404")
+
+    result = filter_videos(
+        make_config(Path()),
+        [video],
+        set(),
+        set(),
+        sink,
+        probe=probe,
+    )
+
+    assert result.failed == 1
+    assert calls == [video.url]
+    assert sink.failures == [(video, "metadata_gone")]
 
 
 def test_failed_author_does_not_stop_other_authors() -> None:

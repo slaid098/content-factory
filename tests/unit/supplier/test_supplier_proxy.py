@@ -187,6 +187,17 @@ def test_resolve_proxy_prefers_explicit_value(monkeypatch: pytest.MonkeyPatch) -
     assert resolve_proxy(cfg) == "http://127.0.0.1:8080"
 
 
+def test_resolve_proxy_direct_skips_profile_and_explicit_proxy() -> None:
+    cfg = make_config(
+        Path(),
+        proxy="http://user:secret@127.0.0.1:8080",
+        profile_id="profile",
+        http_direct=True,
+    )
+
+    assert resolve_proxy(cfg) == ""
+
+
 def test_resolve_proxy_requires_profile_or_proxy() -> None:
     with pytest.raises(ConfigError, match="SUPPLIER_PROFILE_ID"):
         resolve_proxy(make_config(Path(), proxy="", profile_id=""))

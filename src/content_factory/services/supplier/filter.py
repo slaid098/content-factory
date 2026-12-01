@@ -10,6 +10,7 @@ from typing import cast
 from loguru import logger
 
 from content_factory.exceptions.errors import SupplierError
+from content_factory.exceptions.supplier import PermanentVideoError
 from content_factory.schemas.supplier.ports import FilterSink, ProbeFn
 from content_factory.schemas.supplier.results import FilterDecision, FilterResult
 from content_factory.schemas.supplier.settings import SupplierConfig
@@ -69,6 +70,8 @@ def _probe_video(video: Video, probe: ProbeFn, pause: float) -> VideoMetadata | 
     for _ in range(_PROBE_ATTEMPTS):
         try:
             metadata = probe(video.url)
+        except PermanentVideoError:
+            raise
         except SupplierError as ex:
             last_error = ex
             continue
@@ -98,9 +101,21 @@ def _process_author(
     for video in videos:
         if len(approved) >= _MAX_VIDEOS_PER_AUTHOR:
             break
-        metadata = _probe_video(video, probe, cfg.filter_pause)
+        try:
+            metadata = _probe_video(video, probe, cfg.filter_pause)
+        except PermanentVideoError as ex:
+            # Удалённое видео не вернётся: это постоянная ошибка, а не сеть.
+            logger.bind(
+                video_id=video.video_id,
+                error=ex,
+                error_type=type(ex).__name__,
+            ).warning("Видео {} недоступно: {}", video.video_id, ex)
+            _record_failure(sink, video, "metadata_gone")
+            failed += 1
+            continue
         if metadata is None:
-            _record_failure(sink, video, "metadata_error")
+            # Сеть, 407 и таймауты — не постоянная ошибка: видео остаётся
+            # в found и повторяется фильтром на следующем тике.
             failed += 1
             continue
 
