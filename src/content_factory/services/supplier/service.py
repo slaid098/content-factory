@@ -12,7 +12,13 @@ from pathlib import Path
 
 from loguru import logger
 
-from content_factory.config.settings import Settings, SupplierSettings, build_supplier_config
+from content_factory.config.settings import (
+    QueryGeneratorSettings,
+    Settings,
+    SupplierSettings,
+    build_supplier_config,
+    load_query_settings,
+)
 from content_factory.constants import (
     CONTENT_DIR,
     DB_DIR,
@@ -30,7 +36,11 @@ from content_factory.schemas.supplier.results import (
 )
 from content_factory.services.supplier.mcp import McpClient
 from content_factory.services.supplier.pipeline import run_language
-from content_factory.services.supplier.queries import load_language_queries
+from content_factory.services.supplier.query_cycle import (
+    language_queries,
+    log_query_stats,
+    record_run_attempts,
+)
 from content_factory.services.supplier.repository import Repository
 
 _SEED_QUERIES_DIR = Path(__file__).parent / "queries"
@@ -64,8 +74,9 @@ def produce(
     Raises:
         SupplierError: BitBrowser или профиль недоступны, либо каталог данных
             нельзя подготовить.
-        ConfigError: Настройки прокси некорректны.
+        ConfigError: Настройки прокси или генератора запросов некорректны.
     """
+    query_settings = load_query_settings()
     batches = {language: amount for language, amount in plan.items() if amount > 0}
     if not batches:
         return ProduceResult({}, 0, StopReason.ENOUGH_STOCK)
@@ -104,6 +115,7 @@ def produce(
             db_path=db_path,
             runtime=runtime,
             supplier_settings=supplier_settings,
+            query_settings=query_settings,
         )
     finally:
         if opened and supplier_settings.close_profile_after_crawl:
@@ -150,6 +162,7 @@ def _run_languages(
     db_path: Path,
     runtime: RuntimeConfig,
     supplier_settings: SupplierSettings,
+    query_settings: QueryGeneratorSettings,
 ) -> tuple[dict[str, int], list[LanguageResult]]:
     """Пройти языки по порядку, пока не кончится план, время или капча."""
     produced: dict[str, int] = dict.fromkeys(batches, 0)
@@ -160,31 +173,19 @@ def _run_languages(
             results.append(LanguageResult(0, StopReason.DURATION_EXCEEDED))
             break
 
-        cfg = build_supplier_config(
-            supplier_settings,
-            runtime,
-            db_path=db_path,
-            content_dir=content_dir / _GENERAL_NICHE / language,
-            language=language,
-        )
-        queries = load_language_queries(
-            queries_dir,
+        result = _run_one_language(
             language,
-            max_queries=cfg.max_queries,
-        )
-        if not queries:
-            logger.bind(language=language).warning("Для языка {} нет поисковых запросов", language)
-
-        target = repo.downloaded_count(language) + amount
-        result = run_language(
-            cfg,
+            amount,
             repo=repo,
             mcp=mcp,
-            queries=queries,
-            target=target,
             budget=budget,
             deadline=deadline,
-            no_queries=not queries,
+            content_dir=content_dir,
+            queries_dir=queries_dir,
+            db_path=db_path,
+            runtime=runtime,
+            supplier_settings=supplier_settings,
+            query_settings=query_settings,
         )
         produced[language] = result.downloaded
         results.append(result)
@@ -202,6 +203,55 @@ def _run_languages(
             _pause_between(runtime.run.pause_between_languages, deadline)
 
     return produced, results
+
+
+def _run_one_language(
+    language: str,
+    amount: int,
+    *,
+    repo: Repository,
+    mcp: McpClient,
+    budget: Budget,
+    deadline: float,
+    content_dir: Path,
+    queries_dir: Path,
+    db_path: Path,
+    runtime: RuntimeConfig,
+    supplier_settings: SupplierSettings,
+    query_settings: QueryGeneratorSettings,
+) -> LanguageResult:
+    """Run the journal, finder and attempts of one language."""
+    cfg = build_supplier_config(
+        supplier_settings,
+        runtime,
+        db_path=db_path,
+        content_dir=content_dir / _GENERAL_NICHE / language,
+        language=language,
+    )
+    queries = language_queries(
+        language,
+        queries_dir=queries_dir,
+        db_path=db_path,
+        limit=cfg.session_queries,
+        settings=query_settings,
+    )
+    if not queries:
+        logger.bind(language=language).warning("Для языка {} нет поисковых запросов", language)
+
+    target = repo.downloaded_count(language) + amount
+    result = run_language(
+        cfg,
+        repo=repo,
+        mcp=mcp,
+        queries=queries,
+        target=target,
+        budget=budget,
+        deadline=deadline,
+        no_queries=not queries,
+    )
+    record_run_attempts(db_path, language, queries, result.queries_run)
+    log_query_stats(db_path, language)
+    return result
 
 
 def _copy_without_overwrite(source: Path, destination: Path) -> None:

@@ -1,0 +1,195 @@
+"""Generate and validate new supplier search queries.
+
+Both steps are one LLM call: generation with a high temperature, validation
+with a low one. The model response is never trusted blindly: the validator
+drops a wrong language, duplicates, empty or overlong strings, children and
+school topics, and recent repeats. There is no fallback translation: a broken
+response is an error and the session continues on the seed journal.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+
+from content_factory.config.settings import QueryGeneratorSettings
+from content_factory.constants import language_label
+from content_factory.exceptions.supplier import LlmError
+from content_factory.schemas.supplier.query import QueryStat
+from content_factory.services.supplier.llm import chat_json
+from content_factory.services.supplier.query_language import (
+    _has_child_topic,
+    _matches_language,
+    _valid_length,
+)
+
+_RECENT_LIMIT = 50
+_RANK_LIMIT = 5
+
+
+def generate_queries(
+    language: str,
+    count: int,
+    recent: Sequence[str],
+    stats: Sequence[QueryStat],
+    settings: QueryGeneratorSettings,
+) -> list[str]:
+    """Ask the model for new search queries of one language.
+
+    Args:
+        language: Language code of the queries.
+        count: How many queries to request.
+        recent: Recently known queries; the last 50 reach the prompt.
+        stats: Journal statistics used for the best and worst query blocks.
+        settings: Query generator settings with the endpoint fields.
+
+    Returns:
+        Raw query strings returned by the model.
+
+    Raises:
+        LlmError: The model failed or returned an unusable shape.
+    """
+    messages = [
+        {"role": "system", "content": _generate_system(language)},
+        {"role": "user", "content": _generate_user(count, recent, stats)},
+    ]
+    payload = chat_json(settings, messages, temperature=0.9)
+    return _query_list(payload)
+
+
+def validate_queries(
+    language: str,
+    candidates: Sequence[str],
+    recent: Sequence[str],
+    settings: QueryGeneratorSettings,
+) -> list[str]:
+    """Validate candidates and keep only usable queries of the language.
+
+    Args:
+        language: Language code of the queries.
+        candidates: Queries returned by the generator.
+        recent: Recently known queries that must not repeat.
+        settings: Query generator settings with the endpoint fields.
+
+    Returns:
+        Accepted queries in their original order, without repeats.
+
+    Raises:
+        LlmError: The model failed or returned an unusable shape.
+    """
+    checked = [item for item in candidates if isinstance(item, str)]
+    if not checked:
+        return []
+    messages = [
+        {"role": "system", "content": _validate_system(language)},
+        {"role": "user", "content": _validate_user(checked, recent)},
+    ]
+    payload = chat_json(settings, messages, temperature=0.0)
+    accepted = _accepted(payload)
+    recent_keys = {item.casefold() for item in recent if item.strip()}
+    seen: set[str] = set()
+    result: list[str] = []
+    for raw in accepted:
+        query = _normalize(raw)
+        key = query.casefold()
+        if not _valid_length(query) or key in seen or key in recent_keys:
+            continue
+        if not _matches_language(language, query) or _has_child_topic(query):
+            continue
+        seen.add(key)
+        result.append(query)
+    return result
+
+
+def _query_list(payload: object) -> list[str]:
+    """Read the query list from an array or a ``{"queries": [...]}`` object."""
+    value = payload.get("queries") if isinstance(payload, dict) else payload
+    if not isinstance(value, list):
+        raise LlmError("модель не вернула список запросов")
+    return [_normalize(item) for item in value if isinstance(item, str) and item.strip()]
+
+
+def _accepted(payload: object) -> list[str]:
+    """Read accepted queries from the validator response."""
+    if isinstance(payload, dict):
+        value = payload.get("accepted", payload.get("queries"))
+    elif isinstance(payload, list):
+        value = payload
+    else:
+        value = None
+    if not isinstance(value, list):
+        raise LlmError("модель не вернула accepted")
+    return [item for item in value if isinstance(item, str)]
+
+
+def _normalize(query: str) -> str:
+    """Collapse runs of whitespace and trim the query."""
+    return " ".join(query.split())
+
+
+def _recent_block(recent: Sequence[str]) -> str:
+    """Render the last known queries for the generation prompt."""
+    values = [item for item in recent if item.strip()][-_RECENT_LIMIT:]
+    return "\n".join(f"- {item}" for item in values) or "- none"
+
+
+def _ranked_block(stats: Sequence[QueryStat], *, best: bool) -> str:
+    """Render the best or worst queries by score for the prompt."""
+    ordered = sorted(stats, key=lambda item: item.score, reverse=best)[:_RANK_LIMIT]
+    return "\n".join(f"- {item.query} ({item.score:.3f})" for item in ordered) or "- none"
+
+
+def _generate_system(language: str) -> str:
+    """Build the generation system prompt."""
+    name = language_label(language)
+    return f"""You generate search queries for TikTok search.
+Return a JSON array of strings, for example: ["query one", "query two"].
+Language: {language} ({name}).
+Topic: adult everyday life, such as relationships, work, home, money, health,
+travel and hobbies.
+Rules:
+- Write every query in {language} ({name}).
+- Never mention children, kids, school, kindergarten, teenagers or minors.
+- Never use brand names, product names, celebrity names, hashtags or links.
+- Every query must be 2 to 80 characters long.
+- Do not repeat or paraphrase the recent, best or worst queries below.
+Return JSON only, with no explanation."""
+
+
+def _generate_user(count: int, recent: Sequence[str], stats: Sequence[QueryStat]) -> str:
+    """Build the generation user prompt with the journal context."""
+    return (
+        f"Generate {max(1, count)} new queries.\n"
+        f"Last 50 queries:\n{_recent_block(recent)}\n"
+        f"Best queries by score:\n{_ranked_block(stats, best=True)}\n"
+        f"Worst queries by score:\n{_ranked_block(stats, best=False)}\n"
+        "Do not repeat any query from these lists."
+    )
+
+
+def _validate_system(language: str) -> str:
+    """Build the validation system prompt."""
+    name = language_label(language)
+    return f"""You validate search queries for TikTok search in {language} ({name}).
+Return a JSON object:
+{{"accepted": ["..."], "rejected": [{{"query": "...", "reason": "..."}}]}}.
+Reject a query when it:
+- is not written in {language} ({name});
+- duplicates another accepted query ignoring case;
+- is empty, shorter than 2 or longer than 80 characters;
+- mentions children, kids, school, kindergarten, teenagers or minors;
+- repeats a recent query from the user message.
+Return JSON only, with no explanation."""
+
+
+def _validate_user(candidates: Sequence[str], recent: Sequence[str]) -> str:
+    """Build the validation user prompt with candidates and recent queries."""
+    return (
+        "Candidates:\n"
+        f"{json.dumps(list(candidates), ensure_ascii=False)}\n"
+        "Recent queries:\n"
+        f"{json.dumps(list(recent[-_RECENT_LIMIT:]), ensure_ascii=False)}"
+    )
+
+
+__all__ = ["generate_queries", "validate_queries"]

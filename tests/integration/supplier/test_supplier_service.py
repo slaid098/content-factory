@@ -4,11 +4,13 @@ import hashlib
 import os
 import re
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
+from pydantic import SecretStr
 from tests.unit.supplier.supplier_helpers import (
     make_metadata,
     make_runtime,
@@ -16,10 +18,16 @@ from tests.unit.supplier.supplier_helpers import (
     make_video,
 )
 
-from content_factory.config.settings import Settings
+from content_factory.config.settings import QueryGeneratorSettings, Settings
 from content_factory.constants import CONTENT_DIR, DB_DIR, DB_FILENAME, QUERIES_DIR
-from content_factory.exceptions.errors import SupplierError
-from content_factory.schemas.config.runtime import RunConfig, SearchConfig, SessionConfig
+from content_factory.exceptions.errors import ConfigError, SupplierError
+from content_factory.exceptions.supplier import LlmError
+from content_factory.schemas.config.runtime import (
+    RunConfig,
+    RuntimeConfig,
+    SearchConfig,
+    SessionConfig,
+)
 from content_factory.schemas.supplier.results import (
     FilterDecision,
     FindResult,
@@ -33,7 +41,18 @@ from content_factory.schemas.supplier.video import (
     STATUS_REJECTED,
     DownloadedVideo,
 )
-from content_factory.services.supplier import downloader, finder, pipeline, service
+from content_factory.services.supplier import (
+    downloader,
+    finder,
+    pipeline,
+    query_cycle,
+    service,
+)
+from content_factory.services.supplier.query_journal import (
+    query_stats,
+    record_attempts,
+    sync_seed_queries,
+)
 from content_factory.services.supplier.repository import Repository
 
 RU_URL = "https://www.tiktok.com/@alice/video/111"
@@ -134,6 +153,20 @@ class FakeMcp:
 @pytest.fixture(autouse=True)
 def _reset_fakes() -> None:
     FakeMcp.instances.clear()
+
+
+@pytest.fixture(autouse=True)
+def _clear_query_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the generator off the network regardless of the host environment."""
+    for name in (
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "QUERIES_MODEL",
+        "QUERIES_TIMEOUT",
+        "QUERIES_COOLDOWN_DAYS",
+        "QUERIES_RETIRE_AFTER",
+    ):
+        monkeypatch.delenv(name, raising=False)
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -1100,3 +1133,221 @@ def test_new_video_with_identical_sha_is_rejected(
         "111"
     ]
     assert [video.video_id for video in repo.list_videos(STATUS_REJECTED, language="ru")] == ["333"]
+
+
+def _capture_queries(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    queries_run: int = 0,
+) -> list[list[QuerySpec]]:
+    """Replace the pipeline with a recorder that reports run queries."""
+    seen: list[list[QuerySpec]] = []
+
+    def fake_run(
+        cfg: object,
+        *,
+        repo: Repository,
+        mcp: object,
+        queries: list[QuerySpec],
+        target: int,
+        budget: object,
+        deadline: float,
+        no_queries: bool = False,
+    ) -> LanguageResult:
+        del cfg, repo, mcp, target, budget, deadline, no_queries
+        seen.append(list(queries))
+        return LanguageResult(
+            0,
+            StopReason.NO_PROGRESS,
+            queries_run=min(queries_run, len(queries)),
+        )
+
+    monkeypatch.setattr(service, "run_language", fake_run)
+    return seen
+
+
+def _patch_generator(
+    monkeypatch: pytest.MonkeyPatch,
+    generated: list[str],
+) -> QueryGeneratorSettings:
+    """Turn on the generator without touching the network."""
+    settings = QueryGeneratorSettings(
+        OPENAI_API_KEY=SecretStr("key"),
+        OPENAI_BASE_URL="https://llm.test/v1",
+    )
+    monkeypatch.setattr(service, "load_query_settings", lambda: settings)
+    monkeypatch.setattr(query_cycle, "generate_queries", lambda *args, **kwargs: list(generated))
+    monkeypatch.setattr(
+        query_cycle,
+        "validate_queries",
+        lambda language, candidates, recent, cfg: list(candidates),
+    )
+    return settings
+
+
+def _write_seeds(tmp_path: Path, text: str) -> None:
+    """Create a custom seed file before the first production run."""
+    directory = tmp_path / QUERIES_DIR
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "ru.txt").write_text(text, encoding="utf-8")
+
+
+def _short_runtime() -> RuntimeConfig:
+    """Runtime with four queries per session for top-up tests."""
+    return make_runtime(session=SessionConfig(queries=4, duration=900.0))
+
+
+def test_journal_counts_only_the_queries_the_finder_ran(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(service, "McpClient", FakeMcp)
+    seen = _capture_queries(monkeypatch, queries_run=2)
+
+    _produce(tmp_path, {"ru": 1})
+
+    stats = {item.query: item for item in query_stats(tmp_path / DB_DIR / DB_FILENAME, "ru")}
+    assert len(seen[0]) == 5
+    assert [stats[item.query].attempts for item in seen[0][:2]] == [1, 1]
+    assert all(stats[item.query].attempts == 0 for item in seen[0][2:])
+
+
+def test_manual_seed_line_enters_the_journal_on_the_next_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(service, "McpClient", FakeMcp)
+    _capture_queries(monkeypatch)
+    _produce(tmp_path, {"ru": 1})
+    path = tmp_path / QUERIES_DIR / "ru.txt"
+    path.write_text("# manual\nручной запрос про ремонт\n", encoding="utf-8")
+
+    _produce(tmp_path, {"ru": 1})
+
+    stats = {item.query for item in query_stats(tmp_path / DB_DIR / DB_FILENAME, "ru")}
+    assert "ручной запрос про ремонт" in stats
+
+
+def test_short_journal_is_topped_up_by_generated_queries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(service, "McpClient", FakeMcp)
+    _write_seeds(tmp_path, "первый запрос\nвторой запрос\n")
+    _patch_generator(monkeypatch, ["третий запрос", "четвёртый запрос"])
+    seen = _capture_queries(monkeypatch)
+
+    _produce(tmp_path, {"ru": 1}, runtime=_short_runtime())
+
+    assert {item.query for item in seen[0]} == {
+        "первый запрос",
+        "второй запрос",
+        "третий запрос",
+        "четвёртый запрос",
+    }
+
+
+def test_generator_receives_recent_queries_by_last_use(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(service, "McpClient", FakeMcp)
+    _write_seeds(tmp_path, "старый запрос\nновый запрос\n")
+    db_path = tmp_path / DB_DIR / DB_FILENAME
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    sync_seed_queries(db_path, "ru", ["старый запрос", "новый запрос"], start)
+    record_attempts(db_path, "ru", ["старый запрос"], start)
+    record_attempts(db_path, "ru", ["новый запрос"], start + timedelta(days=1))
+    repo = Repository(db_path)
+    video = make_video("old-1", "author-old", query="старый запрос")
+    assert repo.add_found(video)
+    repo.save_download(
+        DownloadedVideo(video=video, path="videos/old-1.mp4", sha256="old-1", size=1)
+    )
+    stats = {item.query: item for item in query_stats(db_path, "ru")}
+    assert stats["старый запрос"].score > stats["новый запрос"].score
+    settings = QueryGeneratorSettings(
+        OPENAI_API_KEY=SecretStr("key"),
+        OPENAI_BASE_URL="https://llm.test/v1",
+    )
+    monkeypatch.setattr(service, "load_query_settings", lambda: settings)
+    recent_seen: list[list[str]] = []
+
+    def fake_generate(
+        language: str,
+        count: int,
+        recent: list[str],
+        stats: list[object],
+        cfg: QueryGeneratorSettings,
+    ) -> list[str]:
+        del language, count, stats, cfg
+        recent_seen.append(list(recent))
+        return []
+
+    monkeypatch.setattr(query_cycle, "generate_queries", fake_generate)
+    monkeypatch.setattr(query_cycle, "validate_queries", lambda *args, **kwargs: [])
+    _capture_queries(monkeypatch)
+
+    _produce(tmp_path, {"ru": 1}, runtime=_short_runtime())
+
+    assert recent_seen == [["новый запрос", "старый запрос"]]
+
+
+def test_generator_failure_keeps_the_session_on_seed_queries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(service, "McpClient", FakeMcp)
+    _write_seeds(tmp_path, "первый запрос\nвторой запрос\n")
+    settings = QueryGeneratorSettings(
+        OPENAI_API_KEY=SecretStr("key"),
+        OPENAI_BASE_URL="https://llm.test/v1",
+    )
+    monkeypatch.setattr(service, "load_query_settings", lambda: settings)
+
+    def fail(*args: object, **kwargs: object) -> list[str]:
+        raise LlmError("endpoint is down")
+
+    monkeypatch.setattr(query_cycle, "generate_queries", fail)
+    monkeypatch.setattr(
+        query_cycle,
+        "validate_queries",
+        lambda *args, **kwargs: pytest.fail("validator must not run"),
+    )
+    seen = _capture_queries(monkeypatch)
+
+    result = _produce(tmp_path, {"ru": 1}, runtime=_short_runtime())
+
+    assert result.stop_reason is StopReason.NO_PROGRESS
+    assert {item.query for item in seen[0]} == {"первый запрос", "второй запрос"}
+
+
+def test_missing_key_skips_generation_with_one_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    log_records: list[dict[str, object]],
+) -> None:
+    monkeypatch.setattr(service, "McpClient", FakeMcp)
+    _write_seeds(tmp_path, "первый запрос\nвторой запрос\n")
+    monkeypatch.setattr(
+        query_cycle,
+        "generate_queries",
+        lambda *args, **kwargs: pytest.fail("generator must not run without a key"),
+    )
+    seen = _capture_queries(monkeypatch)
+
+    _produce(tmp_path, {"ru": 1}, runtime=_short_runtime())
+
+    assert len(seen[0]) == 2
+    warnings = [record for record in log_records if "OPENAI_API_KEY" in str(record["message"])]
+    assert len(warnings) == 1
+
+
+def test_retire_after_two_prevents_startup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("QUERIES_RETIRE_AFTER", "2")
+
+    with pytest.raises(ConfigError, match="QUERIES_RETIRE_AFTER"):
+        _produce(tmp_path, {})

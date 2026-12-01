@@ -27,6 +27,7 @@ from content_factory.exceptions.generator import (
     RentError,
     TextError,
 )
+from content_factory.exceptions.supplier import LlmError
 from content_factory.exceptions.titles import (
     TitleClientError,
     TitleError,
@@ -43,6 +44,7 @@ __all__ = [
     "GeneratorBusyError",
     "GeneratorError",
     "LockError",
+    "LlmError",
     "LockTimeoutError",
     "LockUnavailableError",
     "OverlayError",

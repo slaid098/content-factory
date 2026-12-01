@@ -40,6 +40,7 @@ ALL_TABLES = (
     "generator_servers",
     "generator_items",
     "supplier_sessions",
+    "supplier_queries",
 )
 
 
