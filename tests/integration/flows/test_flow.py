@@ -4,6 +4,7 @@ import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from tests.unit.common.profile_helpers import add_profile, add_profile_video
@@ -376,6 +377,51 @@ def test_enough_stock_skips_production_and_keeps_state(
     assert loaded.last_production_at is None
     assert _count_rows(tmp_path) == 0
     assert _session_count(tmp_path) == 0
+
+
+def test_enough_stock_still_sweeps_the_quarantine(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    log_records: list[dict[str, Any]],
+) -> None:
+    produce, _ = _patch(monkeypatch, ProduceResult({}, 0, StopReason.ENOUGH_STOCK))
+    _content(tmp_path, "ru", 1)
+    calls: list[tuple[Path, float, float]] = []
+
+    def sweep(db_path: Path, *, now: float, max_age_seconds: float) -> tuple[int, int]:
+        calls.append((db_path, now, max_age_seconds))
+        return 1, 5
+
+    monkeypatch.setattr(stock_flow, "sweep_quarantine", sweep)
+    runtime = _runtime(languages={"ru": LanguageConfig(enabled=True, stock_target=1)})
+
+    code, _ = _run(tmp_path, runtime=runtime)
+
+    assert code == "enough_stock"
+    assert produce.calls == []
+    assert len(calls) == 1
+    assert calls[0][0] == _db_path(tmp_path)
+    assert calls[0][2] == 3 * 86400
+    assert any("Карантин: удалено 1 файлов, 5 байт" in record["message"] for record in log_records)
+
+
+def test_quarantine_sweep_error_does_not_change_the_tick(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    log_records: list[dict[str, Any]],
+) -> None:
+    produce, _ = _patch(monkeypatch, ProduceResult({"ru": 1}, 1, StopReason.TARGET_REACHED))
+
+    def sweep(*args: object, **kwargs: object) -> tuple[int, int]:
+        raise OSError("нет прав")
+
+    monkeypatch.setattr(stock_flow, "sweep_quarantine", sweep)
+
+    code, _ = _run(tmp_path)
+
+    assert code == "produced"
+    assert len(produce.calls) == 1
+    assert any("Уборка карантина не удалась" in record["message"] for record in log_records)
 
 
 def test_low_general_stock_produces_despite_profile_stock(

@@ -31,6 +31,7 @@ from content_factory.schemas.supplier.video import (
 from content_factory.services.stock import stock_files
 from content_factory.services.supplier import classifier, pipeline
 from content_factory.services.supplier.pipeline import run_language
+from content_factory.services.supplier.quarantine import quarantine_path
 from content_factory.services.supplier.repository import Repository
 
 _NEUTRAL = {
@@ -403,6 +404,20 @@ def test_unlink_error_moves_the_file_to_quarantine(
     assert _row(repo, "1") == (STATUS_REJECTED, "frame_children")
     assert any("карантин" in record["message"] for record in log_records)
     assert not any("Видео 1 удалено" in record["message"] for record in log_records)
+
+
+def test_quarantine_moves_the_file_to_the_shared_path(tmp_path: Path) -> None:
+    cfg = make_config(tmp_path)
+    source = tmp_path / "app_data" / "content" / "ru" / "1.mp4"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"video")
+
+    destination = pipeline._quarantine(cfg, source)
+
+    assert destination == quarantine_path(cfg.db_path, cfg.language, source.name)
+    assert destination is not None
+    assert destination.read_bytes() == b"video"
+    assert not source.exists()
 
 
 @pytest.mark.parametrize(
