@@ -26,7 +26,9 @@ _SEARCH_BOX_SELECTOR = '[role="searchbox"]'
 # Свёрнутая шапка держит input[name="q"] в DOM, но он не виден. Ждём и печатаем
 # ровно в видимое поле: невидимое не должно считаться найденным.
 _SEARCH_INPUT_SELECTOR = 'input[name="q"]:visible'
-_CARD_SELECTOR = 'a[href*="/video/"]'
+# Выдача «Лучшее» смешивает видео и фото: ждём любую карточку, иначе
+# страница из одних фото считается пустой и запрос падает по таймауту.
+_CARD_SELECTOR = 'a[href*="/video/"], a[href*="/photo/"]'
 _NO_MORE_MARKERS = ("результатов больше нет", "no more results")
 _CAPTCHA_EXTRA_PAUSE_CHANCE = 0.15
 _CAPTCHA_EXTRA_PAUSE_MIN = 20.0
