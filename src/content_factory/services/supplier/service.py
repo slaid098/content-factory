@@ -77,8 +77,10 @@ def produce(
         raise SupplierError("SUPPLIER_PROFILE_ID не задан: укажите ID профиля BitBrowser")
 
     repo = Repository(db_path)
+    # Лимит запросов сессии общий на прогон: каждый батч и каждый язык
+    # расходуют его, поэтому search.max_queries остаётся верхней границей.
     budget = Budget(
-        queries=runtime.search.max_queries,
+        queries=min(runtime.search.max_queries, runtime.session.queries),
         filters=runtime.filter.max,
     )
     deadline = time.monotonic() + min(runtime.run.max_duration, runtime.session.duration)
