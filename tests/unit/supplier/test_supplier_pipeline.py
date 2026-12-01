@@ -17,6 +17,7 @@ from content_factory.schemas.supplier.progress import Budget
 from content_factory.schemas.supplier.results import (
     DownloadResult,
     FilterDecision,
+    FilterResult,
     LanguageResult,
     StopReason,
 )
@@ -27,6 +28,7 @@ from content_factory.schemas.supplier.video import (
     DownloadedVideo,
     Video,
 )
+from content_factory.services.stock import stock_files
 from content_factory.services.supplier import classifier, pipeline
 from content_factory.services.supplier.pipeline import run_language
 from content_factory.services.supplier.repository import Repository
@@ -181,6 +183,7 @@ def _run(
     settings: ClassifierSettings,
     *,
     target: int = 1,
+    budget: Budget | None = None,
 ) -> LanguageResult:
     return run_language(
         make_config(tmp_path),
@@ -188,7 +191,7 @@ def _run(
         mcp=object(),
         queries=[],
         target=target,
-        budget=Budget(queries=10, filters=10),
+        budget=budget or Budget(queries=10, filters=10),
         deadline=time.monotonic() + 60,
         classifier_settings=settings,
     )
@@ -285,6 +288,37 @@ def test_description_error_keeps_the_video_approved(
     assert _row(repo, "1")[0] == STATUS_DOWNLOADED
 
 
+def test_description_check_runs_when_the_filter_budget_is_spent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    assert repo.add_found(make_video("found", "found-author"))
+    _approved(repo)
+    limits = _downloader(monkeypatch)
+    filter_calls: list[int] = []
+
+    class _Filter:
+        def filter(self, limit: int) -> FilterResult:
+            filter_calls.append(limit)
+            return FilterResult()
+
+    def factory(cfg: object, repo: Repository) -> _Filter:
+        return _Filter()
+
+    monkeypatch.setattr(pipeline, "Filter", factory)
+    monkeypatch.setattr(classifier, "chat_json", _Chat(text=_payload(off_topic=True)))
+    budget = Budget(queries=10, filters=1)
+
+    result = _run(tmp_path, repo, _settings(vision_model=""), budget=budget)
+
+    assert filter_calls == [1]
+    assert budget.filters == 0
+    assert limits == []
+    assert result.classifier_rejected == 1
+    assert _row(repo, "1") == (STATUS_REJECTED, "classifier_off_topic")
+
+
 def test_frame_error_removes_the_file_and_the_download_row(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -338,6 +372,37 @@ def test_title_error_is_treated_as_missing_frames(
     assert result.frame_rejected == 1
     assert not _file(tmp_path).exists()
     assert _row(repo, "1") == (STATUS_REJECTED, "frame_check_unavailable")
+
+
+def test_unlink_error_moves_the_file_to_quarantine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    log_records: list[dict[str, Any]],
+) -> None:
+    repo = _repo(tmp_path)
+    _approved(repo)
+    _downloader(monkeypatch)
+    _frames(monkeypatch)
+    monkeypatch.setattr(classifier, "chat_json", _Chat(frame=_payload(children=True)))
+
+    def fail_unlink(self: Path, missing_ok: bool = False) -> None:
+        raise OSError("файл занят")
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+
+    result = _run(tmp_path, repo, _settings())
+
+    content = tmp_path / "app_data" / "content"
+    quarantined = tmp_path / "app_data" / "quarantine" / "supplier" / "ru" / "1.mp4"
+    assert result.frame_rejected == 1
+    assert not _file(tmp_path).exists()
+    assert quarantined.exists()
+    assert list(content.rglob("*.mp4")) == []
+    assert stock_files(content) == []
+    assert _downloads(repo) == 0
+    assert _row(repo, "1") == (STATUS_REJECTED, "frame_children")
+    assert any("карантин" in record["message"] for record in log_records)
+    assert not any("Видео 1 удалено" in record["message"] for record in log_records)
 
 
 @pytest.mark.parametrize(

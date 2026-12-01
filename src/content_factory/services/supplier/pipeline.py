@@ -36,6 +36,9 @@ from content_factory.services.supplier.planning import plan_candidates
 from content_factory.services.supplier.repository import Repository
 from content_factory.services.titles import extract_frames
 
+_QUARANTINE_DIR = "quarantine"
+_QUARANTINE_SUPPLIER = "supplier"
+
 
 def _expired(deadline: float) -> bool:
     """Return whether the run deadline has passed."""
@@ -94,14 +97,18 @@ def _classify_approved(
     cfg: SupplierConfig,
     repo: Repository,
     settings: ClassifierSettings,
-    budget: Budget,
     counters: LanguageCounters,
+    checked: set[str],
 ) -> None:
-    """Check descriptions of approved videos before they are downloaded."""
-    if budget.filters <= 0:
-        return
-    videos = repo.list_videos(STATUS_APPROVED, language=cfg.language, limit=budget.filters)
-    for video in videos:
+    """Check every approved video once, independently of the filter budget.
+
+    The downloader takes any approved video, so limiting this check to the
+    remaining filter budget would let unchecked videos into the stock.
+    """
+    for video in repo.list_videos(STATUS_APPROVED, language=cfg.language):
+        if video.video_id in checked:
+            continue
+        checked.add(video.video_id)
         if not video.description.strip():
             continue
         try:
@@ -219,16 +226,60 @@ def _frame_rejection(
     return _frame_reason(verdict)
 
 
-def _discard(repo: Repository, item: DownloadedVideo, reason: str) -> None:
-    """Delete the file first, then the download row and mark the video rejected."""
+def _quarantine(cfg: SupplierConfig, path: Path) -> Path | None:
+    """Move a file outside the content root so the stock never sees it."""
+    destination = (
+        cfg.db_path.parent.parent
+        / _QUARANTINE_DIR
+        / _QUARANTINE_SUPPLIER
+        / cfg.language
+        / path.name
+    )
     try:
-        Path(item.path).unlink(missing_ok=True)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        path.replace(destination)
+    except OSError as ex:
+        logger.bind(error=ex, error_type=type(ex).__name__).error(
+            "Не удалось перенести {} в карантин",
+            path,
+        )
+        return None
+    return destination
+
+
+def _discard(
+    cfg: SupplierConfig,
+    repo: Repository,
+    item: DownloadedVideo,
+    reason: str,
+) -> None:
+    """Remove the file from the stock first, then the download row.
+
+    A file that cannot be deleted is moved to quarantine outside the content
+    root. When neither works the database row stays untouched and the run
+    fails, so the next tick can retry instead of silently serving the file.
+    """
+    path = Path(item.path)
+    quarantined: Path | None = None
+    try:
+        path.unlink(missing_ok=True)
+        removed = not path.exists()
     except OSError as ex:
         logger.bind(
             video_id=item.video.video_id,
             error=ex,
             error_type=type(ex).__name__,
-        ).error("Не удалось удалить файл {}", item.path)
+        ).warning("Не удалось удалить файл {}, переношу в карантин", path)
+        if path.exists():
+            quarantined = _quarantine(cfg, path)
+        removed = quarantined is not None or not path.exists()
+    if not removed:
+        logger.bind(video_id=item.video.video_id, path=path).error(
+            "Файл {} остался в стоке: видео {} не помечено отклонённым",
+            path,
+            item.video.video_id,
+        )
+        raise SupplierError(f"не удалось убрать файл {path} из стока")
     try:
         repo.remove_download(item.video.video_id, reason)
     except SupplierError as ex:
@@ -237,11 +288,19 @@ def _discard(repo: Repository, item: DownloadedVideo, reason: str) -> None:
             error=ex,
             error_type=type(ex).__name__,
         ).error("Не удалось удалить скачивание {}", item.video.video_id)
-    logger.bind(video_id=item.video.video_id, reason=reason).info(
-        "Видео {} удалено: {}",
-        item.video.video_id,
-        reason,
-    )
+    if quarantined is None:
+        logger.bind(video_id=item.video.video_id, reason=reason).info(
+            "Видео {} удалено: {}",
+            item.video.video_id,
+            reason,
+        )
+    else:
+        logger.bind(video_id=item.video.video_id, reason=reason).info(
+            "Видео {} убрано из стока в карантин {}: {}",
+            item.video.video_id,
+            quarantined,
+            reason,
+        )
 
 
 def _check_downloaded(
@@ -257,7 +316,7 @@ def _check_downloaded(
         reason = _frame_rejection(cfg, repo, item, settings)
         if reason is None:
             continue
-        _discard(repo, item, reason)
+        _discard(cfg, repo, item, reason)
         counters.frame_rejected += 1
         rejected += 1
     return rejected
@@ -381,6 +440,7 @@ def run_language(
     filter_stage = Filter(cfg, repo)
     downloader = Downloader(cfg, repo)
     counters = LanguageCounters()
+    checked: set[str] = set()
     index = 0
 
     while True:
@@ -392,7 +452,7 @@ def run_language(
             return counters.result(stopped)
 
         if enabled:
-            _classify_approved(cfg, repo, classifier, budget, counters)
+            _classify_approved(cfg, repo, classifier, counters, checked)
 
         need, stopped = _download_and_check(
             cfg,

@@ -94,6 +94,7 @@ def test_migrations_add_language_column(tmp_path: Path) -> None:
                 author TEXT NOT NULL,
                 query TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'found',
+                description TEXT NOT NULL DEFAULT '',
                 discovered_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
