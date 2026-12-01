@@ -74,7 +74,7 @@ def _save_download(repo: Repository, video: Video, sha: str = "sha") -> None:
 def _approving_filter(monkeypatch: pytest.MonkeyPatch) -> None:
     def factory(cfg: object, repo: Repository) -> object:
         class Stage:
-            def filter(self, limit: int) -> FilterResult:
+            def filter(self, limit: int, deadline: float | None = None) -> FilterResult:
                 videos = repo.list_videos(
                     STATUS_FOUND,
                     language=cfg.language,
@@ -612,7 +612,7 @@ def test_rejected_candidates_are_counted(
         del cfg
 
         class Stage:
-            def filter(self, limit: int) -> FilterResult:
+            def filter(self, limit: int, deadline: float | None = None) -> FilterResult:
                 pending = repo.list_videos(STATUS_FOUND, language="ru", limit=limit)
                 for video in pending:
                     repo.save_rejection(video, "test")
