@@ -175,7 +175,7 @@ class FakeMcp:
                 self._visible_input = True
             elif not self._visible_input:
                 raise SupplierError("search input is hidden")
-        if selector == 'a[href*="/video/"]' and self._card_error is not None:
+        if selector == 'a[href*="/video/"], a[href*="/photo/"]' and self._card_error is not None:
             raise self._card_error
 
     def click(
@@ -342,7 +342,11 @@ def test_find_videos_clicks_the_search_box_when_the_input_is_closed() -> None:
     order = [call[0] for call in mcp.calls]
     assert order.index("click") < order.index("type_text") < order.index("press_key")
     assert mcp.calls.index(("press_key", "Enter")) < mcp.calls.index(
-        ("wait_for_selector", 'a[href*="/video/"]', 20_000)
+        (
+            "wait_for_selector",
+            'a[href*="/video/"], a[href*="/photo/"]',
+            20_000,
+        )
     )
 
 
