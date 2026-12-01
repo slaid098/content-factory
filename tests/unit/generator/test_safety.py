@@ -14,6 +14,7 @@ from tests.unit.generator.helpers import fixture_profile
 
 from content_factory.config.settings import GeneratorSettings
 from content_factory.exceptions.generator import GeneratorError, SafetyError
+from content_factory.services import clef as shared_clef
 from content_factory.services.generator import media, safety
 from content_factory.services.generator.plan import _PlannedItem, plan_batch
 
@@ -363,6 +364,13 @@ def test_clef_request_timeout_is_short() -> None:
     client = safety.ClefClient(_settings())
 
     assert client._timeout == 30.0
+
+
+def test_safety_client_builds_on_the_shared_transport() -> None:
+    client = safety.ClefClient(_settings())
+
+    assert isinstance(client, shared_clef.ClefClient)
+    assert [name for name, _ in client._questions] == list(_KEYS)
 
 
 def test_any_request_error_is_retried_once() -> None:

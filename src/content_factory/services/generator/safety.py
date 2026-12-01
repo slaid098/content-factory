@@ -13,8 +13,9 @@ from PIL import Image
 
 from content_factory.config.settings import GeneratorSettings
 from content_factory.exceptions.generator import GeneratorError, SafetyError
+from content_factory.services.clef import ClefTransport
 from content_factory.services.generator import media
-from content_factory.services.generator.clef import ClefClient, _ClefTransport
+from content_factory.services.generator.clef import ClefClient
 from content_factory.services.generator.plan import _PlannedItem
 
 _FIRST_FRAME_RATIO = 0.02
@@ -47,7 +48,7 @@ class FrameChecker:
         self,
         settings: GeneratorSettings,
         *,
-        client: _ClefTransport | None = None,
+        client: ClefTransport | None = None,
     ) -> None:
         """Store settings and the Clef client used for all videos of the batch."""
         self._settings = settings
@@ -128,7 +129,7 @@ def frame_reason(scores: Mapping[str, float], settings: GeneratorSettings) -> st
 
 
 def verify_source(
-    client: _ClefTransport,
+    client: ClefTransport,
     settings: GeneratorSettings,
     item: _PlannedItem,
     source: Path,

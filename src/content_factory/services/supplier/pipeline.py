@@ -55,16 +55,10 @@ def _classifier_available(settings: ClassifierSettings, language: str) -> bool:
 def _classifier_plan(
     settings: ClassifierSettings | None,
     language: str,
-) -> tuple[ClassifierSettings, bool, bool]:
-    """Resolve the classifier switch and warn once when the frame check is off."""
+) -> tuple[ClassifierSettings, bool]:
+    """Resolve the classifier switch of both checks."""
     resolved = settings or load_classifier_settings()
-    enabled = _classifier_available(resolved, language)
-    check_frames = enabled and bool(resolved.vision_model.strip())
-    if enabled and not check_frames:
-        logger.bind(language=language).warning(
-            "Проверка кадров отключена: CLASSIFIER_VISION_MODEL пуст"
-        )
-    return resolved, enabled, check_frames
+    return resolved, _classifier_available(resolved, language)
 
 
 def _description_reason(verdict: Verdict) -> str | None:
@@ -82,8 +76,6 @@ def _description_reason(verdict: Verdict) -> str | None:
 
 def _frame_reason(verdict: Verdict) -> str | None:
     """Map the frame verdict to the first rejection reason."""
-    if not verdict.language_ok:
-        return "frame_language"
     if verdict.children:
         return "frame_children"
     if verdict.off_topic or not verdict.adult:
@@ -203,7 +195,6 @@ def _extract(item: DownloadedVideo, repo: Repository) -> tuple[bytes, ...]:
 
 
 def _frame_rejection(
-    cfg: SupplierConfig,
     repo: Repository,
     item: DownloadedVideo,
     settings: ClassifierSettings,
@@ -213,7 +204,7 @@ def _frame_rejection(
     if not frames:
         return "frame_check_unavailable"
     try:
-        verdict = classify_frames(cfg.language, item.video.query, frames, settings)
+        verdict = classify_frames(frames, settings)
     except LlmError as ex:
         logger.bind(
             video_id=item.video.video_id,
@@ -305,7 +296,7 @@ def _check_downloaded(
     """Check frames of downloaded videos and remove every rejected one."""
     rejected = 0
     for item in items:
-        reason = _frame_rejection(cfg, repo, item, settings)
+        reason = _frame_rejection(repo, item, settings)
         if reason is None:
             continue
         _discard(cfg, repo, item, reason)
@@ -426,7 +417,7 @@ def run_language(
     if need <= 0:
         return LanguageResult(downloaded=0, stop_reason=StopReason.TARGET_REACHED)
 
-    classifier, enabled, check_frames = _classifier_plan(classifier_settings, cfg.language)
+    classifier, enabled = _classifier_plan(classifier_settings, cfg.language)
 
     finder = Finder(cfg, repo, mcp)
     filter_stage = Filter(cfg, repo)
@@ -455,7 +446,7 @@ def run_language(
             deadline,
             counters,
             classifier,
-            check_frames,
+            enabled,
         )
         if stopped is not None:
             return counters.result(stopped)

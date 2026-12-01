@@ -50,13 +50,14 @@ def _payload(**flags: object) -> dict[str, object]:
 def _settings(
     *,
     enabled: bool = True,
-    vision_model: str = "vision-model",
+    clef_model: str = "clef",
+    key: str | None = "key",
 ) -> ClassifierSettings:
     return ClassifierSettings(
         enabled=enabled,
-        OPENAI_API_KEY=SecretStr("key"),
+        OPENAI_API_KEY=SecretStr(key) if key is not None else None,
         OPENAI_BASE_URL="https://llm.test/v1",
-        vision_model=vision_model,
+        clef_model=clef_model,
     )
 
 
@@ -64,7 +65,6 @@ def _settings(
 class _Call:
     messages: list[dict[str, Any]]
     model: str | None
-    images: tuple[bytes, ...]
 
 
 class _Chat:
@@ -72,16 +72,12 @@ class _Chat:
         self,
         *,
         text: dict[str, object] | None = None,
-        frame: dict[str, object] | None = None,
         text_queue: list[dict[str, object]] | None = None,
         text_error: bool = False,
-        frame_error: bool = False,
     ) -> None:
         self.text = text or _payload()
-        self.frame = frame or _payload()
         self.text_queue = list(text_queue or [])
         self.text_error = text_error
-        self.frame_error = frame_error
         self.calls: list[_Call] = []
 
     def __call__(
@@ -91,19 +87,52 @@ class _Chat:
         *,
         model: str | None = None,
         temperature: float = 0.0,
-        images: tuple[bytes, ...] = (),
     ) -> object:
         del settings, temperature
-        self.calls.append(_Call(messages, model, tuple(images)))
-        if images:
-            if self.frame_error:
-                raise LlmError("кадры недоступны")
-            return dict(self.frame)
+        self.calls.append(_Call(messages, model))
         if self.text_error:
             raise LlmError("описание недоступно")
         if self.text_queue:
             return dict(self.text_queue.pop(0))
         return dict(self.text)
+
+
+class _Clef:
+    def __init__(
+        self,
+        settings: ClassifierSettings,
+        *,
+        scores: dict[str, float],
+        error: bool,
+        calls: list[tuple[ClassifierSettings, bytes]],
+    ) -> None:
+        self.settings = settings
+        self._scores = scores
+        self._error = error
+        self._calls = calls
+
+    def scores(self, png: bytes) -> dict[str, float]:
+        self._calls.append((self.settings, png))
+        if self._error:
+            raise LlmError("кадры недоступны")
+        return dict(self._scores)
+
+
+def _clef(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    scores: dict[str, float] | None = None,
+    error: bool = False,
+) -> list[tuple[ClassifierSettings, bytes]]:
+    calls: list[tuple[ClassifierSettings, bytes]] = []
+    values = {"children": 0.0, "off_topic": 0.0}
+    values.update(scores or {})
+
+    def factory(settings: ClassifierSettings) -> _Clef:
+        return _Clef(settings, scores=values, error=error, calls=calls)
+
+    monkeypatch.setattr(classifier, "ClefClient", factory)
+    return calls
 
 
 def _repo(tmp_path: Path) -> Repository:
@@ -244,33 +273,35 @@ def test_description_rejection_reasons(
     _approved(repo)
     limits = _downloader(monkeypatch)
     monkeypatch.setattr(classifier, "chat_json", _Chat(text=_payload(**flags)))
+    clef = _clef(monkeypatch)
 
-    result = _run(tmp_path, repo, _settings(vision_model=""))
+    result = _run(tmp_path, repo, _settings())
 
     assert result.classifier_rejected == 1
     assert result.downloaded == 0
     assert limits == []
+    assert clef == []
     assert _row(repo, "1") == (STATUS_REJECTED, reason)
 
 
-def test_empty_description_skips_the_text_check(
+def test_empty_description_skips_only_the_text_check(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    log_records: list[dict[str, Any]],
 ) -> None:
     repo = _repo(tmp_path)
     _approved(repo, description="  ")
     _downloader(monkeypatch)
+    _frames(monkeypatch)
     chat = _Chat()
     monkeypatch.setattr(classifier, "chat_json", chat)
-    _frames(monkeypatch, error=AssertionError("кадры не нужны"))
+    clef = _clef(monkeypatch)
 
-    result = _run(tmp_path, repo, _settings(vision_model=""))
+    result = _run(tmp_path, repo, _settings())
 
     assert chat.calls == []
+    assert [png for _, png in clef] == [b"one", b"two", b"three"]
     assert result.downloaded == 1
     assert _row(repo, "1")[0] == STATUS_DOWNLOADED
-    assert any("Проверка кадров отключена" in record["message"] for record in log_records)
 
 
 def test_description_error_keeps_the_video_approved(
@@ -280,9 +311,11 @@ def test_description_error_keeps_the_video_approved(
     repo = _repo(tmp_path)
     _approved(repo)
     _downloader(monkeypatch)
+    _frames(monkeypatch)
     monkeypatch.setattr(classifier, "chat_json", _Chat(text_error=True))
+    _clef(monkeypatch)
 
-    result = _run(tmp_path, repo, _settings(vision_model=""))
+    result = _run(tmp_path, repo, _settings())
 
     assert result.classifier_rejected == 0
     assert result.downloaded == 1
@@ -311,7 +344,7 @@ def test_description_check_runs_when_the_filter_budget_is_spent(
     monkeypatch.setattr(classifier, "chat_json", _Chat(text=_payload(off_topic=True)))
     budget = Budget(queries=10, filters=1)
 
-    result = _run(tmp_path, repo, _settings(vision_model=""), budget=budget)
+    result = _run(tmp_path, repo, _settings(), budget=budget)
 
     assert filter_calls == [1]
     assert budget.filters == 0
@@ -328,7 +361,8 @@ def test_frame_error_removes_the_file_and_the_download_row(
     _approved(repo)
     _downloader(monkeypatch)
     _frames(monkeypatch)
-    monkeypatch.setattr(classifier, "chat_json", _Chat(frame_error=True))
+    monkeypatch.setattr(classifier, "chat_json", _Chat())
+    _clef(monkeypatch, error=True)
 
     result = _run(tmp_path, repo, _settings())
 
@@ -349,10 +383,12 @@ def test_zero_frames_remove_the_file_and_the_download_row(
     _downloader(monkeypatch)
     _frames(monkeypatch, frames=())
     monkeypatch.setattr(classifier, "chat_json", _Chat())
+    clef = _clef(monkeypatch)
 
     result = _run(tmp_path, repo, _settings())
 
     assert result.frame_rejected == 1
+    assert clef == []
     assert not _file(tmp_path).exists()
     assert _downloads(repo) == 0
     assert _row(repo, "1") == (STATUS_REJECTED, "frame_check_unavailable")
@@ -367,10 +403,12 @@ def test_title_error_is_treated_as_missing_frames(
     _downloader(monkeypatch)
     _frames(monkeypatch, error=TitleError("ffmpeg"))
     monkeypatch.setattr(classifier, "chat_json", _Chat())
+    clef = _clef(monkeypatch)
 
     result = _run(tmp_path, repo, _settings())
 
     assert result.frame_rejected == 1
+    assert clef == []
     assert not _file(tmp_path).exists()
     assert _row(repo, "1") == (STATUS_REJECTED, "frame_check_unavailable")
 
@@ -384,7 +422,8 @@ def test_unlink_error_moves_the_file_to_quarantine(
     _approved(repo)
     _downloader(monkeypatch)
     _frames(monkeypatch)
-    monkeypatch.setattr(classifier, "chat_json", _Chat(frame=_payload(children=True)))
+    monkeypatch.setattr(classifier, "chat_json", _Chat())
+    _clef(monkeypatch, scores={"children": 0.9})
 
     def fail_unlink(self: Path, missing_ok: bool = False) -> None:
         raise OSError("файл занят")
@@ -421,25 +460,25 @@ def test_quarantine_moves_the_file_to_the_shared_path(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("flags", "reason"),
+    ("scores", "reason"),
     [
-        ({"language_ok": False}, "frame_language"),
-        ({"children": True}, "frame_children"),
-        ({"adult": False}, "frame_off_topic"),
-        ({"off_topic": True}, "frame_off_topic"),
+        ({"children": 0.5}, "frame_children"),
+        ({"off_topic": 0.5}, "frame_off_topic"),
+        ({"off_topic": 0.9}, "frame_off_topic"),
     ],
 )
 def test_frame_rejection_reasons(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    flags: dict[str, object],
+    scores: dict[str, float],
     reason: str,
 ) -> None:
     repo = _repo(tmp_path)
     _approved(repo)
     _downloader(monkeypatch)
     _frames(monkeypatch)
-    monkeypatch.setattr(classifier, "chat_json", _Chat(frame=_payload(**flags)))
+    monkeypatch.setattr(classifier, "chat_json", _Chat())
+    _clef(monkeypatch, scores=scores)
 
     result = _run(tmp_path, repo, _settings())
 
@@ -458,6 +497,7 @@ def test_successful_frame_check_keeps_the_file_and_the_row(
     _downloader(monkeypatch)
     frames = _frames(monkeypatch)
     monkeypatch.setattr(classifier, "chat_json", _Chat())
+    clef = _clef(monkeypatch)
 
     result = _run(tmp_path, repo, _settings())
 
@@ -468,6 +508,23 @@ def test_successful_frame_check_keeps_the_file_and_the_row(
     assert _downloads(repo) == 1
     assert _row(repo, "1")[0] == STATUS_DOWNLOADED
     assert frames == [(_file(tmp_path), 10)]
+    assert [png for _, png in clef] == [b"one", b"two", b"three"]
+
+
+def test_frames_use_the_configured_clef_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    _approved(repo)
+    _downloader(monkeypatch)
+    _frames(monkeypatch)
+    monkeypatch.setattr(classifier, "chat_json", _Chat())
+    clef = _clef(monkeypatch)
+
+    _run(tmp_path, repo, _settings(clef_model="clef-flash"))
+
+    assert {settings.clef_model for settings, _ in clef} == {"clef-flash"}
 
 
 def test_disabled_classifier_calls_no_model(
@@ -480,34 +537,50 @@ def test_disabled_classifier_calls_no_model(
     _downloader(monkeypatch)
     chat = _Chat()
     monkeypatch.setattr(classifier, "chat_json", chat)
+    clef = _clef(monkeypatch)
     _frames(monkeypatch, error=AssertionError("кадры не нужны"))
 
     result = _run(tmp_path, repo, _settings(enabled=False))
 
     assert chat.calls == []
+    assert clef == []
     assert result.downloaded == 1
     assert result.classifier_rejected == 0
     assert result.frame_rejected == 0
-    assert any("Классификатор видео отключён" in record["message"] for record in log_records)
+    warnings = [
+        record["message"]
+        for record in log_records
+        if "Классификатор видео отключён" in record["message"]
+    ]
+    assert len(warnings) == 1
+    assert "CLASSIFIER_ENABLED=false" in warnings[0]
 
 
-def test_empty_vision_model_checks_only_the_description(
+def test_missing_api_key_skips_both_checks_with_one_warning(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    log_records: list[dict[str, Any]],
 ) -> None:
     repo = _repo(tmp_path)
     _approved(repo)
     _downloader(monkeypatch)
     chat = _Chat()
     monkeypatch.setattr(classifier, "chat_json", chat)
+    clef = _clef(monkeypatch)
     _frames(monkeypatch, error=AssertionError("кадры не нужны"))
 
-    result = _run(tmp_path, repo, _settings(vision_model=""))
+    result = _run(tmp_path, repo, _settings(key=None))
 
-    assert len(chat.calls) == 1
-    assert chat.calls[0].images == ()
+    assert chat.calls == []
+    assert clef == []
     assert result.downloaded == 1
-    assert _row(repo, "1")[0] == STATUS_DOWNLOADED
+    warnings = [
+        record["message"]
+        for record in log_records
+        if "Классификатор видео отключён" in record["message"]
+    ]
+    assert len(warnings) == 1
+    assert "OPENAI_API_KEY" in warnings[0]
 
 
 def test_counters_reach_the_language_result(
@@ -521,9 +594,9 @@ def test_counters_reach_the_language_result(
     _frames(monkeypatch)
     chat = _Chat(
         text_queue=[_payload(off_topic=True), _payload()],
-        frame=_payload(children=True),
     )
     monkeypatch.setattr(classifier, "chat_json", chat)
+    _clef(monkeypatch, scores={"children": 0.9})
 
     result = _run(tmp_path, repo, _settings())
 
