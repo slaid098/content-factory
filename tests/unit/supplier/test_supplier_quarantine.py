@@ -147,6 +147,71 @@ def test_nested_directories_are_swept_too(tmp_path: Path) -> None:
     assert not (root / "ru").exists()
 
 
+def test_symlinked_directory_is_not_followed(tmp_path: Path) -> None:
+    db_path = _db_path(tmp_path)
+    outside = tmp_path / "app_data" / "content" / "general" / "ru"
+    target = _file(outside / "1.mp4", age_seconds=QUARANTINE_MAX_AGE_SECONDS + 1)
+    root = quarantine_root(db_path)
+    link = root / "ru"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(outside, target_is_directory=True)
+
+    removed = sweep_quarantine(db_path, now=_NOW, max_age_seconds=QUARANTINE_MAX_AGE_SECONDS)
+
+    assert removed == (0, 0)
+    assert target.exists()
+    assert link.is_symlink()
+
+
+def test_symlink_loop_does_not_hang_the_sweep(tmp_path: Path) -> None:
+    db_path = _db_path(tmp_path)
+    root = quarantine_root(db_path)
+    root.mkdir(parents=True)
+    loop = root / "loop"
+    loop.symlink_to(root, target_is_directory=True)
+
+    removed = sweep_quarantine(db_path, now=_NOW, max_age_seconds=QUARANTINE_MAX_AGE_SECONDS)
+
+    assert removed == (0, 0)
+    assert loop.is_symlink()
+
+
+def test_symlink_to_a_file_does_not_remove_the_target(tmp_path: Path) -> None:
+    db_path = _db_path(tmp_path)
+    target = _file(
+        tmp_path / "outside" / "1.mp4",
+        age_seconds=QUARANTINE_MAX_AGE_SECONDS + 1,
+        data=b"target",
+    )
+    link = quarantine_path(db_path, "ru", "1.mp4")
+    link.parent.mkdir(parents=True)
+    link.symlink_to(target)
+
+    removed = sweep_quarantine(db_path, now=_NOW, max_age_seconds=QUARANTINE_MAX_AGE_SECONDS)
+
+    assert removed == (0, 0)
+    assert target.read_bytes() == b"target"
+    assert link.is_symlink()
+
+
+def test_symlinked_root_skips_the_sweep(
+    tmp_path: Path,
+    log_records: list[dict[str, Any]],
+) -> None:
+    db_path = _db_path(tmp_path)
+    target = tmp_path / "backup" / "supplier"
+    path = _file(target / "ru" / "1.mp4", age_seconds=QUARANTINE_MAX_AGE_SECONDS + 1)
+    root = quarantine_root(db_path)
+    root.parent.mkdir(parents=True, exist_ok=True)
+    root.symlink_to(target, target_is_directory=True)
+
+    removed = sweep_quarantine(db_path, now=_NOW, max_age_seconds=QUARANTINE_MAX_AGE_SECONDS)
+
+    assert removed == (0, 0)
+    assert path.exists()
+    assert any("симлинк" in record["message"] for record in log_records)
+
+
 def test_unlink_error_on_one_file_does_not_stop_the_others(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

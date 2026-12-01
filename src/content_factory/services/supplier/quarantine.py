@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import stat
 from pathlib import Path
 
 from loguru import logger
@@ -35,6 +36,10 @@ def sweep_quarantine(
     поэтому один занятый файл не держит остальные. Отсутствующий карантин не
     создаётся.
 
+    Симлинки не разыменовываются: корень-симлинк пропускает уборку целиком, а
+    ссылки внутри дерева не обходятся и не удаляются, чтобы уборка не вышла
+    за пределы карантина и не зациклилась.
+
     Args:
         db_path: Путь к рабочей базе; карантин лежит рядом с её каталогом.
         now: Текущий момент в секундах ``time.time()``.
@@ -43,7 +48,24 @@ def sweep_quarantine(
     Returns:
         Число удалённых файлов и их суммарный размер в байтах.
     """
-    root = quarantine_root(db_path)
+    path_root = quarantine_root(db_path)
+    if path_root.is_symlink():
+        logger.bind(path=str(path_root)).warning(
+            "Карантин {} — симлинк, уборка пропущена",
+            path_root,
+        )
+        return 0, 0
+    try:
+        root = path_root.resolve(strict=True)
+    except FileNotFoundError:
+        return 0, 0
+    except OSError as ex:
+        logger.bind(
+            path=str(path_root),
+            error=ex,
+            error_type=type(ex).__name__,
+        ).warning("Не удалось открыть карантин {}", path_root)
+        return 0, 0
     if not root.is_dir():
         return 0, 0
 
@@ -51,7 +73,12 @@ def sweep_quarantine(
     removed = 0
     freed = 0
     for path in files:
-        size = _remove_stale_file(path, now=now, max_age_seconds=max_age_seconds)
+        size = _remove_stale_file(
+            path,
+            root=root,
+            now=now,
+            max_age_seconds=max_age_seconds,
+        )
         if size is None:
             continue
         removed += 1
@@ -63,12 +90,14 @@ def sweep_quarantine(
 
 
 def _collect_entries(root: Path) -> tuple[list[Path], list[Path]]:
-    """Собрать файлы и каталоги карантина, пропуская нечитаемые места."""
+    """Собрать файлы и каталоги карантина, не заходя по симлинкам."""
     files: list[Path] = []
     directories: list[Path] = []
     pending = [root]
     while pending:
         directory = pending.pop()
+        if directory.is_symlink() or not directory.is_relative_to(root):
+            continue
         try:
             entries = list(directory.iterdir())
         except OSError as ex:
@@ -80,18 +109,43 @@ def _collect_entries(root: Path) -> tuple[list[Path], list[Path]]:
             continue
         directories.append(directory)
         for entry in entries:
-            if entry.is_dir():
+            if not entry.is_relative_to(root):
+                continue
+            try:
+                info = entry.lstat()
+            except OSError as ex:
+                logger.bind(
+                    path=str(entry),
+                    error=ex,
+                    error_type=type(ex).__name__,
+                ).warning("Не удалось прочитать {}", entry)
+                continue
+            if stat.S_ISDIR(info.st_mode):
                 pending.append(entry)
             else:
                 files.append(entry)
     return files, directories
 
 
-def _remove_stale_file(path: Path, *, now: float, max_age_seconds: float) -> int | None:
-    """Удалить файл не моложе срока и вернуть его размер; иначе ``None``."""
+def _remove_stale_file(
+    path: Path,
+    *,
+    root: Path,
+    now: float,
+    max_age_seconds: float,
+) -> int | None:
+    """Удалить обычный файл не моложе срока и вернуть его размер; иначе ``None``."""
     try:
-        stat = path.stat()
-        if now - stat.st_mtime < max_age_seconds:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        if not path.resolve().is_relative_to(root):
+            logger.bind(path=str(path), root=str(root)).warning(
+                "Файл {} оказался вне карантина",
+                path,
+            )
+            return None
+        if now - info.st_mtime < max_age_seconds:
             return None
         path.unlink(missing_ok=True)
     except FileNotFoundError:
@@ -103,7 +157,7 @@ def _remove_stale_file(path: Path, *, now: float, max_age_seconds: float) -> int
             error_type=type(ex).__name__,
         ).warning("Не удалось удалить файл карантина {}", path)
         return None
-    return stat.st_size
+    return info.st_size
 
 
 def _remove_empty_directory(directory: Path) -> None:
