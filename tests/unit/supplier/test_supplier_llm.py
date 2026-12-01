@@ -108,32 +108,13 @@ def test_chat_json_strips_a_json_fence(monkeypatch: pytest.MonkeyPatch) -> None:
     assert chat_json(_settings(), [{"role": "user", "content": "x"}]) == [1, 2]
 
 
-def test_chat_json_appends_images_to_the_last_user_message(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    payloads: list[dict[str, Any]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        payloads.append(json.loads(request.content))
-        return _content_response("{}")
-
-    _use_transport(monkeypatch, handler)
-
-    chat_json(
-        _settings(),
-        [
-            {"role": "system", "content": "rules"},
-            {"role": "user", "content": "look"},
-            {"role": "assistant", "content": "ok"},
-            {"role": "user", "content": "frames"},
-        ],
-        images=[b"jpeg"],
-    )
-
-    content = payloads[0]["messages"][-1]["content"]
-    assert content[0] == {"type": "text", "text": "frames"}
-    assert content[1]["type"] == "image_url"
-    assert content[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+def test_chat_json_no_longer_accepts_images() -> None:
+    with pytest.raises(TypeError):
+        chat_json(  # type: ignore[call-arg]
+            _settings(),
+            [{"role": "user", "content": "x"}],
+            images=[b"jpeg"],
+        )
 
 
 def test_chat_json_retries_transient_status(monkeypatch: pytest.MonkeyPatch) -> None:

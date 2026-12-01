@@ -137,6 +137,37 @@ check_id = "duplicate_code"
 path = "src/content_factory/services/generator/texts.py"
 reason = "конструктор TextClient совпадает по форме с этапом supplier/finder: три присваивания полей, общий базовый класс не оправдан"
 
+# Транспорт Клева по контракту #215 живёт в services/clef.py: это общий клиент
+# двух капсул, а не доменная капсула-сосед. Перенос в utils сменил бы путь,
+# зафиксированный issue, а капсула services/clef/ сделала бы импорт
+# ClefClient(settings) не тем, что требует контракт. Обёртки различаются
+# только вопросами и типом ошибки домена, их __init__ сливать некуда: общий
+# конструктор уже в services/clef.py.
+[[tool.audit.ignore]]
+check_id = "flat_service"
+path = "src/content_factory/services/clef.py"
+reason = "общий транспорт Клева закреплён путём services/clef.py контрактом issue #215"
+
+[[tool.audit.ignore]]
+check_id = "sibling_import"
+path = "src/content_factory/services/generator/clef.py"
+reason = "общий транспорт Клева не доменная капсула-сосед; путь services/clef.py закреплён issue #215"
+
+[[tool.audit.ignore]]
+check_id = "sibling_import"
+path = "src/content_factory/services/generator/safety.py"
+reason = "общий транспорт Клева не доменная капсула-сосед; путь services/clef.py закреплён issue #215"
+
+[[tool.audit.ignore]]
+check_id = "sibling_import"
+path = "src/content_factory/services/supplier/clef.py"
+reason = "общий транспорт Клева не доменная капсула-сосед; путь services/clef.py закреплён issue #215"
+
+[[tool.audit.ignore]]
+check_id = "duplicate_code"
+path = "src/content_factory/services/generator/clef.py"
+reason = "обёртки Клева отличаются только вопросами и типом ошибки; общий конструктор уже в services/clef.py"
+
 # Клиент запросов повторяет тонкие обёртки клиента названий: авторизация,
 # разбор статуса и message.content. У каждого домена свой тип ошибки и своя
 # формулировка; общий модуль потребовал бы фабрику ошибок и правку titles вне

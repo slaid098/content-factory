@@ -13,8 +13,9 @@ from PIL import Image
 
 from content_factory.config.settings import GeneratorSettings
 from content_factory.exceptions.generator import GeneratorError, SafetyError
+from content_factory.services.clef import _ClefTransport
 from content_factory.services.generator import media
-from content_factory.services.generator.clef import ClefClient, _ClefTransport
+from content_factory.services.generator.clef import ClefClient
 from content_factory.services.generator.plan import _PlannedItem
 
 _FIRST_FRAME_RATIO = 0.02

@@ -250,9 +250,9 @@ class QueryGeneratorSettings(_OpenAIEndpointSettings):
 class ClassifierSettings(_OpenAIEndpointSettings):
     """Settings of the supplier video classifier read from ``CLASSIFIER_*``.
 
-    The text and the image checks use different models: ``vision_model`` is
-    empty by default, which keeps the frame check off until an operator names
-    a vision-capable model. ``enabled`` is the only switch of both checks.
+    The description is checked by the text model, the frames by Clef. The key
+    and the address are shared with the other tasks of the project; ``enabled``
+    is the only switch of both checks.
     """
 
     model_config = SettingsConfigDict(
@@ -263,7 +263,7 @@ class ClassifierSettings(_OpenAIEndpointSettings):
 
     enabled: bool = False
     model: str = Field(default="deepseek-v4.1-flash", min_length=1)
-    vision_model: str = ""
+    clef_model: str = Field(default="clef", min_length=1)
     timeout_seconds: float = Field(
         default=60,
         ge=5,

@@ -1,24 +1,26 @@
 """LLM checks of a supplier video description and its frames.
 
-The classifier answers one JSON object per call. The prompt, the description,
-the frames and the API key never reach the logs; an unusable answer becomes
-:class:`LlmError` without the response body.
+The description is classified by the text model; the frames are scored by
+Clef. The prompt, the description, the frames and the API key never reach the
+logs; an unusable answer becomes :class:`LlmError` without the response body.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from content_factory.config.settings import ClassifierSettings
 from content_factory.constants import language_label
 from content_factory.exceptions.supplier import LlmError
 from content_factory.schemas.supplier.results import Verdict
+from content_factory.services.supplier.clef import ClefClient
 from content_factory.services.supplier.llm import chat_json
 
 _FLAGS = ("language_ok", "adult", "children", "off_topic")
 _RESPONSE_SHAPE = (
     '{"language_ok": bool, "adult": bool, "children": bool, "off_topic": bool, "reason": "..."}'
 )
+_FRAME_THRESHOLD = 0.5
 
 
 def classify_description(
@@ -48,7 +50,7 @@ def classify_description(
     if not text:
         return Verdict(language_ok=True, adult=True, children=False, off_topic=False)
     messages = [
-        {"role": "system", "content": _system_prompt(language, frames=False)},
+        {"role": "system", "content": _system_prompt(language)},
         {"role": "user", "content": _user_prompt(query, text)},
     ]
     payload = chat_json(settings, messages, model=settings.model)
@@ -56,66 +58,60 @@ def classify_description(
 
 
 def classify_frames(
-    language: str,
-    query: str,
     frames: Sequence[bytes],
     settings: ClassifierSettings,
 ) -> Verdict:
-    """Check the extracted frames of a downloaded video.
+    """Check the extracted frames of a downloaded video with Clef.
+
+    Every frame is sent to Clef; the highest score of a question over all
+    frames decides. A score of exactly ``0.5`` rejects the video. Clef sees
+    images only and cannot hear the audio, so the frame check never judges the
+    language.
 
     Args:
-        language: Language code the video must be spoken in.
-        query: Search query that found the video.
         frames: One to three JPEG frames extracted from the video.
-        settings: Classifier settings with the endpoint and the vision model.
+        settings: Classifier settings with the endpoint and the Clef model.
 
     Returns:
-        The verdict of the model.
+        The frame verdict: ``language_ok`` always true, ``adult`` the inverse
+        of ``off_topic``.
 
     Raises:
-        LlmError: The vision model is not configured, the model failed or it
-            returned an unusable answer.
+        LlmError: There are no frames, Clef failed or it returned an answer
+            that cannot be trusted.
     """
-    model = settings.vision_model.strip()
-    if not model:
-        raise LlmError("не задана модель проверки кадров")
     images = tuple(frames)
     if not images:
         raise LlmError("нет кадров для проверки")
-    messages = [
-        {"role": "system", "content": _system_prompt(language, frames=True)},
-        {"role": "user", "content": _frames_prompt(query)},
-    ]
-    payload = chat_json(settings, messages, model=model, images=images)
-    return _verdict(payload)
+    client = ClefClient(settings)
+    children = 0.0
+    off_topic = 0.0
+    for image in images:
+        scores = client.scores(image)
+        children = max(children, scores["children"])
+        off_topic = max(off_topic, scores["off_topic"])
+    return _frame_verdict(children, off_topic)
 
 
-def _system_prompt(language: str, *, frames: bool) -> str:
-    """Build the system prompt of the description or the frame check."""
+def _system_prompt(language: str) -> str:
+    """Build the system prompt of the description check."""
     name = language_label(language)
-    subject = "the video frames" if frames else "the video description"
-    rules = (
-        "- children: true only when a child or a minor is clearly visible;\n"
-        "- off_topic: true only when the frames clearly show content unrelated "
-        "to adult everyday life;\n"
-        if frames
-        else "- children: true only when a child or a minor is clearly mentioned;\n"
-        "- off_topic: true only when the text is clearly unrelated to adult "
-        "everyday life;\n"
-    )
     return f"""You classify TikTok videos for an adult dating content channel.
 Return only a JSON object without markdown:
 {_RESPONSE_SHAPE}
 Language: {language} ({name}).
 
 Rules:
-- language_ok: true only when {subject} is in {language} ({name}); false only
-  on an explicit sign of another language;
+- language_ok: true only when the video description is in {language} ({name});
+  false only on an explicit sign of another language;
 - adult: true when the topic is adult everyday life, such as relationships,
   dating, work, home, money, health, travel and hobbies; false only when it is
   clearly not meant for an adult audience;
-{rules}- Do not reject on a guess: a flag may be negative only on an explicit
-  sign in {subject}.
+- children: true only when a child or a minor is clearly mentioned;
+- off_topic: true only when the text is clearly unrelated to adult
+  everyday life;
+- Do not reject on a guess: a flag may be negative only on an explicit sign
+  in the video description.
 - reason: one short sentence naming the explicit sign, or an empty string.
 Return JSON only, with no explanation."""
 
@@ -125,14 +121,36 @@ def _user_prompt(query: str, description: str) -> str:
     return f"Search query: {query}\nDescription:\n{description}"
 
 
-def _frames_prompt(query: str) -> str:
-    """Build the user prompt whose images are appended by the client."""
-    return f"Search query: {query}\nThe video frames follow."
+def _frame_verdict(children: float, off_topic: float) -> Verdict:
+    """Turn the highest frame scores into the verdict of the video."""
+    child = children >= _FRAME_THRESHOLD
+    unrelated = off_topic >= _FRAME_THRESHOLD
+    return Verdict(
+        language_ok=True,
+        adult=not unrelated,
+        children=child,
+        off_topic=unrelated,
+        reason=_frame_reason(children, off_topic, child, unrelated),
+    )
+
+
+def _frame_reason(
+    children: float,
+    off_topic: float,
+    child: bool,
+    unrelated: bool,
+) -> str:
+    """Name the first question that rejected the frames."""
+    if child:
+        return f"children {children:.2f}"
+    if unrelated:
+        return f"off_topic {off_topic:.2f}"
+    return ""
 
 
 def _verdict(payload: object) -> Verdict:
     """Read the required boolean flags and the optional reason."""
-    if not isinstance(payload, dict):
+    if not isinstance(payload, Mapping):
         raise LlmError("классификатор вернул не объект")
     flags = {field: _flag(payload, field) for field in _FLAGS}
     reason = payload.get("reason")
@@ -145,7 +163,7 @@ def _verdict(payload: object) -> Verdict:
     )
 
 
-def _flag(payload: dict[str, object], field: str) -> bool:
+def _flag(payload: Mapping[str, object], field: str) -> bool:
     """Return one required boolean flag or fail the whole answer."""
     value = payload.get(field)
     if not isinstance(value, bool):
