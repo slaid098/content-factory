@@ -15,6 +15,7 @@ from content_factory.db.connection import connect
 from content_factory.db.runtime_state import load_state, save_state
 from content_factory.db.supplier_gate import read_session
 from content_factory.exceptions.errors import ConfigError, SupplierError
+from content_factory.flows.stock_topup import alerts as stock_alerts
 from content_factory.flows.stock_topup import flow as stock_flow
 from content_factory.flows.stock_topup.flow import stock_topup
 from content_factory.schemas.config.runtime import LanguageConfig, RuntimeConfig
@@ -120,7 +121,7 @@ def _patch(
         "load_supplier_settings",
         lambda: SupplierSettings(profile_id="profile"),
     )
-    monkeypatch.setattr(stock_flow, "send_critical", alerts)
+    monkeypatch.setattr(stock_alerts, "send_critical", alerts)
     return produce, alerts
 
 
@@ -692,7 +693,7 @@ def test_supplier_settings_failure_does_not_move_last_production(
 
     monkeypatch.setattr(stock_flow, "load_supplier_settings", broken_settings)
     alerts = _Alerts()
-    monkeypatch.setattr(stock_flow, "send_critical", alerts)
+    monkeypatch.setattr(stock_alerts, "send_critical", alerts)
 
     code, loaded = _run(tmp_path)
 
@@ -720,7 +721,7 @@ def test_suppressed_alert_keeps_state_unchanged(
     tmp_path: Path,
 ) -> None:
     _patch(monkeypatch, ProduceResult({}, 0, StopReason.CAPTCHA))
-    monkeypatch.setattr(stock_flow, "send_critical", _SuppressedAlerts())
+    monkeypatch.setattr(stock_alerts, "send_critical", _SuppressedAlerts())
     state = _empty_state(captcha_streak=2)
 
     _, loaded = _run(tmp_path, state=state)

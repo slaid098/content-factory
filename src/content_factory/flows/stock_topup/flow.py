@@ -25,26 +25,17 @@ from content_factory.constants import (
     DB_FILENAME,
 )
 from content_factory.db.connection import connect
-from content_factory.db.runtime_state import (
-    load_alert_times,
-    load_state,
-    save_alert_time,
-    save_state,
-)
+from content_factory.db.runtime_state import load_state, save_state
 from content_factory.db.supplier_gate import claim_session, finish_session, read_session
+from content_factory.flows.stock_topup.alerts import alert, alert_result, classify_crash
 from content_factory.schemas.config.runtime import RuntimeConfig
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.notify.alert import AlertKind
 from content_factory.schemas.state.state import RuntimeState
 from content_factory.schemas.supplier.results import ProduceResult, StopReason
-from content_factory.services.notify.service import send_critical
 from content_factory.services.planner.service import plan_production
 from content_factory.services.stock.service import count_general_stock
 from content_factory.services.supplier.service import produce
-
-_ZERO_RUNS_ALERT = 3
-_BITBROWSER_MARKERS = ("bitbrowser", "mcp call failed")
-_STORAGE_MARKERS = ("каталог", "записать", "файл запросов", "подготовить схему")
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,7 +135,7 @@ def _supplier_settings(
         logger.bind(error=ex, error_type=type(ex).__name__).error(
             "Настройки поставщика не загрузились"
         )
-        state = _alert(
+        state = alert(
             connection,
             AlertKind.SUPPLIER_CRASH,
             f"настройки поставщика: {type(ex).__name__}",
@@ -159,7 +150,7 @@ def _supplier_settings(
     if supplier_settings.profile_id.strip():
         return supplier_settings
 
-    state = _alert(
+    state = alert(
         connection,
         AlertKind.SUPPLIER_CRASH,
         "SUPPLIER_PROFILE_ID не задан",
@@ -184,7 +175,7 @@ def _save_result(
     try:
         state = load_state(connection)
         state = _apply_result(state, result, runtime, now)
-        state = _alert_result(connection, state, result, settings, runtime, now)
+        state = alert_result(connection, state, result, settings, runtime, now)
         save_state(connection, state)
         finish_session(
             connection,
@@ -208,9 +199,9 @@ def _save_crash(
     connection = _open(settings)
     try:
         state = replace(load_state(connection), last_production_at=now)
-        state = _alert(
+        state = alert(
             connection,
-            _classify_crash(error),
+            classify_crash(error),
             f"поставщик упал: {type(error).__name__}",
             state,
             settings,
@@ -289,92 +280,3 @@ def _blocked_until(value: str | None, fallback_seconds: float, now: datetime) ->
         if parsed is not None:
             return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
     return now + timedelta(seconds=fallback_seconds)
-
-
-def _alert_result(
-    connection: Connection,
-    state: RuntimeState,
-    result: ProduceResult,
-    settings: Settings,
-    runtime: RuntimeConfig,
-    now: datetime,
-) -> RuntimeState:
-    """Send at most one alert for the most actionable critical outcome."""
-    if result.stop_reason is StopReason.CAPTCHA:
-        if state.captcha_streak >= runtime.captcha.streak:
-            return _alert(
-                connection,
-                AlertKind.CAPTCHA_STREAK,
-                f"капча {state.captcha_streak} раз подряд",
-                state,
-                settings,
-                runtime,
-                now,
-            )
-        return state
-
-    if result.stop_reason is StopReason.NO_QUERIES:
-        return _alert(
-            connection,
-            AlertKind.NO_QUERIES,
-            "нет поисковых запросов ни для одного языка",
-            state,
-            settings,
-            runtime,
-            now,
-        )
-    if result.stop_reason is StopReason.NO_PROGRESS:
-        return _alert(
-            connection,
-            AlertKind.ALL_DOWNLOADS_FAILED,
-            "ни одного скачивания за прогон",
-            state,
-            settings,
-            runtime,
-            now,
-        )
-    if state.zero_runs >= _ZERO_RUNS_ALERT:
-        return _alert(
-            connection,
-            AlertKind.ZERO_PRODUCTION,
-            f"{state.zero_runs} прогонов подряд без новых видео",
-            state,
-            settings,
-            runtime,
-            now,
-        )
-    return state
-
-
-def _alert(
-    connection: Connection,
-    kind: AlertKind,
-    text: str,
-    state: RuntimeState,
-    settings: Settings,
-    runtime: RuntimeConfig,
-    now: datetime,
-) -> RuntimeState:
-    """Send one alert, persist its cooldown and stamp the state."""
-    sent_at = send_critical(
-        kind,
-        text,
-        settings=settings,
-        last_sent=load_alert_times(connection),
-        cooldown=runtime.alerts.cooldown,
-        now=now,
-    )
-    if sent_at is None:
-        return state
-    save_alert_time(connection, kind.value, sent_at)
-    return replace(state, last_alert_at=sent_at, last_alert_kind=kind.value)
-
-
-def _classify_crash(error: Exception) -> AlertKind:
-    """Map a supplier exception to the most specific alert kind."""
-    message = str(error).lower()
-    if any(marker in message for marker in _BITBROWSER_MARKERS):
-        return AlertKind.BITBROWSER_UNAVAILABLE
-    if any(marker in message for marker in _STORAGE_MARKERS):
-        return AlertKind.STORAGE_ERROR
-    return AlertKind.SUPPLIER_CRASH
