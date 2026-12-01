@@ -9,6 +9,7 @@ from loguru import logger
 from tests.unit.supplier.supplier_helpers import make_config, make_metadata, make_video
 
 from content_factory.exceptions.errors import ConfigError, SupplierError
+from content_factory.exceptions.supplier import PermanentVideoError
 from content_factory.schemas.supplier.results import DownloadResult, FilterDecision
 from content_factory.schemas.supplier.settings import SupplierConfig
 from content_factory.schemas.supplier.video import (
@@ -22,7 +23,6 @@ from content_factory.services.supplier.downloader import (
     _clean_error,
     _fetch_to_tmp,
     _match_filter,
-    _record_failure,
     _sanitize,
     _throttled_worker,
     _YtDlpLogger,
@@ -309,10 +309,31 @@ def test_download_videos_records_download_failure(
 
     assert result.downloaded == ()
     assert result.failed == 1
-    assert len(sink.failures) == 1
-    reason = sink.failures[0][1]
-    assert "secret" not in reason
-    assert "<proxy>" in reason
+    # Сеть не помечает видео failed: оно остаётся approved и повторится.
+    assert sink.failures == []
+
+
+def test_download_videos_rejects_permanent_not_video(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = make_config(tmp_path)
+    video = make_video()
+
+    def fake_fetch(_video: Video, config: SupplierConfig) -> tuple[Path, str, int]:
+        del config
+        raise PermanentVideoError("yt-dlp вернул фото-пост или аудио")
+
+    monkeypatch.setattr(downloader, "_fetch_to_tmp", fake_fetch)
+    sink = FakeSink()
+
+    result = download_videos(cfg, [video], sink)
+
+    assert result.downloaded == ()
+    assert result.rejected == 1
+    assert result.failed == 0
+    assert sink.rejections == [(video, "not_video")]
+    assert sink.failures == []
 
 
 def test_download_videos_removes_file_when_save_fails(
@@ -335,7 +356,7 @@ def test_download_videos_removes_file_when_save_fails(
 
     assert result.failed == 1
     assert result.downloaded == ()
-    assert sink.failures == [(video, "db is locked")]
+    assert sink.failures == []
     assert not (cfg.content_dir / "unique.mp4").exists()
     assert not (cfg.content_dir / "unique.tmp").exists()
 
@@ -362,8 +383,7 @@ def test_download_videos_reports_unusable_lock_dir(
 
     assert result.failed == 1
     assert result.downloaded == ()
-    assert len(sink.failures) == 1
-    assert "каталог блокировок" in sink.failures[0][1]
+    assert sink.failures == []
     assert not (cfg.content_dir / "locked.tmp").exists()
     assert not (cfg.content_dir / "locked.mp4").exists()
 
@@ -664,16 +684,6 @@ def test_match_filter_rejects_playlists_and_photo_posts() -> None:
     assert _match_filter({"vcodec": "h264"}) is None
 
 
-def test_record_failure_swallows_sink_error() -> None:
-    video = make_video()
-
-    class FailingSink(FakeSink):
-        def save_failure(self, video: Video, reason: str) -> None:
-            raise SupplierError("db is down")
-
-    _record_failure(FailingSink(), video, "metadata_error")
-
-
 def test_throttled_worker_sleeps_after_work(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -748,5 +758,5 @@ def test_download_videos_removes_staged_file_when_rename_fails(
 
     assert result.downloaded == ()
     assert result.failed == 1
-    assert sink.failures == [(video, "rename failed")]
+    assert sink.failures == []
     assert not (cfg.content_dir / "staged.tmp").exists()

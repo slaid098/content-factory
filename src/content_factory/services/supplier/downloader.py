@@ -16,6 +16,7 @@ from yt_dlp import YoutubeDL
 
 from content_factory.db.lock import SUPPLIER_LOCK, lock_path, locked
 from content_factory.exceptions.errors import LockError, SupplierError
+from content_factory.exceptions.supplier import PermanentVideoError
 from content_factory.schemas.supplier.ports import DownloadSink
 from content_factory.schemas.supplier.results import DownloadResult
 from content_factory.schemas.supplier.settings import SupplierConfig
@@ -154,9 +155,9 @@ def _fetch_to_tmp(video: Video, cfg: SupplierConfig) -> tuple[Path, str, int]:
 
         ext = str(info.get("ext") or "").lower()
         if info.get("vcodec") == "none" or ext in _AUDIO_EXTS:
-            raise SupplierError("yt-dlp вернул фото-пост или аудио")
+            raise PermanentVideoError("yt-dlp вернул фото-пост или аудио")
         if ext and ext != "mp4":
-            raise SupplierError(f"yt-dlp вернул формат {ext}, нужен mp4")
+            raise PermanentVideoError(f"yt-dlp вернул формат {ext}, нужен mp4")
         if not raw_path.is_file() or raw_path.stat().st_size == 0:
             raise SupplierError("yt-dlp не создал видеофайл")
 
@@ -195,15 +196,6 @@ def _record_rejection(sink: DownloadSink, video: Video, reason: str) -> None:
         )
 
 
-def _record_failure(sink: DownloadSink, video: Video, reason: str) -> None:
-    try:
-        sink.save_failure(video, reason)
-    except SupplierError as ex:
-        logger.bind(error=ex, error_type=type(ex).__name__).error(
-            "Не удалось сохранить ошибку скачивания {}", video.video_id
-        )
-
-
 def _remove_final_if_uncommitted(sink: DownloadSink, final_path: Path, sha256: str) -> None:
     """Remove a finalized file only when no DB row points to it."""
     try:
@@ -224,10 +216,18 @@ def _download_worker(
 ) -> tuple[str, DownloadedVideo | None]:
     try:
         staged, sha256, size = _fetch_to_tmp(video, cfg)
-    except SupplierError as ex:
+    except PermanentVideoError as ex:
         reason = _sanitize(str(ex), proxy)
-        _record_failure(sink, video, reason)
-        logger.bind(error=ex, error_type=type(ex).__name__).error(
+        _record_rejection(sink, video, "not_video")
+        logger.bind(error=ex, error_type=type(ex).__name__).warning(
+            "Видео {} отклонено: {} (not_video)", video.video_id, reason
+        )
+        return "rejected", None
+    except SupplierError as ex:
+        # Сеть, SSL, таймаут и занятая БД — не постоянная ошибка: видео
+        # остаётся approved и повторяется на следующем тике.
+        reason = _sanitize(str(ex), proxy)
+        logger.bind(error=ex, error_type=type(ex).__name__).warning(
             "Не удалось скачать {}: {}", video.video_id, reason
         )
         return "failed", None
@@ -274,7 +274,6 @@ def _finalize_download(
                 if moved:
                     _remove_final_if_uncommitted(sink, final_path, sha256)
                 reason = _clean_error(ex, proxy)
-                _record_failure(sink, video, reason)
                 logger.bind(error=ex, error_type=type(ex).__name__).error(
                     "Не удалось сохранить скачивание {}: {}", video.video_id, reason
                 )
@@ -287,7 +286,6 @@ def _finalize_download(
     except LockError as ex:
         staged.unlink(missing_ok=True)
         reason = _clean_error(ex, proxy)
-        _record_failure(sink, video, reason)
         logger.bind(error=ex, error_type=type(ex).__name__).error(
             "Не удалось заблокировать финализацию {}: {}", video.video_id, reason
         )

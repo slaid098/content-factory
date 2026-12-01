@@ -39,7 +39,7 @@ class FilterSink(Protocol):
 
 
 class DownloadSink(Protocol):
-    """Destination for downloaded videos and download failures."""
+    """Destination for downloaded videos and rejections."""
 
     def has_sha256(self, sha256: str) -> bool:
         """Return whether a file with this hash is already stored."""
@@ -47,10 +47,6 @@ class DownloadSink(Protocol):
 
     def save_download(self, item: DownloadedVideo) -> None:
         """Persist one downloaded video."""
-        ...
-
-    def save_failure(self, video: Video, reason: str) -> None:
-        """Persist a failed download attempt."""
         ...
 
     def save_rejection(self, video: Video, reason: str) -> None:
