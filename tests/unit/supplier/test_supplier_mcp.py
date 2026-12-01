@@ -160,6 +160,29 @@ def test_type_text_requires_target() -> None:
         _session().type_text("query")
 
 
+def test_wait_for_selector_raises_when_the_target_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_urlopen(monkeypatch, {"found": False})
+
+    with pytest.raises(SupplierError, match="wait_for_selector"):
+        _session().wait_for_selector('input[name="q"]:visible', timeout_ms=2_000)
+
+
+def test_type_text_raises_when_the_action_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_urlopen(monkeypatch, {"success": False, "text": "query"})
+
+    with pytest.raises(SupplierError, match="MCP type failed"):
+        _session().type_text("query", selector='input[name="q"]:visible')
+
+
+def test_click_raises_when_the_action_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_urlopen(monkeypatch, {"success": False, "target": "#button"})
+
+    with pytest.raises(SupplierError, match="MCP click failed"):
+        _session().click(selector="#button")
+
+
 def test_press_key(monkeypatch: pytest.MonkeyPatch) -> None:
     requests = _patch_urlopen(monkeypatch, {})
     _session().press_key("Enter")
