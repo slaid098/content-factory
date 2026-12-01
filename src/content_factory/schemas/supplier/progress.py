@@ -63,6 +63,8 @@ class LanguageCounters:
     downloaded: int = 0
     queries_run: int = 0
     attempts: int = 0
+    classifier_rejected: int = 0
+    frame_rejected: int = 0
 
     def absorb_find(self, result: FindResult) -> None:
         """Add search counters."""
@@ -97,4 +99,6 @@ class LanguageCounters:
             rejected=self.rejected,
             failed=self.failed,
             queries_run=self.queries_run,
+            classifier_rejected=self.classifier_rejected,
+            frame_rejected=self.frame_rejected,
         )

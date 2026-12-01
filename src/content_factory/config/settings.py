@@ -247,6 +247,31 @@ class QueryGeneratorSettings(_OpenAIEndpointSettings):
         return self
 
 
+class ClassifierSettings(_OpenAIEndpointSettings):
+    """Settings of the supplier video classifier read from ``CLASSIFIER_*``.
+
+    The text and the image checks use different models: ``vision_model`` is
+    empty by default, which keeps the frame check off until an operator names
+    a vision-capable model. ``enabled`` is the only switch of both checks.
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="CLASSIFIER_",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    enabled: bool = False
+    model: str = Field(default="deepseek-v4.1-flash", min_length=1)
+    vision_model: str = ""
+    timeout_seconds: float = Field(
+        default=60,
+        ge=5,
+        le=300,
+        validation_alias="CLASSIFIER_TIMEOUT",
+    )
+
+
 class GeneratorSettings(_OpenAIEndpointSettings):
     """Settings of the dating batch generator read from ``GENERATOR_*`` variables.
 
@@ -389,6 +414,24 @@ def load_query_settings() -> QueryGeneratorSettings:
             default_label="настройки запросов",
         )
         raise ConfigError(f"не удалось загрузить настройки запросов: {message}") from ex
+
+
+def load_classifier_settings() -> ClassifierSettings:
+    """Read the supplier classifier settings from the environment.
+
+    Raises:
+        ConfigError: A value cannot be parsed or violates a limit. The message
+            never repeats raw input, so the OpenAI key does not leak.
+    """
+    try:
+        return ClassifierSettings()
+    except ValidationError as ex:
+        message = _settings_validation_message(
+            ex,
+            settings_cls=ClassifierSettings,
+            default_label="настройки классификатора",
+        )
+        raise ConfigError(f"не удалось загрузить настройки классификатора: {message}") from ex
 
 
 def load_generator_settings() -> GeneratorSettings:

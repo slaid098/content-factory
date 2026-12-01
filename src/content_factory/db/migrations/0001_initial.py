@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS videos (
 """
 
 _ADD_VIDEO_LANGUAGE = "ALTER TABLE videos ADD COLUMN language TEXT NOT NULL DEFAULT ''"
+_ADD_VIDEO_DESCRIPTION = "ALTER TABLE videos ADD COLUMN description TEXT NOT NULL DEFAULT ''"
 
 _DOWNLOADS = """
 CREATE TABLE IF NOT EXISTS downloads (
@@ -163,6 +164,12 @@ def apply(connection: Connection) -> None:
         table="videos",
         column="language",
         statement=_ADD_VIDEO_LANGUAGE,
+    )
+    _add_missing_column(
+        connection,
+        table="videos",
+        column="description",
+        statement=_ADD_VIDEO_DESCRIPTION,
     )
     connection.execute(_DOWNLOADS)
     for statement in _VIDEO_INDEXES:

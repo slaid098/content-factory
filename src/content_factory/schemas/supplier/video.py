@@ -61,6 +61,7 @@ class Video:
     query: str = ""
     language: str = ""
     discovered_at: str = field(default_factory=utcnow)
+    description: str = ""
 
 
 @dataclass(frozen=True, slots=True)

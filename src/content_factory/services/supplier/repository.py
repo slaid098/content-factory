@@ -51,6 +51,7 @@ def _row_to_video(row: Row) -> Video:
         query=str(row["query"]),
         language=str(row["language"]),
         discovered_at=str(row["discovered_at"]),
+        description=str(row["description"] or ""),
     )
 
 
@@ -332,7 +333,9 @@ class Repository:
         """
         if status is not None and status not in VIDEO_STATUSES:
             raise ValueError(f"неизвестный статус видео: {status}")
-        query = "SELECT video_id, url, author, query, language, discovered_at FROM videos"
+        query = (
+            "SELECT video_id, url, author, query, language, discovered_at, description FROM videos"
+        )
         clauses: list[str] = []
         params: list[object] = []
         if status is not None:
@@ -353,6 +356,49 @@ class Repository:
         except DatabaseError as ex:
             raise SupplierError(f"не удалось прочитать видео: {ex}") from ex
         return [_row_to_video(row) for row in rows]
+
+    def video_duration(self, video_id: str) -> int | None:
+        """Вернуть длительность видео в секундах, если она известна.
+
+        Raises:
+            SupplierError: Запрос к базе не удался.
+        """
+        try:
+            with _connect(self._db_path) as conn:
+                row = conn.execute(
+                    "SELECT duration FROM videos WHERE video_id = ?",
+                    (video_id,),
+                ).fetchone()
+        except DatabaseError as ex:
+            raise SupplierError(f"не удалось прочитать длительность {video_id}: {ex}") from ex
+        if row is None or row["duration"] is None:
+            return None
+        return int(row["duration"])
+
+    def remove_download(self, video_id: str, reason: str) -> None:
+        """Удалить скачивание и пометить видео отклонённым одной транзакцией.
+
+        Args:
+            video_id: Видео, чьё скачивание удаляется.
+            reason: Машиночитаемая причина отказа.
+
+        Raises:
+            SupplierError: Удаление или обновление не удалось.
+        """
+        now = utcnow()
+        try:
+            with _connect(self._db_path) as conn:
+                conn.execute("DELETE FROM downloads WHERE video_id = ?", (video_id,))
+                conn.execute(
+                    """
+                    UPDATE videos
+                    SET status = ?, reject_reason = ?, updated_at = ?
+                    WHERE video_id = ?
+                    """,
+                    (STATUS_REJECTED, reason, now, video_id),
+                )
+        except DatabaseError as ex:
+            raise SupplierError(f"не удалось удалить скачивание {video_id}: {ex}") from ex
 
     def _set_status(self, video_id: str, status: str, reason: str | None) -> None:
         """Set one video status, raising when the row is missing."""
