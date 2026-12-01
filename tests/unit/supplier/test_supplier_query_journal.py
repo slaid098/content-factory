@@ -124,6 +124,23 @@ def test_downloaded_query_scores_above_an_empty_one(tmp_path: Path) -> None:
     assert pick_queries(db_path, "ru", 10, _NOW) == ["первый", "второй"]
 
 
+def test_pick_queries_prefers_a_never_used_query_on_equal_score(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    sync_seed_queries(db_path, "ru", ["использованный", "неиспользованный"], _NOW)
+    for _ in range(4):
+        record_attempts(db_path, "ru", ["использованный"], _NOW)
+    _download(db_path, "использованный", video_id="1")
+    _download(db_path, "использованный", video_id="2")
+
+    stats = {item.query: item for item in query_stats(db_path, "ru")}
+
+    assert stats["использованный"].score == stats["неиспользованный"].score
+    assert pick_queries(db_path, "ru", 10, _NOW) == [
+        "неиспользованный",
+        "использованный",
+    ]
+
+
 def test_recent_queries_follow_last_use_not_score(tmp_path: Path) -> None:
     db_path = _db(tmp_path)
     sync_seed_queries(db_path, "ru", ["старый", "новый", "без попыток"], _NOW)
