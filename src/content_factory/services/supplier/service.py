@@ -81,7 +81,7 @@ def produce(
         queries=runtime.search.max_queries,
         filters=runtime.filter.max,
     )
-    deadline = time.monotonic() + runtime.run.max_duration
+    deadline = time.monotonic() + min(runtime.run.max_duration, runtime.session.duration)
     mcp = McpClient(
         supplier_settings.mcp_url.strip().rstrip("/"),
         timeout=supplier_settings.mcp_timeout,

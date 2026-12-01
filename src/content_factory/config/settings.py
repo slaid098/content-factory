@@ -27,14 +27,8 @@ from content_factory.schemas.supplier.settings import SupplierConfig
 _PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
 _RANGE_PAIRS = (
     ("scrolls_min", "scrolls_max", "SUPPLIER_SCROLLS"),
-    (
-        "queries_per_session_min",
-        "queries_per_session_max",
-        "SUPPLIER_QUERIES_PER_SESSION",
-    ),
     ("pause_scroll_min", "pause_scroll_max", "SUPPLIER_PAUSE_SCROLL"),
     ("page_settle_min", "page_settle_max", "SUPPLIER_PAGE_SETTLE"),
-    ("session_break_min", "session_break_max", "SUPPLIER_SESSION_BREAK"),
     ("captcha_cooldown_min", "captcha_cooldown_max", "SUPPLIER_CAPTCHA_COOLDOWN"),
 )
 
@@ -142,14 +136,10 @@ class SupplierSettings(BaseSettings):
     max_videos_per_author: int = Field(default=1, ge=1, le=1)
     scrolls_min: int = Field(default=5, ge=0)
     scrolls_max: int = Field(default=8, ge=0)
-    queries_per_session_min: int = Field(default=12, ge=0)
-    queries_per_session_max: int = Field(default=18, ge=0)
     pause_scroll_min: float = Field(default=1.5, ge=0)
     pause_scroll_max: float = Field(default=4.0, ge=0)
     page_settle_min: float = Field(default=3.0, ge=0)
     page_settle_max: float = Field(default=6.0, ge=0)
-    session_break_min: int = Field(default=180, ge=0)
-    session_break_max: int = Field(default=300, ge=0)
     captcha_cooldown_min: int = Field(default=900, ge=0)
     captcha_cooldown_max: int = Field(default=1800, ge=0)
     probe_workers: int = Field(default=8, ge=1)
@@ -452,15 +442,13 @@ def build_supplier_config(
         max_queries=runtime.search.max_queries,
         scrolls_min=supplier.scrolls_min,
         scrolls_max=supplier.scrolls_max,
-        queries_per_session_min=supplier.queries_per_session_min,
-        queries_per_session_max=supplier.queries_per_session_max,
+        session_queries=runtime.session.queries,
+        session_duration=runtime.session.duration,
         search_pause=runtime.search.pause,
         pause_scroll_min=supplier.pause_scroll_min,
         pause_scroll_max=supplier.pause_scroll_max,
         page_settle_min=supplier.page_settle_min,
         page_settle_max=supplier.page_settle_max,
-        session_break_min=supplier.session_break_min,
-        session_break_max=supplier.session_break_max,
         captcha_cooldown_min=supplier.captcha_cooldown_min,
         captcha_cooldown_max=supplier.captcha_cooldown_max,
         probe_workers=supplier.probe_workers,

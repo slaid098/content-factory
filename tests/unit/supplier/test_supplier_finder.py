@@ -8,6 +8,7 @@ import pytest
 from tests.unit.supplier.supplier_helpers import make_config
 
 from content_factory.exceptions.errors import SupplierError
+from content_factory.schemas.supplier.results import FindResult
 from content_factory.schemas.supplier.search import QuerySpec
 from content_factory.schemas.supplier.settings import SupplierConfig
 from content_factory.schemas.supplier.video import Video
@@ -49,8 +50,7 @@ def _cfg(**overrides: object) -> SupplierConfig:
         "profile_id": "profile-1",
         "scrolls_min": 1,
         "scrolls_max": 1,
-        "queries_per_session_min": 100,
-        "queries_per_session_max": 100,
+        "session_queries": 100,
     }
     values.update(overrides)
     return make_config(Path(), **values)
@@ -58,6 +58,22 @@ def _cfg(**overrides: object) -> SupplierConfig:
 
 def _query(name: str = "test query") -> QuerySpec:
     return QuerySpec(query=name, language="ru", source=Path("queries/ru.txt"))
+
+
+_DEADLINE = float("inf")
+
+
+def _find(
+    cfg: SupplierConfig,
+    queries: list[QuerySpec],
+    limit: int,
+    sink: FakeSink,
+    mcp: FakeMcp,
+    *,
+    deadline: float = _DEADLINE,
+) -> FindResult:
+    """Call the finder with a far deadline unless a test sets its own."""
+    return find_videos(cfg, queries, limit, sink, mcp, deadline=deadline)
 
 
 class FakeSink:
@@ -229,14 +245,12 @@ def test_parse_video_url_and_normalize_url() -> None:
 
 def test_find_videos_requires_profile_id() -> None:
     with pytest.raises(SupplierError, match="SUPPLIER_PROFILE_ID"):
-        find_videos(_cfg(profile_id=""), [_query()], 10, FakeSink(), FakeMcp())
+        _find(_cfg(profile_id=""), [_query()], 10, FakeSink(), FakeMcp())
 
 
 def test_find_videos_zero_limit_and_empty_queries_do_not_call_mcp() -> None:
     mcp = FakeMcp()
-    assert find_videos(_cfg(), [_query()], 0, FakeSink(), mcp) == find_videos(
-        _cfg(), [], 10, FakeSink(), mcp
-    )
+    assert _find(_cfg(), [_query()], 0, FakeSink(), mcp) == _find(_cfg(), [], 10, FakeSink(), mcp)
     assert mcp.calls == []
 
 
@@ -244,7 +258,7 @@ def test_find_videos_stores_feed_cards_without_profile_visits() -> None:
     mcp = FakeMcp()
     sink = FakeSink()
 
-    result = find_videos(_cfg(scrolls_min=0, scrolls_max=0), [_query()], 10, sink, mcp)
+    result = _find(_cfg(scrolls_min=0, scrolls_max=0), [_query()], 10, sink, mcp)
 
     assert result.found == 2
     assert result.queries_run == 1
@@ -267,7 +281,7 @@ def test_find_videos_deduplicates_inside_run_and_against_sink() -> None:
     mcp = FakeMcp(doms=[SEARCH_DOM, SEARCH_DOM, SEARCH_DOM])
     sink = FakeSink(existing={"111"})
 
-    result = find_videos(_cfg(scrolls_min=2, scrolls_max=2), [_query()], 10, sink, mcp)
+    result = _find(_cfg(scrolls_min=2, scrolls_max=2), [_query()], 10, sink, mcp)
 
     assert result.found == 1
     assert result.duplicates == 5
@@ -278,7 +292,7 @@ def test_find_videos_respects_limit_before_scroll() -> None:
     mcp = FakeMcp()
     sink = FakeSink()
 
-    result = find_videos(_cfg(), [_query()], 1, sink, mcp)
+    result = _find(_cfg(), [_query()], 1, sink, mcp)
 
     assert result.found == 1
     assert [video.video_id for video in sink.videos] == ["111"]
@@ -287,7 +301,7 @@ def test_find_videos_respects_limit_before_scroll() -> None:
 
 def test_find_videos_stops_on_captcha_after_wait_error() -> None:
     mcp = FakeMcp(doms=[CAPTCHA_DOM], wait_error=SupplierError("timeout"))
-    result = find_videos(_cfg(), [_query()], 10, FakeSink(), mcp)
+    result = _find(_cfg(), [_query()], 10, FakeSink(), mcp)
 
     assert result.captcha is True
     assert result.blocked_until is not None
@@ -298,7 +312,7 @@ def test_find_videos_keeps_partial_stats_when_captcha_arrives_later() -> None:
     mcp = FakeMcp(doms=[SEARCH_DOM, CAPTCHA_DOM])
     sink = FakeSink()
 
-    result = find_videos(_cfg(), [_query()], 10, sink, mcp)
+    result = _find(_cfg(), [_query()], 10, sink, mcp)
 
     assert result.captcha is True
     assert result.found == 2
@@ -307,9 +321,25 @@ def test_find_videos_keeps_partial_stats_when_captcha_arrives_later() -> None:
     assert [video.video_id for video in sink.videos] == ["111", "222"]
 
 
+def test_find_videos_stops_on_captcha_with_one_session_query() -> None:
+    mcp = FakeMcp(doms=[CAPTCHA_DOM])
+
+    result = _find(
+        _cfg(scrolls_min=0, scrolls_max=0, session_queries=1),
+        [_query("only")],
+        10,
+        FakeSink(),
+        mcp,
+    )
+
+    assert result.captcha is True
+    assert result.queries_run == 1
+    assert mcp.count("navigate") == 1
+
+
 def test_find_videos_stops_on_captcha_text_in_dom() -> None:
     mcp = FakeMcp(doms=[CAPTCHA_DOM])
-    result = find_videos(_cfg(), [_query()], 10, FakeSink(), mcp)
+    result = _find(_cfg(), [_query()], 10, FakeSink(), mcp)
 
     assert result.captcha is True
     assert result.blocked_until is not None
@@ -317,7 +347,7 @@ def test_find_videos_stops_on_captcha_text_in_dom() -> None:
 
 def test_find_videos_stops_on_captcha_url() -> None:
     mcp = FakeMcp(url_value="https://www.tiktok.com/verify")
-    result = find_videos(_cfg(), [_query()], 10, FakeSink(), mcp)
+    result = _find(_cfg(), [_query()], 10, FakeSink(), mcp)
 
     assert result.captcha is True
 
@@ -326,7 +356,7 @@ def test_find_videos_continues_after_navigate_error() -> None:
     mcp = FakeMcp(navigate_errors=[SupplierError("network"), None])
     sink = FakeSink()
 
-    result = find_videos(_cfg(), [_query("first"), _query("second")], 10, sink, mcp)
+    result = _find(_cfg(), [_query("first"), _query("second")], 10, sink, mcp)
 
     assert result.errors == 1
     assert result.queries_run == 2
@@ -336,7 +366,7 @@ def test_find_videos_continues_after_navigate_error() -> None:
 
 def test_find_videos_counts_dom_error() -> None:
     mcp = FakeMcp(dom_errors=[SupplierError("dom")])
-    result = find_videos(_cfg(), [_query()], 10, FakeSink(), mcp)
+    result = _find(_cfg(), [_query()], 10, FakeSink(), mcp)
 
     assert result.errors == 1
     assert result.found == 0
@@ -344,7 +374,7 @@ def test_find_videos_counts_dom_error() -> None:
 
 def test_find_videos_counts_scroll_error() -> None:
     mcp = FakeMcp(scroll_error=SupplierError("scroll"))
-    result = find_videos(_cfg(), [_query()], 10, FakeSink(), mcp)
+    result = _find(_cfg(), [_query()], 10, FakeSink(), mcp)
 
     assert result.errors == 1
     assert result.found == 2
@@ -352,7 +382,7 @@ def test_find_videos_counts_scroll_error() -> None:
 
 def test_find_videos_counts_href_error() -> None:
     mcp = FakeMcp(attr_error=SupplierError("attribute"))
-    result = find_videos(_cfg(scrolls_min=0, scrolls_max=0), [_query()], 10, FakeSink(), mcp)
+    result = _find(_cfg(scrolls_min=0, scrolls_max=0), [_query()], 10, FakeSink(), mcp)
 
     assert result.errors == 2
     assert result.found == 0
@@ -360,7 +390,7 @@ def test_find_videos_counts_href_error() -> None:
 
 def test_find_videos_counts_invalid_href() -> None:
     mcp = FakeMcp(hrefs={"r2": "https://example.test/nope", "r4": None, "r6": PHOTO_URL})
-    result = find_videos(_cfg(scrolls_min=0, scrolls_max=0), [_query()], 10, FakeSink(), mcp)
+    result = _find(_cfg(scrolls_min=0, scrolls_max=0), [_query()], 10, FakeSink(), mcp)
 
     assert result.errors == 2
     assert result.found == 0
@@ -368,36 +398,64 @@ def test_find_videos_counts_invalid_href() -> None:
 
 def test_find_videos_counts_sink_error() -> None:
     sink = FakeSink(error=SupplierError("db"))
-    result = find_videos(_cfg(), [_query()], 10, sink, FakeMcp())
+    result = _find(_cfg(), [_query()], 10, sink, FakeMcp())
 
     assert result.errors == 2
     assert result.found == 0
 
 
-def test_find_videos_uses_session_break(monkeypatch: pytest.MonkeyPatch) -> None:
-    pauses: list[tuple[float, float]] = []
-
-    def fake_pause(session: object, minimum: float, maximum: float) -> None:
-        pauses.append((minimum, maximum))
-
-    monkeypatch.setattr("content_factory.services.supplier.finder._pause", fake_pause)
-
+def test_find_videos_limits_queries_per_session() -> None:
     mcp = FakeMcp()
-    result = find_videos(
-        _cfg(
-            queries_per_session_min=1,
-            queries_per_session_max=1,
-            session_break_min=7,
-            session_break_max=7,
-        ),
-        [_query("first"), _query("second")],
+
+    result = _find(
+        _cfg(scrolls_min=0, scrolls_max=0, session_queries=2),
+        [_query(f"query {index}") for index in range(5)],
         10,
         FakeSink(),
         mcp,
     )
 
     assert result.queries_run == 2
-    assert (7, 7) in pauses
+    assert mcp.count("navigate") == 2
+
+
+def test_find_videos_stops_before_a_query_after_the_deadline() -> None:
+    mcp = FakeMcp()
+
+    result = _find(
+        _cfg(scrolls_min=0, scrolls_max=0),
+        [_query()],
+        10,
+        FakeSink(),
+        mcp,
+        deadline=0.0,
+    )
+
+    assert result.queries_run == 0
+    assert mcp.count("navigate") == 0
+
+
+def test_find_videos_stops_scrolling_after_the_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = iter([0.0, 0.0, 20.0, 20.0])
+    monkeypatch.setattr(
+        "content_factory.services.supplier.finder.time.monotonic",
+        lambda: next(clock),
+    )
+    mcp = FakeMcp()
+
+    result = _find(
+        _cfg(scrolls_min=5, scrolls_max=5),
+        [_query()],
+        10,
+        FakeSink(),
+        mcp,
+        deadline=10.0,
+    )
+
+    assert result.queries_run == 1
+    assert mcp.count("scroll") == 1
 
 
 def test_find_videos_uses_extra_pause_after_query(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -409,8 +467,8 @@ def test_find_videos_uses_extra_pause_after_query(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr("content_factory.services.supplier.finder._pause", fake_pause)
     monkeypatch.setattr(random, "random", lambda: 0.0)
 
-    find_videos(
-        _cfg(queries_per_session_min=100, queries_per_session_max=100),
+    _find(
+        _cfg(session_queries=100),
         [_query("first"), _query("second")],
         10,
         FakeSink(),
@@ -459,7 +517,7 @@ def test_finder_stage_delegates_to_find_videos() -> None:
     sink = FakeSink()
     stage = Finder(_cfg(), sink, FakeMcp())
 
-    result = stage.find([_query()], 10)
+    result = stage.find([_query()], 10, _DEADLINE)
 
     assert result.found == 2
     assert result.queries_run == 1
@@ -469,7 +527,7 @@ def test_finder_stage_delegates_to_find_videos() -> None:
 def test_find_videos_reports_page_without_cards() -> None:
     mcp = FakeMcp(wait_error=SupplierError("timeout"))
 
-    result = find_videos(_cfg(), [_query()], 10, FakeSink(), mcp)
+    result = _find(_cfg(), [_query()], 10, FakeSink(), mcp)
 
     assert result.errors == 1
     assert result.found == 0
@@ -486,7 +544,7 @@ def test_find_videos_survives_url_error_inside_dom_loop() -> None:
     mcp = FakeMcp(url_error=SupplierError("url"))
     sink = FakeSink()
 
-    result = find_videos(_cfg(scrolls_min=0, scrolls_max=0), [_query()], 10, sink, mcp)
+    result = _find(_cfg(scrolls_min=0, scrolls_max=0), [_query()], 10, sink, mcp)
 
     assert result.found == 2
     assert result.errors == 0
@@ -501,7 +559,7 @@ def test_find_videos_counts_crawl_error(
 
     monkeypatch.setattr("content_factory.services.supplier.finder._crawl_query", fail)
 
-    result = find_videos(_cfg(), [_query()], 10, FakeSink(), FakeMcp())
+    result = _find(_cfg(), [_query()], 10, FakeSink(), FakeMcp())
 
     assert result.errors == 1
     assert result.queries_run == 1

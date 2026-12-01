@@ -304,6 +304,7 @@ def _crawl_query(
     seen: set[str],
     sink: FoundSink,
     limit: int,
+    deadline: float,
 ) -> QueryStats:
     stats = QueryStats()
     if not _open_search(session, cfg, spec):
@@ -314,6 +315,8 @@ def _crawl_query(
 
     scrolls = random.randint(cfg.scrolls_min, cfg.scrolls_max)
     for index in range(scrolls + 1):
+        if time.monotonic() >= deadline:
+            break
         dom = _read_dom(session, spec, stats)
         if dom is None:
             break
@@ -329,23 +332,6 @@ def _crawl_query(
     return stats
 
 
-def _rest_between_queries(
-    session: McpSession,
-    cfg: SupplierConfig,
-    count: int,
-    size: int,
-) -> tuple[int, int]:
-    count += 1
-    if count >= size:
-        logger.bind(queries=count).info("Перерыв между сессиями: {} запросов позади", count)
-        _pause(session, cfg.session_break_min, cfg.session_break_max)
-        return 0, random.randint(cfg.queries_per_session_min, cfg.queries_per_session_max)
-    _sleep_human(session, cfg.search_pause)
-    if random.random() < _CAPTCHA_EXTRA_PAUSE_CHANCE:
-        _pause(session, _CAPTCHA_EXTRA_PAUSE_MIN, _CAPTCHA_EXTRA_PAUSE_MAX)
-    return count, size
-
-
 def _crawl_one(
     cfg: SupplierConfig,
     session: McpSession,
@@ -354,10 +340,11 @@ def _crawl_one(
     sink: FoundSink,
     limit: int,
     totals: FindTotals,
+    deadline: float,
 ) -> bool:
     """Crawl one query and absorb its counters; False means captcha stop."""
     try:
-        stats = _crawl_query(cfg, session, spec, seen, sink, limit)
+        stats = _crawl_query(cfg, session, spec, seen, sink, limit, deadline)
     except _CaptchaDetected as exc:
         totals.absorb(exc.stats)
         totals.captcha = True
@@ -392,18 +379,22 @@ def find_videos(
     limit: int,
     sink: FoundSink,
     mcp: McpClient,
+    *,
+    deadline: float,
 ) -> FindResult:
     """Собрать видео из поисковой ленты TikTok.
 
     Профиль BitBrowser должен быть уже открыт вызывающим кодом: за один
-    производственный прогон он открывается один раз на все языки.
+    производственный прогон он открывается один раз на все языки. Сессия
+    ограничена ``cfg.session_queries`` запросами и моментом ``deadline``.
 
     Args:
-        cfg: Настройки MCP, профиля и пауз.
+        cfg: Настройки MCP, профиля, сессии и пауз.
         queries: Поисковые запросы в порядке выполнения.
         limit: Максимум новых видео, которые нужно сохранить.
         sink: Получатель найденных видео.
         mcp: Открытый клиент BitBrowser MCP.
+        deadline: Момент ``time.monotonic()``, после которого работать нельзя.
 
     Returns:
         Счётчики прогона и признак капчи.
@@ -419,24 +410,24 @@ def find_videos(
     session = mcp.session(cfg.profile_id)
     totals = FindTotals()
     seen: set[str] = set()
-    session_size = random.randint(cfg.queries_per_session_min, cfg.queries_per_session_max)
-    session_count = 0
     index = 0
 
-    while index < len(queries) and totals.found < limit:
+    while (
+        index < len(queries)
+        and totals.found < limit
+        and totals.queries_run < cfg.session_queries
+        and time.monotonic() < deadline
+    ):
         spec = queries[index]
         index += 1
-        if not _crawl_one(cfg, session, spec, seen, sink, limit - totals.found, totals):
+        if not _crawl_one(cfg, session, spec, seen, sink, limit - totals.found, totals, deadline):
             break
-        if totals.found >= limit:
+        if totals.found >= limit or time.monotonic() >= deadline:
             break
         if index < len(queries):
-            session_count, session_size = _rest_between_queries(
-                session,
-                cfg,
-                session_count,
-                session_size,
-            )
+            _sleep_human(session, cfg.search_pause)
+            if random.random() < _CAPTCHA_EXTRA_PAUSE_CHANCE:
+                _pause(session, _CAPTCHA_EXTRA_PAUSE_MIN, _CAPTCHA_EXTRA_PAUSE_MAX)
 
     return FindResult(
         found=totals.found,
@@ -469,14 +460,22 @@ class Finder:
         self._sink = sink
         self._mcp = mcp
 
-    def find(self, queries: Sequence[QuerySpec], limit: int) -> FindResult:
+    def find(self, queries: Sequence[QuerySpec], limit: int, deadline: float) -> FindResult:
         """Выполнить одну порцию поиска.
 
         Args:
             queries: Поисковые запросы в порядке выполнения.
             limit: Максимум новых видео.
+            deadline: Момент ``time.monotonic()``, после которого работать нельзя.
 
         Returns:
             Счётчики порции.
         """
-        return find_videos(self._cfg, queries, limit, self._sink, self._mcp)
+        return find_videos(
+            self._cfg,
+            queries,
+            limit,
+            self._sink,
+            self._mcp,
+            deadline=deadline,
+        )

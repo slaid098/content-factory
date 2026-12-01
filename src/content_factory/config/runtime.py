@@ -22,6 +22,7 @@ from content_factory.schemas.config.runtime import (
     RunConfig,
     RuntimeConfig,
     SearchConfig,
+    SessionConfig,
 )
 from content_factory.utils.duration import parse_duration
 
@@ -131,6 +132,7 @@ def _merge(
 def _build(data: Mapping[str, Any]) -> RuntimeConfig:
     """Validate the merged mapping and build the typed configuration."""
     run = cast(Mapping[str, Any], data["run"])
+    session = cast(Mapping[str, Any], data["session"])
     search = cast(Mapping[str, Any], data["search"])
     filter_section = cast(Mapping[str, Any], data["filter"])
     download = cast(Mapping[str, Any], data["download"])
@@ -139,15 +141,17 @@ def _build(data: Mapping[str, Any]) -> RuntimeConfig:
     delivery = cast(Mapping[str, Any], data["delivery"])
     languages = cast(Mapping[str, Mapping[str, Any]], data["languages"])
 
-    config = RuntimeConfig(
-        run=RunConfig(
-            batch=_int(run, "batch", "run.batch", minimum=1, maximum=1000),
-            interval=_duration(run, "interval", "run.interval"),
-            max_duration=_duration(run, "max_duration", "run.max_duration"),
-            pause_between_languages=_duration(
-                run, "pause_between_languages", "run.pause_between_languages"
-            ),
+    run_config = RunConfig(
+        batch=_int(run, "batch", "run.batch", minimum=1, maximum=1000),
+        interval=_duration(run, "interval", "run.interval"),
+        max_duration=_duration(run, "max_duration", "run.max_duration"),
+        pause_between_languages=_duration(
+            run, "pause_between_languages", "run.pause_between_languages"
         ),
+    )
+    config = RuntimeConfig(
+        run=run_config,
+        session=_session_config(session, max_duration=run_config.max_duration),
         search=SearchConfig(
             max_queries=_int(
                 search,
@@ -187,6 +191,15 @@ def _build(data: Mapping[str, Any]) -> RuntimeConfig:
     if config.run.pause_between_languages > config.run.max_duration:
         raise ConfigError("run.pause_between_languages не может превышать run.max_duration")
     return config
+
+
+def _session_config(section: Mapping[str, Any], *, max_duration: float) -> SessionConfig:
+    """Build the supplier session limits and keep them inside one run."""
+    queries = _int(section, "queries", "session.queries", minimum=1, maximum=500)
+    duration = _duration(section, "duration", "session.duration")
+    if duration > max_duration:
+        raise ConfigError("session.duration не может превышать run.max_duration")
+    return SessionConfig(queries=queries, duration=duration)
 
 
 def _generator_config(data: Mapping[str, Any]) -> GeneratorConfig:

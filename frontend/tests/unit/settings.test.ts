@@ -10,6 +10,7 @@ function settings(overrides: Record<string, unknown> = {}): Record<string, unkno
       { code: "en", enabled: false, stock_target: 3 },
     ],
     run: { batch: 5, interval: "6h", max_duration: "45m" },
+    session: { queries: 5, duration: "15m" },
     search: { max_queries: 20 },
     filter: { max: 100 },
     download: { workers: 4 },
@@ -109,6 +110,8 @@ describe("createSettingsView", () => {
     expect(node<HTMLInputElement>("settings-batch").value).toBe("5");
     expect(node<HTMLInputElement>("settings-interval").value).toBe("6h");
     expect(node<HTMLInputElement>("settings-max-duration").value).toBe("45m");
+    expect(node<HTMLInputElement>("settings-session-queries").value).toBe("5");
+    expect(node<HTMLInputElement>("settings-session-duration").value).toBe("15m");
     expect(node<HTMLInputElement>("settings-max-queries").value).toBe("20");
     expect(node<HTMLInputElement>("settings-filter-max").value).toBe("100");
     expect(node<HTMLInputElement>("settings-workers").value).toBe("4");

@@ -19,10 +19,12 @@ from content_factory.schemas.settings.api import (
     RunSettings,
     RuntimeSettings,
     SearchSettings,
+    SessionSettings,
 )
 
 _EDITABLE_KEYS = {
     "run": ("batch", "interval", "max_duration"),
+    "session": ("queries", "duration"),
     "search": ("max_queries",),
     "filter": ("max",),
     "download": ("workers",),
@@ -36,6 +38,7 @@ def settings_from_runtime(
 ) -> RuntimeSettings:
     """Build the safe response slice from validated values and source strings."""
     run = _section(document, "run")
+    session = _section(document, "session")
     return RuntimeSettings(
         languages=tuple(
             LanguageSettings(
@@ -49,6 +52,10 @@ def settings_from_runtime(
             batch=runtime.run.batch,
             interval=_duration_text(run, "interval", "run.interval"),
             max_duration=_duration_text(run, "max_duration", "run.max_duration"),
+        ),
+        session=SessionSettings(
+            queries=runtime.session.queries,
+            duration=_duration_text(session, "duration", "session.duration"),
         ),
         search=SearchSettings(max_queries=runtime.search.max_queries),
         filter=FilterSettings(max=runtime.filter.max),
@@ -73,6 +80,10 @@ def apply_payload(
     _set(run, "batch", payload.run.batch)
     _set(run, "interval", payload.run.interval)
     _set(run, "max_duration", payload.run.max_duration)
+
+    session = _ensure_map(document, "session")
+    _set(session, "queries", payload.session.queries)
+    _set(session, "duration", payload.session.duration)
 
     search = _ensure_map(document, "search")
     _set(search, "max_queries", payload.search.max_queries)

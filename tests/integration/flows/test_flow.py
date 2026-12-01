@@ -13,6 +13,7 @@ from content_factory.config.settings import Settings, SupplierSettings
 from content_factory.constants import ARCHIVE_DIR, CONFIG_DIR, CONTENT_DIR, DB_DIR, QUERIES_DIR
 from content_factory.db.connection import connect
 from content_factory.db.runtime_state import load_state, save_state
+from content_factory.db.supplier_gate import read_session
 from content_factory.exceptions.errors import ConfigError, SupplierError
 from content_factory.flows.stock_topup import flow as stock_flow
 from content_factory.flows.stock_topup.flow import stock_topup
@@ -84,6 +85,29 @@ class _SuppressedAlerts:
         return None
 
 
+class _ConnectionTracker:
+    def __init__(self) -> None:
+        self.active = 0
+        self.during_produce: list[int] = []
+
+
+class _TrackedConnection:
+    def __init__(self, inner: object, tracker: _ConnectionTracker) -> None:
+        self._inner = inner
+        self._tracker = tracker
+        self._closed = False
+        tracker.active += 1
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._tracker.active -= 1
+        self._inner.close()  # type: ignore[attr-defined]
+
+
 def _patch(
     monkeypatch: pytest.MonkeyPatch,
     outcome: ProduceResult | Exception,
@@ -100,22 +124,67 @@ def _patch(
     return produce, alerts
 
 
+def _db_path(tmp_path: Path) -> Path:
+    return tmp_path / "app_data" / "db" / "db.sqlite3"
+
+
+def _seed_session(
+    tmp_path: Path,
+    *,
+    next_session_at: datetime | None,
+    claimed_at: datetime | None = None,
+) -> None:
+    connection = connect(_db_path(tmp_path))
+    try:
+        connection.execute(
+            """
+            INSERT INTO supplier_sessions (profile_id, next_session_at, claimed_at, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT (profile_id) DO UPDATE SET
+                next_session_at = excluded.next_session_at,
+                claimed_at = excluded.claimed_at,
+                updated_at = excluded.updated_at
+            """,
+            (
+                "profile",
+                next_session_at.isoformat() if next_session_at is not None else None,
+                claimed_at.isoformat() if claimed_at is not None else None,
+                _NOW.isoformat(),
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _session_next_at(tmp_path: Path) -> datetime | None:
+    connection = connect(_db_path(tmp_path))
+    try:
+        session = read_session(connection, "profile")
+        return None if session is None else session.next_session_at
+    finally:
+        connection.close()
+
+
 def _run(
     tmp_path: Path,
     *,
     state: RuntimeState | None = None,
     runtime: RuntimeConfig | None = None,
 ) -> tuple[str, RuntimeState]:
-    connection = connect(tmp_path / "app_data" / "db" / "db.sqlite3")
-    try:
-        if state is not None:
+    if state is not None:
+        connection = connect(_db_path(tmp_path))
+        try:
             save_state(connection, state)
-        code = stock_flow._tick(
-            connection,
-            Settings(data_dir=tmp_path / "app_data"),
-            runtime or _runtime(),
-            now=_NOW,
-        )
+        finally:
+            connection.close()
+    code = stock_flow._tick(
+        Settings(data_dir=tmp_path / "app_data"),
+        runtime or _runtime(),
+        now=_NOW,
+    )
+    connection = connect(_db_path(tmp_path))
+    try:
         return code, load_state(connection)
     finally:
         connection.close()
@@ -137,38 +206,143 @@ def _count_rows(tmp_path: Path) -> int:
         connection.close()
 
 
-def test_idle_tick_does_not_produce(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    produce, alerts = _patch(monkeypatch, ProduceResult({}, 0, StopReason.ENOUGH_STOCK))
-    state = _empty_state(last_production_at=_NOW - timedelta(hours=1))
-
-    code, loaded = _run(tmp_path, state=state)
-
-    assert code == "idle"
-    assert produce.calls == []
-    assert alerts.kinds == []
-    assert loaded.last_production_at == state.last_production_at
+def _session_count(tmp_path: Path) -> int:
+    connection = connect(_db_path(tmp_path))
+    try:
+        return connection.execute("SELECT COUNT(*) FROM supplier_sessions").fetchone()[0]
+    finally:
+        connection.close()
 
 
-def test_first_tick_produces_when_stock_is_low(
+def test_first_tick_ignores_last_production_at_without_a_gate_row(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     produce, alerts = _patch(
         monkeypatch,
-        ProduceResult({"ru": 5}, 5, StopReason.TARGET_REACHED),
+        ProduceResult({"ru": 1}, 1, StopReason.TARGET_REACHED),
     )
+    state = _empty_state(last_production_at=_NOW - timedelta(hours=1))
 
-    code, loaded = _run(tmp_path)
+    code, loaded = _run(tmp_path, state=state)
 
     assert code == "produced"
     assert produce.calls == [{"ru": 20}]
     assert alerts.kinds == []
     assert loaded.last_production_at == _NOW
-    assert loaded.captcha_streak == 0
-    assert loaded.zero_runs == 0
+
+
+def test_closed_gate_does_not_open_the_browser_or_produce(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    produce, alerts = _patch(
+        monkeypatch,
+        ProduceResult({"ru": 1}, 1, StopReason.TARGET_REACHED),
+    )
+    monkeypatch.setattr(
+        "content_factory.services.supplier.service.McpClient",
+        lambda *args, **kwargs: pytest.fail("браузер не должен открываться"),
+    )
+    _seed_session(tmp_path, next_session_at=_NOW + timedelta(hours=1))
+    state = _empty_state(last_production_at=_NOW - timedelta(hours=7))
+
+    code, loaded = _run(tmp_path, state=state)
+
+    assert code == "session_wait"
+    assert produce.calls == []
+    assert alerts.kinds == []
+    assert loaded.last_production_at == state.last_production_at
+
+
+def test_produce_runs_between_two_closed_connections(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    tracker = _ConnectionTracker()
+    original_connect = stock_flow.connect
+    monkeypatch.setattr(
+        stock_flow,
+        "connect",
+        lambda path: _TrackedConnection(original_connect(path), tracker),
+    )
+    _patch(monkeypatch, ProduceResult({"ru": 1}, 1, StopReason.TARGET_REACHED))
+
+    def produce(plan: dict[str, int], **kwargs: object) -> ProduceResult:
+        del plan, kwargs
+        tracker.during_produce.append(tracker.active)
+        return ProduceResult({"ru": 1}, 1, StopReason.TARGET_REACHED)
+
+    monkeypatch.setattr(stock_flow, "produce", produce)
+
+    code, _ = _run(tmp_path)
+
+    assert code == "produced"
+    assert tracker.during_produce == [0]
+    assert tracker.active == 0
+
+
+def test_crash_after_the_claim_blocks_the_next_tick(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    produce, _ = _patch(monkeypatch, SupplierError("BitBrowser недоступен"))
+
+    code, loaded = _run(tmp_path)
+
+    assert code == "supplier_error"
+    assert loaded.last_production_at == _NOW
+    assert _session_next_at(tmp_path) == _NOW + timedelta(hours=6)
+
+    code, _ = _run(tmp_path)
+
+    assert code == "session_wait"
+    assert len(produce.calls) == 1
+
+
+def test_failed_result_save_keeps_the_claim_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    produce, _ = _patch(
+        monkeypatch,
+        ProduceResult({"ru": 1}, 1, StopReason.TARGET_REACHED),
+    )
+
+    def broken_save(connection: object, state: object) -> None:
+        del connection, state
+        raise RuntimeError("server closed the connection unexpectedly")
+
+    monkeypatch.setattr(stock_flow, "save_state", broken_save)
+
+    with pytest.raises(RuntimeError, match="server closed"):
+        _run(tmp_path)
+
+    assert _session_next_at(tmp_path) == _NOW + timedelta(hours=6)
+
+    code, _ = _run(tmp_path)
+
+    assert code == "session_wait"
+    assert len(produce.calls) == 1
+
+
+def test_empty_profile_does_not_create_a_gate_row(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    produce, alerts = _patch(monkeypatch, ProduceResult({}, 0, StopReason.ENOUGH_STOCK))
+    monkeypatch.setattr(
+        stock_flow,
+        "load_supplier_settings",
+        lambda: SupplierSettings(profile_id="   "),
+    )
+
+    code, _ = _run(tmp_path)
+
+    assert code == "supplier_error"
+    assert produce.calls == []
+    assert alerts.kinds == [AlertKind.SUPPLIER_CRASH]
+    assert _session_count(tmp_path) == 0
 
 
 def test_elapsed_interval_produces(
@@ -176,6 +350,7 @@ def test_elapsed_interval_produces(
     tmp_path: Path,
 ) -> None:
     produce, _ = _patch(monkeypatch, ProduceResult({"ru": 1}, 1, StopReason.TARGET_REACHED))
+    _seed_session(tmp_path, next_session_at=_NOW - timedelta(minutes=1))
     state = _empty_state(last_production_at=_NOW - timedelta(hours=7))
 
     code, _ = _run(tmp_path, state=state)
@@ -199,6 +374,7 @@ def test_enough_stock_skips_production_and_keeps_state(
     assert alerts.kinds == []
     assert loaded.last_production_at is None
     assert _count_rows(tmp_path) == 0
+    assert _session_count(tmp_path) == 0
 
 
 def test_low_general_stock_produces_despite_profile_stock(
@@ -249,24 +425,38 @@ def test_active_captcha_pause_skips_production(
     assert code == "captcha_pause"
     assert produce.calls == []
     assert loaded.last_production_at is None
+    assert _session_count(tmp_path) == 0
 
 
-def test_captcha_retry_bypasses_interval(
+def test_captcha_result_keeps_the_configured_interval(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    produce, _ = _patch(monkeypatch, ProduceResult({"ru": 2}, 2, StopReason.TARGET_REACHED))
-    state = _empty_state(
-        captcha_streak=1,
-        last_production_at=_NOW - timedelta(minutes=10),
+    blocked = _NOW + timedelta(hours=2)
+    _patch(
+        monkeypatch,
+        ProduceResult({}, 0, StopReason.CAPTCHA, blocked_until=blocked.isoformat()),
     )
 
-    code, loaded = _run(tmp_path, state=state)
+    code, _ = _run(tmp_path)
 
-    assert code == "captcha_retry"
-    assert produce.calls == [{"ru": 20}]
-    assert loaded.captcha_streak == 0
-    assert loaded.captcha_blocked_until is None
+    assert code == "captcha"
+    assert _session_next_at(tmp_path) == _NOW + timedelta(hours=6)
+
+
+def test_captcha_session_is_not_shorter_than_the_blocked_until(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    blocked = _NOW + timedelta(hours=8)
+    _patch(
+        monkeypatch,
+        ProduceResult({}, 0, StopReason.CAPTCHA, blocked_until=blocked.isoformat()),
+    )
+
+    _, _ = _run(tmp_path)
+
+    assert _session_next_at(tmp_path) == blocked
 
 
 def test_captcha_result_pauses_and_counts_streak(

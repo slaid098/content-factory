@@ -20,6 +20,18 @@ class RunConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class SessionConfig:
+    """Limits of one supplier session.
+
+    ``queries`` caps the number of search requests per session and
+    ``duration`` caps its wall-clock length in seconds.
+    """
+
+    queries: int
+    duration: float
+
+
+@dataclass(frozen=True, slots=True)
 class SearchConfig:
     """Search stage limits and pacing.
 
@@ -101,6 +113,7 @@ class RuntimeConfig:
     """Complete runtime configuration."""
 
     run: RunConfig
+    session: SessionConfig
     search: SearchConfig
     filter: FilterConfig
     download: DownloadConfig
