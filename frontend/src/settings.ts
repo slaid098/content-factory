@@ -49,6 +49,8 @@ function settingsUi() {
     batch: byId<HTMLInputElement>("settings-batch"),
     interval: byId<HTMLInputElement>("settings-interval"),
     maxDuration: byId<HTMLInputElement>("settings-max-duration"),
+    sessionQueries: byId<HTMLInputElement>("settings-session-queries"),
+    sessionDuration: byId<HTMLInputElement>("settings-session-duration"),
     maxQueries: byId<HTMLInputElement>("settings-max-queries"),
     filterMax: byId<HTMLInputElement>("settings-filter-max"),
     workers: byId<HTMLInputElement>("settings-workers"),
@@ -281,6 +283,7 @@ export function createSettingsView(options: SettingsViewOptions): SettingsView {
     ui.languages.replaceChildren(...cards);
 
     const run = asObject(settings.run);
+    const session = asObject(settings.session);
     const search = asObject(settings.search);
     const filter = asObject(settings.filter);
     const download = asObject(settings.download);
@@ -288,6 +291,8 @@ export function createSettingsView(options: SettingsViewOptions): SettingsView {
     ui.batch.value = String(Number(run.batch) || 1);
     ui.interval.value = String(run.interval ?? "");
     ui.maxDuration.value = String(run.max_duration ?? "");
+    ui.sessionQueries.value = String(Number(session.queries) || 1);
+    ui.sessionDuration.value = String(session.duration ?? "");
     ui.maxQueries.value = String(Number(search.max_queries) || 1);
     ui.filterMax.value = String(Number(filter.max) || 1);
     ui.workers.value = String(Number(download.workers) || 1);
@@ -305,6 +310,10 @@ export function createSettingsView(options: SettingsViewOptions): SettingsView {
         batch: readInt(ui.batch, "run.batch", 1, 1000),
         interval: readText(ui.interval, "run.interval"),
         max_duration: readText(ui.maxDuration, "run.max_duration"),
+      },
+      session: {
+        queries: readInt(ui.sessionQueries, "session.queries", 1, 500),
+        duration: readText(ui.sessionDuration, "session.duration"),
       },
       search: { max_queries: readInt(ui.maxQueries, "search.max_queries", 1, 500) },
       filter: { max: readInt(ui.filterMax, "filter.max", 1, 10000) },

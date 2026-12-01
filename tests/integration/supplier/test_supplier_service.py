@@ -19,19 +19,21 @@ from tests.unit.supplier.supplier_helpers import (
 from content_factory.config.settings import Settings
 from content_factory.constants import CONTENT_DIR, DB_DIR, DB_FILENAME, QUERIES_DIR
 from content_factory.exceptions.errors import SupplierError
-from content_factory.schemas.config.runtime import RunConfig, SearchConfig
+from content_factory.schemas.config.runtime import RunConfig, SearchConfig, SessionConfig
 from content_factory.schemas.supplier.results import (
     FilterDecision,
+    FindResult,
     LanguageResult,
     ProduceResult,
     StopReason,
 )
+from content_factory.schemas.supplier.search import QuerySpec
 from content_factory.schemas.supplier.video import (
     STATUS_DOWNLOADED,
     STATUS_REJECTED,
     DownloadedVideo,
 )
-from content_factory.services.supplier import downloader, finder, service
+from content_factory.services.supplier import downloader, finder, pipeline, service
 from content_factory.services.supplier.repository import Repository
 
 RU_URL = "https://www.tiktok.com/@alice/video/111"
@@ -362,6 +364,53 @@ def test_deadline_check_between_languages_stops_plan(
     assert result.stop_reason is StopReason.DURATION_EXCEEDED
 
 
+def test_deadline_uses_the_shorter_session_duration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(service, "McpClient", FakeMcp)
+    deadlines: list[float] = []
+
+    def fake_run(
+        cfg: object,
+        *,
+        repo: Repository,
+        mcp: object,
+        queries: object,
+        target: int,
+        budget: object,
+        deadline: float,
+        no_queries: bool = False,
+    ) -> LanguageResult:
+        del cfg, repo, mcp, queries, target, budget, no_queries
+        deadlines.append(deadline)
+        return LanguageResult(0, StopReason.TARGET_REACHED)
+
+    monkeypatch.setattr(service, "run_language", fake_run)
+    monkeypatch.setattr(
+        service,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: 1_000.0,
+            sleep=lambda _s: None,
+            time=lambda: 0.0,
+        ),
+    )
+    runtime = make_runtime(
+        run=RunConfig(
+            batch=20,
+            interval=900.0,
+            max_duration=3600.0,
+            pause_between_languages=0.0,
+        ),
+        session=SessionConfig(queries=5, duration=60.0),
+    )
+
+    _produce(tmp_path, {"ru": 1}, runtime=runtime)
+
+    assert deadlines == [1_060.0]
+
+
 def test_language_without_queries_returns_no_queries(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -463,7 +512,10 @@ def test_run_budget_is_shared_between_languages(
     result = _produce(
         tmp_path,
         {"ru": 1, "en": 1},
-        runtime=make_runtime(search=SearchConfig(max_queries=8, pause=0.0)),
+        runtime=make_runtime(
+            search=SearchConfig(max_queries=8, pause=0.0),
+            session=SessionConfig(queries=10, duration=900.0),
+        ),
     )
 
     assert result.produced_by_language == {"ru": 1, "en": 1}
@@ -480,10 +532,51 @@ def test_run_budget_starves_later_language_when_exhausted(
     result = _produce(
         tmp_path,
         {"ru": 1, "en": 1},
-        runtime=make_runtime(search=SearchConfig(max_queries=6, pause=0.0)),
+        runtime=make_runtime(search=SearchConfig(max_queries=5, pause=0.0)),
     )
 
     assert result.produced_by_language == {"ru": 1, "en": 0}
+    assert result.stop_reason is StopReason.QUERIES_EXHAUSTED
+
+
+def test_session_query_limit_is_shared_across_languages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(service, "McpClient", FakeMcp)
+    batches: list[list[str]] = []
+    executed: list[int] = []
+
+    class FakeFinder:
+        def __init__(self, cfg: object, repo: Repository, mcp: object) -> None:
+            del cfg, repo, mcp
+
+        def find(
+            self,
+            queries: list[QuerySpec],
+            limit: int,
+            deadline: float,
+        ) -> FindResult:
+            del limit, deadline
+            batches.append([query.query for query in queries])
+            run = min(2, len(queries))
+            executed.append(run)
+            return FindResult(queries_run=run)
+
+    monkeypatch.setattr(pipeline, "Finder", FakeFinder)
+
+    result = _produce(
+        tmp_path,
+        {"ru": 10, "en": 10},
+        runtime=make_runtime(
+            search=SearchConfig(max_queries=30, pause=0.0),
+            session=SessionConfig(queries=5, duration=900.0),
+        ),
+    )
+
+    assert [len(batch) for batch in batches] == [5, 3, 1]
+    assert sum(executed) == 5
+    assert result.produced_total == 0
     assert result.stop_reason is StopReason.QUERIES_EXHAUSTED
 
 
@@ -936,7 +1029,9 @@ def test_produce_end_to_end_isolates_languages(
     result = _produce(
         tmp_path,
         {"ru": 1, "en": 1},
-        runtime=make_runtime(),
+        runtime=make_runtime(
+            session=SessionConfig(queries=10, duration=900.0),
+        ),
     )
 
     ru_sha = hashlib.sha256(ru_payload).hexdigest()

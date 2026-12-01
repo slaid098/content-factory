@@ -20,15 +20,13 @@ class SupplierConfig:
     max_queries: int
     scrolls_min: int
     scrolls_max: int
-    queries_per_session_min: int
-    queries_per_session_max: int
+    session_queries: int
+    session_duration: float
     search_pause: float
     pause_scroll_min: float
     pause_scroll_max: float
     page_settle_min: float
     page_settle_max: float
-    session_break_min: int
-    session_break_max: int
     captcha_cooldown_min: int
     captcha_cooldown_max: int
     probe_workers: int

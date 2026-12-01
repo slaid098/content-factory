@@ -128,7 +128,13 @@ def _finder(
         del mcp
 
         class Stage:
-            def find(self, queries: list[QuerySpec], limit: int) -> FindResult:
+            def find(
+                self,
+                queries: list[QuerySpec],
+                limit: int,
+                deadline: float,
+            ) -> FindResult:
+                del deadline
                 return callback(repo, queries, limit)
 
         return Stage()

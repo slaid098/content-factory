@@ -182,6 +182,55 @@ def test_apply_keeps_quote_style_when_changing_duration(tmp_path: Path) -> None:
     assert '  interval: "4h"' in path.read_text(encoding="utf-8")
 
 
+def test_read_settings_keeps_the_session_duration_string(tmp_path: Path) -> None:
+    write_config(
+        tmp_path,
+        """
+run:
+  max_duration: "45m"
+session:
+  queries: 3
+  duration: "20m"
+languages:
+  ru:
+    enabled: true
+    stock_target: 150
+  en:
+    enabled: false
+    stock_target: 100
+""",
+    )
+
+    result = read_settings(tmp_path)
+
+    assert result.session.queries == 3
+    assert result.session.duration == "20m"
+
+
+def test_apply_adds_a_missing_session_section(tmp_path: Path) -> None:
+    path = write_config(tmp_path, _partial_without_delivery())
+
+    apply_settings(tmp_path, settings_payload(session={"queries": 3, "duration": "10m"}))
+
+    text = path.read_text(encoding="utf-8")
+    assert "session:" in text
+    assert "queries: 3" in text
+    assert "duration: 10m" in text
+    reloaded = load_runtime_config(path)
+    assert reloaded.session.queries == 3
+    assert reloaded.session.duration == 600.0
+
+
+def test_apply_rejects_a_session_longer_than_the_run(tmp_path: Path) -> None:
+    path = _seed(tmp_path)
+    original = path.read_text(encoding="utf-8")
+
+    with pytest.raises(SettingsValidationError, match="session.duration"):
+        apply_settings(tmp_path, settings_payload(session={"duration": "46m"}))
+
+    assert path.read_text(encoding="utf-8") == original
+
+
 def test_apply_adds_missing_delivery_section(tmp_path: Path) -> None:
     path = write_config(tmp_path, _partial_without_delivery())
 

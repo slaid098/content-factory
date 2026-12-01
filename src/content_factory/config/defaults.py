@@ -12,6 +12,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "pause_between_languages": "5m",
     },
     "search": {"max_queries": 30, "pause": "45s"},
+    "session": {"queries": 5, "duration": "15m"},
     "filter": {"max": 60, "pause": "20s"},
     "download": {"workers": 2, "pause": "10s"},
     "captcha": {"streak": 3, "pause": "2h", "long_pause": "6h"},
@@ -42,6 +43,12 @@ search:
   max_queries: 30
   # Пауза между поисковыми запросами.
   pause: "45s"
+
+session:
+  # Сколько поисковых запросов выполнить за одну сессию поставщика.
+  queries: 5
+  # Сколько времени длится одна сессия поставщика.
+  duration: "15m"
 
 filter:
   # Сколько найденных видео проверять фильтрами за запуск, суммарно по языкам.

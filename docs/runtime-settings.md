@@ -34,6 +34,7 @@ GET /api/v1/content/settings
     {"code": "en", "enabled": false, "stock_target": 100}
   ],
   "run": {"batch": 20, "interval": "6h", "max_duration": "45m"},
+  "session": {"queries": 5, "duration": "15m"},
   "search": {"max_queries": 30},
   "filter": {"max": 60},
   "download": {"workers": 2},
@@ -49,6 +50,8 @@ GET /api/v1/content/settings
 | `run.batch` | Максимальный объём производства за один тик |
 | `run.interval` | Как часто запускать производство |
 | `run.max_duration` | Мягкий лимит одного запуска |
+| `session.queries` | Поисковых запросов за одну сессию поставщика |
+| `session.duration` | Длительность одной сессии поставщика |
 | `search.max_queries` | Поисковых запросов за запуск суммарно |
 | `filter.max` | Найденных видео на фильтры за запуск суммарно |
 | `download.workers` | Параллельных скачиваний |
@@ -75,6 +78,7 @@ Content-Type: application/json
   "settings": {
     "languages": [{"code": "ru", "enabled": true, "stock_target": 150}],
     "run": {"batch": 20, "interval": "6h", "max_duration": "45m"},
+    "session": {"queries": 5, "duration": "15m"},
     "search": {"max_queries": 30},
     "filter": {"max": 60},
     "download": {"workers": 2},
@@ -109,6 +113,7 @@ Content-Type: application/json
   "settings": {
     "languages": [{"code": "ru", "enabled": true, "stock_target": 150}],
     "run": {"batch": 20, "interval": "6h", "max_duration": "45m"},
+    "session": {"queries": 5, "duration": "15m"},
     "search": {"max_queries": 30},
     "filter": {"max": 60},
     "download": {"workers": 2},
@@ -142,15 +147,16 @@ Content-Type: application/json
 | Поле | Диапазон |
 |---|---|
 | `run.batch` | 1..1000 |
+| `session.queries` | 1..500 |
 | `search.max_queries` | 1..500 |
 | `filter.max` | 1..10000 |
 | `download.workers` | 1..8 |
 | `delivery.max_count` | 1..300 |
 | `languages[].stock_target` | 0..100000 |
-| `run.interval`, `run.max_duration` | непустая строка вида `6h`, `45m`, больше нуля |
+| `run.interval`, `run.max_duration`, `session.duration` | непустая строка вида `6h`, `45m`, больше нуля |
 
-Дополнительно `run.pause_between_languages` (не редактируется через API) не
-может превышать `run.max_duration`. Значения проверяются как строгие типы:
+Дополнительно `run.pause_between_languages` (не редактируется через API) и
+`session.duration` не могут превышать `run.max_duration`. Значения проверяются как строгие типы:
 `true` вместо числа, `"20"` вместо `20` и `1` вместо `true` отклоняются.
 
 ## Ошибки
@@ -174,10 +180,10 @@ curl -f http://127.0.0.1:8000/api/v1/content/settings \
 curl -f -X POST http://127.0.0.1:8000/api/v1/content/settings/preview \
   -H "Authorization: Bearer $CONTENT_FACTORY_DELIVERY_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"languages":[{"code":"ru","enabled":true,"stock_target":150},{"code":"en","enabled":false,"stock_target":100}],"run":{"batch":30,"interval":"6h","max_duration":"45m"},"search":{"max_queries":30},"filter":{"max":60},"download":{"workers":2},"delivery":{"max_count":100}}'
+  -d '{"languages":[{"code":"ru","enabled":true,"stock_target":150},{"code":"en","enabled":false,"stock_target":100}],"run":{"batch":30,"interval":"6h","max_duration":"45m"},"session":{"queries":5,"duration":"15m"},"search":{"max_queries":30},"filter":{"max":60},"download":{"workers":2},"delivery":{"max_count":100}}'
 
 curl -f -X PUT http://127.0.0.1:8000/api/v1/content/settings \
   -H "Authorization: Bearer $CONTENT_FACTORY_DELIVERY_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"languages":[{"code":"ru","enabled":true,"stock_target":150},{"code":"en","enabled":false,"stock_target":100}],"run":{"batch":30,"interval":"6h","max_duration":"45m"},"search":{"max_queries":30},"filter":{"max":60},"download":{"workers":2},"delivery":{"max_count":100}}'
+  -d '{"languages":[{"code":"ru","enabled":true,"stock_target":150},{"code":"en","enabled":false,"stock_target":100}],"run":{"batch":30,"interval":"6h","max_duration":"45m"},"session":{"queries":5,"duration":"15m"},"search":{"max_queries":30},"filter":{"max":60},"download":{"workers":2},"delivery":{"max_count":100}}'
 ```

@@ -128,6 +128,7 @@ const RUNTIME_SETTINGS = {
     { code: "en", enabled: false, stock_target: 3 },
   ],
   run: { batch: 5, interval: "6h", max_duration: "45m" },
+  session: { queries: 5, duration: "15m" },
   search: { max_queries: 20 },
   filter: { max: 100 },
   download: { workers: 4 },
@@ -594,6 +595,8 @@ test.describe("settings", () => {
     await expect(page.locator("#settings-generator")).toContainText("Максимум серверов");
     await expect(page.locator("#settings-languages")).toContainText("Русский");
     await expect(page.locator("#settings-batch")).toHaveValue("5");
+    await expect(page.locator("#settings-session-queries")).toHaveValue("5");
+    await expect(page.locator("#settings-session-duration")).toHaveValue("15m");
 
     await page.locator("#settings-batch").fill("6");
     await page.getByRole("button", { name: "Проверить" }).click();

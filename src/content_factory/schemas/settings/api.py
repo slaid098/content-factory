@@ -54,6 +54,24 @@ class RunSettings(BaseModel):
         return _duration_text(value)
 
 
+class SessionSettings(BaseModel):
+    """Editable supplier session limits.
+
+    ``duration`` stays a source string so the file keeps ``15m`` instead of a
+    normalized seconds value.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+
+    queries: int = Field(ge=1, le=500)
+    duration: str
+
+    @field_validator("duration")
+    @classmethod
+    def _valid_duration(cls, value: str) -> str:
+        return _duration_text(value)
+
+
 class SearchSettings(BaseModel):
     """Editable search stage limits."""
 
@@ -98,6 +116,7 @@ class RuntimeSettings(BaseModel):
 
     languages: tuple[LanguageSettings, ...]
     run: RunSettings
+    session: SessionSettings
     search: SearchSettings
     filter: FilterSettings
     download: DownloadSettings

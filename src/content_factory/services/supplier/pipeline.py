@@ -86,11 +86,12 @@ def _search(
     need: int,
     budget: Budget,
     counters: LanguageCounters,
+    deadline: float,
 ) -> tuple[int, FindResult]:
     """Run one finder batch and advance the query position."""
     batch = list(queries[index : index + budget.queries])
     limit = plan_candidates(need, budget.filters)
-    find_result = finder.find(batch, limit)
+    find_result = finder.find(batch, limit, deadline)
     counters.absorb_find(find_result)
     budget.queries -= find_result.queries_run
     return index + find_result.queries_run, find_result
@@ -165,7 +166,7 @@ def run_language(
 
         if _expired(deadline):
             return counters.result(StopReason.DURATION_EXCEEDED)
-        index, find_result = _search(finder, queries, index, need, budget, counters)
+        index, find_result = _search(finder, queries, index, need, budget, counters, deadline)
 
         if find_result.captcha:
             return counters.result(StopReason.CAPTCHA, find_result.blocked_until)

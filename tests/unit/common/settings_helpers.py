@@ -15,6 +15,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         {"code": "en", "enabled": False, "stock_target": 100},
     ],
     "run": {"batch": 20, "interval": "6h", "max_duration": "45m"},
+    "session": {"queries": 5, "duration": "15m"},
     "search": {"max_queries": 30},
     "filter": {"max": 60},
     "download": {"workers": 2},

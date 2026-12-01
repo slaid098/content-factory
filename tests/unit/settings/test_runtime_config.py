@@ -36,6 +36,8 @@ _LEAF_KEYS = (
     "interval",
     "max_duration",
     "pause_between_languages",
+    "queries",
+    "duration",
     "max_queries",
     "pause",
     "max",
@@ -62,7 +64,7 @@ def test_seeded_file_comments_every_key(tmp_path: Path) -> None:
         if line.strip().startswith(tuple(f"{key}:" for key in _LEAF_KEYS))
     ]
 
-    assert len(key_lines) == 21
+    assert len(key_lines) == 23
     for index, line in key_lines:
         assert lines[index - 1].strip().startswith("#"), f"нет комментария: {line.strip()}"
 
@@ -76,6 +78,8 @@ def test_seeds_file_and_returns_defaults(tmp_path: Path) -> None:
     assert "batch" in path.read_text(encoding="utf-8")
     assert config == default_config()
     assert config.run.batch == 20
+    assert config.session.queries == 5
+    assert config.session.duration == 900.0
     assert config.delivery.max_count == 100
     assert config.languages["ru"].enabled is True
     assert config.languages["en"].enabled is False
@@ -154,6 +158,9 @@ run:
   interval: "1h"
   max_duration: "30m"
   pause_between_languages: "1m"
+session:
+  queries: 4
+  duration: "10m"
 search:
   max_queries: 10
   pause: "5s"
@@ -187,6 +194,8 @@ languages:
     assert config.run.interval == 3600.0
     assert config.run.max_duration == 1800.0
     assert config.run.pause_between_languages == 60.0
+    assert config.session.queries == 4
+    assert config.session.duration == 600.0
     assert config.search.max_queries == 10
     assert config.search.pause == 5.0
     assert config.filter.max == 11
@@ -226,6 +235,8 @@ languages:
             "pause_between_languages",
         ),
         ("search:\n  max_queries: 0\n", "search.max_queries"),
+        ("session:\n  queries: 0\n", "session.queries"),
+        ('session:\n  duration: "46m"\n', "session.duration"),
         ("filter:\n  max: 0\n", "filter.max"),
         ("download:\n  workers: 0\n", "download.workers"),
         ("captcha:\n  streak: 0\n", "captcha.streak"),
@@ -324,6 +335,7 @@ def test_validate_runtime_config_rejects_unknown_key() -> None:
     [
         ("run:\n  batch: 1001\n", "run.batch"),
         ("search:\n  max_queries: 501\n", "search.max_queries"),
+        ("session:\n  queries: 501\n", "session.queries"),
         ("filter:\n  max: 10001\n", "filter.max"),
         ("download:\n  workers: 9\n", "download.workers"),
         ("languages:\n  ru:\n    stock_target: 100001\n", "languages.ru.stock_target"),
