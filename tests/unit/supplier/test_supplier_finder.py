@@ -165,7 +165,7 @@ class FakeMcp:
         timeout_ms: int | None = None,
     ) -> None:
         self.calls.append(("wait_for_selector", selector, timeout_ms))
-        if selector == 'input[name="q"]' and self._input_waits:
+        if selector == 'input[name="q"]:visible' and self._input_waits:
             error = self._input_waits.pop(0)
             if error is not None:
                 raise error
@@ -311,7 +311,13 @@ def test_find_videos_opens_home_and_types_the_query() -> None:
         "domcontentloaded",
         45_000,
     )
-    assert ("type_text", "test query", 'input[name="q"]', None, True) in mcp.calls
+    assert (
+        "type_text",
+        "test query",
+        'input[name="q"]:visible',
+        None,
+        True,
+    ) in mcp.calls
     assert ("press_key", "Enter") in mcp.calls
     navigated = [call[1] for call in mcp.calls if call[0] == "navigate"]
     assert len(navigated) == 1
@@ -332,6 +338,19 @@ def test_find_videos_clicks_the_search_box_when_the_input_is_closed() -> None:
     )
 
 
+def test_find_videos_never_types_into_the_hidden_search_input() -> None:
+    mcp = FakeMcp()
+
+    result = _find(_cfg(scrolls=0), [_query()], 10, FakeSink(), mcp)
+
+    assert result.found == 2
+    assert result.errors == 0
+    waits = [call for call in mcp.calls if call[0] == "wait_for_selector"]
+    assert waits[0] == ("wait_for_selector", 'input[name="q"]:visible', 2_000)
+    assert ("type_text", "test query", 'input[name="q"]:visible', None, True) in mcp.calls
+    assert ("click", None, '[role="searchbox"]') not in mcp.calls
+
+
 def test_find_videos_continues_when_the_click_fails_but_the_field_opens() -> None:
     mcp = FakeMcp(
         input_waits=[SupplierError("closed"), None],
@@ -342,7 +361,13 @@ def test_find_videos_continues_when_the_click_fails_but_the_field_opens() -> Non
 
     assert result.found == 2
     assert result.errors == 0
-    assert ("type_text", "test query", 'input[name="q"]', None, True) in mcp.calls
+    assert (
+        "type_text",
+        "test query",
+        'input[name="q"]:visible',
+        None,
+        True,
+    ) in mcp.calls
 
 
 def test_find_videos_skips_a_query_when_the_search_input_never_appears() -> None:

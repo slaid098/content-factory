@@ -23,7 +23,9 @@ from content_factory.services.supplier.mcp_session import McpSession
 
 _HOME_URL = "https://www.tiktok.com/"
 _SEARCH_BOX_SELECTOR = '[role="searchbox"]'
-_SEARCH_INPUT_SELECTOR = 'input[name="q"]'
+# Свёрнутая шапка держит input[name="q"] в DOM, но он не виден: без :visible
+# ожидание проходит вхолостую, а ввод падает с ACTION_TIMEOUT element_not_visible.
+_SEARCH_INPUT_SELECTOR = 'input[name="q"]:visible'
 _CARD_SELECTOR = 'a[href*="/video/"]'
 _NO_MORE_MARKERS = ("результатов больше нет", "no more results")
 _CAPTCHA_EXTRA_PAUSE_CHANCE = 0.15
