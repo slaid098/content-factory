@@ -244,6 +244,15 @@ def test_apply_adds_missing_delivery_section(tmp_path: Path) -> None:
     assert load_runtime_config(path).delivery.max_count == 100
 
 
+def test_apply_round_trips_search_scrolls(tmp_path: Path) -> None:
+    path = _seed(tmp_path)
+
+    apply_settings(tmp_path, settings_payload(search={"scrolls": 4}))
+
+    assert load_runtime_config(path).search.scrolls == 4
+    assert read_settings(tmp_path).search.scrolls == 4
+
+
 def test_apply_keeps_unedited_sections_and_comments(tmp_path: Path) -> None:
     path = _seed(tmp_path)
     original = load_runtime_config(path)
@@ -399,7 +408,7 @@ def test_apply_empty_file_writes_every_editable_key(tmp_path: Path) -> None:
 
     assert result.changed is True
     text = path.read_text(encoding="utf-8")
-    for key in ("batch", "max_queries", "max_count", "stock_target", "workers"):
+    for key in ("batch", "max_queries", "scrolls", "max_count", "stock_target", "workers"):
         assert key in text
 
 

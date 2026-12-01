@@ -25,7 +25,7 @@ from content_factory.schemas.settings.api import (
 _EDITABLE_KEYS = {
     "run": ("batch", "interval", "max_duration"),
     "session": ("queries", "duration"),
-    "search": ("max_queries",),
+    "search": ("max_queries", "scrolls"),
     "filter": ("max",),
     "download": ("workers",),
     "delivery": ("max_count",),
@@ -57,7 +57,10 @@ def settings_from_runtime(
             queries=runtime.session.queries,
             duration=_duration_text(session, "duration", "session.duration"),
         ),
-        search=SearchSettings(max_queries=runtime.search.max_queries),
+        search=SearchSettings(
+            max_queries=runtime.search.max_queries,
+            scrolls=runtime.search.scrolls,
+        ),
         filter=FilterSettings(max=runtime.filter.max),
         download=DownloadSettings(workers=runtime.download.workers),
         delivery=DeliverySettings(max_count=runtime.delivery.max_count),
@@ -87,6 +90,7 @@ def apply_payload(
 
     search = _ensure_map(document, "search")
     _set(search, "max_queries", payload.search.max_queries)
+    _set(search, "scrolls", payload.search.scrolls)
 
     filter_section = _ensure_map(document, "filter")
     _set(filter_section, "max", payload.filter.max)

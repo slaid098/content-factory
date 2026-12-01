@@ -16,7 +16,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     ],
     "run": {"batch": 20, "interval": "6h", "max_duration": "45m"},
     "session": {"queries": 5, "duration": "15m"},
-    "search": {"max_queries": 30},
+    "search": {"max_queries": 30, "scrolls": 8},
     "filter": {"max": 60},
     "download": {"workers": 2},
     "delivery": {"max_count": 100},

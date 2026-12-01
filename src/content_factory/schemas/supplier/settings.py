@@ -18,8 +18,7 @@ class SupplierConfig:
     max_duration: int
     min_age_days: int
     max_queries: int
-    scrolls_min: int
-    scrolls_max: int
+    scrolls: int
     session_queries: int
     session_duration: float
     search_pause: float

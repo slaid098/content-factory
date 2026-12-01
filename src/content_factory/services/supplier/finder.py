@@ -7,7 +7,7 @@ import re
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 
 from loguru import logger
 
@@ -21,8 +21,11 @@ from content_factory.schemas.supplier.video import Video
 from content_factory.services.supplier.mcp import McpClient
 from content_factory.services.supplier.mcp_session import McpSession
 
-_SEARCH_URL = "https://www.tiktok.com/search?q={query}"
+_HOME_URL = "https://www.tiktok.com/"
+_SEARCH_BOX_SELECTOR = '[role="searchbox"]'
+_SEARCH_INPUT_SELECTOR = 'input[name="q"]'
 _CARD_SELECTOR = 'a[href*="/video/"]'
+_NO_MORE_MARKERS = ("результатов больше нет", "no more results")
 _CAPTCHA_EXTRA_PAUSE_CHANCE = 0.15
 _CAPTCHA_EXTRA_PAUSE_MIN = 20.0
 _CAPTCHA_EXTRA_PAUSE_MAX = 40.0
@@ -216,20 +219,58 @@ def _store_card(
     return "found" if inserted else "duplicate"
 
 
-def _open_search(session: McpSession, cfg: SupplierConfig, spec: QuerySpec) -> bool:
-    url = _SEARCH_URL.format(query=quote(spec.query, safe=""))
+def _open_search_field(session: McpSession, spec: QuerySpec) -> bool:
+    """Открыть поле поиска кликом по строке, если оно ещё не открыто."""
+    if _search_input_ready(session, timeout_ms=2_000):
+        return True
     try:
-        session.navigate(url, timeout_ms=45_000)
+        session.click(selector=_SEARCH_BOX_SELECTOR)
     except SupplierError as ex:
-        logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).warning(
-            "Не удалось открыть поиск по запросу «{}»", spec.query
+        logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).debug(
+            "Клик по строке поиска не удался по запросу «{}»", spec.query
         )
+    if _search_input_ready(session, timeout_ms=10_000):
+        return True
+    logger.bind(query=spec.query).warning(
+        "Поле поиска не появилось за 10 секунд по запросу «{}»", spec.query
+    )
+    return False
+
+
+def _search_input_ready(session: McpSession, *, timeout_ms: int) -> bool:
+    """Дождаться поля ввода и вернуть, появилось ли оно."""
+    try:
+        session.wait_for_selector(_SEARCH_INPUT_SELECTOR, timeout_ms=timeout_ms)
+    except SupplierError:
         return False
-    _pause(session, cfg.page_settle_min, cfg.page_settle_max)
     return True
 
 
+def _open_search(
+    session: McpSession,
+    spec: QuerySpec,
+    stats: QueryStats,
+) -> bool:
+    """Ввести запрос в строку поиска и дождаться первой выдачи."""
+    if not _open_search_field(session, spec):
+        if _is_captcha_page(session):
+            raise _CaptchaDetected(stats)
+        stats.errors += 1
+        return False
+    try:
+        session.type_text(spec.query, selector=_SEARCH_INPUT_SELECTOR, clear=True)
+        session.press_key("Enter")
+    except SupplierError as ex:
+        stats.errors += 1
+        logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).warning(
+            "Не удалось ввести запрос «{}»", spec.query
+        )
+        return False
+    return _await_cards(session, spec, stats)
+
+
 def _await_cards(session: McpSession, spec: QuerySpec, stats: QueryStats) -> bool:
+    """Дождаться карточек выдачи; капча поднимает сигнал остановки."""
     try:
         session.wait_for_selector(_CARD_SELECTOR, timeout_ms=20_000)
     except SupplierError:
@@ -241,6 +282,12 @@ def _await_cards(session: McpSession, spec: QuerySpec, stats: QueryStats) -> boo
         )
         return False
     return True
+
+
+def _has_no_more(dom: str) -> bool:
+    """Вернуть, сообщает ли выдача, что результатов больше нет."""
+    lowered = dom.lower()
+    return any(marker in lowered for marker in _NO_MORE_MARKERS)
 
 
 def _read_dom(session: McpSession, spec: QuerySpec, stats: QueryStats) -> str | None:
@@ -307,16 +354,13 @@ def _crawl_query(
     deadline: float,
 ) -> QueryStats:
     stats = QueryStats()
-    if not _open_search(session, cfg, spec):
-        stats.errors += 1
-        return stats
-    if not _await_cards(session, spec, stats):
+    if not _open_search(session, spec, stats):
         return stats
 
-    scrolls = random.randint(cfg.scrolls_min, cfg.scrolls_max)
-    for index in range(scrolls + 1):
-        if time.monotonic() >= deadline:
-            break
+    scrolls = 0
+    previous = -1
+    unchanged = 0
+    while True:
         dom = _read_dom(session, spec, stats)
         if dom is None:
             break
@@ -324,10 +368,17 @@ def _crawl_query(
             raise _CaptchaDetected(stats)
 
         _collect_cards(dom, cfg, spec, session, seen, sink, limit, stats)
-        if stats.found >= limit:
+        if _has_no_more(dom) or stats.found >= limit:
             break
-        if index < scrolls and not _scroll_down(session, cfg, spec, stats):
+        unchanged = unchanged + 1 if len(seen) == previous else 0
+        previous = len(seen)
+        if unchanged >= 2 or scrolls >= cfg.scrolls:
             break
+        if time.monotonic() >= deadline:
+            break
+        if not _scroll_down(session, cfg, spec, stats):
+            break
+        scrolls += 1
 
     return stats
 
@@ -400,14 +451,19 @@ def find_videos(
         Счётчики прогона и признак капчи.
 
     Raises:
-        SupplierError: Профиль BitBrowser не настроен.
+        SupplierError: Профиль BitBrowser не настроен или главная страница
+            TikTok не открылась.
     """
     if not cfg.profile_id:
         raise SupplierError("SUPPLIER_PROFILE_ID не задан: укажите ID профиля BitBrowser")
     if limit <= 0 or not queries:
         return FindResult()
+    if time.monotonic() >= deadline:
+        return FindResult()
 
     session = mcp.session(cfg.profile_id)
+    session.navigate(_HOME_URL, wait_until="domcontentloaded", timeout_ms=45_000)
+    _pause(session, cfg.page_settle_min, cfg.page_settle_max)
     totals = FindTotals()
     seen: set[str] = set()
     index = 0

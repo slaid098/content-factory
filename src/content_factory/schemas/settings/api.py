@@ -78,6 +78,7 @@ class SearchSettings(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
 
     max_queries: int = Field(ge=1, le=500)
+    scrolls: int = Field(ge=1, le=50)
 
 
 class FilterSettings(BaseModel):

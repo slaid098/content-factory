@@ -52,6 +52,7 @@ function settingsUi() {
     sessionQueries: byId<HTMLInputElement>("settings-session-queries"),
     sessionDuration: byId<HTMLInputElement>("settings-session-duration"),
     maxQueries: byId<HTMLInputElement>("settings-max-queries"),
+    scrolls: byId<HTMLInputElement>("settings-search-scrolls"),
     filterMax: byId<HTMLInputElement>("settings-filter-max"),
     workers: byId<HTMLInputElement>("settings-workers"),
     deliveryMax: byId<HTMLInputElement>("settings-delivery-max"),
@@ -294,6 +295,7 @@ export function createSettingsView(options: SettingsViewOptions): SettingsView {
     ui.sessionQueries.value = String(Number(session.queries) || 1);
     ui.sessionDuration.value = String(session.duration ?? "");
     ui.maxQueries.value = String(Number(search.max_queries) || 1);
+    ui.scrolls.value = String(Number(search.scrolls) || 1);
     ui.filterMax.value = String(Number(filter.max) || 1);
     ui.workers.value = String(Number(download.workers) || 1);
     ui.deliveryMax.value = String(Number(delivery.max_count) || 1);
@@ -315,7 +317,10 @@ export function createSettingsView(options: SettingsViewOptions): SettingsView {
         queries: readInt(ui.sessionQueries, "session.queries", 1, 500),
         duration: readText(ui.sessionDuration, "session.duration"),
       },
-      search: { max_queries: readInt(ui.maxQueries, "search.max_queries", 1, 500) },
+      search: {
+        max_queries: readInt(ui.maxQueries, "search.max_queries", 1, 500),
+        scrolls: readInt(ui.scrolls, "search.scrolls", 1, 50),
+      },
       filter: { max: readInt(ui.filterMax, "filter.max", 1, 10000) },
       download: { workers: readInt(ui.workers, "download.workers", 1, 8) },
       delivery: { max_count: readInt(ui.deliveryMax, "delivery.max_count", 1, 300) },

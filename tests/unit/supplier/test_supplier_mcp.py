@@ -122,22 +122,6 @@ def test_find_by_text_empty_ref(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _body(requests[0]) == {"text": "author", "exact": False}
 
 
-def test_find_by_text_match_returns_payload(monkeypatch: pytest.MonkeyPatch) -> None:
-    payload = {"found": True, "ref": "find_1", "tag": "A", "text": "author"}
-    requests = _patch_urlopen(monkeypatch, payload)
-    match = _session().find_by_text_match("author")
-    assert match == payload
-    _assert_request(requests[0], "POST", "/api/v1/sessions/p/find_by_text")
-    assert _body(requests[0]) == {"text": "author", "exact": False}
-
-
-def test_find_by_text_match_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
-    requests = _patch_urlopen(monkeypatch, {"found": False})
-    assert _session().find_by_text_match("author") is None
-    _assert_request(requests[0], "POST", "/api/v1/sessions/p/find_by_text")
-    assert _body(requests[0]) == {"text": "author", "exact": False}
-
-
 def test_click_by_ref(monkeypatch: pytest.MonkeyPatch) -> None:
     requests = _patch_urlopen(monkeypatch, {})
     _session().click(ref="find_1")
@@ -157,6 +141,32 @@ def test_click_requires_target() -> None:
         _session().click()
 
 
+def test_type_text_by_selector(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests = _patch_urlopen(monkeypatch, {})
+    _session().type_text("query", selector='input[name="q"]')
+    _assert_request(requests[0], "POST", "/api/v1/sessions/p/type")
+    assert _body(requests[0]) == {"text": "query", "selector": 'input[name="q"]', "clear": True}
+
+
+def test_type_text_by_ref_without_clear(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests = _patch_urlopen(monkeypatch, {})
+    _session().type_text("query", ref="e1", clear=False)
+    _assert_request(requests[0], "POST", "/api/v1/sessions/p/type")
+    assert _body(requests[0]) == {"text": "query", "ref": "e1", "clear": False}
+
+
+def test_type_text_requires_target() -> None:
+    with pytest.raises(ValueError, match="ref or selector"):
+        _session().type_text("query")
+
+
+def test_press_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests = _patch_urlopen(monkeypatch, {})
+    _session().press_key("Enter")
+    _assert_request(requests[0], "POST", "/api/v1/sessions/p/press_key")
+    assert _body(requests[0]) == {"key": "Enter"}
+
+
 def test_text(monkeypatch: pytest.MonkeyPatch) -> None:
     requests = _patch_urlopen(monkeypatch, {"text": "673"})
     assert _session().text("body") == "673"
@@ -169,20 +179,6 @@ def test_text_missing_value(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _session().text("body") == ""
     _assert_request(requests[0], "POST", "/api/v1/sessions/p/text")
     assert _body(requests[0]) == {"selector": "body"}
-
-
-def test_attribute(monkeypatch: pytest.MonkeyPatch) -> None:
-    requests = _patch_urlopen(monkeypatch, {"value": "https://tiktok.com/video/1"})
-    assert _session().attribute("a", "href") == "https://tiktok.com/video/1"
-    _assert_request(requests[0], "POST", "/api/v1/sessions/p/attribute")
-    assert _body(requests[0]) == {"selector": "a", "attribute": "href"}
-
-
-def test_attribute_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    requests = _patch_urlopen(monkeypatch, {"value": None})
-    assert _session().attribute("a", "href") is None
-    _assert_request(requests[0], "POST", "/api/v1/sessions/p/attribute")
-    assert _body(requests[0]) == {"selector": "a", "attribute": "href"}
 
 
 def test_scroll(monkeypatch: pytest.MonkeyPatch) -> None:

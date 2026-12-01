@@ -26,7 +26,6 @@ from content_factory.schemas.supplier.settings import SupplierConfig
 
 _PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
 _RANGE_PAIRS = (
-    ("scrolls_min", "scrolls_max", "SUPPLIER_SCROLLS"),
     ("pause_scroll_min", "pause_scroll_max", "SUPPLIER_PAUSE_SCROLL"),
     ("page_settle_min", "page_settle_max", "SUPPLIER_PAGE_SETTLE"),
     ("captcha_cooldown_min", "captcha_cooldown_max", "SUPPLIER_CAPTCHA_COOLDOWN"),
@@ -113,8 +112,9 @@ class Settings(BaseSettings):
 class SupplierSettings(BaseSettings):
     """TikTok supplier settings read from ``SUPPLIER_*`` variables.
 
-    Pacing limits that must change on disk without a restart (queries, filter
-    batch and download workers) live in ``RuntimeConfig`` instead.
+    Pacing limits that must change on disk without a restart (queries, search
+    scrolls, filter batch and download workers) live in ``RuntimeConfig``
+    instead.
     """
 
     model_config = SettingsConfigDict(
@@ -134,8 +134,6 @@ class SupplierSettings(BaseSettings):
     # The engine enforces one video per author; the donor env key stays accepted
     # only with the single valid value.
     max_videos_per_author: int = Field(default=1, ge=1, le=1)
-    scrolls_min: int = Field(default=5, ge=0)
-    scrolls_max: int = Field(default=8, ge=0)
     pause_scroll_min: float = Field(default=1.5, ge=0)
     pause_scroll_max: float = Field(default=4.0, ge=0)
     page_settle_min: float = Field(default=3.0, ge=0)
@@ -494,8 +492,7 @@ def build_supplier_config(
         max_duration=supplier.max_video_duration,
         min_age_days=supplier.min_age_days,
         max_queries=runtime.search.max_queries,
-        scrolls_min=supplier.scrolls_min,
-        scrolls_max=supplier.scrolls_max,
+        scrolls=runtime.search.scrolls,
         session_queries=runtime.session.queries,
         session_duration=runtime.session.duration,
         search_pause=runtime.search.pause,

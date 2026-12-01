@@ -11,7 +11,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_duration": "45m",
         "pause_between_languages": "5m",
     },
-    "search": {"max_queries": 30, "pause": "45s"},
+    "search": {"max_queries": 30, "pause": "45s", "scrolls": 8},
     "session": {"queries": 5, "duration": "15m"},
     "filter": {"max": 60, "pause": "20s"},
     "download": {"workers": 2, "pause": "10s"},
@@ -43,6 +43,8 @@ search:
   max_queries: 30
   # Пауза между поисковыми запросами.
   pause: "45s"
+  # Сколько прокруток выдачи делать внутри одного запроса.
+  scrolls: 8
 
 session:
   # Сколько поисковых запросов выполнить за одну сессию поставщика.

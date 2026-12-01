@@ -35,7 +35,7 @@ GET /api/v1/content/settings
   ],
   "run": {"batch": 20, "interval": "6h", "max_duration": "45m"},
   "session": {"queries": 5, "duration": "15m"},
-  "search": {"max_queries": 30},
+  "search": {"max_queries": 30, "scrolls": 8},
   "filter": {"max": 60},
   "download": {"workers": 2},
   "delivery": {"max_count": 100}
@@ -53,6 +53,7 @@ GET /api/v1/content/settings
 | `session.queries` | Поисковых запросов за одну сессию поставщика |
 | `session.duration` | Длительность одной сессии поставщика |
 | `search.max_queries` | Поисковых запросов за запуск суммарно |
+| `search.scrolls` | Прокруток выдачи внутри одного запроса |
 | `filter.max` | Найденных видео на фильтры за запуск суммарно |
 | `download.workers` | Параллельных скачиваний |
 | `delivery.max_count` | Максимум видео в одном архиве ручной выдачи |
@@ -79,7 +80,7 @@ Content-Type: application/json
     "languages": [{"code": "ru", "enabled": true, "stock_target": 150}],
     "run": {"batch": 20, "interval": "6h", "max_duration": "45m"},
     "session": {"queries": 5, "duration": "15m"},
-    "search": {"max_queries": 30},
+    "search": {"max_queries": 30, "scrolls": 8},
     "filter": {"max": 60},
     "download": {"workers": 2},
     "delivery": {"max_count": 100}
@@ -114,7 +115,7 @@ Content-Type: application/json
     "languages": [{"code": "ru", "enabled": true, "stock_target": 150}],
     "run": {"batch": 20, "interval": "6h", "max_duration": "45m"},
     "session": {"queries": 5, "duration": "15m"},
-    "search": {"max_queries": 30},
+    "search": {"max_queries": 30, "scrolls": 8},
     "filter": {"max": 60},
     "download": {"workers": 2},
     "delivery": {"max_count": 100}
@@ -149,6 +150,7 @@ Content-Type: application/json
 | `run.batch` | 1..1000 |
 | `session.queries` | 1..500 |
 | `search.max_queries` | 1..500 |
+| `search.scrolls` | 1..50 |
 | `filter.max` | 1..10000 |
 | `download.workers` | 1..8 |
 | `delivery.max_count` | 1..300 |
@@ -180,10 +182,10 @@ curl -f http://127.0.0.1:8000/api/v1/content/settings \
 curl -f -X POST http://127.0.0.1:8000/api/v1/content/settings/preview \
   -H "Authorization: Bearer $CONTENT_FACTORY_DELIVERY_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"languages":[{"code":"ru","enabled":true,"stock_target":150},{"code":"en","enabled":false,"stock_target":100}],"run":{"batch":30,"interval":"6h","max_duration":"45m"},"session":{"queries":5,"duration":"15m"},"search":{"max_queries":30},"filter":{"max":60},"download":{"workers":2},"delivery":{"max_count":100}}'
+  -d '{"languages":[{"code":"ru","enabled":true,"stock_target":150},{"code":"en","enabled":false,"stock_target":100}],"run":{"batch":30,"interval":"6h","max_duration":"45m"},"session":{"queries":5,"duration":"15m"},"search":{"max_queries":30,"scrolls":8},"filter":{"max":60},"download":{"workers":2},"delivery":{"max_count":100}}'
 
 curl -f -X PUT http://127.0.0.1:8000/api/v1/content/settings \
   -H "Authorization: Bearer $CONTENT_FACTORY_DELIVERY_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"languages":[{"code":"ru","enabled":true,"stock_target":150},{"code":"en","enabled":false,"stock_target":100}],"run":{"batch":30,"interval":"6h","max_duration":"45m"},"session":{"queries":5,"duration":"15m"},"search":{"max_queries":30},"filter":{"max":60},"download":{"workers":2},"delivery":{"max_count":100}}'
+  -d '{"languages":[{"code":"ru","enabled":true,"stock_target":150},{"code":"en","enabled":false,"stock_target":100}],"run":{"batch":30,"interval":"6h","max_duration":"45m"},"session":{"queries":5,"duration":"15m"},"search":{"max_queries":30,"scrolls":8},"filter":{"max":60},"download":{"workers":2},"delivery":{"max_count":100}}'
 ```
