@@ -36,3 +36,4 @@ class SupplierConfig:
     content_dir: Path
     proxy: str
     language: str
+    http_direct: bool = False

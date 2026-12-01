@@ -10,6 +10,7 @@ from curl_cffi import requests
 from curl_cffi.requests import ProxySpec
 
 from content_factory.exceptions.errors import SupplierError
+from content_factory.exceptions.supplier import PermanentVideoError
 from content_factory.schemas.supplier.video import VideoMetadata
 
 _UNIVERSAL_DATA_RE = re.compile(
@@ -146,6 +147,10 @@ def fetch_video_metadata(url: str, proxy: str = "", timeout: int = 30) -> VideoM
         )
     except Exception as ex:
         raise SupplierError("не удалось скачать страницу видео TikTok") from ex
+    if response.status_code in {404, 410}:
+        raise PermanentVideoError(
+            f"страница TikTok вернула HTTP {response.status_code}: видео удалено"
+        )
     if response.status_code != 200:
         raise SupplierError(f"страница TikTok вернула HTTP {response.status_code}")
     return parse_video_page(response.text, url=url)
