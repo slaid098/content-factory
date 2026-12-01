@@ -46,7 +46,8 @@ _CAPTCHA_TEXT_MARKERS = (
 _CAPTCHA_URL_PATHS = ("/verify", "/captcha")
 
 _HREF_RE = re.compile(r'href="([^"]*)"')
-_REF_RE = re.compile(r"\[(r\d+)\]")
+# MCP отдаёт ref либо коротким ``rN``, либо 32-символьным hex-id элемента.
+_REF_RE = re.compile(r"\[(r\d+|[0-9a-f]{32})\]", re.IGNORECASE)
 _VIDEO_URL_RE = re.compile(r"https?://(?:www\.)?tiktok\.com/@([^/?#]+)/video/(\d+)")
 
 
