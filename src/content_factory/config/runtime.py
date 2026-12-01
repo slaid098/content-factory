@@ -152,17 +152,7 @@ def _build(data: Mapping[str, Any]) -> RuntimeConfig:
     config = RuntimeConfig(
         run=run_config,
         session=_session_config(session, max_duration=run_config.max_duration),
-        search=SearchConfig(
-            max_queries=_int(
-                search,
-                "max_queries",
-                "search.max_queries",
-                minimum=1,
-                maximum=500,
-            ),
-            pause=_duration(search, "pause", "search.pause"),
-            scrolls=_int(search, "scrolls", "search.scrolls", minimum=1, maximum=50),
-        ),
+        search=_search_config(search),
         filter=FilterConfig(
             max=_int(filter_section, "max", "filter.max", minimum=1, maximum=10000),
             pause=_duration(filter_section, "pause", "filter.pause"),
@@ -192,6 +182,15 @@ def _build(data: Mapping[str, Any]) -> RuntimeConfig:
     if config.run.pause_between_languages > config.run.max_duration:
         raise ConfigError("run.pause_between_languages не может превышать run.max_duration")
     return config
+
+
+def _search_config(section: Mapping[str, Any]) -> SearchConfig:
+    """Build the search limits with range checks."""
+    return SearchConfig(
+        max_queries=_int(section, "max_queries", "search.max_queries", minimum=1, maximum=500),
+        pause=_duration(section, "pause", "search.pause"),
+        scrolls=_int(section, "scrolls", "search.scrolls", minimum=1, maximum=50),
+    )
 
 
 def _session_config(section: Mapping[str, Any], *, max_duration: float) -> SessionConfig:

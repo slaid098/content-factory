@@ -122,22 +122,6 @@ def test_find_by_text_empty_ref(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _body(requests[0]) == {"text": "author", "exact": False}
 
 
-def test_find_by_text_match_returns_payload(monkeypatch: pytest.MonkeyPatch) -> None:
-    payload = {"found": True, "ref": "find_1", "tag": "A", "text": "author"}
-    requests = _patch_urlopen(monkeypatch, payload)
-    match = _session().find_by_text_match("author")
-    assert match == payload
-    _assert_request(requests[0], "POST", "/api/v1/sessions/p/find_by_text")
-    assert _body(requests[0]) == {"text": "author", "exact": False}
-
-
-def test_find_by_text_match_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
-    requests = _patch_urlopen(monkeypatch, {"found": False})
-    assert _session().find_by_text_match("author") is None
-    _assert_request(requests[0], "POST", "/api/v1/sessions/p/find_by_text")
-    assert _body(requests[0]) == {"text": "author", "exact": False}
-
-
 def test_click_by_ref(monkeypatch: pytest.MonkeyPatch) -> None:
     requests = _patch_urlopen(monkeypatch, {})
     _session().click(ref="find_1")
@@ -195,20 +179,6 @@ def test_text_missing_value(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _session().text("body") == ""
     _assert_request(requests[0], "POST", "/api/v1/sessions/p/text")
     assert _body(requests[0]) == {"selector": "body"}
-
-
-def test_attribute(monkeypatch: pytest.MonkeyPatch) -> None:
-    requests = _patch_urlopen(monkeypatch, {"value": "https://tiktok.com/video/1"})
-    assert _session().attribute("a", "href") == "https://tiktok.com/video/1"
-    _assert_request(requests[0], "POST", "/api/v1/sessions/p/attribute")
-    assert _body(requests[0]) == {"selector": "a", "attribute": "href"}
-
-
-def test_attribute_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    requests = _patch_urlopen(monkeypatch, {"value": None})
-    assert _session().attribute("a", "href") is None
-    _assert_request(requests[0], "POST", "/api/v1/sessions/p/attribute")
-    assert _body(requests[0]) == {"selector": "a", "attribute": "href"}
 
 
 def test_scroll(monkeypatch: pytest.MonkeyPatch) -> None:

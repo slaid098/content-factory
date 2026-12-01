@@ -37,8 +37,8 @@ class McpSession:
             payload["timeout_ms"] = timeout_ms
         self._transport.request("POST", self._path("navigate"), payload)
 
-    def find_by_text_match(self, text: str) -> dict[str, object] | None:
-        """Вернуть полный ответ поиска по тексту или None, если текста нет."""
+    def find_by_text(self, text: str) -> str | None:
+        """Вернуть ref видимого текста или None, если текст не найден."""
         response = self._transport.request(
             "POST",
             self._path("find_by_text"),
@@ -46,14 +46,7 @@ class McpSession:
         )
         if not response.get("found"):
             return None
-        return response
-
-    def find_by_text(self, text: str) -> str | None:
-        """Вернуть ref видимого текста или None, если текст не найден."""
-        match = self.find_by_text_match(text)
-        if match is None:
-            return None
-        ref = match.get("ref")
+        ref = response.get("ref")
         return ref if isinstance(ref, str) and ref else None
 
     def click(
@@ -153,16 +146,6 @@ class McpSession:
             {"selector": selector},
         )
         return _as_text(response.get("text"))
-
-    def attribute(self, selector: str, attribute: str) -> str | None:
-        """Вернуть атрибут первого подходящего элемента."""
-        response = self._transport.request(
-            "POST",
-            self._path("attribute"),
-            {"selector": selector, "attribute": attribute},
-        )
-        value = response.get("value")
-        return value if isinstance(value, str) else None
 
     def scroll(self, direction: str = "down", amount: int = 700) -> None:
         """Прокрутить сессию на заданное число пикселей."""
