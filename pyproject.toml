@@ -137,6 +137,15 @@ check_id = "duplicate_code"
 path = "src/content_factory/services/generator/texts.py"
 reason = "конструктор TextClient совпадает по форме с этапом supplier/finder: три присваивания полей, общий базовый класс не оправдан"
 
+# Клиент запросов повторяет тонкие обёртки клиента названий: авторизация,
+# разбор статуса и message.content. У каждого домена свой тип ошибки и своя
+# формулировка; общий модуль потребовал бы фабрику ошибок и правку titles вне
+# #206. Унификация — вместе с переводом названий на общий клиент.
+[[tool.audit.ignore]]
+check_id = "duplicate_code"
+path = "src/content_factory/services/supplier/llm.py"
+reason = "обёртки OpenAI-ответа различаются типом ошибки домена; унификация — вместе с titles"
+
 # commit/rollback/close у SQLite и PostgreSQL совпадают по форме: это три
 # тонкие обёртки над драйвером. Отличается только тип переводимого
 # исключения, поэтому общий базовый класс связал бы два адаптера ради трёх
@@ -162,6 +171,13 @@ reason = "канонический compose-файл называется compose
 check_id = "orm_in_core"
 path = "src/content_factory/services/supplier/repository.py"
 reason = "SQLite-адаптер капсулы: db.connection.connect — единая фабрика, не ORM"
+
+# query_journal — такой же SQLite-адаптер, как repository: журнал открывает
+# соединение на операцию через общую фабрику и не содержит ORM-моделей.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/supplier/query_journal.py"
+reason = "SQLite-адаптер журнала: db.connection.connect — единая фабрика, не ORM"
 
 [[tool.audit.ignore]]
 check_id = "orm_in_core"
@@ -213,6 +229,18 @@ reason = "миграция подключается по строке из MIGRA
 check_id = "dead_module"
 path = "src/content_factory/db/migrations/0010_supplier_sessions.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
+[[tool.audit.ignore]]
+check_id = "dead_module"
+path = "src/content_factory/db/migrations/0011_supplier_queries.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
+# apply любой миграции — три строки: docstring, execute и __all__-константа.
+# Общий helper связал бы независимые версии схемы общей точкой правки.
+[[tool.audit.ignore]]
+check_id = "duplicate_code"
+path = "src/content_factory/db/migrations/0011_supplier_queries.py"
+reason = "тривиальная apply-обёртка миграции; общий helper связал бы независимые версии схемы"
 
 # _production_sessions — композиционный адаптер аренды: он единственный
 # знает путь к БД и передаёт ServerJournal в VastSession. ORM-моделей здесь

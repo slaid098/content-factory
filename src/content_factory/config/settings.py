@@ -213,6 +213,42 @@ class TitlesSettings(_OpenAIEndpointSettings):
     reasoning_effort: Literal["none", "low", "high", "max"] = "none"
 
 
+class QueryGeneratorSettings(_OpenAIEndpointSettings):
+    """Settings of the supplier query generator read from ``QUERIES_*``.
+
+    The model, the timeout and the two journal policies are per task; the key
+    and the address come from the shared ``OPENAI_*`` variables. ``retire_after``
+    accepts 2..20 but must stay above 2: a query needs two empty attempts, a
+    cooldown and then one last attempt before it is retired.
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="QUERIES_",
+        extra="ignore",
+        case_sensitive=False,
+        populate_by_name=True,
+    )
+
+    model: str = Field(default="deepseek-v4.1-flash", min_length=1)
+    timeout_seconds: float = Field(
+        default=60,
+        ge=5,
+        le=300,
+        validation_alias="QUERIES_TIMEOUT",
+    )
+    cooldown_days: int = Field(default=7, ge=1, le=90)
+    retire_after: int = Field(default=3, ge=2, le=20)
+
+    @model_validator(mode="after")
+    def _check_retire_after(self) -> QueryGeneratorSettings:
+        if self.retire_after <= 2:
+            raise ValueError(
+                "QUERIES_RETIRE_AFTER должен быть больше 2: "
+                "иначе запрос не получает последнюю попытку после кулдауна"
+            )
+        return self
+
+
 class GeneratorSettings(_OpenAIEndpointSettings):
     """Settings of the dating batch generator read from ``GENERATOR_*`` variables.
 
@@ -337,6 +373,24 @@ def _titles_validation_message(error: ValidationError) -> str:
         settings_cls=TitlesSettings,
         default_label="настройки названий",
     )
+
+
+def load_query_settings() -> QueryGeneratorSettings:
+    """Read the supplier query generator settings from the environment.
+
+    Raises:
+        ConfigError: A value cannot be parsed or violates a limit. The message
+            never repeats raw input, so the OpenAI key does not leak.
+    """
+    try:
+        return QueryGeneratorSettings()
+    except ValidationError as ex:
+        message = _settings_validation_message(
+            ex,
+            settings_cls=QueryGeneratorSettings,
+            default_label="настройки запросов",
+        )
+        raise ConfigError(f"не удалось загрузить настройки запросов: {message}") from ex
 
 
 def load_generator_settings() -> GeneratorSettings:

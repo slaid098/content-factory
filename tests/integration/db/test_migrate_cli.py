@@ -10,7 +10,7 @@ from content_factory.config.settings import get_settings
 from content_factory.db.connection import connect
 from content_factory.db.migrate import _redact, main
 
-_APPLIED = "применено: 0001, 0002, 0003, 0004, 0005, 0006, 0007, 0008, 0009, 0010"
+_APPLIED = "применено: 0001, 0002, 0003, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011"
 
 
 def test_cli_applies_migrations_and_is_idempotent(
@@ -41,6 +41,7 @@ def test_cli_applies_migrations_and_is_idempotent(
             "0008",
             "0009",
             "0010",
+            "0011",
         ]
     finally:
         connection.close()

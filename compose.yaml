@@ -109,6 +109,7 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://ollama.com/v1}
       TITLES_MODEL: ${TITLES_MODEL:-deepseek-v4.1-flash}
+      QUERIES_MODEL: ${QUERIES_MODEL:-deepseek-v4.1-flash}
       VAST_API_TOKEN: ${VAST_API_TOKEN:-}
       GENERATOR_MODEL: ${GENERATOR_MODEL:-deepseek-v4.1-flash}
       GENERATOR_JUDGE_MODEL: ${GENERATOR_JUDGE_MODEL:-deepseek-v4.1-flash}
