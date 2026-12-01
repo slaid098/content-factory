@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -216,6 +217,30 @@ def test_probe_failure_after_two_attempts() -> None:
     assert result.failed == 1
     # Сбой сети не помечает видео failed: оно повторится на следующем тике.
     assert sink.failures == []
+
+
+def test_filter_stops_at_deadline_without_probing() -> None:
+    video = make_video("1")
+    sink = FakeSink()
+    calls: list[str] = []
+
+    def probe(url: str) -> VideoMetadata:
+        calls.append(url)
+        return make_metadata(video)
+
+    result = filter_videos(
+        make_config(Path()),
+        [video],
+        set(),
+        set(),
+        sink,
+        probe=probe,
+        deadline=time.monotonic() - 1,
+    )
+
+    assert calls == []
+    assert result.approved == ()
+    assert sink.decisions == []
 
 
 def test_gone_video_fails_once_without_retry() -> None:

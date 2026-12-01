@@ -93,6 +93,7 @@ def _process_author(
     videos: Sequence[Video],
     sink: FilterSink,
     probe: ProbeFn,
+    deadline: float | None,
 ) -> tuple[list[Video], int, int]:
     approved: list[Video] = []
     rejected = 0
@@ -100,6 +101,10 @@ def _process_author(
 
     for video in videos:
         if len(approved) >= _MAX_VIDEOS_PER_AUTHOR:
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            # Остаток найденного проверит следующий тик: короткая сессия
+            # важнее полного прохода фильтра.
             break
         try:
             metadata = _probe_video(video, probe, cfg.filter_pause)
@@ -139,6 +144,7 @@ def filter_videos(
     used_authors: Collection[str],
     sink: FilterSink,
     probe: ProbeFn | None = None,
+    deadline: float | None = None,
 ) -> FilterResult:
     """Проверить найденные видео по метаданным и занятым авторам.
 
@@ -149,6 +155,8 @@ def filter_videos(
         used_authors: Авторы, у которых уже есть скачанное видео.
         sink: Получатель каждого решения.
         probe: Необязательный загрузчик метаданных; по умолчанию HTTP.
+        deadline: Момент ``time.monotonic()``, после которого новые видео
+            не проверяются; остаток остаётся в ``found``.
 
     Returns:
         Одобренные видео и счётчики отказов и сбоев.
@@ -187,7 +195,7 @@ def filter_videos(
 
     with ThreadPoolExecutor(max_workers=cfg.probe_workers) as pool:
         results = pool.map(
-            lambda items: _process_author(cfg, items, sink, probe_fn),
+            lambda items: _process_author(cfg, items, sink, probe_fn, deadline),
             groups.values(),
         )
         for author_approved, author_rejected, author_failed in results:
@@ -219,11 +227,13 @@ class Filter:
         self._repo = repo
         self._probe = probe
 
-    def filter(self, limit: int) -> FilterResult:
+    def filter(self, limit: int, deadline: float | None = None) -> FilterResult:
         """Проверить не более ``limit`` найденных видео языка.
 
         Args:
             limit: Максимум видео, которые можно проверить за прогон.
+            deadline: Момент ``time.monotonic()``, после которого проверка
+                прекращается; непроверенное остаётся в ``found``.
 
         Returns:
             Одобренные видео и счётчики отказов и сбоев.
@@ -240,4 +250,5 @@ class Filter:
             self._repo.used_authors(),
             self._repo,
             probe=self._probe,
+            deadline=deadline,
         )
