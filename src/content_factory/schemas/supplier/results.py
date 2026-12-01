@@ -61,6 +61,22 @@ class DownloadResult:
 
 
 @dataclass(frozen=True, slots=True)
+class Verdict:
+    """One classifier answer about a video.
+
+    ``adult`` is true when the topic is adult everyday life; ``language_ok``
+    is false only on an explicit sign of another language. The pipeline maps
+    these flags to rejection reasons.
+    """
+
+    language_ok: bool
+    adult: bool
+    children: bool
+    off_topic: bool
+    reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class LanguageResult:
     """Outcome of one language inside a production run."""
 
@@ -72,6 +88,8 @@ class LanguageResult:
     rejected: int = 0
     failed: int = 0
     queries_run: int = 0
+    classifier_rejected: int = 0
+    frame_rejected: int = 0
 
 
 @dataclass(frozen=True, slots=True)
