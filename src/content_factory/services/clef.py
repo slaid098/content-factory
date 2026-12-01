@@ -28,7 +28,7 @@ _RETRY_STATUSES = frozenset({408, 425, 429})
 _PRINTABLE_KEY_RANGE = range(33, 127)
 
 
-class ClefSettings(Protocol):
+class _ClefSettings(Protocol):
     """Endpoint fields the Clef client needs from a settings object."""
 
     api_url: str
@@ -36,7 +36,7 @@ class ClefSettings(Protocol):
     clef_model: str
 
 
-class ClefTransport(Protocol):
+class _ClefTransport(Protocol):
     """One question set of Clef used by a safety or supplier check."""
 
     def scores(self, png: bytes) -> dict[str, float]:
@@ -49,7 +49,7 @@ class ClefClient:
 
     def __init__(
         self,
-        settings: ClefSettings,
+        settings: _ClefSettings,
         *,
         questions: Mapping[str, str],
         state: str,
@@ -139,7 +139,7 @@ class ClefClient:
     def _headers(self) -> dict[str, str]:
         """Build the JSON and optional Bearer headers without exposing the key."""
         headers = {"Content-Type": "application/json"}
-        authorization = _authorization(self._key, self._error)
+        authorization = _bearer_header(self._key, self._error)
         if authorization is not None:
             headers["Authorization"] = authorization
         return headers
@@ -175,7 +175,7 @@ class ClefClient:
         return scores
 
 
-def _authorization(key: SecretStr | None, error: type[ContentFactoryError]) -> str | None:
+def _bearer_header(key: SecretStr | None, error: type[ContentFactoryError]) -> str | None:
     """Build the Bearer header without ever exposing a malformed key."""
     if key is None:
         return None
@@ -185,4 +185,4 @@ def _authorization(key: SecretStr | None, error: type[ContentFactoryError]) -> s
     return f"Bearer {value}"
 
 
-__all__ = ["ClefClient", "ClefSettings", "ClefTransport"]
+__all__ = ["ClefClient"]
