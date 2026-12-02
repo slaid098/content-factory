@@ -198,3 +198,52 @@ def test_seed_column_is_widened_on_postgres_only() -> None:
     assert "TYPE BIGINT" in postgres.sql[0]
 
     migration.apply(_StrictSqlite())
+
+
+def test_supplier_runtime_migration_keeps_legacy_videos(tmp_path: Path) -> None:
+    db_path = tmp_path / "db" / "db.sqlite3"
+    connection = connect(db_path)
+    try:
+        for table in ("supplier_cycles", "supplier_cycle_queries", "flow_runs", "flow_state"):
+            assert connection.has_table(table)
+        assert {"cycle_id", "lease_until", "lease_owner"} <= connection.columns("videos")
+
+        connection.execute(
+            "INSERT INTO videos (video_id, url, author, status, discovered_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("legacy", "https://example.test/legacy", "alice", "found", "t0", "t0"),
+        )
+        connection.commit()
+
+        migration = importlib.import_module("content_factory.db.migrations.0012_supplier_runtime")
+        migration.apply(connection)
+        migration.apply(connection)
+        connection.commit()
+
+        row = connection.execute(
+            "SELECT cycle_id, lease_until, lease_owner FROM videos WHERE video_id = ?",
+            ("legacy",),
+        ).fetchone()
+        assert row is not None
+        assert (row[0], row[1], row[2]) == (None, None, None)
+
+        connection.executemany(
+            "INSERT INTO flow_runs (flow, status) VALUES (?, ?)",
+            (("stock_topup", "running"), ("stock_topup", "running")),
+        )
+        ids = [
+            row[0] for row in connection.execute("SELECT id FROM flow_runs ORDER BY id").fetchall()
+        ]
+        assert ids == [1, 2]
+
+        connection.execute(
+            "INSERT INTO supplier_cycle_queries (cycle_id, language, query) VALUES (?, ?, ?)",
+            (1, "ru", "q"),
+        )
+        with pytest.raises(IntegrityError):
+            connection.execute(
+                "INSERT INTO supplier_cycle_queries (cycle_id, language, query) VALUES (?, ?, ?)",
+                (1, "ru", "q"),
+            )
+    finally:
+        connection.close()

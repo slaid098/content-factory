@@ -33,6 +33,10 @@ _TABLES = (
     "generator_items",
     "supplier_sessions",
     "supplier_queries",
+    "supplier_cycle_queries",
+    "supplier_cycles",
+    "flow_runs",
+    "flow_state",
 )
 
 
@@ -67,6 +71,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0009",
             "0010",
             "0011",
+            "0012",
         )
     finally:
         first.close()
@@ -86,6 +91,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0009",
             "0010",
             "0011",
+            "0012",
         )
     finally:
         second.close()
@@ -96,8 +102,11 @@ def test_adapter_reports_columns_and_tables(pg: Path) -> None:
     try:
         assert "content_type" in connection.columns("stock_items")
         assert "language" in connection.columns("videos")
+        assert {"cycle_id", "lease_until", "lease_owner"} <= connection.columns("videos")
         assert connection.has_table("downloads") is True
         assert connection.has_table("missing_table") is False
+        assert connection.has_table("flow_runs") is True
+        assert connection.has_table("supplier_cycles") is True
         assert connection.columns("trusted_devices") == TRUSTED_DEVICE_COLUMNS
     finally:
         connection.close()

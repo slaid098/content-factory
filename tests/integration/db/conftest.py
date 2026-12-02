@@ -41,6 +41,10 @@ ALL_TABLES = (
     "generator_items",
     "supplier_sessions",
     "supplier_queries",
+    "supplier_cycle_queries",
+    "supplier_cycles",
+    "flow_runs",
+    "flow_state",
 )
 
 
