@@ -1,6 +1,5 @@
 """TikTok supplier engine."""
 
-from content_factory.services.supplier.collect import collect_window
 from content_factory.services.supplier.download_batch import download_batch as run_download_batch
 from content_factory.services.supplier.filter_batch import filter_batch as run_filter_batch
 from content_factory.services.supplier.quarantine import (
@@ -11,6 +10,7 @@ from content_factory.services.supplier.queries import (
     parse_language_queries,
     read_language_queries,
 )
+from content_factory.services.supplier.service import collect_window
 
 __all__ = [
     "QUARANTINE_MAX_AGE_SECONDS",

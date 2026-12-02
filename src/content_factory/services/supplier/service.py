@@ -34,6 +34,7 @@ from content_factory.schemas.supplier.results import (
     ProduceResult,
     StopReason,
 )
+from content_factory.services.supplier.collect import collect_window
 from content_factory.services.supplier.download_batch import download_batch
 from content_factory.services.supplier.filter_batch import filter_batch
 from content_factory.services.supplier.mcp import McpClient
@@ -400,4 +401,4 @@ def _result(
     )
 
 
-__all__ = ["download_batch", "filter_batch", "produce"]
+__all__ = ["collect_window", "download_batch", "filter_batch", "produce"]
