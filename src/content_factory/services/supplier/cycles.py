@@ -37,6 +37,9 @@ from content_factory.services.supplier.query_state import (
 CYCLE_TIMEOUT_HOURS = 24
 _TERMINAL_STATUSES = (STATUS_DOWNLOADED, STATUS_REJECTED, STATUS_FAILED)
 _NON_TERMINAL_FILTER = "status NOT IN (?, ?, ?)"
+_CYCLE_OPEN = "open"
+_CYCLE_CLOSED = "closed"
+_CYCLE_ANALYSED = "analysed"
 
 
 @contextmanager
@@ -224,10 +227,10 @@ def close_cycle(
         cursor = connection.execute(
             """
             UPDATE supplier_cycles
-            SET status = 'closed', closed_at = ?, updated_at = ?
-            WHERE id = ? AND status = 'open'
+            SET status = ?, closed_at = ?, updated_at = ?
+            WHERE id = ? AND status = ?
             """,
-            (moment, moment, cycle_id),
+            (_CYCLE_CLOSED, moment, moment, cycle_id, _CYCLE_OPEN),
         )
         return int(cursor.rowcount) > 0
 

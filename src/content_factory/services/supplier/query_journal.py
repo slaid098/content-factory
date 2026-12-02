@@ -20,7 +20,12 @@ from content_factory.exceptions.errors import SupplierError
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.supplier.query import QueryPerformance, QueryStat
 from content_factory.schemas.supplier.runtime import CycleFunnel, CycleQuery
-from content_factory.services.supplier.cycles import _cycle_funnel
+from content_factory.schemas.supplier.video import STATUS_DOWNLOADED
+from content_factory.services.supplier.cycles import (
+    _CYCLE_ANALYSED,
+    _CYCLE_CLOSED,
+    _cycle_funnel,
+)
 from content_factory.services.supplier.query_state import (
     _ACTIVE,
     _clean_queries,
@@ -537,17 +542,17 @@ def analyse_next_cycle(
         row = connection.execute(
             """
             UPDATE supplier_cycles
-            SET status = 'analysed', analysed_at = ?, updated_at = ?
+            SET status = ?, analysed_at = ?, updated_at = ?
             WHERE id = (
                 SELECT id
                 FROM supplier_cycles
-                WHERE status = 'closed' AND analysed_at IS NULL
+                WHERE status = ? AND analysed_at IS NULL
                 ORDER BY COALESCE(closed_at, opened_at) ASC, id ASC
                 LIMIT 1
             ) AND analysed_at IS NULL
             RETURNING id, language
             """,
-            (moment_text, moment_text),
+            (_CYCLE_ANALYSED, moment_text, moment_text, _CYCLE_CLOSED),
         ).fetchone()
         if row is None:
             return None
@@ -573,14 +578,14 @@ def _cycle_runs(connection: Connection, language: str) -> dict[str, list[_Run]]:
                 FROM videos AS v
                 WHERE v.cycle_id = r.cycle_id
                   AND v.query = r.query
-                  AND v.status = 'downloaded') AS downloaded
+                  AND v.status = ?) AS downloaded
         FROM supplier_cycle_queries AS r
         WHERE r.language = ?
           AND r.finished_at IS NOT NULL
           AND COALESCE(r.stop_reason, '') <> 'error'
         ORDER BY r.finished_at ASC, r.cycle_id ASC
         """,
-        (language,),
+        (STATUS_DOWNLOADED, language),
     ).fetchall()
     runs: dict[str, list[_Run]] = {}
     for row in rows:
