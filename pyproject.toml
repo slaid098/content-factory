@@ -463,3 +463,10 @@ reason = "Prefect-entrypoint по контракту #235; регистраци�
 check_id = "flows_dir_layout"
 path = "src/content_factory/flows/shared"
 reason = "общий вспомогательный пакет тиков, не доменный flow: flow.py ему не нужен"
+
+# Flow сборщика по условию issue #234 пока не регистрируется в prefect.yaml:
+# прод продолжает работать через stock_topup, а flow вызывает только тест.
+[[tool.audit.ignore]]
+check_id = "dead_subflow"
+path = "src/content_factory/flows/collect/flow.py"
+reason = "flow намеренно не зарегистрирован в prefect.yaml до отдельного issue; сейчас его вызывает только тест"
