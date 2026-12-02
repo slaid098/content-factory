@@ -156,7 +156,7 @@ def _clef(
     error: bool = False,
 ) -> list[bytes]:
     calls: list[bytes] = []
-    values = {"children": 0.0, "off_topic": 0.0}
+    values = {"children": 0.0, "teenagers": 0.0, "nudity": 0.0}
     values.update(scores or {})
 
     class _Client:
@@ -208,16 +208,16 @@ def test_description_gate_rejects_a_preapproved_row_before_download(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = _repo(tmp_path)
-    _approved(repo, description="off-topic")
+    _approved(repo, description="teenager")
     calls = _fake_downloader(monkeypatch)
     monkeypatch.setattr(
         descriptions,
         "classify_description",
         lambda *args, **kwargs: Verdict(
             language_ok=True,
-            adult=False,
             children=False,
-            off_topic=False,
+            teenagers=True,
+            nudity=False,
         ),
     )
 
@@ -227,7 +227,7 @@ def test_description_gate_rejects_a_preapproved_row_before_download(
     assert report.produced == 0
     assert report.skipped == 1
     assert calls == []
-    assert _row(repo)[:2] == (STATUS_REJECTED, "classifier_adult")
+    assert _row(repo)[:2] == (STATUS_REJECTED, "classifier_teenagers")
     assert _downloads(repo) == 0
 
 
@@ -236,7 +236,7 @@ def test_description_model_error_does_not_download_unchecked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = _repo(tmp_path)
-    _approved(repo, description="off-topic")
+    _approved(repo, description="street market")
     calls = _fake_downloader(monkeypatch)
 
     def fail(*args: object, **kwargs: object) -> Verdict:
@@ -258,7 +258,7 @@ def test_stale_description_rejection_does_not_change_a_downloaded_row(
     tmp_path: Path,
 ) -> None:
     repo = _repo(tmp_path)
-    video = _approved(repo, description="off-topic")
+    video = _approved(repo, description="street market")
     repo.claim(
         STATUS_APPROVED,
         limit=1,
@@ -280,7 +280,7 @@ def test_stale_description_rejection_does_not_change_a_downloaded_row(
     with pytest.raises(SupplierError):
         repo.save_rejection(
             video,
-            "classifier_off_topic",
+            "classifier_nudity",
             owner="filter-tick",
             expected_status=STATUS_APPROVED,
         )

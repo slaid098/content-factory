@@ -60,8 +60,10 @@ def frame_reason(verdict: Verdict) -> str | None:
     """Map the frame verdict to the first rejection reason."""
     if verdict.children:
         return "frame_children"
-    if verdict.off_topic or not verdict.adult:
-        return "frame_off_topic"
+    if verdict.teenagers:
+        return "frame_teenagers"
+    if verdict.nudity:
+        return "frame_nudity"
     return None
 
 
