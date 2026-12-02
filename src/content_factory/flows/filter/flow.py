@@ -19,8 +19,8 @@ from content_factory.config.settings import (
     prepare_data_dirs,
 )
 from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, DB_DIR, DB_FILENAME
-from content_factory.flows.tick import run_tick
-from content_factory.services.supplier import filter_batch as run_filter_batch
+from content_factory.flows.shared.tick import run_tick
+from content_factory.services.supplier import run_filter_batch
 
 _FLOW = "filter"
 

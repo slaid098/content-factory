@@ -116,10 +116,14 @@ def test_filter_flow_records_a_crashed_tick(
     assert "RuntimeError: boom" in str(row["error"])
 
 
-def test_filter_flow_does_not_touch_the_browser() -> None:
+def test_filter_flow_is_metadata_only_and_uses_the_capsule_door() -> None:
     imports = imported_modules(flow_module)
     source = source_text(flow_module)
 
-    assert not any(name.endswith("supplier.mcp") for name in imports)
-    assert "mcpclient" not in source
+    assert "content_factory.services.supplier" in imports
+    assert not any(
+        name.endswith(("supplier.mcp", "supplier.downloader", "supplier.frames"))
+        for name in imports
+    )
     assert "open_profile" not in source
+    assert "download_videos" not in source

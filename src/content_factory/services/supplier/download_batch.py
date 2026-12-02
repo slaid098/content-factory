@@ -103,6 +103,44 @@ def _description_pass(
     return selected
 
 
+def _download_language(
+    cfg: SupplierConfig,
+    repo: Repository,
+    rows: Sequence[QueuedVideo],
+    *,
+    amount: int,
+    sink: LeasedSink,
+    classifier_settings: ClassifierSettings | None,
+    owner: str,
+    deadline: float,
+) -> None:
+    """Download one language batch after the description and frame gates.
+
+    A row rejected by the description gate is not downloaded; an unavailable
+    model keeps it approved for the next tick. Frames are checked only when
+    the classifier is enabled, so a disabled gate never sends files to Clef.
+    """
+    classifier, enabled = resolve_classifier(classifier_settings, cfg.language)
+    batch = rows[:amount]
+    videos = (
+        _description_pass(cfg, repo, batch, classifier, owner=owner, deadline=deadline)
+        if enabled
+        else [row.video for row in batch]
+    )
+    if not videos or time.monotonic() >= deadline:
+        return
+    result = download_videos(cfg, videos, sink, limit=amount)
+    if enabled and result.downloaded:
+        check_downloaded(
+            cfg,
+            repo,
+            result.downloaded,
+            classifier,
+            requeue_unavailable=True,
+            owner=owner,
+        )
+
+
 def download_batch(
     *,
     data_dir: Path,
@@ -163,31 +201,16 @@ def download_batch(
             if time.monotonic() >= end:
                 break
             cfg = language_config(data_dir, runtime, supplier_settings, db_path, language)
-            classifier, enabled = resolve_classifier(classifier_settings, language)
-            batch = rows[:amount]
-            if enabled:
-                videos = _description_pass(
-                    cfg,
-                    repo,
-                    batch,
-                    classifier,
-                    owner=owner,
-                    deadline=end,
-                )
-            else:
-                videos = [row.video for row in batch]
-            if not videos or time.monotonic() >= end:
-                continue
-            result = download_videos(cfg, videos, sink, limit=amount)
-            if enabled and result.downloaded:
-                check_downloaded(
-                    cfg,
-                    repo,
-                    result.downloaded,
-                    classifier,
-                    requeue_unavailable=True,
-                    owner=owner,
-                )
+            _download_language(
+                cfg,
+                repo,
+                rows,
+                amount=amount,
+                sink=sink,
+                classifier_settings=classifier_settings,
+                owner=owner,
+                deadline=end,
+            )
         return build_report(repo, ids, produced=(STATUS_DOWNLOADED,))
     finally:
         repo.release(ids, owner=owner)

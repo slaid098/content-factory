@@ -91,6 +91,78 @@ def _owned_where(
     return " AND ".join(clauses), params
 
 
+def _sibling_lease(owner: str | None, now: str) -> tuple[str, list[object]]:
+    """Build the lease filter of rows rejected because their author is used.
+
+    A leased tick keeps the siblings of a parallel tick and expired rows; a
+    legacy write without an owner only skips rows leased right now.
+    """
+    if owner is None:
+        return "(lease_owner IS NULL OR lease_until <= ?)", [now]
+    return "(lease_owner IS NULL OR lease_owner = ? OR lease_until <= ?)", [owner, now]
+
+
+def _write_download(
+    conn: Connection,
+    item: DownloadedVideo,
+    *,
+    now: str,
+    owner: str | None,
+    where: str,
+    where_params: list[object],
+) -> None:
+    """Write the download row, its status and the same-author rejections.
+
+    All three statements run on one connection: a partial state would leave a
+    download without its video status or a second author in the queue.
+    """
+    cursor = conn.execute(
+        f"""
+        UPDATE videos
+        SET status = ?, reject_reason = NULL, updated_at = ?
+        WHERE {where}
+        """,
+        (STATUS_DOWNLOADED, now, *where_params),
+    )
+    if cursor.rowcount == 0:
+        raise SupplierError(
+            "не удалось записать скачивание "
+            f"{item.video.video_id}: видео не найдено или аренда потеряна"
+        )
+    conn.execute(
+        """
+        INSERT INTO downloads (video_id, sha256, path, size, downloaded_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (
+            item.video.video_id,
+            item.sha256,
+            item.path,
+            item.size,
+            now,
+        ),
+    )
+    sibling_lease, sibling_params = _sibling_lease(owner, now)
+    conn.execute(
+        f"""
+        UPDATE videos
+        SET status = ?, reject_reason = ?, updated_at = ?
+        WHERE author = ? AND video_id <> ? AND status IN (?, ?)
+          AND {sibling_lease}
+        """,
+        (
+            STATUS_REJECTED,
+            "author_used",
+            now,
+            item.video.author,
+            item.video.video_id,
+            STATUS_FOUND,
+            STATUS_APPROVED,
+            *sibling_params,
+        ),
+    )
+
+
 class Repository:
     """Хранилище операционной базы, общее для этапов поставщика.
 
@@ -299,57 +371,15 @@ class Repository:
             expected_status=expected_status,
             now=now,
         )
-        if owner is None:
-            sibling_lease = "(lease_owner IS NULL OR lease_until <= ?)"
-            sibling_params: list[object] = [now]
-        else:
-            sibling_lease = "(lease_owner IS NULL OR lease_owner = ? OR lease_until <= ?)"
-            sibling_params = [owner, now]
         try:
             with _connect(self._db_path) as conn:
-                cursor = conn.execute(
-                    f"""
-                    UPDATE videos
-                    SET status = ?, reject_reason = NULL, updated_at = ?
-                    WHERE {where}
-                    """,
-                    (STATUS_DOWNLOADED, now, *where_params),
-                )
-                if cursor.rowcount == 0:
-                    raise SupplierError(
-                        "не удалось записать скачивание "
-                        f"{item.video.video_id}: видео не найдено или аренда потеряна"
-                    )
-                conn.execute(
-                    """
-                    INSERT INTO downloads (video_id, sha256, path, size, downloaded_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (
-                        item.video.video_id,
-                        item.sha256,
-                        item.path,
-                        item.size,
-                        now,
-                    ),
-                )
-                conn.execute(
-                    f"""
-                    UPDATE videos
-                    SET status = ?, reject_reason = ?, updated_at = ?
-                    WHERE author = ? AND video_id <> ? AND status IN (?, ?)
-                      AND {sibling_lease}
-                    """,
-                    (
-                        STATUS_REJECTED,
-                        "author_used",
-                        now,
-                        item.video.author,
-                        item.video.video_id,
-                        STATUS_FOUND,
-                        STATUS_APPROVED,
-                        *sibling_params,
-                    ),
+                _write_download(
+                    conn,
+                    item,
+                    now=now,
+                    owner=owner,
+                    where=where,
+                    where_params=where_params,
                 )
         except DatabaseError as ex:
             raise SupplierError(

@@ -19,8 +19,8 @@ from content_factory.config.settings import (
     prepare_data_dirs,
 )
 from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, DB_DIR, DB_FILENAME
-from content_factory.flows.tick import run_tick
-from content_factory.services.supplier import download_batch as run_download_batch
+from content_factory.flows.shared.tick import run_tick
+from content_factory.services.supplier import run_download_batch
 
 _FLOW = "download"
 

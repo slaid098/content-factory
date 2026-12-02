@@ -8,7 +8,6 @@ it closes the row as ``empty`` so the next tick starts from the queue.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -17,19 +16,7 @@ from loguru import logger
 from content_factory.db.connection import connect
 from content_factory.db.supplier_runs import DONE, EMPTY, FAILED, finish_run, start_run
 from content_factory.schemas.supplier.results import BatchReport
-
-
-@dataclass(frozen=True, slots=True)
-class TickResult:
-    """Outcome of one journaled tick."""
-
-    report: BatchReport
-    status: str
-    error: str | None = None
-
-    def code(self) -> str:
-        """Return the flow result code of the tick."""
-        return "failed" if self.status == FAILED else self.report.code()
+from content_factory.schemas.supplier.tick import TickResult
 
 
 def run_tick(
@@ -109,4 +96,4 @@ def _finish(
         connection.close()
 
 
-__all__ = ["TickResult", "run_tick"]
+__all__ = ["run_tick"]
