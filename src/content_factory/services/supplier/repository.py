@@ -146,7 +146,7 @@ def _write_download(
     conn.execute(
         f"""
         UPDATE videos
-        SET status = ?, reject_reason = ?, updated_at = ?
+        SET status = ?, reject_reason = ?, description = '', updated_at = ?
         WHERE author = ? AND video_id <> ? AND status IN (?, ?)
           AND {sibling_lease}
         """,
@@ -266,6 +266,7 @@ class Repository:
         """
         status = STATUS_APPROVED if decision.approved else STATUS_REJECTED
         reason = None if decision.approved else decision.reason
+        description = metadata.description if decision.approved else ""
         now = utcnow()
         where, where_params = _owned_where(
             video.video_id,
@@ -300,7 +301,7 @@ class Repository:
                         metadata.width,
                         metadata.height,
                         metadata.create_time,
-                        metadata.description,
+                        description,
                         int(metadata.has_aigc_signal()),
                         status,
                         reason,
@@ -659,6 +660,7 @@ class Repository:
         if status not in (STATUS_APPROVED, STATUS_REJECTED):
             raise ValueError(f"недопустимый статус возврата: {status}")
         now = utcnow()
+        clear_description = ", description = ''" if status == STATUS_REJECTED else ""
         where, where_params = _owned_where(
             video_id,
             owner=owner,
@@ -670,7 +672,7 @@ class Repository:
                 cursor = conn.execute(
                     f"""
                     UPDATE videos
-                    SET status = ?, reject_reason = ?, updated_at = ?
+                    SET status = ?, reject_reason = ?, updated_at = ?{clear_description}
                     WHERE {where}
                     """,
                     (status, reason, now, *where_params),
@@ -695,6 +697,9 @@ class Repository:
     ) -> None:
         """Set one video status, raising when the row or lease is missing."""
         now = utcnow()
+        clear_description = (
+            ", description = ''" if status in (STATUS_REJECTED, STATUS_FAILED) else ""
+        )
         where, where_params = _owned_where(
             video_id,
             owner=owner,
@@ -706,7 +711,7 @@ class Repository:
                 cursor = conn.execute(
                     f"""
                     UPDATE videos
-                    SET status = ?, reject_reason = ?, updated_at = ?
+                    SET status = ?, reject_reason = ?, updated_at = ?{clear_description}
                     WHERE {where}
                     """,
                     (status, reason, now, *where_params),

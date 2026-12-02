@@ -296,12 +296,32 @@ def recent_queries(db_path: Path, language: str, limit: int) -> list[str]:
     return [str(row["query"]) for row in rows]
 
 
+def _cycle_filters(
+    languages: tuple[str, ...] | None,
+    cycle_id: int | None,
+) -> tuple[str, str, tuple[object, ...]]:
+    """Return the cycle-id and language SQL filters with their parameters."""
+    cycle_filter = ""
+    cycle_params: tuple[object, ...] = ()
+    if cycle_id is not None:
+        cycle_filter = "AND id = ?"
+        cycle_params = (cycle_id,)
+    language_filter = ""
+    language_params: tuple[object, ...] = ()
+    if languages is not None:
+        placeholders = ", ".join("?" for _ in languages)
+        language_filter = f"AND language IN ({placeholders})"
+        language_params = languages
+    return cycle_filter, language_filter, (*cycle_params, *language_params)
+
+
 def next_cycle_queries(
     db_path: Path,
     now: datetime | str,
     limit: int | None,
     *,
     languages: Collection[str] | None = None,
+    cycle_id: int | None = None,
 ) -> list[CycleQuery]:
     """Return the unstarted queries of the oldest eligible open cycle.
 
@@ -310,7 +330,9 @@ def next_cycle_queries(
     cycle analysis. Only cycles opened at or before ``now`` are eligible.
     ``languages`` limits the cycle to languages that still have a production
     deficit, so a saturated language cannot keep the browser busy while
-    another language waits for its turn.
+    another language waits for its turn. ``cycle_id`` selects one open cycle
+    explicitly, which lets the collector finish a later cycle of the same
+    language when the oldest one has no unstarted queries left.
 
     Args:
         db_path: Path to the operational database.
@@ -319,6 +341,7 @@ def next_cycle_queries(
             query of the cycle so the caller can count the whole remainder.
         languages: Languages that may supply the cycle; ``None`` keeps every
             language. An empty collection returns no query.
+        cycle_id: Open cycle to read; ``None`` keeps the oldest eligible one.
 
     Returns:
         Planned queries ordered by cycle, position and text.
@@ -332,18 +355,14 @@ def next_cycle_queries(
     if allowed is not None and not allowed:
         return []
     moment = _time_text(now)
-    language_filter = ""
-    language_params: tuple[object, ...] = ()
-    if allowed is not None:
-        placeholders = ", ".join("?" for _ in allowed)
-        language_filter = f"AND language IN ({placeholders})"
-        language_params = allowed
+    cycle_filter, language_filter, filters = _cycle_filters(allowed, cycle_id)
     sql = f"""
         WITH current AS (
             SELECT id
             FROM supplier_cycles
             WHERE status = 'open'
               AND opened_at <= ?
+              {cycle_filter}
               {language_filter}
             ORDER BY opened_at ASC, id ASC
             LIMIT 1
@@ -354,7 +373,7 @@ def next_cycle_queries(
         WHERE q.started_at IS NULL
         ORDER BY COALESCE(q.position, 0) ASC, q.query ASC
     """
-    params: tuple[object, ...] = (moment, *language_params)
+    params: tuple[object, ...] = (moment, *filters)
     if limit is not None:
         sql += " LIMIT ?"
         params += (limit,)

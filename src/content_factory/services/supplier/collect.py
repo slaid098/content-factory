@@ -32,11 +32,12 @@ from content_factory.schemas.supplier.collect import (
     QueryOutcome,
     QueryStopReason,
 )
-from content_factory.schemas.supplier.runtime import CycleQuery
+from content_factory.schemas.supplier.runtime import CycleQuery, SupplierCycle
 from content_factory.schemas.supplier.search import QuerySpec
 from content_factory.schemas.supplier.settings import SupplierConfig
 from content_factory.services.planner.service import plan_production
 from content_factory.services.stock.service import count_general_stock
+from content_factory.services.supplier.cycles import open_cycles
 from content_factory.services.supplier.finder import open_feed, run_cycle_query
 from content_factory.services.supplier.mcp import McpClient
 from content_factory.services.supplier.mcp_session import McpSession
@@ -45,6 +46,7 @@ from content_factory.services.supplier.query_journal import (
     record_cycle_query,
 )
 from content_factory.services.supplier.repository import Repository
+from content_factory.services.supplier.retention import cleanup_safely
 
 _GENERAL_NICHE = "general"
 
@@ -58,11 +60,14 @@ def collect_window(
 ) -> CollectResult:
     """Run one short window that only searches and stores found cards.
 
-    The browser opens only when the stock is short and the oldest open cycle
-    still has an unstarted query. A profile that is already open, or that
-    another client is opening right now, is never disturbed: the window
-    returns ``profile_busy`` before it opens anything. A session whose origin
-    the server did not confirm as created by this call is left untouched.
+    The daily cleanup runs before the stock check, so a full stock never
+    waits for the next tick to free the database. The browser opens when an
+    open cycle still has an unstarted query: a full stock prevents a new
+    cycle, not the completion of the current one. A profile that is already
+    open, or that another client is opening right now, is never disturbed:
+    the window returns ``profile_busy`` before it opens anything. A session
+    whose origin the server did not confirm as created by this call is left
+    untouched.
 
     Args:
         runtime: Runtime limits from ``app_data/config/config.yaml``.
@@ -79,17 +84,13 @@ def collect_window(
     """
     moment = now or datetime.now(UTC)
     db_path = settings.data_dir / DB_DIR / DB_FILENAME
-    plan = _production_plan(runtime, settings)
-    if not plan:
-        return CollectResult(CollectOutcome.ENOUGH_STOCK)
-
-    planned = next_cycle_queries(db_path, moment, None, languages=tuple(plan))
+    _cleanup(db_path, moment)
+    counts, plan = _production_plan(runtime, settings)
+    cycles = open_cycles(db_path)
+    planned = _cycle_queries(db_path, moment, cycles, runtime)
     queries = planned[: runtime.session.queries]
     if not queries:
-        logger.bind(outcome=CollectOutcome.NO_QUERIES.value).info(
-            "В открытом цикле нет неисполненных запросов"
-        )
-        return CollectResult(CollectOutcome.NO_QUERIES)
+        return _idle_window(cycles, plan, counts)
 
     profile_id = supplier_settings.profile_id.strip()
     if not profile_id:
@@ -134,15 +135,71 @@ def collect_window(
         _close_own_session(mcp, profile_id, opened.session_id, supplier_settings)
 
 
-def _production_plan(runtime: RuntimeConfig, settings: Settings) -> dict[str, int]:
-    """Return the production deficits that may spend browser time."""
-    counts = count_general_stock(settings.data_dir / CONTENT_DIR, runtime.languages)
-    plan = plan_production(counts, runtime.languages, runtime.run.batch)
-    if not plan:
+def _idle_window(
+    cycles: list[SupplierCycle],
+    plan: dict[str, int],
+    counts: dict[str, int],
+) -> CollectResult:
+    """Return the outcome of a window that has no unstarted query."""
+    if not cycles and not plan:
         logger.bind(outcome=CollectOutcome.ENOUGH_STOCK.value, counts=counts).info(
             "Остатки на цели, окно сборщика не открывается"
         )
-    return plan
+        return CollectResult(CollectOutcome.ENOUGH_STOCK)
+    logger.bind(outcome=CollectOutcome.NO_QUERIES.value).info(
+        "В открытом цикле нет неисполненных запросов"
+    )
+    return CollectResult(CollectOutcome.NO_QUERIES)
+
+
+def _cleanup(db_path: Path, moment: datetime) -> None:
+    """Run the daily cleanup and log the deleted rows."""
+    deleted = cleanup_safely(db_path, moment)
+    if deleted:
+        logger.bind(deleted=deleted).info("Уборка базы удалила {} строк", deleted)
+
+
+def _production_plan(
+    runtime: RuntimeConfig,
+    settings: Settings,
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Return the stock counts and the deficits that justify a new cycle."""
+    counts = count_general_stock(settings.data_dir / CONTENT_DIR, runtime.languages)
+    plan = plan_production(counts, runtime.languages, runtime.run.batch)
+    return counts, plan
+
+
+def _cycle_queries(
+    db_path: Path,
+    moment: datetime,
+    cycles: list[SupplierCycle],
+    runtime: RuntimeConfig,
+) -> list[CycleQuery]:
+    """Return the unstarted queries of the first open cycle that still has any.
+
+    A full stock must not block the completion of an open cycle, so the
+    window is driven by ``open_cycles`` rather than by the production plan.
+    Every cycle is read explicitly: a later cycle of the same language must
+    not hide behind the oldest one. Languages the runtime does not serve, or
+    serves disabled, are skipped.
+    """
+    for cycle in cycles:
+        language = cycle.language
+        if language is None:
+            continue
+        config = runtime.languages.get(language)
+        if config is None or not config.enabled:
+            continue
+        planned = next_cycle_queries(
+            db_path,
+            moment,
+            None,
+            languages=(language,),
+            cycle_id=cycle.id,
+        )
+        if planned:
+            return planned
+    return []
 
 
 def _mcp_client(supplier_settings: SupplierSettings) -> McpClient:

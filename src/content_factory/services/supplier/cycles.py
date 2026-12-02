@@ -219,7 +219,7 @@ def close_cycle(
             connection.execute(
                 f"""
                 UPDATE videos
-                SET status = ?, reject_reason = ?, updated_at = ?
+                SET status = ?, reject_reason = ?, description = '', updated_at = ?
                 WHERE cycle_id = ? AND {_NON_TERMINAL_FILTER}
                 """,
                 (STATUS_REJECTED, reject_reason, moment, cycle_id, *_TERMINAL_STATUSES),

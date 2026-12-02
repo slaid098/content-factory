@@ -318,6 +318,16 @@ def test_next_cycle_queries_reads_only_the_oldest_open_cycle(tmp_path: Path) -> 
     assert [(item.cycle_id, item.query) for item in queries] == [(1, "старый")]
 
 
+def test_next_cycle_queries_selects_an_explicit_cycle(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    seed_cycle(db_path, ["старый"], opened_at=_NOW - _DAY, cycle_id=1)
+    seed_cycle(db_path, ["новый"], opened_at=_NOW, cycle_id=2)
+
+    queries = next_cycle_queries(db_path, _NOW, 10, cycle_id=2)
+
+    assert [(item.cycle_id, item.query) for item in queries] == [(2, "новый")]
+
+
 def test_next_cycle_queries_skips_a_language_without_a_deficit(tmp_path: Path) -> None:
     db_path = _db(tmp_path)
     seed_cycle(
