@@ -29,6 +29,8 @@ class QueryStats:
     found: int = 0
     duplicates: int = 0
     errors: int = 0
+    empty: int = 0
+    unavailable: int = 0
 
 
 @dataclass(slots=True)

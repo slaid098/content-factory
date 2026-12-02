@@ -5,15 +5,20 @@ import time
 from pathlib import Path
 
 import pytest
+from pydantic import SecretStr
 from tests.unit.supplier.supplier_helpers import make_config
 
+from content_factory.config.settings import ClassifierSettings
 from content_factory.exceptions.errors import SupplierError
+from content_factory.schemas.supplier.captcha import CaptchaKind, CaptchaVerdict
+from content_factory.schemas.supplier.progress import QueryStats
 from content_factory.schemas.supplier.results import FindResult
 from content_factory.schemas.supplier.search import QuerySpec
 from content_factory.schemas.supplier.settings import SupplierConfig
 from content_factory.schemas.supplier.video import Video
 from content_factory.services.supplier.finder import (
     Finder,
+    _await_cards,
     _blocked_until,
     _is_captcha_page,
     _looks_like_captcha_url,
@@ -70,9 +75,39 @@ def _find(
     mcp: FakeMcp,
     *,
     deadline: float = _DEADLINE,
+    classifier_settings: ClassifierSettings | None = None,
 ) -> FindResult:
     """Call the finder with a far deadline unless a test sets its own."""
-    return find_videos(cfg, queries, limit, sink, mcp, deadline=deadline)
+    return find_videos(
+        cfg,
+        queries,
+        limit,
+        sink,
+        mcp,
+        deadline=deadline,
+        classifier_settings=classifier_settings,
+    )
+
+
+def _classifier_settings() -> ClassifierSettings:
+    return ClassifierSettings(
+        OPENAI_API_KEY=SecretStr("key"),
+        OPENAI_BASE_URL="https://llm.test/v1",
+    )
+
+
+def _fake_classification(
+    monkeypatch: pytest.MonkeyPatch,
+    verdict: CaptchaVerdict,
+) -> list[tuple[str, str, bytes]]:
+    calls: list[tuple[str, str, bytes]] = []
+
+    def fake(url: str, dom: str, png: bytes, settings: ClassifierSettings) -> CaptchaVerdict:
+        calls.append((url, dom, png))
+        return verdict
+
+    monkeypatch.setattr("content_factory.services.supplier.finder.classify_page", fake)
+    return calls
 
 
 class FakeSink:
@@ -112,6 +147,8 @@ class FakeMcp:
         url_value: str = "",
         url_error: Exception | None = None,
         visible_input: bool = True,
+        screenshot_result: bytes = b"\x89PNG\r\n\x1a\n",
+        screenshot_error: Exception | None = None,
     ) -> None:
         self.calls: list[tuple[object, ...]] = []
         self._doms = list(doms or [SEARCH_DOM])
@@ -133,6 +170,8 @@ class FakeMcp:
         self._url = url_value
         self._url_error = url_error
         self._visible_input = visible_input
+        self._screenshot_result = screenshot_result
+        self._screenshot_error = screenshot_error
 
     def _next_dom(self) -> str:
         index = min(self._dom_index, len(self._doms) - 1)
@@ -244,6 +283,12 @@ class FakeMcp:
         if self._url_error is not None:
             raise self._url_error
         return self._url
+
+    def screenshot(self, full_page: bool = False, ref: str | None = None) -> bytes:
+        self.calls.append(("screenshot", full_page, ref))
+        if self._screenshot_error is not None:
+            raise self._screenshot_error
+        return self._screenshot_result
 
     def count(self, name: str) -> int:
         return sum(1 for call in self.calls if call[0] == name)
@@ -549,6 +594,7 @@ def test_find_videos_stops_on_captcha_after_wait_error() -> None:
     assert result.captcha is True
     assert result.blocked_until is not None
     assert result.queries_run == 1
+    assert mcp.count("screenshot") == 0
 
 
 def test_find_videos_keeps_partial_stats_when_captcha_arrives_later() -> None:
@@ -765,14 +811,96 @@ def test_finder_stage_delegates_to_find_videos() -> None:
     assert [video.video_id for video in sink.videos] == ["111", "222"]
 
 
-def test_find_videos_reports_page_without_cards() -> None:
+def test_find_videos_reports_empty_page_after_a_card_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     mcp = FakeMcp(card_error=SupplierError("timeout"))
+    calls = _fake_classification(monkeypatch, CaptchaVerdict(CaptchaKind.EMPTY, 0.9))
+
+    result = _find(
+        _cfg(),
+        [_query()],
+        10,
+        FakeSink(),
+        mcp,
+        classifier_settings=_classifier_settings(),
+    )
+
+    assert result.errors == 0
+    assert result.found == 0
+    assert result.captcha is False
+    assert result.queries_run == 1
+    assert mcp.count("screenshot") == 1
+    assert len(calls) == 1
+
+
+def test_find_videos_stops_on_captcha_from_the_screenshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mcp = FakeMcp(card_error=SupplierError("timeout"))
+    _fake_classification(monkeypatch, CaptchaVerdict(CaptchaKind.CAPTCHA, 0.9))
+
+    result = _find(
+        _cfg(),
+        [_query()],
+        10,
+        FakeSink(),
+        mcp,
+        classifier_settings=_classifier_settings(),
+    )
+
+    assert result.captcha is True
+    assert result.blocked_until is not None
+    assert result.errors == 0
+    assert mcp.count("screenshot") == 1
+
+
+def test_find_videos_does_not_screenshot_an_explicit_url_captcha() -> None:
+    mcp = FakeMcp(
+        card_error=SupplierError("timeout"),
+        url_value="https://www.tiktok.com/verify",
+    )
 
     result = _find(_cfg(), [_query()], 10, FakeSink(), mcp)
 
-    assert result.errors == 1
-    assert result.found == 0
-    assert result.captcha is False
+    assert result.captcha is True
+    assert mcp.count("screenshot") == 0
+
+
+def test_await_cards_counts_an_empty_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    mcp = FakeMcp(card_error=SupplierError("timeout"))
+    _fake_classification(monkeypatch, CaptchaVerdict(CaptchaKind.EMPTY, 0.9))
+    stats = QueryStats()
+
+    assert _await_cards(mcp, _query(), stats, _classifier_settings()) is False
+    assert stats.empty == 1
+    assert stats.unavailable == 0
+    assert stats.errors == 0
+
+
+def test_await_cards_counts_an_unavailable_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    mcp = FakeMcp(card_error=SupplierError("timeout"))
+    _fake_classification(monkeypatch, CaptchaVerdict(CaptchaKind.UNAVAILABLE, 0.4))
+    stats = QueryStats()
+
+    assert _await_cards(mcp, _query(), stats, _classifier_settings()) is False
+    assert stats.empty == 0
+    assert stats.unavailable == 1
+    assert stats.errors == 0
+
+
+def test_await_cards_counts_a_failed_screenshot() -> None:
+    mcp = FakeMcp(
+        card_error=SupplierError("timeout"),
+        screenshot_error=SupplierError("screenshot"),
+    )
+    stats = QueryStats()
+
+    assert _await_cards(mcp, _query(), stats, _classifier_settings()) is False
+    assert stats.unavailable == 1
+    assert stats.empty == 0
+    assert stats.errors == 0
+    assert mcp.count("screenshot") == 1
 
 
 def test_is_captcha_page_handles_url_error() -> None:
