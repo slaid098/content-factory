@@ -15,7 +15,7 @@ from content_factory.exceptions.errors import SupplierError
 from content_factory.exceptions.supplier import LlmError
 from content_factory.schemas.supplier.results import Verdict
 from content_factory.schemas.supplier.settings import SupplierConfig
-from content_factory.schemas.supplier.video import STATUS_APPROVED
+from content_factory.schemas.supplier.video import STATUS_APPROVED, Video
 from content_factory.services.supplier.classifier import classify_description
 from content_factory.services.supplier.repository import Repository
 
@@ -39,6 +39,36 @@ def resolve_classifier(
     reason = "CLASSIFIER_ENABLED=false" if not resolved.enabled else "нет OPENAI_API_KEY"
     logger.bind(language=language).warning("Классификатор видео отключён: {}", reason)
     return resolved, False
+
+
+def description_reason(
+    cfg: SupplierConfig,
+    video: Video,
+    settings: ClassifierSettings,
+) -> str | None:
+    """Classify one approved video and return its rejection reason.
+
+    Args:
+        cfg: Supplier settings of one language.
+        video: Approved video with the stored description.
+        settings: Classifier settings with the text model.
+
+    Returns:
+        The first rejection reason, or ``None`` when the description passes
+        or is empty.
+
+    Raises:
+        LlmError: The text model is unavailable.
+    """
+    if not video.description.strip():
+        return None
+    verdict = classify_description(
+        cfg.language,
+        video.query,
+        video.description,
+        settings,
+    )
+    return _description_reason(verdict)
 
 
 def check_approved_descriptions(
@@ -66,15 +96,8 @@ def check_approved_descriptions(
         if video.video_id in checked:
             continue
         checked.add(video.video_id)
-        if not video.description.strip():
-            continue
         try:
-            verdict = classify_description(
-                cfg.language,
-                video.query,
-                video.description,
-                settings,
-            )
+            reason = description_reason(cfg, video, settings)
         except LlmError as ex:
             logger.bind(
                 video_id=video.video_id,
@@ -82,7 +105,6 @@ def check_approved_descriptions(
                 error_type=type(ex).__name__,
             ).warning("Не удалось проверить описание {}", video.video_id)
             continue
-        reason = _description_reason(verdict)
         if reason is None:
             continue
         try:

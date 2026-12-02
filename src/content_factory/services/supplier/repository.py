@@ -64,6 +64,33 @@ def _row_to_queued_video(row: Row) -> QueuedVideo:
     return QueuedVideo(video=_row_to_video(row), status=str(row["status"]))
 
 
+def _owned_where(
+    video_id: str,
+    *,
+    owner: str | None,
+    expected_status: str | None,
+    now: str,
+) -> tuple[str, list[object]]:
+    """Build the row condition of a leased status write.
+
+    A write of a leased tick must match its owner and the status it saw, so a
+    tick that lost the lease cannot overwrite a newer result. A legacy write
+    without an owner may only touch a row that no tick currently leases.
+    """
+    clauses = ["video_id = ?"]
+    params: list[object] = [video_id]
+    if owner is None:
+        clauses.append("(lease_owner IS NULL OR lease_until <= ?)")
+        params.append(now)
+    else:
+        clauses.append("lease_owner = ?")
+        params.append(owner)
+    if expected_status is not None:
+        clauses.append("status = ?")
+        params.append(expected_status)
+    return " AND ".join(clauses), params
+
+
 class Repository:
     """Хранилище операционной базы, общее для этапов поставщика.
 
@@ -127,6 +154,9 @@ class Repository:
         video: Video,
         metadata: VideoMetadata,
         decision: FilterDecision,
+        *,
+        owner: str | None = None,
+        expected_status: str | None = None,
     ) -> None:
         """Сохранить метаданные и решение фильтра.
 
@@ -134,17 +164,27 @@ class Repository:
             video: Видео, чья строка обновляется.
             metadata: Метаданные страницы видео.
             decision: Результат контентных фильтров.
+            owner: Lease owner of the tick; ``None`` keeps the legacy
+                unleased write.
+            expected_status: Status the tick saw before deciding.
 
         Raises:
-            SupplierError: Строка видео не найдена или запись не удалась.
+            SupplierError: Строка видео не найдена, аренда потеряна или
+                запись не удалась.
         """
         status = STATUS_APPROVED if decision.approved else STATUS_REJECTED
         reason = None if decision.approved else decision.reason
         now = utcnow()
+        where, where_params = _owned_where(
+            video.video_id,
+            owner=owner,
+            expected_status=expected_status,
+            now=now,
+        )
         try:
             with _connect(self._db_path) as conn:
                 cursor = conn.execute(
-                    """
+                    f"""
                     UPDATE videos SET
                         url = ?,
                         views = ?,
@@ -158,7 +198,7 @@ class Repository:
                         status = ?,
                         reject_reason = ?,
                         updated_at = ?
-                    WHERE video_id = ?
+                    WHERE {where}
                     """,
                     (
                         metadata.url or video.url,
@@ -173,47 +213,113 @@ class Repository:
                         status,
                         reason,
                         now,
-                        video.video_id,
+                        *where_params,
                     ),
                 )
                 if cursor.rowcount == 0:
-                    raise SupplierError(f"видео не найдено: {video.video_id}")
+                    raise SupplierError(f"видео не найдено или аренда потеряна: {video.video_id}")
         except DatabaseError as ex:
             raise SupplierError(f"не удалось сохранить решение {video.video_id}: {ex}") from ex
 
-    def save_rejection(self, video: Video, reason: str) -> None:
+    def save_rejection(
+        self,
+        video: Video,
+        reason: str,
+        *,
+        owner: str | None = None,
+        expected_status: str | None = None,
+    ) -> None:
         """Пометить видео отклонённым.
 
         Args:
             video: Видео для обновления.
             reason: Машиночитаемая причина отказа.
+            owner: Lease owner of the tick; ``None`` keeps the legacy
+                unleased write.
+            expected_status: Status the tick saw before rejecting.
         """
-        self._set_status(video.video_id, STATUS_REJECTED, reason)
+        self._set_status(
+            video.video_id,
+            STATUS_REJECTED,
+            reason,
+            owner=owner,
+            expected_status=expected_status,
+        )
 
-    def save_failure(self, video: Video, reason: str) -> None:
+    def save_failure(
+        self,
+        video: Video,
+        reason: str,
+        *,
+        owner: str | None = None,
+        expected_status: str | None = None,
+    ) -> None:
         """Пометить видео неудачным.
 
         Args:
             video: Видео для обновления.
             reason: Машиночитаемая причина сбоя.
+            owner: Lease owner of the tick; ``None`` keeps the legacy
+                unleased write.
+            expected_status: Status the tick saw before marking the failure.
         """
-        self._set_status(video.video_id, STATUS_FAILED, reason)
+        self._set_status(
+            video.video_id,
+            STATUS_FAILED,
+            reason,
+            owner=owner,
+            expected_status=expected_status,
+        )
 
-    def save_download(self, item: DownloadedVideo) -> None:
-        """Сохранить скачивание и отклонить другие видео того же автора.
+    def save_download(
+        self,
+        item: DownloadedVideo,
+        *,
+        owner: str | None = None,
+        expected_status: str | None = None,
+    ) -> None:
+        """Сохранить скачивание и отклонить других видео того же автора.
 
         Запись скачивания, смена статуса видео и отказ остальных видео автора
         выполняются одной транзакцией: частичное состояние недопустимо.
 
         Args:
             item: Запись о скачанном видео.
+            owner: Lease owner of the tick; ``None`` keeps the legacy
+                unleased write.
+            expected_status: Status the tick saw before downloading.
 
         Raises:
-            SupplierError: Скачивание или автор конфликтуют с базой.
+            SupplierError: Скачивание, аренда или автор конфликтуют с базой.
         """
         now = utcnow()
+        where, where_params = _owned_where(
+            item.video.video_id,
+            owner=owner,
+            expected_status=expected_status,
+            now=now,
+        )
+        if owner is None:
+            sibling_lease = "(lease_owner IS NULL OR lease_until <= ?)"
+            sibling_params: list[object] = [now]
+        else:
+            sibling_lease = "(lease_owner IS NULL OR lease_owner = ? OR lease_until <= ?)"
+            sibling_params = [owner, now]
         try:
             with _connect(self._db_path) as conn:
+                cursor = conn.execute(
+                    f"""
+                    UPDATE videos
+                    SET status = ?, reject_reason = NULL, updated_at = ?
+                    WHERE {where}
+                    """,
+                    (STATUS_DOWNLOADED, now, *where_params),
+                )
+                if cursor.rowcount == 0:
+                    raise SupplierError(
+                        "не удалось записать скачивание "
+                        f"{item.video.video_id}: видео не найдено или аренда потеряна"
+                    )
                 conn.execute(
                     """
                     INSERT INTO downloads (video_id, sha256, path, size, downloaded_at)
@@ -228,18 +334,11 @@ class Repository:
                     ),
                 )
                 conn.execute(
-                    """
-                    UPDATE videos
-                    SET status = ?, reject_reason = NULL, updated_at = ?
-                    WHERE video_id = ?
-                    """,
-                    (STATUS_DOWNLOADED, now, item.video.video_id),
-                )
-                conn.execute(
-                    """
+                    f"""
                     UPDATE videos
                     SET status = ?, reject_reason = ?, updated_at = ?
                     WHERE author = ? AND video_id <> ? AND status IN (?, ?)
+                      AND {sibling_lease}
                     """,
                     (
                         STATUS_REJECTED,
@@ -249,6 +348,7 @@ class Repository:
                         item.video.video_id,
                         STATUS_FOUND,
                         STATUS_APPROVED,
+                        *sibling_params,
                     ),
                 )
         except DatabaseError as ex:
@@ -483,6 +583,8 @@ class Repository:
         reason: str | None,
         *,
         status: str = STATUS_REJECTED,
+        owner: str | None = None,
+        expected_status: str | None = None,
     ) -> None:
         """Delete a download and write the outcome status in one transaction.
 
@@ -491,42 +593,72 @@ class Repository:
             reason: Machine-readable rejection reason; ``None`` on requeue.
             status: New status: ``rejected`` for a refusal, ``approved`` to
                 return the video to the download queue.
+            owner: Lease owner of the tick; ``None`` keeps the legacy
+                unleased write.
+            expected_status: Status the tick saw before removing the download.
 
         Raises:
             ValueError: The status is neither ``rejected`` nor ``approved``.
-            SupplierError: The update failed.
+            SupplierError: The row is missing, the lease is lost or the
+                update failed.
         """
         if status not in (STATUS_APPROVED, STATUS_REJECTED):
             raise ValueError(f"недопустимый статус возврата: {status}")
         now = utcnow()
-        try:
-            with _connect(self._db_path) as conn:
-                conn.execute("DELETE FROM downloads WHERE video_id = ?", (video_id,))
-                conn.execute(
-                    """
-                    UPDATE videos
-                    SET status = ?, reject_reason = ?, updated_at = ?
-                    WHERE video_id = ?
-                    """,
-                    (status, reason, now, video_id),
-                )
-        except DatabaseError as ex:
-            raise SupplierError(f"не удалось удалить скачивание {video_id}: {ex}") from ex
-
-    def _set_status(self, video_id: str, status: str, reason: str | None) -> None:
-        """Set one video status, raising when the row is missing."""
+        where, where_params = _owned_where(
+            video_id,
+            owner=owner,
+            expected_status=expected_status,
+            now=now,
+        )
         try:
             with _connect(self._db_path) as conn:
                 cursor = conn.execute(
-                    """
+                    f"""
                     UPDATE videos
                     SET status = ?, reject_reason = ?, updated_at = ?
-                    WHERE video_id = ?
+                    WHERE {where}
                     """,
-                    (status, reason, utcnow(), video_id),
+                    (status, reason, now, *where_params),
                 )
                 if cursor.rowcount == 0:
-                    raise SupplierError(f"видео не найдено: {video_id}")
+                    raise SupplierError(
+                        "не удалось удалить скачивание "
+                        f"{video_id}: видео не найдено или аренда потеряна"
+                    )
+                conn.execute("DELETE FROM downloads WHERE video_id = ?", (video_id,))
+        except DatabaseError as ex:
+            raise SupplierError(f"не удалось удалить скачивание {video_id}: {ex}") from ex
+
+    def _set_status(
+        self,
+        video_id: str,
+        status: str,
+        reason: str | None,
+        *,
+        owner: str | None = None,
+        expected_status: str | None = None,
+    ) -> None:
+        """Set one video status, raising when the row or lease is missing."""
+        now = utcnow()
+        where, where_params = _owned_where(
+            video_id,
+            owner=owner,
+            expected_status=expected_status,
+            now=now,
+        )
+        try:
+            with _connect(self._db_path) as conn:
+                cursor = conn.execute(
+                    f"""
+                    UPDATE videos
+                    SET status = ?, reject_reason = ?, updated_at = ?
+                    WHERE {where}
+                    """,
+                    (status, reason, now, *where_params),
+                )
+                if cursor.rowcount == 0:
+                    raise SupplierError(f"видео не найдено или аренда потеряна: {video_id}")
         except DatabaseError as ex:
             raise SupplierError(f"не удалось обновить видео {video_id}: {ex}") from ex
 

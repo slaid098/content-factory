@@ -19,9 +19,16 @@ from tests.unit.supplier.supplier_helpers import (
 
 from content_factory.config.settings import ClassifierSettings
 from content_factory.db.connection import connect
+from content_factory.exceptions.errors import SupplierError
 from content_factory.exceptions.supplier import LlmError
 from content_factory.schemas.config.runtime import LanguageConfig, RuntimeConfig
-from content_factory.schemas.supplier.results import BatchReport, DownloadResult, FilterDecision
+from content_factory.schemas.supplier.ports import DownloadSink
+from content_factory.schemas.supplier.results import (
+    BatchReport,
+    DownloadResult,
+    FilterDecision,
+    Verdict,
+)
 from content_factory.schemas.supplier.settings import SupplierConfig
 from content_factory.schemas.supplier.video import (
     STATUS_APPROVED,
@@ -30,7 +37,7 @@ from content_factory.schemas.supplier.video import (
     DownloadedVideo,
     Video,
 )
-from content_factory.services.supplier import classifier, frames
+from content_factory.services.supplier import classifier, descriptions, frames
 from content_factory.services.supplier.download_batch import download_batch
 from content_factory.services.supplier.repository import Repository
 
@@ -52,10 +59,20 @@ def _classifier(*, enabled: bool = False) -> ClassifierSettings:
     )
 
 
-def _approved(repo: Repository, video_id: str = "1", author: str = "alice") -> Video:
+def _approved(
+    repo: Repository,
+    video_id: str = "1",
+    author: str = "alice",
+    *,
+    description: str = "",
+) -> Video:
     video = make_video(video_id, author)
     assert repo.add_found(video)
-    repo.save_decision(video, make_metadata(video), FilterDecision(True))
+    repo.save_decision(
+        video,
+        make_metadata(video, description=description),
+        FilterDecision(True),
+    )
     return video
 
 
@@ -93,7 +110,7 @@ def _fake_downloader(
     def fake(
         cfg: SupplierConfig,
         videos: Sequence[Video],
-        sink: Repository,
+        sink: DownloadSink,
         limit: int | None = None,
     ) -> DownloadResult:
         del limit
@@ -179,6 +196,92 @@ def test_download_batch_downloads_an_approved_row(tmp_path: Path, monkeypatch) -
     assert report.produced == 1
     assert calls == ["1"]
     assert _row(repo) == (STATUS_DOWNLOADED, None, None)
+    assert _downloads(repo) == 1
+
+
+def test_description_gate_rejects_a_preapproved_row_before_download(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    _approved(repo, description="off-topic")
+    calls = _fake_downloader(monkeypatch)
+    monkeypatch.setattr(
+        descriptions,
+        "classify_description",
+        lambda *args, **kwargs: Verdict(
+            language_ok=True,
+            adult=False,
+            children=False,
+            off_topic=False,
+        ),
+    )
+
+    report = _run(tmp_path, classifier_settings=_classifier(enabled=True))
+
+    assert report.taken == 1
+    assert report.produced == 0
+    assert report.skipped == 1
+    assert calls == []
+    assert _row(repo)[:2] == (STATUS_REJECTED, "classifier_adult")
+    assert _downloads(repo) == 0
+
+
+def test_description_model_error_does_not_download_unchecked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    _approved(repo, description="off-topic")
+    calls = _fake_downloader(monkeypatch)
+
+    def fail(*args: object, **kwargs: object) -> Verdict:
+        raise LlmError("модель недоступна")
+
+    monkeypatch.setattr(descriptions, "classify_description", fail)
+
+    report = _run(tmp_path, classifier_settings=_classifier(enabled=True))
+
+    assert report.taken == 1
+    assert report.produced == 0
+    assert report.skipped == 1
+    assert calls == []
+    assert _row(repo) == (STATUS_APPROVED, None, None)
+    assert _downloads(repo) == 0
+
+
+def test_stale_description_rejection_does_not_change_a_downloaded_row(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path)
+    video = _approved(repo, description="off-topic")
+    repo.claim(
+        STATUS_APPROVED,
+        limit=1,
+        owner="download-tick",
+        now=_NOW,
+        ttl=60,
+    )
+    repo.save_download(
+        DownloadedVideo(
+            video=video,
+            path=str(tmp_path / "app_data" / "content" / "general" / "ru" / "1.mp4"),
+            sha256="sha-1",
+            size=5,
+        ),
+        owner="download-tick",
+        expected_status=STATUS_APPROVED,
+    )
+
+    with pytest.raises(SupplierError):
+        repo.save_rejection(
+            video,
+            "classifier_off_topic",
+            owner="filter-tick",
+            expected_status=STATUS_APPROVED,
+        )
+
+    assert _row(repo)[:2] == (STATUS_DOWNLOADED, None)
     assert _downloads(repo) == 1
 
 

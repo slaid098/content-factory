@@ -23,6 +23,7 @@ from content_factory.schemas.supplier.results import FrameBatch, Verdict
 from content_factory.schemas.supplier.settings import SupplierConfig
 from content_factory.schemas.supplier.video import (
     STATUS_APPROVED,
+    STATUS_DOWNLOADED,
     STATUS_REJECTED,
     DownloadedVideo,
 )
@@ -117,6 +118,7 @@ def discard_download(
     *,
     status: str,
     reason: str | None,
+    owner: str | None = None,
 ) -> None:
     """Remove the file from the stock, then write the row outcome.
 
@@ -131,6 +133,8 @@ def discard_download(
         item: Downloaded video to discard or requeue.
         status: New video status: ``rejected`` or ``approved``.
         reason: Machine-readable rejection reason; ``None`` on requeue.
+        owner: Lease owner of the download tick; ``None`` keeps the legacy
+            unleased write of the pipeline.
     """
     path = Path(item.path)
     quarantined: Path | None = quarantine_file(cfg, path) if path.exists() else None
@@ -151,7 +155,13 @@ def discard_download(
         )
         raise SupplierError(f"не удалось убрать файл {path} из стока")
     try:
-        repo.remove_download(item.video.video_id, reason, status=status)
+        repo.remove_download(
+            item.video.video_id,
+            reason,
+            status=status,
+            owner=owner,
+            expected_status=STATUS_DOWNLOADED,
+        )
     except SupplierError as ex:
         logger.bind(
             video_id=item.video.video_id,
@@ -185,6 +195,7 @@ def check_downloaded(
     settings: ClassifierSettings,
     *,
     requeue_unavailable: bool = False,
+    owner: str | None = None,
 ) -> FrameBatch:
     """Check frames of downloaded videos and remove every rejected one.
 
@@ -195,6 +206,8 @@ def check_downloaded(
         settings: Classifier settings with the Clef model.
         requeue_unavailable: Return a video to the queue when Clef cannot
             answer; otherwise such a video is rejected as unavailable.
+        owner: Lease owner of the download tick; ``None`` keeps the legacy
+            unleased write of the pipeline.
 
     Returns:
         Counters of rejected files and files returned to the queue.
@@ -204,13 +217,27 @@ def check_downloaded(
     for item in items:
         check = frame_check(repo, item, settings)
         if check.retry and requeue_unavailable:
-            discard_download(cfg, repo, item, status=STATUS_APPROVED, reason=None)
+            discard_download(
+                cfg,
+                repo,
+                item,
+                status=STATUS_APPROVED,
+                reason=None,
+                owner=owner,
+            )
             retried += 1
             continue
         reason = FRAME_CHECK_UNAVAILABLE if check.retry else check.reason
         if reason is None:
             continue
-        discard_download(cfg, repo, item, status=STATUS_REJECTED, reason=reason)
+        discard_download(
+            cfg,
+            repo,
+            item,
+            status=STATUS_REJECTED,
+            reason=reason,
+            owner=owner,
+        )
         rejected += 1
     return FrameBatch(rejected=rejected, retried=retried)
 

@@ -13,13 +13,80 @@ from pathlib import Path
 from content_factory.config.settings import SupplierSettings, build_supplier_config
 from content_factory.constants import CONTENT_DIR
 from content_factory.schemas.config.runtime import RuntimeConfig
-from content_factory.schemas.supplier.results import BatchReport
+from content_factory.schemas.supplier.results import BatchReport, FilterDecision
 from content_factory.schemas.supplier.settings import SupplierConfig
-from content_factory.schemas.supplier.video import QueuedVideo
+from content_factory.schemas.supplier.video import (
+    STATUS_APPROVED,
+    DownloadedVideo,
+    QueuedVideo,
+    Video,
+    VideoMetadata,
+)
 from content_factory.services.supplier.repository import Repository
 
 _GENERAL_NICHE = "general"
 _LEASE_TTL_FACTOR = 2
+
+
+class LeasedSink:
+    """Repository writes of one leased queue status.
+
+    The sink implements the filter and download protocols and passes the
+    lease owner plus the status the tick saw. A tick that lost its lease
+    updates nothing and raises ``SupplierError``, so it cannot overwrite a
+    newer result of another tick.
+    """
+
+    def __init__(self, repo: Repository, owner: str, status: str) -> None:
+        """Bind the sink to one tick, its lease owner and queue status."""
+        self._repo = repo
+        self._owner = owner
+        self._status = status
+
+    def save_decision(
+        self,
+        video: Video,
+        metadata: VideoMetadata,
+        decision: FilterDecision,
+    ) -> None:
+        """Save metadata and the decision under the tick lease."""
+        self._repo.save_decision(
+            video,
+            metadata,
+            decision,
+            owner=self._owner,
+            expected_status=self._status,
+        )
+
+    def save_rejection(self, video: Video, reason: str) -> None:
+        """Save a rejection under the tick lease and expected status."""
+        self._repo.save_rejection(
+            video,
+            reason,
+            owner=self._owner,
+            expected_status=self._status,
+        )
+
+    def save_failure(self, video: Video, reason: str) -> None:
+        """Save a metadata failure under the tick lease."""
+        self._repo.save_failure(
+            video,
+            reason,
+            owner=self._owner,
+            expected_status=self._status,
+        )
+
+    def has_sha256(self, sha256: str) -> bool:
+        """Return whether a file with this hash is already stored."""
+        return self._repo.has_sha256(sha256)
+
+    def save_download(self, item: DownloadedVideo) -> None:
+        """Save a download of an approved row under the tick lease."""
+        self._repo.save_download(
+            item,
+            owner=self._owner,
+            expected_status=STATUS_APPROVED,
+        )
 
 
 def lease_ttl(runtime: RuntimeConfig) -> float:
@@ -84,3 +151,12 @@ def build_report(
         skipped=len(ids) - resolved,
         failed=permanent,
     )
+
+
+__all__ = [
+    "LeasedSink",
+    "build_report",
+    "group_by_language",
+    "language_config",
+    "lease_ttl",
+]

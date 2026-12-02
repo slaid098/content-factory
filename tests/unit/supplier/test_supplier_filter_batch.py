@@ -1,4 +1,4 @@
-"""Filter tick: leases, deadline, metadata retry and the description gate."""
+"""Filter tick: leases, deadline and metadata retry."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from pydantic import SecretStr
 from tests.unit.supplier.supplier_helpers import (
     make_metadata,
     make_runtime,
@@ -17,11 +16,10 @@ from tests.unit.supplier.supplier_helpers import (
     make_video,
 )
 
-from content_factory.config.settings import ClassifierSettings
 from content_factory.db.connection import connect
 from content_factory.exceptions.errors import SupplierError
 from content_factory.exceptions.supplier import PermanentVideoError
-from content_factory.schemas.supplier.results import BatchReport, Verdict
+from content_factory.schemas.supplier.results import BatchReport, FilterDecision
 from content_factory.schemas.supplier.video import (
     STATUS_APPROVED,
     STATUS_FAILED,
@@ -29,7 +27,6 @@ from content_factory.schemas.supplier.video import (
     Video,
     VideoMetadata,
 )
-from content_factory.services.supplier import descriptions
 from content_factory.services.supplier.filter_batch import filter_batch
 from content_factory.services.supplier.repository import Repository
 
@@ -38,15 +35,6 @@ _NOW = datetime.now(UTC)
 
 def _repo(tmp_path: Path) -> Repository:
     return Repository(tmp_path / "app_data" / "db" / "db.sqlite3")
-
-
-def _classifier(*, enabled: bool = False) -> ClassifierSettings:
-    return ClassifierSettings(
-        enabled=enabled,
-        OPENAI_API_KEY=SecretStr("key") if enabled else None,
-        OPENAI_BASE_URL="https://llm.test/v1",
-        clef_model="clef",
-    )
 
 
 def _probe(
@@ -69,7 +57,6 @@ def _run(
     *,
     probe: Callable[[str], VideoMetadata],
     deadline: float | None = None,
-    classifier: ClassifierSettings | None = None,
 ) -> BatchReport:
     return filter_batch(
         data_dir=tmp_path / "app_data",
@@ -77,7 +64,6 @@ def _run(
         supplier_settings=make_supplier_settings(),
         now=_NOW,
         owner="filter-tick",
-        classifier_settings=classifier or _classifier(),
         probe=probe,
         deadline=deadline,
     )
@@ -127,7 +113,6 @@ def test_filter_batch_takes_at_most_filter_max_rows(tmp_path: Path) -> None:
         supplier_settings=make_supplier_settings(),
         now=_NOW,
         owner="filter-tick",
-        classifier_settings=_classifier(),
         probe=_probe((first, second)),
     )
 
@@ -205,43 +190,18 @@ def test_permanent_video_error_marks_the_row_failed(tmp_path: Path) -> None:
     assert _row(repo, "1")[:2] == (STATUS_FAILED, "metadata_gone")
 
 
-def test_description_rejection_happens_inside_the_filter_tick(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_empty_found_queue_leaves_approved_rows_to_the_download_gate(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     video = make_video("1", "alice")
     assert repo.add_found(video)
-    metadata = make_metadata(video, description="описание")
-    monkeypatch.setattr(
-        descriptions,
-        "classify_description",
-        lambda *args, **kwargs: Verdict(
-            language_ok=True,
-            adult=False,
-            children=False,
-            off_topic=False,
-        ),
+    repo.save_decision(
+        video,
+        make_metadata(video, description="описание"),
+        FilterDecision(True),
     )
 
-    report = filter_batch(
-        data_dir=tmp_path / "app_data",
-        runtime=make_runtime(),
-        supplier_settings=make_supplier_settings(),
-        now=_NOW,
-        owner="filter-tick",
-        classifier_settings=_classifier(enabled=True),
-        probe=lambda url: metadata,
-    )
+    report = _run(tmp_path, probe=pytest.fail)  # type: ignore[arg-type]
 
-    assert report.produced == 1
-    connection = connect(repo.db_path)
-    try:
-        row = connection.execute(
-            "SELECT status, reject_reason FROM videos WHERE video_id = ?",
-            ("1",),
-        ).fetchone()
-    finally:
-        connection.close()
-    assert row is not None
-    assert (str(row["status"]), row["reject_reason"]) == ("rejected", "classifier_adult")
+    assert report.taken == 0
+    assert report.produced == 0
+    assert _row(repo, "1") == (STATUS_APPROVED, None, None)
