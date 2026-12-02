@@ -1,17 +1,20 @@
 """Server-only download tick: descriptions, files, frames and stock deficit.
 
-The tick claims a batch of ``approved`` rows and downloads them only when the
-language still has a deficit. A language without a deficit keeps its rows in
-the queue. The description gate runs on the leased rows right before the
-download, so a text rejection cannot race with a parallel tick. Downloaded
-files pass the frame gate; a rejected file leaves the stock, and a video whose
-frames could not be checked returns to the queue for the next tick.
+The tick plans the stock deficit before the claim and leases only ``approved``
+rows of languages that still need production. A saturated language keeps its
+rows in the queue and is not counted as work of the tick. The description gate
+runs on the leased rows right before the download, so a text rejection cannot
+race with a parallel tick. Downloaded files pass the frame gate; a rejected
+file leaves the stock, and a video whose frames could not be checked returns
+to the queue for the next tick. A row whose source link is gone is rejected as
+``broken_link`` and counted in the report for the download pause.
 """
 
 from __future__ import annotations
 
 import time
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -113,12 +116,15 @@ def _download_language(
     classifier_settings: ClassifierSettings | None,
     owner: str,
     deadline: float,
-) -> None:
+) -> int:
     """Download one language batch after the description and frame gates.
 
     A row rejected by the description gate is not downloaded; an unavailable
     model keeps it approved for the next tick. Frames are checked only when
     the classifier is enabled, so a disabled gate never sends files to Clef.
+
+    Returns:
+        Rows rejected because their source link is gone.
     """
     classifier, enabled = resolve_classifier(classifier_settings, cfg.language)
     batch = rows[:amount]
@@ -128,7 +134,7 @@ def _download_language(
         else [row.video for row in batch]
     )
     if not videos or time.monotonic() >= deadline:
-        return
+        return 0
     result = download_videos(cfg, videos, sink, limit=amount)
     if enabled and result.downloaded:
         check_downloaded(
@@ -139,6 +145,7 @@ def _download_language(
             requeue_unavailable=True,
             owner=owner,
         )
+    return result.broken
 
 
 def download_batch(
@@ -177,12 +184,18 @@ def download_batch(
     """
     db_path = data_dir / DB_DIR / DB_FILENAME
     repo = Repository(db_path)
+    counts = count_general_stock(data_dir / CONTENT_DIR, runtime.languages)
+    plan = plan_production(counts, runtime.languages, runtime.run.batch)
+    if not plan:
+        logger.bind(counts=counts).info("Остатки на цели, строки скачивания не арендуются")
+        return BatchReport()
     claimed = repo.claim(
         STATUS_APPROVED,
         limit=runtime.download.max,
         owner=owner,
         now=now,
         ttl=lease_ttl(runtime),
+        languages=tuple(plan),
     )
     if not claimed:
         return BatchReport()
@@ -190,10 +203,9 @@ def download_batch(
     ids = [item.video_id for item in claimed]
     try:
         queued = repo.queued_videos(ids)
-        counts = count_general_stock(data_dir / CONTENT_DIR, runtime.languages)
-        plan = plan_production(counts, runtime.languages, runtime.run.batch)
         sink = LeasedSink(repo, owner, STATUS_APPROVED)
         end = deadline if deadline is not None else time.monotonic() + runtime.run.max_duration
+        broken = 0
         for language, rows in group_by_language(queued).items():
             amount = plan.get(language, 0)
             if amount <= 0:
@@ -201,7 +213,7 @@ def download_batch(
             if time.monotonic() >= end:
                 break
             cfg = language_config(data_dir, runtime, supplier_settings, db_path, language)
-            _download_language(
+            broken += _download_language(
                 cfg,
                 repo,
                 rows,
@@ -211,7 +223,8 @@ def download_batch(
                 owner=owner,
                 deadline=end,
             )
-        return build_report(repo, ids, produced=(STATUS_DOWNLOADED,))
+        report = build_report(repo, ids, produced=(STATUS_DOWNLOADED,))
+        return replace(report, broken=broken)
     finally:
         repo.release(ids, owner=owner)
 

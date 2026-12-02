@@ -9,6 +9,10 @@ class PermanentVideoError(SupplierError):
     """Raised when the source video is gone for good and retrying is useless."""
 
 
+class BrokenLinkError(PermanentVideoError):
+    """Raised when the source link is gone and the row must be rejected."""
+
+
 class LlmError(SupplierError):
     """Raised when an LLM endpoint fails or returns an unusable response.
 
@@ -17,4 +21,4 @@ class LlmError(SupplierError):
     """
 
 
-__all__ = ["LlmError", "PermanentVideoError"]
+__all__ = ["BrokenLinkError", "LlmError", "PermanentVideoError"]

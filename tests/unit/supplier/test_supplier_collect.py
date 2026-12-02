@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -15,7 +15,7 @@ from tests.unit.supplier.supplier_helpers import (
 from content_factory.config.settings import Settings
 from content_factory.db.connection import connect
 from content_factory.exceptions.errors import SupplierError
-from content_factory.schemas.config.runtime import RuntimeConfig, SessionConfig
+from content_factory.schemas.config.runtime import LanguageConfig, RuntimeConfig, SessionConfig
 from content_factory.schemas.database.port import Row
 from content_factory.schemas.supplier.browser import (
     BrowserSession,
@@ -28,6 +28,7 @@ from content_factory.schemas.supplier.collect import (
     QueryOutcome,
     QueryStopReason,
 )
+from content_factory.schemas.supplier.search import QuerySpec
 from content_factory.schemas.supplier.video import STATUS_FOUND, Video
 from content_factory.services.supplier import collect as module
 from content_factory.services.supplier.repository import Repository
@@ -165,6 +166,47 @@ def test_no_open_cycle_does_not_open_the_browser(
     )
 
     assert result.outcome is CollectOutcome.NO_QUERIES
+
+
+def test_open_cycle_of_a_saturated_language_is_skipped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(module, "count_general_stock", lambda *args: {"ru": 100, "en": 0})
+    monkeypatch.setattr(module, "plan_production", lambda *args: {"en": 5})
+    seed_cycle(
+        tmp_path / _DB,
+        ["насыщенный"],
+        opened_at=_NOW - timedelta(hours=1),
+        cycle_id=1,
+        language="ru",
+    )
+    seed_cycle(tmp_path / _DB, ["дефицитный"], opened_at=_NOW, cycle_id=2, language="en")
+    seen: list[str] = []
+
+    def fake_run(
+        cfg: object,
+        session: object,
+        spec: QuerySpec,
+        cycle_id: int,
+        sink: object,
+        **kwargs: object,
+    ) -> QueryOutcome:
+        seen.append(spec.query)
+        return QueryOutcome(links=1, stored=1)
+
+    monkeypatch.setattr(module, "run_cycle_query", fake_run)
+    runtime = make_runtime(
+        languages={
+            "ru": LanguageConfig(enabled=True, stock_target=100),
+            "en": LanguageConfig(enabled=True, stock_target=50),
+        }
+    )
+
+    result = _collect(tmp_path, monkeypatch, FakeMcp(), runtime=runtime)
+
+    assert result.outcome is CollectOutcome.DONE
+    assert seen == ["дефицитный"]
 
 
 def test_empty_open_cycle_does_not_open_the_browser(
@@ -382,10 +424,11 @@ def test_query_error_stops_the_window(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seed_cycle(tmp_path / _DB, ["первый", "второй"], opened_at=_NOW)
+    error = SupplierError("MCP call failed: POST /dom -> connection error")
     monkeypatch.setattr(
         module,
         "run_cycle_query",
-        lambda *args, **kwargs: QueryOutcome(stop_reason=QueryStopReason.ERROR),
+        lambda *args, **kwargs: QueryOutcome(stop_reason=QueryStopReason.ERROR, error=error),
     )
     mcp = FakeMcp()
 
@@ -393,7 +436,22 @@ def test_query_error_stops_the_window(
 
     assert result.outcome is CollectOutcome.MCP_UNAVAILABLE
     assert result.queries_run == 1
+    assert result.error is error
     assert _rows(tmp_path)[0]["stop_reason"] == "error"
+
+
+def test_unavailable_window_keeps_the_original_supplier_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_cycle(tmp_path / _DB, ["первый"], opened_at=_NOW)
+    mcp = FakeMcp(fail="list")
+
+    result = _collect(tmp_path, monkeypatch, mcp)
+
+    assert result.outcome is CollectOutcome.MCP_UNAVAILABLE
+    assert isinstance(result.error, SupplierError)
+    assert str(result.error) == "list"
 
 
 def test_session_list_failure_does_not_open_the_profile(

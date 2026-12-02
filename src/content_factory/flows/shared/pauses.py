@@ -61,7 +61,7 @@ def apply_failure(
     settings: Settings,
     runtime: RuntimeConfig,
     now: datetime,
-) -> None:
+) -> FailureAction:
     """Map one crashed tick to its pause and alert.
 
     Args:
@@ -71,6 +71,10 @@ def apply_failure(
         settings: Settings with the bot token and the target chat.
         runtime: Runtime limits with the tick interval and alert cooldown.
         now: Current aware UTC time.
+
+    Returns:
+        The action that was applied; a network retry has no pause and no
+        alert, so the caller can journal it as an empty tick.
     """
     connection = connect(db_path)
     try:
@@ -79,6 +83,7 @@ def apply_failure(
         connection.close()
     action = classify_failure(error, captcha_streak=state.captcha_streak)
     apply_action(db_path, flow, action=action, settings=settings, runtime=runtime, now=now)
+    return action
 
 
 def apply_action(

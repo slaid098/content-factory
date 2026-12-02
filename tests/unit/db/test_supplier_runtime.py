@@ -46,16 +46,18 @@ def _add_video(
     *,
     status: str = "found",
     discovered_at: datetime = _NOW,
+    language: str = "ru",
 ) -> None:
     connection.execute(
         """
-        INSERT INTO videos (video_id, url, author, status, discovered_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO videos (video_id, url, author, language, status, discovered_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         (
             video_id,
             f"https://example.test/{video_id}",
             "alice",
+            language,
             status,
             discovered_at.isoformat(),
             discovered_at.isoformat(),
@@ -96,6 +98,44 @@ def test_claim_returns_queued_rows_without_changing_status(connection: Connectio
         assert status == "found"
         assert owner == "tick-a"
         assert lease_until == (_NOW + timedelta(seconds=60)).isoformat()
+
+
+def test_claim_can_limit_rows_to_languages_with_a_deficit(
+    connection: Connection,
+) -> None:
+    _add_video(connection, "ru-1", language="ru")
+    _add_video(connection, "en-1", language="en")
+
+    claimed = claim_batch(
+        connection,
+        status="found",
+        limit=5,
+        owner="tick-a",
+        now=_NOW,
+        ttl=60,
+        languages=("en",),
+    )
+
+    assert [item.video_id for item in claimed] == ["en-1"]
+    assert _lease(connection, "ru-1")[1:] == (None, None)
+    assert _lease(connection, "en-1")[1] == "tick-a"
+
+
+def test_claim_with_no_deficit_language_takes_nothing(connection: Connection) -> None:
+    _add_video(connection, "ru-1", language="ru")
+
+    claimed = claim_batch(
+        connection,
+        status="found",
+        limit=5,
+        owner="tick-a",
+        now=_NOW,
+        ttl=60,
+        languages=(),
+    )
+
+    assert claimed == ()
+    assert _lease(connection, "ru-1")[1:] == (None, None)
 
 
 def test_two_sequential_claims_do_not_share_a_row(connection: Connection) -> None:

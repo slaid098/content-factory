@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -554,6 +554,7 @@ class Repository:
         owner: str,
         now: datetime,
         ttl: float,
+        languages: Collection[str] | None = None,
     ) -> tuple[ClaimedVideo, ...]:
         """Lease queued rows of one status for one tick.
 
@@ -567,6 +568,8 @@ class Repository:
             owner: Identifier of the claiming tick.
             now: Current aware UTC time.
             ttl: Lease length in seconds.
+            languages: Languages that may supply the batch; ``None`` keeps
+                every language.
 
         Returns:
             Claimed rows; an empty tuple when the queue has no free row.
@@ -583,6 +586,7 @@ class Repository:
                     owner=owner,
                     now=now,
                     ttl=ttl,
+                    languages=languages,
                 )
         except DatabaseError as ex:
             raise SupplierError(f"не удалось арендовать строки {status}: {ex}") from ex

@@ -9,7 +9,7 @@ production loop without holding a transaction between stages.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -298,18 +298,25 @@ def next_cycle_queries(
     db_path: Path,
     now: datetime | str,
     limit: int | None,
+    *,
+    languages: Collection[str] | None = None,
 ) -> list[CycleQuery]:
-    """Return the unstarted queries of the oldest open cycle.
+    """Return the unstarted queries of the oldest eligible open cycle.
 
     A query is unstarted while ``started_at`` is ``NULL``: a query that already
     ran is never offered again, and a query of a closed cycle waits for the
     cycle analysis. Only cycles opened at or before ``now`` are eligible.
+    ``languages`` limits the cycle to languages that still have a production
+    deficit, so a saturated language cannot keep the browser busy while
+    another language waits for its turn.
 
     Args:
         db_path: Path to the operational database.
         now: Current UTC moment as a datetime or an ISO string.
         limit: Maximum number of queries; ``None`` returns every unstarted
             query of the cycle so the caller can count the whole remainder.
+        languages: Languages that may supply the cycle; ``None`` keeps every
+            language. An empty collection returns no query.
 
     Returns:
         Planned queries ordered by cycle, position and text.
@@ -319,13 +326,23 @@ def next_cycle_queries(
     """
     if limit is not None and limit <= 0:
         return []
+    allowed = None if languages is None else tuple(languages)
+    if allowed is not None and not allowed:
+        return []
     moment = _time_text(now)
-    sql = """
+    language_filter = ""
+    language_params: tuple[object, ...] = ()
+    if allowed is not None:
+        placeholders = ", ".join("?" for _ in allowed)
+        language_filter = f"AND language IN ({placeholders})"
+        language_params = allowed
+    sql = f"""
         WITH current AS (
             SELECT id
             FROM supplier_cycles
             WHERE status = 'open'
               AND opened_at <= ?
+              {language_filter}
             ORDER BY opened_at ASC, id ASC
             LIMIT 1
         )
@@ -335,7 +352,7 @@ def next_cycle_queries(
         WHERE q.started_at IS NULL
         ORDER BY COALESCE(q.position, 0) ASC, q.query ASC
     """
-    params: tuple[object, ...] = (moment,)
+    params: tuple[object, ...] = (moment, *language_params)
     if limit is not None:
         sql += " LIMIT ?"
         params += (limit,)

@@ -114,7 +114,7 @@ def _request(
     except httpx.LocalProtocolError:
         raise LlmError("не удалось отправить запрос к LLM") from None
     except (httpx.TransportError, httpx.TimeoutException) as ex:
-        raise _TransientLlmError("LLM недоступен или не ответил вовремя") from ex
+        raise _TransientLlmError("LLM временно недоступен или не ответил вовремя") from ex
     except httpx.InvalidURL as ex:
         raise LlmError("неверный адрес LLM") from ex
     _check_status(response)

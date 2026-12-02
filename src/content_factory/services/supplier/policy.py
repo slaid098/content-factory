@@ -36,6 +36,7 @@ _TRANSIENT_MARKERS = (
     "network",
     "сеть",
     "временно недоступ",
+    "llm недоступ",
 )
 _SEARCH_MARKERS = ("поиск недоступен", "search unavailable", "search is unavailable")
 _BALANCE_MARKERS = (

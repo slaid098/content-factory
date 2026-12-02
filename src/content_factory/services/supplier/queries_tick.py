@@ -111,13 +111,18 @@ def run_queries_tick(
     fresh = _since_pause(history, state)
     if zero_streak(fresh, _STREAK_LIMIT) >= _STREAK_LIMIT:
         return _zero_pause(db_path, settings, runtime, history, moment)
-    if open_cycles(db_path):
-        logger.bind(outcome=QueriesOutcome.CYCLE_OPEN.value).info(
-            "Открытый цикл ещё не закрыт, новые запросы не генерируются"
-        )
+    open_languages = {
+        cycle.language for cycle in open_cycles(db_path) if cycle.language is not None
+    }
+    targets = [language for language in plan if language not in open_languages]
+    if not targets:
+        logger.bind(
+            outcome=QueriesOutcome.CYCLE_OPEN.value,
+            languages=sorted(open_languages),
+        ).info("У каждого языка с дефицитом уже открыт цикл, новые запросы не генерируются")
         return QueriesTickResult(QueriesOutcome.CYCLE_OPEN)
 
-    language = next(iter(plan))
+    language = targets[0]
     return _open_next_cycle(db_path, language, runtime, settings, query_settings, moment)
 
 

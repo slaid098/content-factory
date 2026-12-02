@@ -16,7 +16,7 @@ from yt_dlp import YoutubeDL
 
 from content_factory.db.lock import SUPPLIER_LOCK, lock_path, locked
 from content_factory.exceptions.errors import LockError, SupplierError
-from content_factory.exceptions.supplier import PermanentVideoError
+from content_factory.exceptions.supplier import BrokenLinkError, PermanentVideoError
 from content_factory.schemas.supplier.ports import DownloadSink
 from content_factory.schemas.supplier.results import DownloadResult
 from content_factory.schemas.supplier.settings import SupplierConfig
@@ -28,6 +28,26 @@ _FORMAT = "best[format_id!*=download]/best"
 _AUDIO_EXTS = frozenset({"aac", "m4a", "mp3", "ogg", "opus", "wav"})
 _HASH_CHUNK = 1024 * 1024
 _MAX_VIDEOS_PER_AUTHOR = 1
+_BROKEN_LINK_MARKERS = (
+    "video unavailable",
+    "video is unavailable",
+    "video not available",
+    "video is not available",
+    "video not found",
+    "could not find video",
+    "video does not exist",
+    "video doesn't exist",
+    "video has been removed",
+    "video has been deleted",
+    "video is private",
+    "private video",
+    "post is unavailable",
+    "no longer available",
+    "http error 404",
+    "http error 410",
+    "404: not found",
+    "410: gone",
+)
 # Финальная проверка SHA-256, переименование и запись строки в БД идут под
 # файловой блокировкой рядом с базой: два процесса не перетрут файл друг
 # друга. Проигравший гонку без блокировки видит закоммиченную строку
@@ -94,6 +114,17 @@ def _clean_error(error: BaseException, proxy: str) -> str:
     return _sanitize(message, proxy)
 
 
+def _looks_broken(error: BaseException) -> bool:
+    """Return whether yt-dlp reported that the source link is gone.
+
+    A network error, a timeout or a format mismatch keeps the row approved
+    for the next tick. A missing, removed or private video is permanent and
+    is rejected as ``broken_link`` instead of being retried forever.
+    """
+    message = str(error).lower()
+    return any(marker in message for marker in _BROKEN_LINK_MARKERS)
+
+
 def _match_filter(info: dict[str, Any], *, incomplete: bool = False) -> str | None:
     del incomplete
     if info.get("_type") == "playlist":
@@ -132,6 +163,7 @@ def _fetch_to_tmp(video: Video, cfg: SupplierConfig) -> tuple[Path, str, int]:
         Путь к промежуточному файлу, его SHA-256 и размер в байтах.
 
     Raises:
+        BrokenLinkError: yt-dlp reports that the video is gone for good.
         SupplierError: yt-dlp не смог скачать видео или вернул не mp4.
     """
     content_dir = cfg.content_dir
@@ -170,6 +202,8 @@ def _fetch_to_tmp(video: Video, cfg: SupplierConfig) -> tuple[Path, str, int]:
         raise
     except Exception as ex:
         _cleanup_tmp(tmp_dir, video.video_id)
+        if _looks_broken(ex):
+            raise BrokenLinkError(_clean_error(ex, cfg.proxy)) from ex
         raise SupplierError(_clean_error(ex, cfg.proxy)) from ex
 
     return staged, sha256, size
@@ -216,6 +250,13 @@ def _download_worker(
 ) -> tuple[str, DownloadedVideo | None]:
     try:
         staged, sha256, size = _fetch_to_tmp(video, cfg)
+    except BrokenLinkError as ex:
+        reason = _sanitize(str(ex), proxy)
+        _record_rejection(sink, video, "broken_link")
+        logger.bind(error=ex, error_type=type(ex).__name__).warning(
+            "Видео {} недоступно: {} (broken_link)", video.video_id, reason
+        )
+        return "broken", None
     except PermanentVideoError as ex:
         reason = _sanitize(str(ex), proxy)
         _record_rejection(sink, video, "not_video")
@@ -334,6 +375,7 @@ def download_videos(
     downloaded: list[DownloadedVideo] = []
     failed = 0
     rejected = 0
+    broken = 0
     iterator = iter(selected)
     futures: dict[Future[tuple[str, DownloadedVideo | None]], Video] = {}
 
@@ -364,6 +406,9 @@ def download_videos(
                     continue
                 if outcome == "downloaded" and item is not None:
                     downloaded.append(item)
+                elif outcome == "broken":
+                    rejected += 1
+                    broken += 1
                 elif outcome == "rejected":
                     rejected += 1
                 else:
@@ -377,6 +422,7 @@ def download_videos(
         downloaded=tuple(downloaded),
         failed=failed,
         rejected=rejected,
+        broken=broken,
     )
 
 

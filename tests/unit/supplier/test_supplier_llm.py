@@ -182,7 +182,7 @@ def test_chat_json_retries_transport_errors_then_fails(
 
     _use_transport(monkeypatch, handler)
 
-    with pytest.raises(LlmError):
+    with pytest.raises(LlmError, match="временно недоступ"):
         chat_json(_settings(), [{"role": "user", "content": "x"}])
     assert len(calls) == 3
 

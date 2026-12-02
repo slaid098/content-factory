@@ -26,6 +26,7 @@ from content_factory.db.supplier_runs import (
 from content_factory.exceptions.errors import SupplierError
 from content_factory.exceptions.supplier import LlmError
 from content_factory.flows.shared.pauses import apply_failure
+from content_factory.schemas.supplier.policy import FailureAction
 from content_factory.schemas.supplier.tick import QueriesOutcome, QueriesTickResult
 from content_factory.services.supplier.service import run_queries as run_queries_tick
 
@@ -62,15 +63,31 @@ def queries() -> str:
             now=now,
         )
     except LlmError as ex:
-        _finish_run(settings.data_dir, run_id, status=FAILED, error=str(ex))
-        apply_failure(db_path, _FLOW, error=ex, settings=settings, runtime=runtime, now=now)
+        action = apply_failure(
+            db_path, _FLOW, error=ex, settings=settings, runtime=runtime, now=now
+        )
+        transient = _transient(action)
+        _finish_run(
+            settings.data_dir,
+            run_id,
+            status=EMPTY if transient else FAILED,
+            error=None if transient else str(ex),
+        )
         logger.bind(error=ex, error_type=type(ex).__name__).warning(
             "LLM недоступен: цикл не тронут, повтор на следующем тике"
         )
         return "llm_error"
     except SupplierError as ex:
-        _finish_run(settings.data_dir, run_id, status=FAILED, error=str(ex))
-        apply_failure(db_path, _FLOW, error=ex, settings=settings, runtime=runtime, now=now)
+        action = apply_failure(
+            db_path, _FLOW, error=ex, settings=settings, runtime=runtime, now=now
+        )
+        transient = _transient(action)
+        _finish_run(
+            settings.data_dir,
+            run_id,
+            status=EMPTY if transient else FAILED,
+            error=None if transient else str(ex),
+        )
         logger.bind(error=ex, error_type=type(ex).__name__).error("Шаг запросов упал")
         return "supplier_error"
     except Exception as ex:
@@ -85,6 +102,11 @@ def queries() -> str:
     )
     _log(result)
     return result.code()
+
+
+def _transient(action: FailureAction) -> bool:
+    """Return whether the failure retries quietly on the next tick."""
+    return action.pause_seconds == 0 and action.alert is None
 
 
 def _log(result: QueriesTickResult) -> None:

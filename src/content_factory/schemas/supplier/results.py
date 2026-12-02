@@ -31,11 +31,16 @@ class FilterResult:
 
 @dataclass(frozen=True, slots=True)
 class DownloadResult:
-    """Counters returned by one downloader run."""
+    """Counters returned by one downloader run.
+
+    ``broken`` is a subset of ``rejected``: rows whose source link is gone
+    for good. They never return to the queue.
+    """
 
     downloaded: tuple[DownloadedVideo, ...] = ()
     failed: int = 0
     rejected: int = 0
+    broken: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +63,7 @@ class BatchReport:
     ``skipped`` rows returned to the queue. ``failed`` counts permanent row
     failures such as a deleted video, not a crashed tick. ``broken`` counts
     rows rejected because their source link is gone; a wave of them pauses
-    the step that found them.
+    downloads.
     """
 
     taken: int = 0

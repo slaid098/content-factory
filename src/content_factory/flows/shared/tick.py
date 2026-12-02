@@ -30,6 +30,8 @@ from content_factory.schemas.supplier.runtime import FlowState
 from content_factory.schemas.supplier.tick import TickResult
 from content_factory.services.supplier import broken_link_action
 
+_BROKEN_LINK_FLOW = "download"
+
 
 def run_tick(
     *,
@@ -92,7 +94,7 @@ def run_tick(
         if action is not None:
             apply_action(
                 db_path,
-                flow,
+                _BROKEN_LINK_FLOW,
                 action=action,
                 settings=settings,
                 runtime=runtime,

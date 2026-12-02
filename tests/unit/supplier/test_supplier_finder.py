@@ -473,6 +473,8 @@ def test_run_cycle_query_reports_a_search_input_error() -> None:
     result = _run_cycle(mcp, FakeCycleSink())
 
     assert result.stop_reason is QueryStopReason.ERROR
+    assert isinstance(result.error, SupplierError)
+    assert "поиск недоступен" in str(result.error)
     assert result.links == 0
     assert result.stored == 0
 

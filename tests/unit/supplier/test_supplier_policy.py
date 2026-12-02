@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from content_factory.exceptions.errors import SupplierError
-from content_factory.exceptions.supplier import PermanentVideoError
+from content_factory.exceptions.supplier import BrokenLinkError, LlmError, PermanentVideoError
 from content_factory.schemas.notify.alert import AlertKind
 from content_factory.services.supplier.policy import (
     BROKEN_LINK_PAUSE_SECONDS,
@@ -28,6 +28,8 @@ from content_factory.services.supplier.policy import (
         SupplierError("HTTP 503"),
         SupplierError("read timeout"),
         SupplierError("таймаут"),
+        LlmError("LLM недоступен или не ответил вовремя"),
+        LlmError("LLM временно недоступен или не ответил вовремя"),
     ],
 )
 def test_network_and_rate_limit_retry_without_pause_or_alert(error: SupplierError) -> None:
@@ -103,6 +105,13 @@ def test_broken_link_is_silent_until_it_becomes_a_wave() -> None:
     assert wave is not None
     assert wave.pause_seconds == BROKEN_LINK_PAUSE_SECONDS
     assert wave.alert is AlertKind.ALL_DOWNLOADS_FAILED
+
+
+def test_downloader_broken_link_is_also_a_row_level_rejection() -> None:
+    action = classify_failure(BrokenLinkError("Video unavailable"))
+
+    assert action.pause_seconds == 0.0
+    assert action.alert is None
 
 
 def test_broken_link_share_above_twenty_percent_pauses_downloads() -> None:

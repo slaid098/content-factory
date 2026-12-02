@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -12,7 +13,9 @@ from content_factory.constants import DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
 from content_factory.exceptions.errors import SupplierError
 from content_factory.flows.collect import flow as module
+from content_factory.schemas.notify.alert import AlertKind
 from content_factory.schemas.supplier.collect import CollectOutcome, CollectResult
+from content_factory.services.supplier import alerting
 
 
 def _patch(
@@ -96,3 +99,91 @@ def test_collect_flow_records_a_supplier_error(
     assert row is not None
     assert row["status"] == "failed"
     assert row["error"] == "no profile"
+
+
+def _flow_state(data_dir: Path, flow: str) -> object:
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        return connection.execute(
+            "SELECT paused_until, pause_reason FROM flow_state WHERE flow = ?",
+            (flow,),
+        ).fetchone()
+    finally:
+        connection.close()
+
+
+def _collect_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    data_dir: Path,
+    error: SupplierError,
+) -> list[AlertKind]:
+    _patch(
+        monkeypatch,
+        data_dir,
+        CollectResult(CollectOutcome.MCP_UNAVAILABLE, error=error),
+    )
+    alerts: list[AlertKind] = []
+    now = datetime.now(UTC)
+
+    def send(kind: AlertKind, text: str, **kwargs: object) -> datetime:
+        alerts.append(kind)
+        return now
+
+    monkeypatch.setattr(alerting, "send_critical", send)
+    assert module.collect.fn() == "mcp_unavailable"
+    return alerts
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "MCP call failed: POST /api/v1/sessions -> connection error",
+        "MCP call failed: POST /api/v1/sessions -> HTTP 429",
+        "MCP call failed: POST /api/v1/sessions -> read timeout",
+    ],
+)
+def test_collect_flow_retries_network_and_rate_limit_quietly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    message: str,
+) -> None:
+    alerts = _collect_failure(monkeypatch, tmp_path, SupplierError(message))
+
+    assert _flow_state(tmp_path, "collect") is None
+    assert alerts == []
+
+
+def test_collect_flow_pauses_an_unavailable_search_for_an_hour(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alerts = _collect_failure(
+        monkeypatch,
+        tmp_path,
+        SupplierError("поиск недоступен: поле поиска не появилось"),
+    )
+
+    state = _flow_state(tmp_path, "collect")
+    assert state is not None
+    assert state["pause_reason"] == "поиск недоступен"
+    remaining = datetime.fromisoformat(str(state["paused_until"])) - datetime.now(UTC)
+    assert timedelta(minutes=59) < remaining <= timedelta(hours=1)
+    assert alerts == [AlertKind.NO_QUERIES]
+
+
+def test_collect_flow_pauses_a_real_mcp_outage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alerts = _collect_failure(
+        monkeypatch,
+        tmp_path,
+        SupplierError("MCP call failed: POST /api/v1/sessions -> invalid JSON"),
+    )
+
+    state = _flow_state(tmp_path, "collect")
+    assert state is not None
+    assert state["pause_reason"] == "MCP или BitBrowser недоступен"
+    remaining = datetime.fromisoformat(str(state["paused_until"])) - datetime.now(UTC)
+    assert timedelta(minutes=14) < remaining <= timedelta(minutes=15)
+    assert alerts == [AlertKind.BITBROWSER_UNAVAILABLE]

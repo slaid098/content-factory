@@ -291,8 +291,7 @@ def _open_search(
     if not _open_search_field(session, spec):
         if _is_captcha_page(session):
             raise _CaptchaDetected(stats)
-        stats.errors += 1
-        return False
+        raise SupplierError("поиск недоступен: поле поиска не появилось")
     try:
         session.type_text(spec.query, selector=_SEARCH_INPUT_SELECTOR, clear=True)
         session.press_key("Enter")
@@ -301,7 +300,7 @@ def _open_search(
         logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).warning(
             "Не удалось ввести запрос «{}»", spec.query
         )
-        return False
+        raise
     return _await_cards(
         session,
         spec,
@@ -537,9 +536,9 @@ def run_cycle_query(
         return _query_outcome(exc.stats, QueryStopReason.DEADLINE)
     except SupplierError as ex:
         logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).warning(
-            "Запрос «{}» прерван ошибкой MCP", spec.query
+            "Запрос «{}» прерван ошибкой", spec.query
         )
-        return QueryOutcome(stop_reason=QueryStopReason.ERROR)
+        return QueryOutcome(stop_reason=QueryStopReason.ERROR, error=ex)
     if stats.errors:
         logger.bind(
             query=spec.query,

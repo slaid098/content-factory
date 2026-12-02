@@ -167,7 +167,7 @@ def _apply_outcome(
         apply_failure(
             db_path,
             _FLOW,
-            error=SupplierError("MCP call failed"),
+            error=result.error or SupplierError("MCP call failed"),
             settings=settings,
             runtime=runtime,
             now=now,
