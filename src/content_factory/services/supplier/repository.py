@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
+from content_factory.db.supplier_lease import claim_batch, release_batch
 from content_factory.exceptions.errors import SupplierError
 from content_factory.schemas.database.port import Connection, Row
 from content_factory.schemas.supplier.results import FilterDecision
+from content_factory.schemas.supplier.runtime import ClaimedVideo
 from content_factory.schemas.supplier.video import (
     STATUS_APPROVED,
     STATUS_DOWNLOADED,
@@ -19,6 +22,7 @@ from content_factory.schemas.supplier.video import (
     STATUS_REJECTED,
     VIDEO_STATUSES,
     DownloadedVideo,
+    QueuedVideo,
     Video,
     VideoMetadata,
     utcnow,
@@ -53,6 +57,11 @@ def _row_to_video(row: Row) -> Video:
         discovered_at=str(row["discovered_at"]),
         description=str(row["description"] or ""),
     )
+
+
+def _row_to_queued_video(row: Row) -> QueuedVideo:
+    """Build a queued video from one selected row."""
+    return QueuedVideo(video=_row_to_video(row), status=str(row["status"]))
 
 
 class Repository:
@@ -357,6 +366,99 @@ class Repository:
             raise SupplierError(f"не удалось прочитать видео: {ex}") from ex
         return [_row_to_video(row) for row in rows]
 
+    def queued_videos(self, video_ids: Iterable[str]) -> tuple[QueuedVideo, ...]:
+        """Return claimed queue rows in the order they were discovered.
+
+        Args:
+            video_ids: Identifiers returned by :meth:`claim`.
+
+        Returns:
+            Rows that still exist, each with its current status.
+
+        Raises:
+            SupplierError: The query failed.
+        """
+        ids = tuple(video_ids)
+        if not ids:
+            return ()
+        placeholders = ", ".join("?" for _ in ids)
+        query = f"""
+            SELECT video_id, url, author, query, language, discovered_at,
+                   description, status
+            FROM videos
+            WHERE video_id IN ({placeholders})
+            ORDER BY discovered_at, video_id
+        """
+        try:
+            with _connect(self._db_path) as conn:
+                rows = conn.execute(query, ids).fetchall()
+        except DatabaseError as ex:
+            raise SupplierError(f"не удалось прочитать очередь: {ex}") from ex
+        return tuple(_row_to_queued_video(row) for row in rows)
+
+    def claim(
+        self,
+        status: str,
+        *,
+        limit: int,
+        owner: str,
+        now: datetime,
+        ttl: float,
+    ) -> tuple[ClaimedVideo, ...]:
+        """Lease queued rows of one status for one tick.
+
+        A lease never changes the video status: only the scenario that brings
+        the row to a result writes it. Rows of a crashed tick return to the
+        queue when their lease expires.
+
+        Args:
+            status: Status to claim, usually ``found`` or ``approved``.
+            limit: Maximum number of rows to claim.
+            owner: Identifier of the claiming tick.
+            now: Current aware UTC time.
+            ttl: Lease length in seconds.
+
+        Returns:
+            Claimed rows; an empty tuple when the queue has no free row.
+
+        Raises:
+            SupplierError: The claim failed.
+        """
+        try:
+            with _connect(self._db_path) as conn:
+                return claim_batch(
+                    conn,
+                    status=status,
+                    limit=limit,
+                    owner=owner,
+                    now=now,
+                    ttl=ttl,
+                )
+        except DatabaseError as ex:
+            raise SupplierError(f"не удалось арендовать строки {status}: {ex}") from ex
+
+    def release(self, video_ids: Iterable[str], *, owner: str) -> int:
+        """Drop the lease of ``owner`` on the given rows.
+
+        Rows leased by another owner keep their lease, so a tick cannot
+        release work of a parallel one.
+
+        Args:
+            video_ids: Rows to release.
+            owner: Owner whose lease is cleared.
+
+        Returns:
+            Number of released rows.
+
+        Raises:
+            SupplierError: The release failed.
+        """
+        try:
+            with _connect(self._db_path) as conn:
+                return release_batch(conn, video_ids, owner=owner)
+        except DatabaseError as ex:
+            raise SupplierError(f"не удалось снять аренду: {ex}") from ex
+
     def video_duration(self, video_id: str) -> int | None:
         """Вернуть длительность видео в секундах, если она известна.
 
@@ -375,16 +477,27 @@ class Repository:
             return None
         return int(row["duration"])
 
-    def remove_download(self, video_id: str, reason: str) -> None:
-        """Удалить скачивание и пометить видео отклонённым одной транзакцией.
+    def remove_download(
+        self,
+        video_id: str,
+        reason: str | None,
+        *,
+        status: str = STATUS_REJECTED,
+    ) -> None:
+        """Delete a download and write the outcome status in one transaction.
 
         Args:
-            video_id: Видео, чьё скачивание удаляется.
-            reason: Машиночитаемая причина отказа.
+            video_id: Video whose download row is deleted.
+            reason: Machine-readable rejection reason; ``None`` on requeue.
+            status: New status: ``rejected`` for a refusal, ``approved`` to
+                return the video to the download queue.
 
         Raises:
-            SupplierError: Удаление или обновление не удалось.
+            ValueError: The status is neither ``rejected`` nor ``approved``.
+            SupplierError: The update failed.
         """
+        if status not in (STATUS_APPROVED, STATUS_REJECTED):
+            raise ValueError(f"недопустимый статус возврата: {status}")
         now = utcnow()
         try:
             with _connect(self._db_path) as conn:
@@ -395,7 +508,7 @@ class Repository:
                     SET status = ?, reject_reason = ?, updated_at = ?
                     WHERE video_id = ?
                     """,
-                    (STATUS_REJECTED, reason, now, video_id),
+                    (status, reason, now, video_id),
                 )
         except DatabaseError as ex:
             raise SupplierError(f"не удалось удалить скачивание {video_id}: {ex}") from ex

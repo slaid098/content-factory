@@ -4,135 +4,39 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
-from pathlib import Path
 
 from loguru import logger
 
-from content_factory.config.settings import ClassifierSettings, load_classifier_settings
-from content_factory.exceptions.errors import SupplierError
-from content_factory.exceptions.supplier import LlmError
-from content_factory.exceptions.titles import TitleError
+from content_factory.config.settings import ClassifierSettings
 from content_factory.schemas.supplier.progress import Budget, LanguageCounters
 from content_factory.schemas.supplier.results import (
     DownloadResult,
     FindResult,
     LanguageResult,
     StopReason,
-    Verdict,
 )
 from content_factory.schemas.supplier.search import QuerySpec
 from content_factory.schemas.supplier.settings import SupplierConfig
 from content_factory.schemas.supplier.video import (
     STATUS_APPROVED,
     STATUS_FOUND,
-    DownloadedVideo,
 )
-from content_factory.services.supplier.classifier import classify_description, classify_frames
+from content_factory.services.supplier.descriptions import (
+    check_approved_descriptions,
+    resolve_classifier,
+)
 from content_factory.services.supplier.downloader import Downloader
 from content_factory.services.supplier.filter import Filter
 from content_factory.services.supplier.finder import Finder
+from content_factory.services.supplier.frames import check_downloaded
 from content_factory.services.supplier.mcp import McpClient
 from content_factory.services.supplier.planning import plan_candidates
-from content_factory.services.supplier.quarantine import quarantine_path
 from content_factory.services.supplier.repository import Repository
-from content_factory.services.titles import extract_frames
 
 
 def _expired(deadline: float) -> bool:
     """Return whether the run deadline has passed."""
     return time.monotonic() >= deadline
-
-
-def _classifier_available(settings: ClassifierSettings, language: str) -> bool:
-    """Return whether both checks may run and warn once when they may not."""
-    if settings.enabled and settings.api_key is not None:
-        return True
-    reason = "CLASSIFIER_ENABLED=false" if not settings.enabled else "нет OPENAI_API_KEY"
-    logger.bind(language=language).warning("Классификатор видео отключён: {}", reason)
-    return False
-
-
-def _classifier_plan(
-    settings: ClassifierSettings | None,
-    language: str,
-) -> tuple[ClassifierSettings, bool]:
-    """Resolve the classifier switch of both checks."""
-    resolved = settings or load_classifier_settings()
-    return resolved, _classifier_available(resolved, language)
-
-
-def _description_reason(verdict: Verdict) -> str | None:
-    """Map the description verdict to the first rejection reason."""
-    if not verdict.language_ok:
-        return "classifier_language"
-    if verdict.children:
-        return "classifier_children"
-    if not verdict.adult:
-        return "classifier_adult"
-    if verdict.off_topic:
-        return "classifier_off_topic"
-    return None
-
-
-def _frame_reason(verdict: Verdict) -> str | None:
-    """Map the frame verdict to the first rejection reason."""
-    if verdict.children:
-        return "frame_children"
-    if verdict.off_topic or not verdict.adult:
-        return "frame_off_topic"
-    return None
-
-
-def _classify_approved(
-    cfg: SupplierConfig,
-    repo: Repository,
-    settings: ClassifierSettings,
-    counters: LanguageCounters,
-    checked: set[str],
-) -> None:
-    """Check every approved video once, independently of the filter budget.
-
-    The downloader takes any approved video, so limiting this check to the
-    remaining filter budget would let unchecked videos into the stock.
-    """
-    for video in repo.list_videos(STATUS_APPROVED, language=cfg.language):
-        if video.video_id in checked:
-            continue
-        checked.add(video.video_id)
-        if not video.description.strip():
-            continue
-        try:
-            verdict = classify_description(
-                cfg.language,
-                video.query,
-                video.description,
-                settings,
-            )
-        except LlmError as ex:
-            logger.bind(
-                video_id=video.video_id,
-                error=ex,
-                error_type=type(ex).__name__,
-            ).warning("Не удалось проверить описание {}", video.video_id)
-            continue
-        reason = _description_reason(verdict)
-        if reason is None:
-            continue
-        try:
-            repo.save_rejection(video, reason)
-        except SupplierError as ex:
-            logger.bind(
-                video_id=video.video_id,
-                error=ex,
-                error_type=type(ex).__name__,
-            ).error("Не удалось сохранить отказ {}", video.video_id)
-            continue
-        counters.classifier_rejected += 1
-        logger.bind(video_id=video.video_id, reason=reason).info(
-            "Видео {} отклонено: {}",
-            video.video_id,
-            reason,
-        )
 
 
 def _filter_pending(
@@ -181,130 +85,6 @@ def _download_approved(
     return refreshed, None, download_result
 
 
-def _extract(item: DownloadedVideo, repo: Repository) -> tuple[bytes, ...]:
-    """Extract frames of one downloaded video, treating a failure as no frames."""
-    try:
-        return extract_frames(Path(item.path), repo.video_duration(item.video.video_id))
-    except TitleError as ex:
-        logger.bind(
-            video_id=item.video.video_id,
-            error=ex,
-            error_type=type(ex).__name__,
-        ).warning("Не удалось извлечь кадры {}", item.video.video_id)
-        return ()
-
-
-def _frame_rejection(
-    repo: Repository,
-    item: DownloadedVideo,
-    settings: ClassifierSettings,
-) -> str | None:
-    """Check frames of one item and return its rejection reason, if any."""
-    frames = _extract(item, repo)
-    if not frames:
-        return "frame_check_unavailable"
-    try:
-        verdict = classify_frames(frames, settings)
-    except LlmError as ex:
-        logger.bind(
-            video_id=item.video.video_id,
-            error=ex,
-            error_type=type(ex).__name__,
-        ).warning("Не удалось проверить кадры {}", item.video.video_id)
-        return "frame_check_unavailable"
-    return _frame_reason(verdict)
-
-
-def _quarantine(cfg: SupplierConfig, path: Path) -> Path | None:
-    """Move a file outside the content root so the stock never sees it."""
-    destination = quarantine_path(cfg.db_path, cfg.language, path.name)
-    try:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        path.replace(destination)
-    except OSError as ex:
-        logger.bind(error=ex, error_type=type(ex).__name__).error(
-            "Не удалось перенести {} в карантин",
-            path,
-        )
-        return None
-    return destination
-
-
-def _discard(
-    cfg: SupplierConfig,
-    repo: Repository,
-    item: DownloadedVideo,
-    reason: str,
-) -> None:
-    """Remove the file from the stock first, then the download row.
-
-    A file that cannot be deleted is moved to quarantine outside the content
-    root. When neither works the database row stays untouched and the run
-    fails, so the next tick can retry instead of silently serving the file.
-    """
-    path = Path(item.path)
-    quarantined: Path | None = None
-    try:
-        path.unlink(missing_ok=True)
-        removed = not path.exists()
-    except OSError as ex:
-        logger.bind(
-            video_id=item.video.video_id,
-            error=ex,
-            error_type=type(ex).__name__,
-        ).warning("Не удалось удалить файл {}, переношу в карантин", path)
-        if path.exists():
-            quarantined = _quarantine(cfg, path)
-        removed = quarantined is not None or not path.exists()
-    if not removed:
-        logger.bind(video_id=item.video.video_id, path=path).error(
-            "Файл {} остался в стоке: видео {} не помечено отклонённым",
-            path,
-            item.video.video_id,
-        )
-        raise SupplierError(f"не удалось убрать файл {path} из стока")
-    try:
-        repo.remove_download(item.video.video_id, reason)
-    except SupplierError as ex:
-        logger.bind(
-            video_id=item.video.video_id,
-            error=ex,
-            error_type=type(ex).__name__,
-        ).error("Не удалось удалить скачивание {}", item.video.video_id)
-    if quarantined is None:
-        logger.bind(video_id=item.video.video_id, reason=reason).info(
-            "Видео {} удалено: {}",
-            item.video.video_id,
-            reason,
-        )
-    else:
-        logger.bind(video_id=item.video.video_id, reason=reason).info(
-            "Видео {} убрано из стока в карантин {}: {}",
-            item.video.video_id,
-            quarantined,
-            reason,
-        )
-
-
-def _check_downloaded(
-    cfg: SupplierConfig,
-    repo: Repository,
-    items: Sequence[DownloadedVideo],
-    settings: ClassifierSettings,
-    counters: LanguageCounters,
-) -> int:
-    """Check frames of downloaded videos and remove every rejected one."""
-    rejected = 0
-    for item in items:
-        reason = _frame_rejection(repo, item, settings)
-        if reason is None:
-            continue
-        _discard(cfg, repo, item, reason)
-        counters.frame_rejected += 1
-        rejected += 1
-    return rejected
-
-
 def _download_and_check(
     cfg: SupplierConfig,
     repo: Repository,
@@ -328,8 +108,10 @@ def _download_and_check(
     )
     if stopped is not None or not check_frames:
         return need, stopped
-    removed = _check_downloaded(cfg, repo, downloads.downloaded, settings, counters)
+    checked = check_downloaded(cfg, repo, downloads.downloaded, settings)
+    removed = checked.rejected + checked.retried
     if removed:
+        counters.frame_rejected += checked.rejected
         counters.downloaded -= removed
         need = max(0, target - repo.downloaded_count(cfg.language))
     return need, None
@@ -417,7 +199,7 @@ def run_language(
     if need <= 0:
         return LanguageResult(downloaded=0, stop_reason=StopReason.TARGET_REACHED)
 
-    classifier, enabled = _classifier_plan(classifier_settings, cfg.language)
+    classifier, enabled = resolve_classifier(classifier_settings, cfg.language)
 
     finder = Finder(cfg, repo, mcp)
     filter_stage = Filter(cfg, repo)
@@ -435,7 +217,12 @@ def run_language(
             return counters.result(stopped)
 
         if enabled:
-            _classify_approved(cfg, repo, classifier, counters, checked)
+            counters.classifier_rejected += check_approved_descriptions(
+                cfg,
+                repo,
+                classifier,
+                checked,
+            )
 
         need, stopped = _download_and_check(
             cfg,

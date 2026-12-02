@@ -60,10 +60,12 @@ class FilterConfig:
 class DownloadConfig:
     """Download stage limits and pacing.
 
+    ``max`` caps the queue rows one download tick claims across languages;
     ``pause`` is applied inside every worker after its download.
     """
 
     workers: int
+    max: int
     pause: float
 
 

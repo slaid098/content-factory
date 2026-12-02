@@ -106,7 +106,7 @@ def make_runtime(**overrides: object) -> RuntimeConfig:
         session=SessionConfig(queries=5, duration=900.0),
         search=SearchConfig(max_queries=10, pause=0.0, scrolls=0),
         filter=FilterConfig(max=100, pause=0.0),
-        download=DownloadConfig(workers=1, pause=0.0),
+        download=DownloadConfig(workers=1, max=10, pause=0.0),
         captcha=CaptchaConfig(streak=3, pause=1800.0, long_pause=21600.0),
         alerts=AlertsConfig(cooldown=3600.0),
         languages={

@@ -72,3 +72,11 @@ class DownloadedVideo:
     path: str
     sha256: str
     size: int
+
+
+@dataclass(frozen=True, slots=True)
+class QueuedVideo:
+    """One video queue row with the status it had when it was claimed."""
+
+    video: Video
+    status: str

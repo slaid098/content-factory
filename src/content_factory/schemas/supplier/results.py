@@ -61,6 +61,45 @@ class DownloadResult:
 
 
 @dataclass(frozen=True, slots=True)
+class FrameBatch:
+    """Outcome of checking the frames of downloaded videos.
+
+    ``rejected`` files left the stock with a reason, ``retried`` files went
+    back to the queue because the frame model was unavailable.
+    """
+
+    rejected: int = 0
+    retried: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class BatchReport:
+    """Outcome of one queue-backed supplier tick.
+
+    ``taken`` rows were leased, ``produced`` rows reached a final state and
+    ``skipped`` rows returned to the queue. ``failed`` counts permanent row
+    failures such as a deleted video, not a crashed tick.
+    """
+
+    taken: int = 0
+    produced: int = 0
+    skipped: int = 0
+    failed: int = 0
+
+    def code(self) -> str:
+        """Return a short flow result code."""
+        if self.taken == 0:
+            return "empty"
+        if self.failed and self.produced == self.failed:
+            return f"failed:{self.failed}"
+        if self.failed:
+            return f"partial:{self.produced}/{self.failed}"
+        if self.produced == 0:
+            return f"skipped:{self.skipped}"
+        return f"done:{self.produced}"
+
+
+@dataclass(frozen=True, slots=True)
 class Verdict:
     """One classifier answer about a video.
 

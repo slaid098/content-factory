@@ -14,7 +14,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "search": {"max_queries": 30, "pause": "45s", "scrolls": 8},
     "session": {"queries": 5, "duration": "15m"},
     "filter": {"max": 60, "pause": "20s"},
-    "download": {"workers": 2, "pause": "10s"},
+    "download": {"workers": 2, "max": 60, "pause": "10s"},
     "captcha": {"streak": 3, "pause": "2h", "long_pause": "6h"},
     "alerts": {"cooldown": "6h"},
     "generator": {"target": 20, "refill_at": 2},
@@ -59,6 +59,8 @@ filter:
   pause: "20s"
 
 download:
+  # Сколько строк очереди скачивания брать за тик, суммарно по языкам.
+  max: 60
   # Сколько видео скачивать параллельно.
   workers: 2
   # Пауза после скачивания в каждом потоке.

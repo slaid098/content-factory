@@ -1,0 +1,109 @@
+"""Server-only download tick: files, frames and stock deficit.
+
+The tick claims a batch of ``approved`` rows and downloads them only when the
+language still has a deficit. A language without a deficit keeps its rows in
+the queue. Downloaded files pass the frame gate; a rejected file leaves the
+stock, and a video whose frames could not be checked returns to the queue for
+the next tick.
+"""
+
+from __future__ import annotations
+
+import time
+from datetime import datetime
+from pathlib import Path
+
+from content_factory.config.settings import ClassifierSettings, SupplierSettings
+from content_factory.constants import CONTENT_DIR, DB_DIR, DB_FILENAME
+from content_factory.schemas.config.runtime import RuntimeConfig
+from content_factory.schemas.supplier.results import BatchReport
+from content_factory.schemas.supplier.video import STATUS_APPROVED, STATUS_DOWNLOADED
+from content_factory.services.planner.service import plan_production
+from content_factory.services.stock.service import count_general_stock
+from content_factory.services.supplier.batch import (
+    build_report,
+    group_by_language,
+    language_config,
+    lease_ttl,
+)
+from content_factory.services.supplier.descriptions import resolve_classifier
+from content_factory.services.supplier.downloader import download_videos
+from content_factory.services.supplier.frames import check_downloaded
+from content_factory.services.supplier.repository import Repository
+
+
+def download_batch(
+    *,
+    data_dir: Path,
+    runtime: RuntimeConfig,
+    supplier_settings: SupplierSettings,
+    now: datetime,
+    owner: str,
+    classifier_settings: ClassifierSettings | None = None,
+    deadline: float | None = None,
+) -> BatchReport:
+    """Download one batch of approved videos and return the tick counters.
+
+    Languages are planned from the current general stock, so a row of a
+    language that already reached its target is not downloaded. The frame
+    check runs right after the download: a rejected file leaves the stock,
+    an unavailable Clef returns the video to the approved queue.
+
+    Args:
+        data_dir: Root ``app_data`` directory.
+        runtime: Runtime limits, including the download batch and tick
+            duration.
+        supplier_settings: Supplier environment settings for the per-language
+            config.
+        now: Current aware UTC time used by the lease.
+        owner: Identifier of this tick; only its own rows are released.
+        classifier_settings: Frame classifier settings; ``None`` reads the
+            environment.
+        deadline: Monotonic deadline; ``None`` uses ``runtime.run.max_duration``
+            from now.
+
+    Returns:
+        Counters of taken, produced, skipped and failed rows.
+    """
+    db_path = data_dir / DB_DIR / DB_FILENAME
+    repo = Repository(db_path)
+    claimed = repo.claim(
+        STATUS_APPROVED,
+        limit=runtime.download.max,
+        owner=owner,
+        now=now,
+        ttl=lease_ttl(runtime),
+    )
+    if not claimed:
+        return BatchReport()
+
+    ids = [item.video_id for item in claimed]
+    try:
+        queued = repo.queued_videos(ids)
+        counts = count_general_stock(data_dir / CONTENT_DIR, runtime.languages)
+        plan = plan_production(counts, runtime.languages, runtime.run.batch)
+        end = deadline if deadline is not None else time.monotonic() + runtime.run.max_duration
+        for language, rows in group_by_language(queued).items():
+            amount = plan.get(language, 0)
+            if amount <= 0:
+                continue
+            if time.monotonic() >= end:
+                break
+            cfg = language_config(data_dir, runtime, supplier_settings, db_path, language)
+            classifier, enabled = resolve_classifier(classifier_settings, language)
+            videos = [row.video for row in rows[:amount]]
+            result = download_videos(cfg, videos, repo, limit=amount)
+            if enabled and result.downloaded:
+                check_downloaded(
+                    cfg,
+                    repo,
+                    result.downloaded,
+                    classifier,
+                    requeue_unavailable=True,
+                )
+        return build_report(repo, ids, produced=(STATUS_DOWNLOADED,))
+    finally:
+        repo.release(ids, owner=owner)
+
+
+__all__ = ["download_batch"]
