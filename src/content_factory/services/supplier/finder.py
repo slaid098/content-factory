@@ -7,17 +7,25 @@ import re
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from urllib.parse import urlsplit
 
 from loguru import logger
 
-from content_factory.exceptions.errors import SupplierError
+from content_factory.config.settings import ClassifierSettings, load_classifier_settings
+from content_factory.exceptions.errors import ConfigError, SupplierError
+from content_factory.schemas.supplier.captcha import CaptchaKind, CaptchaVerdict
 from content_factory.schemas.supplier.ports import FoundSink
 from content_factory.schemas.supplier.progress import FindTotals, QueryStats
 from content_factory.schemas.supplier.results import FindResult
 from content_factory.schemas.supplier.search import QuerySpec, SearchCard
 from content_factory.schemas.supplier.settings import SupplierConfig
 from content_factory.schemas.supplier.video import Video
+from content_factory.services.supplier.captcha import classify_page
+from content_factory.services.supplier.captcha import (
+    looks_like_captcha_text as _looks_like_captcha_text,
+)
+from content_factory.services.supplier.captcha import (
+    looks_like_captcha_url as _looks_like_captcha_url,
+)
 from content_factory.services.supplier.mcp import McpClient
 from content_factory.services.supplier.mcp_session import McpSession
 
@@ -35,15 +43,6 @@ _CAPTCHA_EXTRA_PAUSE_MIN = 20.0
 _CAPTCHA_EXTRA_PAUSE_MAX = 40.0
 _HUMAN_IDLE_CHUNK_MIN = 8.0
 _HUMAN_IDLE_CHUNK_MAX = 14.0
-
-_CAPTCHA_TEXT_MARKERS = (
-    "verify to continue",
-    "verify you are human",
-    "подтвердите, что вы не робот",
-    "пройдите проверку",
-    "подтвердите свою личность",
-)
-_CAPTCHA_URL_PATHS = ("/verify", "/captcha")
 
 _HREF_RE = re.compile(r'href="([^"]*)"')
 # MCP отдаёт ref либо коротким ``rN``, либо 32-символьным hex-id элемента.
@@ -120,19 +119,6 @@ def parse_video_url(url: str) -> tuple[str, str] | None:
     return match.group(1), match.group(2)
 
 
-def _looks_like_captcha_text(text: str) -> bool:
-    lowered = text.lower()
-    return any(marker in lowered for marker in _CAPTCHA_TEXT_MARKERS)
-
-
-def _looks_like_captcha_url(url: str) -> bool:
-    try:
-        path = urlsplit(url).path.lower()
-    except ValueError:
-        return False
-    return any(marker in path for marker in _CAPTCHA_URL_PATHS)
-
-
 def _current_url(session: McpSession) -> str:
     try:
         return session.url()
@@ -150,6 +136,44 @@ def _is_captcha_page(session: McpSession) -> bool:
         text_max_length=200,
     )
     return _looks_like_captcha_text(dom)
+
+
+def _load_classifier_settings() -> ClassifierSettings | None:
+    """Read the classifier settings once and keep a broken environment non-fatal."""
+    try:
+        return load_classifier_settings()
+    except ConfigError as ex:
+        logger.bind(error_type=type(ex).__name__).warning(
+            "Настройки классификатора страницы недоступны: {}", ex
+        )
+        return None
+
+
+def _classify_page_after_timeout(
+    session: McpSession,
+    settings: ClassifierSettings | None,
+) -> CaptchaVerdict:
+    """Classify the page after the card wait failed; never raises."""
+    if settings is None:
+        return CaptchaVerdict(CaptchaKind.UNAVAILABLE, 0.0)
+    url = _current_url(session)
+    try:
+        dom = session.get_dom(
+            max_depth=10,
+            max_children=50,
+            max_output_chars=30_000,
+            text_max_length=200,
+        )
+    except SupplierError:
+        dom = ""
+    try:
+        png = session.screenshot()
+    except SupplierError as ex:
+        logger.bind(error=ex, error_type=type(ex).__name__).warning(
+            "Не удалось снять скриншот страницы для классификации"
+        )
+        return CaptchaVerdict(CaptchaKind.UNAVAILABLE, 0.0)
+    return classify_page(url, dom, png, settings)
 
 
 def _sleep_human(session: McpSession, seconds: float) -> None:
@@ -255,6 +279,7 @@ def _open_search(
     session: McpSession,
     spec: QuerySpec,
     stats: QueryStats,
+    classifier: ClassifierSettings | None,
 ) -> bool:
     """Ввести запрос в строку поиска и дождаться первой выдачи."""
     if not _open_search_field(session, spec):
@@ -271,20 +296,44 @@ def _open_search(
             "Не удалось ввести запрос «{}»", spec.query
         )
         return False
-    return _await_cards(session, spec, stats)
+    return _await_cards(session, spec, stats, classifier)
 
 
-def _await_cards(session: McpSession, spec: QuerySpec, stats: QueryStats) -> bool:
-    """Дождаться карточек выдачи; капча поднимает сигнал остановки."""
+def _await_cards(
+    session: McpSession,
+    spec: QuerySpec,
+    stats: QueryStats,
+    classifier: ClassifierSettings | None,
+) -> bool:
+    """Wait for the result cards and classify the page when they never come.
+
+    An explicit captcha in the URL or the text stops the query as before. A
+    card timeout takes exactly one screenshot and asks Clef; an empty page is
+    counted as ``empty``, a page Clef cannot judge as ``unavailable``. Neither
+    raises: the next query or the next tick continues the work.
+    """
     try:
         session.wait_for_selector(_CARD_SELECTOR, timeout_ms=20_000)
     except SupplierError:
         if _is_captcha_page(session):
             raise _CaptchaDetected(stats) from None
-        stats.errors += 1
-        logger.bind(query=spec.query).warning(
-            "По запросу «{}» не появилось ни одной карточки", spec.query
-        )
+        settings = classifier if classifier is not None else _load_classifier_settings()
+        verdict = _classify_page_after_timeout(session, settings)
+        if verdict.kind is CaptchaKind.CAPTCHA:
+            logger.bind(query=spec.query, score=verdict.score).warning(
+                "Скриншот страницы по запросу «{}» показывает капчу", spec.query
+            )
+            raise _CaptchaDetected(stats) from None
+        if verdict.kind is CaptchaKind.EMPTY:
+            stats.empty += 1
+            logger.bind(query=spec.query, kind=verdict.kind.value, score=verdict.score).info(
+                "По запросу «{}» страница пуста, а не заблокирована", spec.query
+            )
+        else:
+            stats.unavailable += 1
+            logger.bind(query=spec.query, kind=verdict.kind.value, score=verdict.score).warning(
+                "По запросу «{}» не удалось классифицировать страницу", spec.query
+            )
         return False
     return True
 
@@ -357,9 +406,10 @@ def _crawl_query(
     sink: FoundSink,
     limit: int,
     deadline: float,
+    classifier: ClassifierSettings | None,
 ) -> QueryStats:
     stats = QueryStats()
-    if not _open_search(session, spec, stats):
+    if not _open_search(session, spec, stats, classifier):
         return stats
 
     scrolls = 0
@@ -397,10 +447,11 @@ def _crawl_one(
     limit: int,
     totals: FindTotals,
     deadline: float,
+    classifier: ClassifierSettings | None,
 ) -> bool:
     """Crawl one query and absorb its counters; False means captcha stop."""
     try:
-        stats = _crawl_query(cfg, session, spec, seen, sink, limit, deadline)
+        stats = _crawl_query(cfg, session, spec, seen, sink, limit, deadline, classifier)
     except _CaptchaDetected as exc:
         totals.absorb(exc.stats)
         totals.captcha = True
@@ -419,12 +470,14 @@ def _crawl_one(
 
     totals.absorb(stats)
     logger.bind(query=spec.query).info(
-        "Запрос «{}»: links={}, stored={}, dup={}, errors={}",
+        "Запрос «{}»: links={}, stored={}, dup={}, errors={}, empty={}, unavailable={}",
         spec.query,
         stats.links_seen,
         stats.found,
         stats.duplicates,
         stats.errors,
+        stats.empty,
+        stats.unavailable,
     )
     return True
 
@@ -437,6 +490,7 @@ def find_videos(
     mcp: McpClient,
     *,
     deadline: float,
+    classifier_settings: ClassifierSettings | None = None,
 ) -> FindResult:
     """Собрать видео из поисковой ленты TikTok.
 
@@ -451,6 +505,8 @@ def find_videos(
         sink: Получатель найденных видео.
         mcp: Открытый клиент BitBrowser MCP.
         deadline: Момент ``time.monotonic()``, после которого работать нельзя.
+        classifier_settings: Настройки Клева для классификации страницы; без
+            них читаются из окружения при первом таймауте карточек.
 
     Returns:
         Счётчики прогона и признак капчи.
@@ -481,7 +537,17 @@ def find_videos(
     ):
         spec = queries[index]
         index += 1
-        if not _crawl_one(cfg, session, spec, seen, sink, limit - totals.found, totals, deadline):
+        if not _crawl_one(
+            cfg,
+            session,
+            spec,
+            seen,
+            sink,
+            limit - totals.found,
+            totals,
+            deadline,
+            classifier_settings,
+        ):
             break
         if totals.found >= limit or time.monotonic() >= deadline:
             break
@@ -509,6 +575,7 @@ class Finder:
         cfg: SupplierConfig,
         sink: FoundSink,
         mcp: McpClient,
+        classifier_settings: ClassifierSettings | None = None,
     ) -> None:
         """Создать этап поиска.
 
@@ -516,10 +583,13 @@ class Finder:
             cfg: Настройки поставщика.
             sink: Получатель найденных видео.
             mcp: Открытый клиент BitBrowser MCP.
+            classifier_settings: Настройки Клева для классификации страницы;
+                без них читаются из окружения при первом таймауте карточек.
         """
         self._cfg = cfg
         self._sink = sink
         self._mcp = mcp
+        self._classifier_settings = classifier_settings
 
     def find(self, queries: Sequence[QuerySpec], limit: int, deadline: float) -> FindResult:
         """Выполнить одну порцию поиска.
@@ -539,4 +609,5 @@ class Finder:
             self._sink,
             self._mcp,
             deadline=deadline,
+            classifier_settings=self._classifier_settings,
         )

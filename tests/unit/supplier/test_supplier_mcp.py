@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import urllib.error
@@ -233,6 +234,49 @@ def test_url_and_title(monkeypatch: pytest.MonkeyPatch) -> None:
     title_requests = _patch_urlopen(monkeypatch, {"title": "TikTok"})
     assert client.session("p").title() == "TikTok"
     _assert_request(title_requests[0], "GET", "/api/v1/sessions/p/title")
+
+
+def test_screenshot_returns_the_decoded_png(monkeypatch: pytest.MonkeyPatch) -> None:
+    png = b"\x89PNG\r\n\x1a\npayload"
+    requests = _patch_urlopen(
+        monkeypatch,
+        {"base64": base64.b64encode(png).decode("ascii"), "mime_type": "image/png"},
+    )
+
+    assert _session().screenshot() == png
+    _assert_request(requests[0], "POST", "/api/v1/sessions/p/screenshot")
+    assert _body(requests[0]) == {"full_page": False, "ref": None}
+
+
+def test_screenshot_passes_full_page_and_ref(monkeypatch: pytest.MonkeyPatch) -> None:
+    png = b"png"
+    requests = _patch_urlopen(
+        monkeypatch,
+        {"base64": base64.b64encode(png).decode("ascii"), "mime_type": "image/png"},
+    )
+
+    assert _session().screenshot(full_page=True, ref="r1") == png
+    assert _body(requests[0]) == {"full_page": True, "ref": "r1"}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"base64": base64.b64encode(b"png").decode("ascii"), "mime_type": "image/jpeg"},
+        {"base64": base64.b64encode(b"png").decode("ascii")},
+        {"mime_type": "image/png"},
+        {"base64": "", "mime_type": "image/png"},
+        {"base64": "not base64!!", "mime_type": "image/png"},
+    ],
+)
+def test_screenshot_rejects_an_unusable_payload(
+    monkeypatch: pytest.MonkeyPatch,
+    payload: object,
+) -> None:
+    _patch_urlopen(monkeypatch, payload)
+
+    with pytest.raises(SupplierError, match="screenshot"):
+        _session().screenshot()
 
 
 def test_status(monkeypatch: pytest.MonkeyPatch) -> None:

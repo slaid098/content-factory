@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+
 from content_factory.exceptions.errors import SupplierError
 from content_factory.services.supplier.mcp_transport import McpTransport
 
@@ -191,6 +194,44 @@ class McpSession:
         """Вернуть заголовок текущей страницы."""
         response = self._transport.request("GET", self._path("title"))
         return _as_text(response.get("title"))
+
+    def screenshot(
+        self,
+        full_page: bool = False,
+        ref: str | None = None,
+    ) -> bytes:
+        """Return a PNG screenshot of the page or of one element.
+
+        Args:
+            full_page: Capture the whole page instead of the viewport.
+            ref: Element reference to capture instead of the page.
+
+        Returns:
+            Decoded PNG bytes.
+
+        Raises:
+            SupplierError: The action failed, the MIME type is not
+                ``image/png``, the base64 payload is invalid or the image is
+                empty. The payload never reaches the message.
+        """
+        response = self._transport.request(
+            "POST",
+            self._path("screenshot"),
+            {"full_page": full_page, "ref": ref},
+        )
+        mime_type = response.get("mime_type")
+        if mime_type != "image/png":
+            raise SupplierError(f"MCP screenshot returned unsupported MIME type: {mime_type!r}")
+        encoded = response.get("base64")
+        if not isinstance(encoded, str) or not encoded:
+            raise SupplierError("MCP screenshot returned no image")
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError) as ex:
+            raise SupplierError("MCP screenshot returned invalid base64") from ex
+        if not raw:
+            raise SupplierError("MCP screenshot returned an empty image")
+        return raw
 
     def status(self) -> dict[str, object]:
         """Вернуть payload статуса сессии."""
