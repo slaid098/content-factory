@@ -81,14 +81,17 @@ _VIDEO_COLUMNS = (
     ("lease_owner", "ALTER TABLE videos ADD COLUMN lease_owner TEXT"),
 )
 
-_INDEXES = (
-    "CREATE INDEX IF NOT EXISTS idx_videos_lease ON videos(status, lease_until)",
-    "CREATE INDEX IF NOT EXISTS idx_flow_runs_flow ON flow_runs(flow, started_at)",
-)
+_VIDEO_LEASE_INDEX = "CREATE INDEX IF NOT EXISTS idx_videos_lease ON videos(status, lease_until)"
+
+_FLOW_RUNS_INDEX = "CREATE INDEX IF NOT EXISTS idx_flow_runs_flow ON flow_runs(flow, started_at)"
 
 
 def apply(connection: Connection) -> None:
     """Create the runtime tables and extend the video queue.
+
+    A legacy database may record ``0001`` without the ``videos`` table; the
+    video columns and the lease index are then skipped, because the rest of
+    the migration does not depend on them.
 
     Args:
         connection: Open connection whose backend is SQLite or PostgreSQL.
@@ -98,10 +101,11 @@ def apply(connection: Connection) -> None:
     connection.execute(_CYCLE_QUERIES)
     connection.execute(_FLOW_RUNS.format(row_id=row_id))
     connection.execute(_FLOW_STATE)
-    for column, statement in _VIDEO_COLUMNS:
-        _add_missing_column(connection, column=column, statement=statement)
-    for statement in _INDEXES:
-        connection.execute(statement)
+    if connection.has_table("videos"):
+        for column, statement in _VIDEO_COLUMNS:
+            _add_missing_column(connection, column=column, statement=statement)
+        connection.execute(_VIDEO_LEASE_INDEX)
+    connection.execute(_FLOW_RUNS_INDEX)
 
 
 def _row_id(dialect: str) -> str:

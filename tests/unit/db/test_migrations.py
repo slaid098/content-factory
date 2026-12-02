@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -245,5 +246,31 @@ def test_supplier_runtime_migration_keeps_legacy_videos(tmp_path: Path) -> None:
                 "INSERT INTO supplier_cycle_queries (cycle_id, language, query) VALUES (?, ?, ?)",
                 (1, "ru", "q"),
             )
+    finally:
+        connection.close()
+
+
+def test_supplier_runtime_migration_skips_a_missing_videos_table(tmp_path: Path) -> None:
+    db_path = tmp_path / "db" / "db.sqlite3"
+    db_path.parent.mkdir(parents=True)
+    legacy = sqlite3.connect(db_path)
+    try:
+        legacy.execute(
+            "CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)"
+        )
+        legacy.executemany(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+            [(f"{version:04d}", "2026-11-24T12:00:00+00:00") for version in range(1, 12)],
+        )
+        legacy.commit()
+    finally:
+        legacy.close()
+
+    connection = connect(db_path)
+    try:
+        assert connection.has_table("videos") is False
+        for table in ("supplier_cycles", "supplier_cycle_queries", "flow_runs", "flow_state"):
+            assert connection.has_table(table) is True
+        assert "0012" in applied_versions(connection)
     finally:
         connection.close()

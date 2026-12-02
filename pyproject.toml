@@ -266,6 +266,19 @@ check_id = "dead_module"
 path = "src/content_factory/db/migrations/0011_supplier_queries.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
 
+[[tool.audit.ignore]]
+check_id = "dead_module"
+path = "src/content_factory/db/migrations/0012_supplier_runtime.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
+# Цикл добора и его запросы объявлены контрактом issue #232 вместе с
+# таблицами supplier_cycles и supplier_cycle_queries; их потребитель —
+# статистика цикла, которая появится отдельной задачей.
+[[tool.audit.ignore]]
+check_id = "dead_public_name"
+path = "src/content_factory/schemas/supplier/runtime.py"
+reason = "DTO цикла объявлены контрактом issue #232, потребитель — шаг анализа цикла"
+
 # apply любой миграции — три строки: docstring, execute и __all__-константа.
 # Общий helper связал бы независимые версии схемы общей точкой правки.
 [[tool.audit.ignore]]
