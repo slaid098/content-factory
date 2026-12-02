@@ -255,4 +255,15 @@ if ! docker compose run --rm --no-deps worker prefect deploy --all; then
     warn "prefect deploy --all завершился ошибкой; контейнеры уже обновлены"
 fi
 
+# stock_topup больше нет в prefect.yaml, поэтому `prefect deploy --all` его не
+# обновит и не удалит. Удаляем точечно, не трогая остальные deployment;
+# отсутствие старого deployment или недоступный Prefect деплой не отменяют.
+log "удаление устаревшего deployment stock_topup"
+if docker compose run --rm --no-deps worker \
+    prefect --no-prompt deployment delete --name "stock_topup/stock_topup"; then
+    log "устаревший deployment stock_topup удалён"
+else
+    warn "deployment stock_topup не удалён (нет в Prefect или ошибка); продолжаю"
+fi
+
 log "деплой $sha завершён (${IMAGE}:${tag})"

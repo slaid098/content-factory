@@ -259,6 +259,7 @@ def test_deploy_script_contract() -> None:
     assert "http://127.0.0.1:8000/api/v1/stock" in script
     assert 'export IMAGE_TAG="$previous_tag"' in script
     assert "prefect deploy --all" in script
+    assert 'prefect --no-prompt deployment delete --name "stock_topup/stock_topup"' in script
     assert "EUID != 0" in script
     assert "exit 2" in script
     assert "set -x" not in script
@@ -363,23 +364,31 @@ def _deployment(name: str) -> dict[str, Any]:
     return next(deployment for deployment in deployments if deployment["name"] == name)
 
 
-def test_prefect_deployment_contract() -> None:
-    deployment = _deployment("stock_topup")
+def test_prefect_supplier_deployments_contract() -> None:
+    expected = {
+        "collect": ("src/content_factory/flows/collect/flow.py:collect", "collect"),
+        "filter": ("src/content_factory/flows/filter/flow.py:filter_batch", "filter_batch"),
+        "download": ("src/content_factory/flows/download/flow.py:download_batch", "download_batch"),
+        "queries": ("src/content_factory/flows/queries/flow.py:queries", "queries"),
+    }
 
-    assert deployment["entrypoint"] == "src/content_factory/flows/stock_topup/flow.py:stock_topup"
-    assert deployment["work_pool"]["name"] == "content-factory"
-    assert deployment["concurrency_limit"] == 1
-    assert deployment["schedules"] == [
-        {
-            "slug": "every-15-minutes",
-            "cron": "*/15 * * * *",
-            "timezone": "UTC",
-            "active": True,
-        }
-    ]
+    for name, (entrypoint, flow_name) in expected.items():
+        deployment = _deployment(name)
 
-    module = importlib.import_module("content_factory.flows.stock_topup.flow")
-    assert callable(module.stock_topup)
+        assert deployment["entrypoint"] == entrypoint
+        assert deployment["work_pool"]["name"] == "content-factory"
+        assert deployment["concurrency_limit"] == 1
+        assert deployment["schedules"] == [
+            {
+                "slug": "every-15-minutes",
+                "cron": "*/15 * * * *",
+                "timezone": "UTC",
+                "active": True,
+            }
+        ]
+
+        module = importlib.import_module(f"content_factory.flows.{name}.flow")
+        assert callable(getattr(module, flow_name))
 
 
 def test_prefect_titles_deployment_contract() -> None:
@@ -422,11 +431,14 @@ def test_prefect_profile_refill_deployment_contract() -> None:
     assert callable(module.profile_refill)
 
 
-def test_prefect_declares_nine_deployments() -> None:
+def test_prefect_declares_all_deployments() -> None:
     names = [deployment["name"] for deployment in _load("prefect.yaml")["deployments"]]
 
     assert names == [
-        "stock_topup",
+        "collect",
+        "filter",
+        "download",
+        "queries",
         "titles",
         "profile_refill",
         "generate_batch",

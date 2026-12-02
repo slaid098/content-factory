@@ -49,7 +49,7 @@ def start_run(conn: Connection, flow: str, *, now: datetime) -> int:
 
     Args:
         conn: Open connection to the operational database.
-        flow: Name of the flow such as ``stock_topup``.
+        flow: Name of the flow such as ``collect``.
         now: Current aware UTC time.
 
     Returns:

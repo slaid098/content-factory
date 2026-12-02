@@ -630,13 +630,15 @@ sudo docker compose run --rm --no-deps worker prefect deployment ls
 sudo docker compose logs -f worker
 ```
 
-`prefect.yaml` задаёт четыре deployment: `stock_topup` с cron `*/15 * * * *`,
-`titles` с cron `*/10 * * * *`, `profile_refill` с cron `*/15 * * * *` и
-`generate_batch` без расписания. Все используют pool `content-factory`, шаг
+`prefect.yaml` задаёт deployment всех шагов. У шагов поставщика `collect`,
+`filter`, `download` и `queries` cron `*/15 * * * *`; у `titles` —
+`*/10 * * * *`; у `profile_refill` — `*/15 * * * *`; `generate_batch` идёт без
+расписания. Все используют pool `content-factory`, шаг
 `set_working_directory` на `/app`, где в образе лежат `src/` и `prefect.yaml`;
-deployment не зависит от текущего каталога процесса. Cron `stock_topup` — это
-тик планировщика; решение о производстве принимает сам flow по
-`config.run.interval`, поэтому холостые тики выходят сразу.
+deployment не зависит от текущего каталога процесса. Cron — это тик
+планировщика: шаг сам решает по очереди, дефициту стока и
+`flow_state.paused_until`, делать ли работу, поэтому холостой тик выходит
+сразу.
 
 `profile_refill` — такой же тик планировщика. Он смотрит на профили
 генератора и запускает `generate_batch` для первого по id профиля с режимом
@@ -659,11 +661,12 @@ deployment не зависит от текущего каталога проце
   следующего старта воркера: `scripts/prefect_worker.py` закрывает раны
   воркера без heartbeat как `Crashed` перед `prefect worker start`.
 - `--limit 2` в команде сервиса `worker` (`compose.yaml`) — жёсткий кап
-  воркера, не зависящий от lease. Два слота нужны, чтобы долгий
-  `stock_topup` не блокировал тики `titles`: каждый deployment всё равно
-  выполняет не больше одного run, но два разных deployment могут идти
-  одновременно. Если Prefect всё же выдаст лишний run, воркер напишет
-  `Flow run limit reached` и не запустит его, пока не освободится слот.
+  воркера, не зависящий от lease. Два слота нужны, чтобы долгий шаг
+  поставщика (окно `collect` до `session.duration`) не блокировал тики
+  `titles`: каждый deployment всё равно выполняет не больше одного run, но
+  два разных deployment могут идти одновременно. Если Prefect всё же выдаст
+  лишний run, воркер напишет `Flow run limit reached` и не запустит его, пока
+  не освободится слот.
 
 Деплой может перезапустить `worker` и прервать активные run — это допустимо:
 после рестарта запускается не больше одного run на deployment. Второй
@@ -706,7 +709,11 @@ sudo -n /usr/local/sbin/content-factory-deploy <full-sha>
     Ошибка очистки пишется в лог и не отменяет уже состоявшийся деплой;
 11. best-effort запускает `docker compose run --rm --no-deps worker prefect
     deploy --all`: ошибка Prefect логируется, но не отменяет уже выполненный
-    `up -d`.
+    `up -d`;
+12. best-effort удаляет устаревший deployment `stock_topup` по полному имени
+    `stock_topup/stock_topup`, не трогая остальные deployment. Если Prefect
+    недоступен или старого deployment уже нет, скрипт пишет предупреждение и
+    завершается успешно.
 
 Очистка на шаге 10 ограничена репозиторием
 `ghcr.io/slaid098/content-factory`: образы других стеков на Linux 1 не

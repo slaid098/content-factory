@@ -7,12 +7,12 @@ from typing import Any
 DEFAULT_CONFIG: dict[str, Any] = {
     "run": {
         "batch": 20,
-        "interval": "6h",
+        "interval": "15m",
         "max_duration": "45m",
         "pause_between_languages": "5m",
     },
     "search": {"max_queries": 30, "pause": "45s", "scrolls": 8},
-    "session": {"queries": 5, "duration": "15m"},
+    "session": {"queries": 3, "duration": "5m"},
     "filter": {"max": 60, "pause": "20s"},
     "download": {"workers": 2, "max": 60, "pause": "10s"},
     "captcha": {"streak": 3, "pause": "2h", "long_pause": "6h"},
@@ -32,7 +32,7 @@ run:
   # Максимальный объём производства за один тик, видео.
   batch: 20
   # Как часто запускать производство.
-  interval: "6h"
+  interval: "15m"
   # Мягкий лимит одного запуска: проверяется между шагами производства.
   max_duration: "45m"
   # Пауза между языками внутри одного запуска.
@@ -48,9 +48,9 @@ search:
 
 session:
   # Сколько поисковых запросов выполнить за одну сессию поставщика.
-  queries: 5
+  queries: 3
   # Сколько времени длится одна сессия поставщика.
-  duration: "15m"
+  duration: "5m"
 
 filter:
   # Сколько найденных видео проверять фильтрами за запуск, суммарно по языкам.

@@ -10,21 +10,33 @@ from prefect import flow
 
 from content_factory.config.runtime import load_runtime_config
 from content_factory.config.settings import (
+    Settings,
     get_settings,
     load_supplier_settings,
     prepare_data_dirs,
 )
 from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
-from content_factory.db.supplier_runs import (
-    DONE,
-    EMPTY,
-    FAILED,
-    finish_run,
-    start_run,
-)
+from content_factory.db.runtime_state import load_state, save_state
+from content_factory.db.supplier_runs import DONE, EMPTY, FAILED
 from content_factory.exceptions.errors import SupplierError
-from content_factory.services.supplier import collect_window
+from content_factory.flows.shared.journal import empty_row, finish_row, start_row
+from content_factory.flows.shared.pauses import (
+    apply_action,
+    apply_failure,
+    clear_pause,
+    mark_tick_success,
+    read_pause,
+)
+from content_factory.schemas.config.runtime import RuntimeConfig
+from content_factory.schemas.supplier.collect import CollectOutcome, CollectResult
+from content_factory.schemas.supplier.results import BatchReport
+from content_factory.services.supplier import (
+    captcha_action,
+    clear_captcha,
+    record_captcha,
+)
+from content_factory.services.supplier.service import collect_window
 
 _FLOW = "collect"
 
@@ -33,21 +45,62 @@ _FLOW = "collect"
 def collect() -> str:
     """Run one collector window and journal the tick.
 
-    The flow owns only the tick around the window: it opens the run row,
-    calls the supplier door and closes the row with the window counters. The
-    schedule is not registered in ``prefect.yaml`` yet, so production keeps
-    running ``stock_topup`` as before. The journal connection is short-lived
-    and does not stay open for the whole browser window.
+    A captcha pauses the collector for an hour and the next one in a row for
+    a day; the pause lives in ``flow_state`` and ``runtime_state``, and the
+    flow returns instead of sleeping.
 
     Returns:
-        Collector outcome code: ``done``, ``enough_stock``, ``no_queries``,
-        ``profile_busy``, ``mcp_unavailable``, ``captcha`` or ``deadline``.
+        Outcome code: ``paused``, ``captcha_pause``, ``done``,
+        ``enough_stock``, ``no_queries``, ``profile_busy``,
+        ``mcp_unavailable``, ``captcha`` or ``deadline``.
     """
     settings = get_settings()
     prepare_data_dirs(settings)
     runtime = load_runtime_config(settings.data_dir / CONFIG_DIR / CONFIG_FILENAME)
     now = datetime.now(UTC)
-    run_id = _start_run(settings.data_dir, now)
+    db_path = settings.data_dir / DB_DIR / DB_FILENAME
+    pause = _pause_code(db_path, now)
+    if pause is not None:
+        empty_row(db_path, _FLOW, now)
+        return pause
+
+    result = _window(settings, runtime, now, db_path)
+    if result is None:
+        return "supplier_error"
+    _apply_outcome(result, settings=settings, runtime=runtime, db_path=db_path, now=now)
+    _log_result(result)
+    return result.outcome.value
+
+
+def _log_result(result: CollectResult) -> None:
+    """Log the finished window with its counters."""
+    logger.bind(
+        outcome=result.outcome.value,
+        queries_run=result.queries_run,
+        stored=result.stored,
+        dups=result.dups,
+        skipped=result.skipped,
+    ).info("Окно сборщика завершено: {}", result.outcome.value)
+
+
+def _pause_code(db_path: Path, now: datetime) -> str | None:
+    """Return the stored pause code that blocks the collector, if any."""
+    if _captcha_pause(db_path, now):
+        logger.bind(flow=_FLOW).info("Капча ещё блокирует сборщик")
+        return "captcha_pause"
+    if read_pause(db_path, _FLOW, now) is not None:
+        return "paused"
+    return None
+
+
+def _window(
+    settings: Settings,
+    runtime: RuntimeConfig,
+    now: datetime,
+    db_path: Path,
+) -> CollectResult | None:
+    """Run the window between the journal row and its closing status."""
+    run_id = start_row(db_path, _FLOW, now)
     try:
         result = collect_window(
             runtime=runtime,
@@ -56,74 +109,122 @@ def collect() -> str:
             now=now,
         )
     except SupplierError as ex:
-        _finish_run(
-            settings.data_dir,
-            run_id,
-            status=FAILED,
-            error=str(ex),
-        )
+        finish_row(db_path, run_id, report=BatchReport(), status=FAILED, error=str(ex))
         logger.bind(error=ex, error_type=type(ex).__name__).error("Сборщик упал")
-        return "supplier_error"
+        apply_failure(
+            db_path,
+            _FLOW,
+            error=ex,
+            settings=settings,
+            runtime=runtime,
+            now=now,
+        )
+        return None
     except Exception as ex:
-        _finish_run(
-            settings.data_dir,
+        finish_row(
+            db_path,
             run_id,
+            report=BatchReport(),
             status=FAILED,
             error=type(ex).__name__,
         )
+        apply_failure(
+            db_path,
+            _FLOW,
+            error=ex,
+            settings=settings,
+            runtime=runtime,
+            now=now,
+        )
         raise
-    _finish_run(
-        settings.data_dir,
+    finish_row(
+        db_path,
         run_id,
+        report=BatchReport(
+            taken=result.queries_run,
+            produced=result.stored,
+            skipped=result.skipped,
+        ),
         status=DONE if result.queries_run else EMPTY,
-        taken=result.queries_run,
-        produced=result.stored,
-        skipped=result.skipped,
     )
-    logger.bind(
-        outcome=result.outcome.value,
-        queries_run=result.queries_run,
-        stored=result.stored,
-        dups=result.dups,
-        skipped=result.skipped,
-    ).info("Окно сборщика завершено: {}", result.outcome.value)
-    return result.outcome.value
+    return result
 
 
-def _start_run(data_dir: Path, now: datetime) -> int:
-    """Open the journal row in its own short-lived connection."""
-    connection = connect(data_dir / DB_DIR / DB_FILENAME)
-    try:
-        return start_run(connection, _FLOW, now=now)
-    finally:
-        connection.close()
-
-
-def _finish_run(
-    data_dir: Path,
-    run_id: int,
+def _apply_outcome(
+    result: CollectResult,
     *,
-    status: str,
-    taken: int = 0,
-    produced: int = 0,
-    skipped: int = 0,
-    error: str | None = None,
+    settings: Settings,
+    runtime: RuntimeConfig,
+    db_path: Path,
+    now: datetime,
 ) -> None:
-    """Close the journal row in its own short-lived connection."""
-    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    """Fold the window outcome into the pauses, alerts and runtime state."""
+    if result.outcome is CollectOutcome.CAPTCHA:
+        _record_captcha(db_path, settings=settings, runtime=runtime, now=now)
+    elif result.outcome is CollectOutcome.DONE:
+        _record_recovery(db_path, now)
+    elif result.outcome is CollectOutcome.MCP_UNAVAILABLE:
+        apply_failure(
+            db_path,
+            _FLOW,
+            error=SupplierError("MCP call failed"),
+            settings=settings,
+            runtime=runtime,
+            now=now,
+        )
+
+
+def _record_captcha(
+    db_path: Path,
+    *,
+    settings: Settings,
+    runtime: RuntimeConfig,
+    now: datetime,
+) -> None:
+    """Pause the collector and alert with the current captcha streak."""
+    connection = connect(db_path)
     try:
-        finish_run(
+        state = load_state(connection)
+        action = captcha_action(streak=state.captcha_streak)
+        save_state(
             connection,
-            run_id,
-            now=datetime.now(UTC),
-            status=status,
-            taken=taken,
-            produced=produced,
-            skipped=skipped,
-            error=error,
+            record_captcha(state, now=now, pause_seconds=action.pause_seconds),
         )
     finally:
         connection.close()
+    apply_action(
+        db_path,
+        _FLOW,
+        action=action,
+        settings=settings,
+        runtime=runtime,
+        now=now,
+    )
+
+
+def _record_recovery(db_path: Path, now: datetime) -> None:
+    """Clear the captcha pause after a window that reached the search."""
+    connection = connect(db_path)
+    try:
+        state = load_state(connection)
+        fresh = clear_captcha(state)
+        if fresh != state:
+            save_state(connection, fresh)
+    finally:
+        connection.close()
+    clear_pause(db_path, _FLOW, now)
+    mark_tick_success(db_path, _FLOW, now)
+
+
+def _captcha_pause(db_path: Path, now: datetime) -> bool:
+    """Return whether ``runtime_state`` still blocks the collector."""
+    connection = connect(db_path)
+    try:
+        state = load_state(connection)
+    finally:
+        connection.close()
+    blocked = state.captcha_blocked_until
+    return blocked is not None and now < blocked
 
 
 __all__ = ["collect"]

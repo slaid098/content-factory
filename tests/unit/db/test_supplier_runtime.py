@@ -30,7 +30,7 @@ from content_factory.schemas.database.port import Connection
 
 _NOW = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
 _LATER = _NOW + timedelta(hours=1)
-_FLOW = "stock_topup"
+_FLOW = "collect"
 
 
 @pytest.fixture

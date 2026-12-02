@@ -9,6 +9,7 @@ before a file is taken.
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -82,11 +83,12 @@ def filter_batch(
         queued = repo.queued_videos(ids)
         sink = LeasedSink(repo, owner, STATUS_FOUND)
         end = deadline if deadline is not None else time.monotonic() + runtime.run.max_duration
+        broken = 0
         for language, rows in group_by_language(queued).items():
             if time.monotonic() >= end:
                 break
             cfg = language_config(data_dir, runtime, supplier_settings, db_path, language)
-            filter_videos(
+            outcome = filter_videos(
                 cfg,
                 [row.video for row in rows],
                 repo.decided_video_ids(),
@@ -95,12 +97,14 @@ def filter_batch(
                 probe=probe,
                 deadline=end,
             )
-        return build_report(
+            broken += outcome.broken
+        report = build_report(
             repo,
             ids,
             produced=(STATUS_APPROVED, STATUS_REJECTED, STATUS_FAILED),
             failed=(STATUS_FAILED,),
         )
+        return replace(report, broken=broken)
     finally:
         repo.release(ids, owner=owner)
 

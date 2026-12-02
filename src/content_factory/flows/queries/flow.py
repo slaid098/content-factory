@@ -25,8 +25,9 @@ from content_factory.db.supplier_runs import (
 )
 from content_factory.exceptions.errors import SupplierError
 from content_factory.exceptions.supplier import LlmError
+from content_factory.flows.shared.pauses import apply_failure
 from content_factory.schemas.supplier.tick import QueriesOutcome, QueriesTickResult
-from content_factory.services.supplier import run_queries_tick
+from content_factory.services.supplier.service import run_queries as run_queries_tick
 
 _FLOW = "queries"
 _WORKED = frozenset({QueriesOutcome.STARTED, QueriesOutcome.OPENED})
@@ -40,7 +41,7 @@ def queries() -> str:
     and closes the row with the outcome counters. Closing cycles, analysing
     one closed cycle and opening the next batch live in the capsule; a pause
     of the step is stored in ``flow_state`` and the flow returns instead of
-    sleeping. The schedule is not registered in ``prefect.yaml`` yet.
+    sleeping. ``prefect.yaml`` runs this deployment every 15 minutes.
 
     Returns:
         Outcome code: ``enough_stock``, ``paused``, ``cycle_open``,
@@ -51,6 +52,7 @@ def queries() -> str:
     runtime = load_runtime_config(settings.data_dir / CONFIG_DIR / CONFIG_FILENAME)
     query_settings = load_query_settings()
     now = datetime.now(UTC)
+    db_path = settings.data_dir / DB_DIR / DB_FILENAME
     run_id = _start_run(settings.data_dir, now)
     try:
         result = run_queries_tick(
@@ -61,12 +63,14 @@ def queries() -> str:
         )
     except LlmError as ex:
         _finish_run(settings.data_dir, run_id, status=FAILED, error=str(ex))
+        apply_failure(db_path, _FLOW, error=ex, settings=settings, runtime=runtime, now=now)
         logger.bind(error=ex, error_type=type(ex).__name__).warning(
             "LLM недоступен: цикл не тронут, повтор на следующем тике"
         )
         return "llm_error"
     except SupplierError as ex:
         _finish_run(settings.data_dir, run_id, status=FAILED, error=str(ex))
+        apply_failure(db_path, _FLOW, error=ex, settings=settings, runtime=runtime, now=now)
         logger.bind(error=ex, error_type=type(ex).__name__).error("Шаг запросов упал")
         return "supplier_error"
     except Exception as ex:

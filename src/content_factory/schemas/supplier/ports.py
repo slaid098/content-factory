@@ -9,14 +9,6 @@ from content_factory.schemas.supplier.results import FilterDecision
 from content_factory.schemas.supplier.video import DownloadedVideo, Video, VideoMetadata
 
 
-class FoundSink(Protocol):
-    """Destination for videos discovered in the search feed."""
-
-    def add_found(self, video: Video) -> bool:
-        """Save one found video and return whether it was new."""
-        ...
-
-
 class CollectedSink(Protocol):
     """Destination for cards collected by the cycle window."""
 

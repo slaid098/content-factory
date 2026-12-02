@@ -16,6 +16,7 @@ from content_factory.exceptions.supplier import LlmError
 from content_factory.flows.queries import flow as module
 from content_factory.schemas.notify.alert import AlertKind
 from content_factory.schemas.supplier.query import QueryBatch
+from content_factory.services.supplier import alerting
 from content_factory.services.supplier import queries_tick as tick
 
 
@@ -276,7 +277,7 @@ def test_three_zero_cycles_pause_both_steps_and_alert(
         alerts.append({"kind": kind, "text": text, **kwargs})
         return now
 
-    monkeypatch.setattr(tick, "send_critical", send)
+    monkeypatch.setattr(alerting, "send_critical", send)
 
     def fail(*args: object, **kwargs: object) -> QueryBatch:
         raise AssertionError("a zero streak must not generate queries")
@@ -313,7 +314,7 @@ def test_zero_pause_is_not_repeated_after_it_expires(
             index + 1,
             now - timedelta(hours=3 - index),
         )
-    monkeypatch.setattr(tick, "send_critical", lambda *args, **kwargs: now)
+    monkeypatch.setattr(alerting, "send_critical", lambda *args, **kwargs: now)
 
     module.queries.fn()
 
@@ -362,7 +363,7 @@ def test_no_valid_queries_alerts_without_a_pause(
         alerts.append(kind)
         return datetime.now(UTC)
 
-    monkeypatch.setattr(tick, "send_critical", send)
+    monkeypatch.setattr(alerting, "send_critical", send)
 
     result = module.queries.fn()
 

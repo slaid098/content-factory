@@ -20,7 +20,7 @@ from content_factory.config.settings import (
 )
 from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, DB_DIR, DB_FILENAME
 from content_factory.flows.shared.tick import run_tick
-from content_factory.services.supplier import run_filter_batch
+from content_factory.services.supplier.service import filter_batch as run_filter_batch
 
 _FLOW = "filter"
 
@@ -37,6 +37,8 @@ def filter_batch() -> str:
         flow=_FLOW,
         db_path=settings.data_dir / DB_DIR / DB_FILENAME,
         now=now,
+        settings=settings,
+        runtime=runtime,
         work=lambda: run_filter_batch(
             data_dir=settings.data_dir,
             runtime=runtime,

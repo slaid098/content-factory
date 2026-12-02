@@ -1,24 +1,10 @@
-"""Results returned by supplier stages and by one production run."""
+"""Results returned by supplier stages and by one queue tick."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import StrEnum
 
 from content_factory.schemas.supplier.video import DownloadedVideo, Video
-
-
-class StopReason(StrEnum):
-    """Why one production run stopped."""
-
-    ENOUGH_STOCK = "enough_stock"
-    TARGET_REACHED = "target_reached"
-    QUERIES_EXHAUSTED = "queries_exhausted"
-    CAPTCHA = "captcha"
-    NO_PROGRESS = "no_progress"
-    STOCK_SHORTFALL = "stock_shortfall"
-    DURATION_EXCEEDED = "duration_exceeded"
-    NO_QUERIES = "no_queries"
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,25 +16,17 @@ class FilterDecision:
 
 
 @dataclass(frozen=True, slots=True)
-class FindResult:
-    """Counters returned by one feed-only finder run."""
-
-    found: int = 0
-    duplicates: int = 0
-    queries_run: int = 0
-    links_seen: int = 0
-    errors: int = 0
-    captcha: bool = False
-    blocked_until: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class FilterResult:
-    """Counters returned by one filter run."""
+    """Counters returned by one filter run.
+
+    ``broken`` is a subset of ``rejected``: rows whose source link is gone for
+    good. ``failed`` rows keep their queue status and are retried.
+    """
 
     approved: tuple[Video, ...] = ()
     rejected: int = 0
     failed: int = 0
+    broken: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,13 +56,16 @@ class BatchReport:
 
     ``taken`` rows were leased, ``produced`` rows reached a final state and
     ``skipped`` rows returned to the queue. ``failed`` counts permanent row
-    failures such as a deleted video, not a crashed tick.
+    failures such as a deleted video, not a crashed tick. ``broken`` counts
+    rows rejected because their source link is gone; a wave of them pauses
+    the step that found them.
     """
 
     taken: int = 0
     produced: int = 0
     skipped: int = 0
     failed: int = 0
+    broken: int = 0
 
     def code(self) -> str:
         """Return a short flow result code."""
@@ -104,8 +85,8 @@ class Verdict:
     """One classifier answer about a video.
 
     ``adult`` is true when the topic is adult everyday life; ``language_ok``
-    is false only on an explicit sign of another language. The pipeline maps
-    these flags to rejection reasons.
+    is false only on an explicit sign of another language. The download tick
+    maps these flags to rejection reasons.
     """
 
     language_ok: bool
@@ -115,27 +96,11 @@ class Verdict:
     reason: str = ""
 
 
-@dataclass(frozen=True, slots=True)
-class LanguageResult:
-    """Outcome of one language inside a production run."""
-
-    downloaded: int
-    stop_reason: StopReason
-    blocked_until: str | None = None
-    found: int = 0
-    approved: int = 0
-    rejected: int = 0
-    failed: int = 0
-    queries_run: int = 0
-    classifier_rejected: int = 0
-    frame_rejected: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class ProduceResult:
-    """Outcome of one supplier production run over the language plan."""
-
-    produced_by_language: dict[str, int]
-    produced_total: int
-    stop_reason: StopReason
-    blocked_until: str | None = None
+__all__ = [
+    "BatchReport",
+    "DownloadResult",
+    "FilterDecision",
+    "FilterResult",
+    "FrameBatch",
+    "Verdict",
+]

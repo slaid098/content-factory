@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from tests.unit.supplier.supplier_helpers import make_runtime, make_supplier_settings
 
+from content_factory.config.settings import Settings
 from content_factory.constants import DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
 from content_factory.exceptions.errors import SupplierError
@@ -14,17 +15,17 @@ from content_factory.flows.collect import flow as module
 from content_factory.schemas.supplier.collect import CollectOutcome, CollectResult
 
 
-class _Settings:
-    def __init__(self, data_dir: Path) -> None:
-        self.data_dir = data_dir
-
-
 def _patch(
     monkeypatch: pytest.MonkeyPatch,
     data_dir: Path,
     window: object,
 ) -> None:
-    monkeypatch.setattr(module, "get_settings", lambda: _Settings(data_dir))
+    settings = Settings(
+        data_dir=data_dir,
+        telegram_bot_token=None,
+        telegram_chat_id=None,
+    )
+    monkeypatch.setattr(module, "get_settings", lambda: settings)
     monkeypatch.setattr(module, "load_runtime_config", lambda path: make_runtime())
     monkeypatch.setattr(module, "load_supplier_settings", lambda: make_supplier_settings())
     if callable(window):

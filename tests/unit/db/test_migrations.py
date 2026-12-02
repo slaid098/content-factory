@@ -230,7 +230,7 @@ def test_supplier_runtime_migration_keeps_legacy_videos(tmp_path: Path) -> None:
 
         connection.executemany(
             "INSERT INTO flow_runs (flow, status) VALUES (?, ?)",
-            (("stock_topup", "running"), ("stock_topup", "running")),
+            (("collect", "running"), ("collect", "running")),
         )
         ids = [
             row[0] for row in connection.execute("SELECT id FROM flow_runs ORDER BY id").fetchall()
