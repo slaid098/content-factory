@@ -39,6 +39,40 @@ def test_network_and_rate_limit_retry_without_pause_or_alert(error: SupplierErro
     assert action.alert is None
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        LlmError("LLM вернул пустой ответ"),
+        LlmError("LLM вернул битый JSON"),
+        LlmError("LLM вернул не объект"),
+        LlmError("LLM вернул не JSON"),
+        LlmError("LLM не вернул choices"),
+        LlmError("LLM вернул неверный choice"),
+        LlmError("LLM не вернул сообщение"),
+        LlmError("классификатор вернул не объект"),
+        LlmError("классификатор не вернул language_ok"),
+    ],
+)
+def test_unusable_model_answer_retries_without_pause_or_alert(error: LlmError) -> None:
+    action = classify_failure(error)
+
+    assert action.pause_seconds == 0.0
+    assert action.alert is None
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        LlmError("ключ LLM содержит недопустимые символы"),
+        LlmError("не задана модель LLM"),
+    ],
+)
+def test_broken_llm_configuration_is_not_a_transient_failure(error: LlmError) -> None:
+    action = classify_failure(error)
+
+    assert action.alert is AlertKind.SUPPLIER_CRASH
+
+
 def test_first_captcha_pauses_the_collector_for_an_hour() -> None:
     action = classify_failure(SupplierError("капча на странице"))
 

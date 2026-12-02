@@ -416,14 +416,22 @@ def test_an_open_cycle_of_a_saturated_language_does_not_block_a_deficit_language
     ]
 
 
-def test_transient_llm_error_is_an_empty_tick_without_pause_or_alert(
+@pytest.mark.parametrize(
+    "message",
+    [
+        "LLM временно недоступен или не ответил вовремя",
+        "LLM вернул пустой ответ",
+    ],
+)
+def test_retryable_llm_error_is_an_empty_tick_without_pause_or_alert(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    message: str,
 ) -> None:
     _patch_flow(monkeypatch, tmp_path)
 
     def fail(*args: object, **kwargs: object) -> QueryBatch:
-        raise LlmError("LLM временно недоступен или не ответил вовремя")
+        raise LlmError(message)
 
     monkeypatch.setattr(tick, "generate_cycle_queries", fail)
     alerts: list[AlertKind] = []

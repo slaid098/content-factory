@@ -119,6 +119,17 @@ def _normalize_url(url: str) -> str:
     return value
 
 
+def _remember_error(stats: QueryStats, error: SupplierError) -> None:
+    """Keep the first real failure behind the error counter.
+
+    The counter alone loses the exception, and the flow then invents an MCP
+    outage that pauses every collector for fifteen minutes. The caller owns
+    the counter; this helper only remembers the first exception it saw.
+    """
+    if stats.error is None:
+        stats.error = error
+
+
 def parse_video_url(url: str) -> tuple[str, str] | None:
     """Вернуть ``(author, video_id)`` из ссылки на видео TikTok."""
     match = _VIDEO_URL_RE.search(url.strip())
@@ -217,10 +228,12 @@ def _store_card(
     session: McpSession,
     seen: set[str],
     store: _StoreFound,
+    stats: QueryStats,
 ) -> str:
     try:
         full_url = _resolve_ref(session, card.ref)
     except SupplierError as ex:
+        _remember_error(stats, ex)
         logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).warning(
             "Не удалось прочитать ссылку карточки по запросу «{}»", spec.query
         )
@@ -244,6 +257,7 @@ def _store_card(
     try:
         inserted = store(video)
     except SupplierError as ex:
+        _remember_error(stats, ex)
         logger.bind(error=ex, error_type=type(ex).__name__, video_id=video_id).error(
             "Не удалось сохранить видео {}", video_id
         )
@@ -297,6 +311,7 @@ def _open_search(
         session.press_key("Enter")
     except SupplierError as ex:
         stats.errors += 1
+        _remember_error(stats, ex)
         logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).warning(
             "Не удалось ввести запрос «{}»", spec.query
         )
@@ -373,6 +388,7 @@ def _read_dom(session: McpSession, spec: QuerySpec, stats: QueryStats) -> str | 
         return session.get_dom()
     except SupplierError as ex:
         stats.errors += 1
+        _remember_error(stats, ex)
         logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).warning(
             "Не удалось прочитать выдачу по запросу «{}»", spec.query
         )
@@ -393,7 +409,7 @@ def _collect_cards(
         if not card.is_video or not card.ref:
             continue
         stats.links_seen += 1
-        outcome = _store_card(card, spec, cfg, session, seen, store)
+        outcome = _store_card(card, spec, cfg, session, seen, store, stats)
         if outcome == "found":
             stats.found += 1
         elif outcome == "duplicate":
@@ -414,6 +430,7 @@ def _scroll_down(
         session.scroll("down", random.randint(600, 1100))
     except SupplierError as ex:
         stats.errors += 1
+        _remember_error(stats, ex)
         logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).warning(
             "Не удалось прокрутить выдачу по запросу «{}»", spec.query
         )
@@ -563,4 +580,5 @@ def _query_outcome(stats: QueryStats, reason: QueryStopReason) -> QueryOutcome:
         links=stats.links_seen,
         dups=stats.duplicates,
         stored=stats.found,
+        error=stats.error,
     )

@@ -158,16 +158,21 @@ def _apply_outcome(
     db_path: Path,
     now: datetime,
 ) -> None:
-    """Fold the window outcome into the pauses, alerts and runtime state."""
+    """Fold the window outcome into the pauses, alerts and runtime state.
+
+    Only a window that carries the original exception reaches the failure
+    policy: a query stopped by an unreadable card has no exception to classify
+    and must not turn into a synthetic MCP pause.
+    """
     if result.outcome is CollectOutcome.CAPTCHA:
         _record_captcha(db_path, settings=settings, runtime=runtime, now=now)
     elif result.outcome is CollectOutcome.DONE:
         _record_recovery(db_path, now)
-    elif result.outcome is CollectOutcome.MCP_UNAVAILABLE:
+    elif result.outcome is CollectOutcome.MCP_UNAVAILABLE and result.error is not None:
         apply_failure(
             db_path,
             _FLOW,
-            error=result.error or SupplierError("MCP call failed"),
+            error=result.error,
             settings=settings,
             runtime=runtime,
             now=now,

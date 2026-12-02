@@ -187,3 +187,22 @@ def test_collect_flow_pauses_a_real_mcp_outage(
     remaining = datetime.fromisoformat(str(state["paused_until"])) - datetime.now(UTC)
     assert timedelta(minutes=14) < remaining <= timedelta(minutes=15)
     assert alerts == [AlertKind.BITBROWSER_UNAVAILABLE]
+
+
+def test_collect_flow_does_not_invent_an_mcp_pause_without_an_exception(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch(monkeypatch, tmp_path, CollectResult(CollectOutcome.MCP_UNAVAILABLE))
+    alerts: list[AlertKind] = []
+
+    def send(kind: AlertKind, text: str, **kwargs: object) -> datetime:
+        alerts.append(kind)
+        return datetime.now(UTC)
+
+    monkeypatch.setattr(alerting, "send_critical", send)
+
+    assert module.collect.fn() == "mcp_unavailable"
+
+    assert _flow_state(tmp_path, "collect") is None
+    assert alerts == []

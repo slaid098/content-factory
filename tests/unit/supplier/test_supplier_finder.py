@@ -25,6 +25,7 @@ from content_factory.services.supplier.finder import (
     parse_video_url,
     run_cycle_query,
 )
+from content_factory.services.supplier.policy import classify_failure
 
 VIDEO_URL = "https://www.tiktok.com/@alice/video/111"
 SECOND_VIDEO_URL = "https://www.tiktok.com/@bob/video/222"
@@ -465,6 +466,21 @@ def test_run_cycle_query_reports_an_mcp_error() -> None:
     result = _run_cycle(mcp, FakeCycleSink())
 
     assert result.stop_reason is QueryStopReason.ERROR
+
+
+def test_run_cycle_query_keeps_a_card_network_error_for_the_policy() -> None:
+    error = SupplierError(
+        "MCP call failed: GET /api/v1/sessions/profile/attribute -> connection error"
+    )
+    mcp = FakeMcp(attr_error=error)
+
+    result = _run_cycle(mcp, FakeCycleSink())
+
+    assert result.stop_reason is QueryStopReason.ERROR
+    assert result.error is error
+    action = classify_failure(error)
+    assert action.pause_seconds == 0.0
+    assert action.alert is None
 
 
 def test_run_cycle_query_reports_a_search_input_error() -> None:
