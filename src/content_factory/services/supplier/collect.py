@@ -21,7 +21,11 @@ from content_factory.config.settings import (
 from content_factory.constants import CONTENT_DIR, DB_DIR, DB_FILENAME, QUERIES_DIR
 from content_factory.exceptions.errors import SupplierError
 from content_factory.schemas.config.runtime import RuntimeConfig
-from content_factory.schemas.supplier.browser import BrowserSession, SessionSnapshot
+from content_factory.schemas.supplier.browser import (
+    BrowserSession,
+    OpenedProfile,
+    SessionSnapshot,
+)
 from content_factory.schemas.supplier.collect import (
     CollectOutcome,
     CollectResult,
@@ -75,11 +79,7 @@ def collect_window(
     """
     moment = now or datetime.now(UTC)
     db_path = settings.data_dir / DB_DIR / DB_FILENAME
-    counts = count_general_stock(settings.data_dir / CONTENT_DIR, runtime.languages)
-    if not plan_production(counts, runtime.languages, runtime.run.batch):
-        logger.bind(outcome=CollectOutcome.ENOUGH_STOCK.value, counts=counts).info(
-            "Остатки на цели, окно сборщика не открывается"
-        )
+    if _enough_stock(runtime, settings):
         return CollectResult(CollectOutcome.ENOUGH_STOCK)
 
     planned = next_cycle_queries(db_path, moment, None)
@@ -95,36 +95,20 @@ def collect_window(
         raise SupplierError("SUPPLIER_PROFILE_ID не задан: укажите ID профиля BitBrowser")
 
     deadline = time.monotonic() + runtime.session.duration
-    mcp = McpClient(
-        supplier_settings.mcp_url.strip().rstrip("/"),
-        timeout=supplier_settings.mcp_timeout,
-    )
+    mcp = _mcp_client(supplier_settings)
     try:
         snapshot = mcp.list_sessions()
     except SupplierError as ex:
         return _unavailable(ex, profile_id)
-    active = _active_session(snapshot, profile_id)
-    if active is not None or snapshot.pending_opens:
-        logger.bind(
-            outcome=CollectOutcome.PROFILE_BUSY.value,
-            profile_id=profile_id,
-            active_session=None if active is None else active.session_id,
-            idle_seconds=None if active is None else active.idle_seconds,
-            pending_opens=snapshot.pending_opens,
-        ).info("Профиль занят или открывается, окно сборщика не запускается")
-        return CollectResult(CollectOutcome.PROFILE_BUSY)
+    busy = _busy_window(snapshot, profile_id)
+    if busy is not None:
+        return busy
 
     try:
         opened = mcp.open_profile(profile_id, headless=supplier_settings.headless)
     except SupplierError as ex:
         return _unavailable(ex, profile_id)
-    if opened.created is not True:
-        logger.bind(
-            outcome=CollectOutcome.PROFILE_BUSY.value,
-            profile_id=profile_id,
-            session_id=opened.session_id,
-            created=opened.created,
-        ).warning("Сервер не подтвердил, что сессия создана этим окном: чужую сессию не трогаю")
+    if _ownership_unproven(opened, profile_id):
         return CollectResult(CollectOutcome.PROFILE_BUSY)
 
     session = mcp.session(profile_id)
@@ -147,6 +131,25 @@ def collect_window(
         )
     finally:
         _close_own_session(mcp, profile_id, opened.session_id, supplier_settings)
+
+
+def _enough_stock(runtime: RuntimeConfig, settings: Settings) -> bool:
+    """Return whether the stock already covers the production plan."""
+    counts = count_general_stock(settings.data_dir / CONTENT_DIR, runtime.languages)
+    if plan_production(counts, runtime.languages, runtime.run.batch):
+        return False
+    logger.bind(outcome=CollectOutcome.ENOUGH_STOCK.value, counts=counts).info(
+        "Остатки на цели, окно сборщика не открывается"
+    )
+    return True
+
+
+def _mcp_client(supplier_settings: SupplierSettings) -> McpClient:
+    """Build the MCP client of the configured server."""
+    return McpClient(
+        supplier_settings.mcp_url.strip().rstrip("/"),
+        timeout=supplier_settings.mcp_timeout,
+    )
 
 
 def _run_window(
@@ -300,6 +303,34 @@ def _unavailable(ex: SupplierError, profile_id: str) -> CollectResult:
         outcome=CollectOutcome.MCP_UNAVAILABLE.value,
     ).warning("MCP недоступен, окно сборщика прервано")
     return CollectResult(CollectOutcome.MCP_UNAVAILABLE)
+
+
+def _busy_window(snapshot: SessionSnapshot, profile_id: str) -> CollectResult | None:
+    """Return a busy result when the profile is open or being opened."""
+    active = _active_session(snapshot, profile_id)
+    if active is None and not snapshot.pending_opens:
+        return None
+    logger.bind(
+        outcome=CollectOutcome.PROFILE_BUSY.value,
+        profile_id=profile_id,
+        active_session=None if active is None else active.session_id,
+        idle_seconds=None if active is None else active.idle_seconds,
+        pending_opens=snapshot.pending_opens,
+    ).info("Профиль занят или открывается, окно сборщика не запускается")
+    return CollectResult(CollectOutcome.PROFILE_BUSY)
+
+
+def _ownership_unproven(opened: OpenedProfile, profile_id: str) -> bool:
+    """Return whether the server failed to prove that this call created the session."""
+    if opened.created is True:
+        return False
+    logger.bind(
+        outcome=CollectOutcome.PROFILE_BUSY.value,
+        profile_id=profile_id,
+        session_id=opened.session_id,
+        created=opened.created,
+    ).warning("Сервер не подтвердил, что сессия создана этим окном: чужую сессию не трогаю")
+    return True
 
 
 def _active_session(snapshot: SessionSnapshot, profile_id: str) -> BrowserSession | None:
