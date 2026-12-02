@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
 from content_factory.config.settings import SupplierSettings
+from content_factory.db.connection import connect
 from content_factory.schemas.config.runtime import (
     AlertsConfig,
     CaptchaConfig,
@@ -117,6 +120,43 @@ def make_runtime(**overrides: object) -> RuntimeConfig:
         delivery=DeliveryConfig(max_count=100),
     )
     return replace(base, **overrides)
+
+
+def seed_cycle(
+    db_path: Path,
+    queries: Sequence[str],
+    *,
+    opened_at: datetime,
+    cycle_id: int = 1,
+    language: str = "ru",
+    status: str = "open",
+    started: set[str] | None = None,
+) -> None:
+    """Insert one supplier cycle with its planned queries."""
+    connection = connect(db_path)
+    try:
+        connection.execute(
+            "INSERT INTO supplier_cycles (id, language, opened_at, status, updated_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (cycle_id, language, opened_at.isoformat(), status, opened_at.isoformat()),
+        )
+        connection.executemany(
+            "INSERT INTO supplier_cycle_queries "
+            "(cycle_id, language, query, position, started_at) VALUES (?, ?, ?, ?, ?)",
+            [
+                (
+                    cycle_id,
+                    language,
+                    query,
+                    index,
+                    opened_at.isoformat() if started and query in started else None,
+                )
+                for index, query in enumerate(queries, start=1)
+            ],
+        )
+        connection.commit()
+    finally:
+        connection.close()
 
 
 def make_supplier_settings(**overrides: object) -> SupplierSettings:
