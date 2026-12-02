@@ -99,6 +99,45 @@ def test_chat_json_accepts_explicit_model_and_temperature(
     assert payloads[0]["temperature"] == 0.9
 
 
+def test_chat_json_passes_reasoning_effort_and_max_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payloads.append(json.loads(request.content))
+        return _content_response("[]")
+
+    _use_transport(monkeypatch, handler)
+
+    chat_json(
+        _settings(),
+        [{"role": "user", "content": "x"}],
+        reasoning_effort="max",
+        max_tokens=4000,
+    )
+
+    assert payloads[0]["reasoning_effort"] == "max"
+    assert payloads[0]["max_tokens"] == 4000
+
+
+def test_chat_json_omits_optional_fields_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payloads.append(json.loads(request.content))
+        return _content_response("[]")
+
+    _use_transport(monkeypatch, handler)
+
+    chat_json(_settings(), [{"role": "user", "content": "x"}])
+
+    assert "reasoning_effort" not in payloads[0]
+    assert "max_tokens" not in payloads[0]
+
+
 def test_chat_json_strips_a_json_fence(monkeypatch: pytest.MonkeyPatch) -> None:
     _use_transport(
         monkeypatch,

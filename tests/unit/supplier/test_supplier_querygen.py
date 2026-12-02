@@ -10,7 +10,7 @@ from pydantic import SecretStr
 
 from content_factory.config.settings import QueryGeneratorSettings
 from content_factory.exceptions.supplier import LlmError
-from content_factory.schemas.supplier.query import QueryStat
+from content_factory.schemas.supplier.query import QueryPerformance, QueryStat
 from content_factory.services.supplier import querygen
 
 
@@ -171,3 +171,117 @@ def test_validate_queries_prompt_is_json(monkeypatch: pytest.MonkeyPatch) -> Non
 
     user = calls[0]["messages"][-1]["content"]
     assert json.loads(user.split("\n")[1]) == ["спорт дома"]
+
+
+def _perf(
+    query: str,
+    *,
+    attempts: int,
+    stored: int,
+    found: int,
+    downloaded: int,
+    browser_seconds: float,
+    rejections: tuple[tuple[str, int], ...] = (),
+) -> QueryPerformance:
+    """Build one cycle statistic for the funnel prompt."""
+    return QueryPerformance(
+        language="ru",
+        query=query,
+        status="active",
+        attempts=attempts,
+        links=10,
+        dups=2,
+        stored=stored,
+        found=found,
+        approved=found,
+        downloaded=downloaded,
+        rejections=rejections,
+        browser_seconds=browser_seconds,
+        reward=downloaded / max(browser_seconds / 60.0, 1.0),
+        cooldown_until=None,
+    )
+
+
+def test_generate_cycle_queries_returns_queries_and_analysis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _capture(
+        monkeypatch,
+        {"queries": ["как найти работу", "йога дома"], "analysis": "темы про работу живы"},
+    )
+
+    batch = querygen.generate_cycle_queries("ru", 3, [], [], _settings())
+
+    assert batch.queries == ("как найти работу", "йога дома")
+    assert batch.analysis == "темы про работу живы"
+
+
+def test_generate_cycle_queries_prompt_contains_the_funnel_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stats = [
+        _perf(
+            "работа",
+            attempts=2,
+            stored=3,
+            found=5,
+            downloaded=1,
+            browser_seconds=41.5,
+            rejections=(("views", 2), ("duration", 1)),
+        )
+    ]
+    calls = _capture(monkeypatch, {"queries": ["спорт"], "analysis": "анализ"})
+
+    querygen.generate_cycle_queries("ru", 3, ["старый"], stats, _settings())
+
+    prompt = _prompt(calls[0])
+    assert "| query | attempts | links | dups | stored | found | approved |" in prompt
+    assert "| работа | 2 | 10 | 2 | 3 | 5 | 5 | 1 | views: 2; duration: 1 | 41.5 |" in prompt
+    assert "старый" in prompt
+    assert calls[0]["reasoning_effort"] == "max"
+    assert calls[0]["max_tokens"] == 4000
+
+
+def test_generate_cycle_queries_starter_has_no_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _capture(monkeypatch, {"queries": ["дом"], "analysis": ""})
+
+    querygen.generate_cycle_queries("ru", 3, [], [], _settings(), starter=True)
+
+    prompt = _prompt(calls[0])
+    assert "starter batch" in prompt
+    assert "| query | attempts |" not in prompt
+
+
+def test_generate_cycle_queries_rejects_a_bad_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _capture(monkeypatch, {"analysis": "только анализ"})
+
+    with pytest.raises(LlmError):
+        querygen.generate_cycle_queries("ru", 3, [], [], _settings())
+
+
+def test_generate_queries_keeps_the_old_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _capture(monkeypatch, {"queries": ["дом"]})
+
+    querygen.generate_queries("ru", 1, [], [], _settings())
+
+    assert calls[0]["temperature"] == 0.9
+    assert "reasoning_effort" not in calls[0]
+    assert "max_tokens" not in calls[0]
+
+
+def test_query_settings_read_reasoning_and_tokens_from_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("QUERIES_REASONING_EFFORT", "low")
+    monkeypatch.setenv("QUERIES_MAX_TOKENS", "1234")
+
+    settings = _settings()
+
+    assert settings.reasoning_effort == "low"
+    assert settings.max_tokens == 1234
