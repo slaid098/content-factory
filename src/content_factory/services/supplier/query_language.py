@@ -1,8 +1,9 @@
 """Language, length and topic rules of generated supplier queries.
 
 The tables are deliberately explicit: the LLM must write in the profile
-language, and every accepted query must stay an adult everyday-life topic.
-No external transliteration or language-detection dependency is involved.
+language, and every accepted query must avoid children, teenagers and
+nudity. No external transliteration or language-detection dependency is
+involved.
 """
 
 from __future__ import annotations
@@ -141,6 +142,80 @@ _CHILD_STEMS = (
     "подрост",
     "школь",
 )
+_NUDITY_WORDS = frozenset(
+    {
+        "adolescent",
+        "adolescents",
+        "erotic",
+        "erotica",
+        "lingerie",
+        "naked",
+        "nakedness",
+        "nude",
+        "nudes",
+        "nudity",
+        "porn",
+        "porno",
+        "pornography",
+        "sex",
+        "sexual",
+        "sexuality",
+        "sexy",
+        "striptease",
+        "teenage",
+        "teenager",
+        "teenagers",
+        "teens",
+        "topless",
+        "undressed",
+        "undressing",
+        "голая",
+        "голое",
+        "голой",
+        "голые",
+        "голым",
+        "голых",
+        "голый",
+        "голышом",
+        "нагая",
+        "нагие",
+        "нагим",
+        "нагих",
+        "нагой",
+        "нагота",
+        "наготе",
+        "наготу",
+        "наготой",
+        "нагою",
+        "нагую",
+        "обнаженная",
+        "обнаженные",
+        "обнаженный",
+        "обнажение",
+        "обнажённая",
+        "обнажённые",
+        "обнажённый",
+        "порно",
+        "порнография",
+        "раздетая",
+        "раздетые",
+        "раздетый",
+        "секс",
+        "сексуальная",
+        "сексуальный",
+        "стриптиз",
+        "эротика",
+        "эротическая",
+        "эротический",
+    }
+)
+_NUDITY_STEMS = (
+    "обнаж",
+    "порнограф",
+    "сексуальн",
+    "стриптиз",
+    "эротич",
+)
 _WORD_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
 
 
@@ -161,9 +236,10 @@ def _matches_language(language: str, query: str) -> bool:
     return all(any(start <= ord(char) <= end for start, end in ranges) for char in letters)
 
 
-def _has_child_topic(query: str) -> bool:
-    """Return whether the query mentions children, school or teenagers."""
+def _has_forbidden_topic(query: str) -> bool:
+    """Return whether the query mentions children, teenagers or nudity."""
     lowered = query.casefold()
-    if set(_WORD_RE.findall(lowered)) & _CHILD_WORDS:
+    words = set(_WORD_RE.findall(lowered))
+    if words & (_CHILD_WORDS | _NUDITY_WORDS):
         return True
-    return any(stem in lowered for stem in _CHILD_STEMS)
+    return any(stem in lowered for stem in (*_CHILD_STEMS, *_NUDITY_STEMS))

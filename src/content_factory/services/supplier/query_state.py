@@ -8,17 +8,19 @@ the supplier capsule.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from content_factory.schemas.database.port import Connection, Row
-from content_factory.schemas.supplier.query import QueryPerformance, QueryStat
+from content_factory.schemas.supplier.query import QueryPerformance, QueryRun, QueryStat
+
+CYCLE_KEEP = 6
+ZERO_CYCLE_KEEP = 2
 
 _ACTIVE = "active"
 _COOLING = "cooling"
 _RETIRED = "retired"
-_FRESH_SHARE = 0.05
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,18 +30,6 @@ class _Funnel:
     found: int = 0
     approved: int = 0
     downloaded: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class _Run:
-    """One finished cycle run of a query."""
-
-    finished_at: datetime
-    links: int
-    dups: int
-    stored: int
-    browser_seconds: float
-    downloaded: int
 
 
 def _funnel(connection: Connection, language: str) -> dict[str, _Funnel]:
@@ -212,7 +202,7 @@ def _reward(downloaded: int, browser_seconds: float) -> float:
 def _performance(
     language: str,
     row: Row,
-    runs: Sequence[_Run],
+    runs: Sequence[QueryRun],
     funnel: _Funnel,
     rejections: Sequence[tuple[str, int]],
 ) -> QueryPerformance:
@@ -220,6 +210,9 @@ def _performance(
     cycle_attempts = len(runs)
     journal_attempts = int(row["attempts"])
     browser_seconds = sum(item.browser_seconds for item in runs)
+    recent = tuple(runs[-2:])
+    recent_seconds = sum(item.browser_seconds for item in recent)
+    recent_downloaded = sum(item.downloaded for item in recent)
     return QueryPerformance(
         language=language,
         query=str(row["query"]),
@@ -235,7 +228,35 @@ def _performance(
         browser_seconds=browser_seconds,
         reward=_reward(funnel.downloaded, browser_seconds),
         cooldown_until=_optional_text(row["cooldown_until"]),
+        recent_runs=recent,
+        recent_reward=_reward(recent_downloaded, recent_seconds),
     )
+
+
+def _survivor_stats(stats: Sequence[QueryPerformance], keep: int) -> list[QueryPerformance]:
+    """Return the queries a cycle keeps: judged winners first, then unjudged.
+
+    A query with fewer than two attempts is not judged: it always survives so
+    it gets its second attempt. Judged queries fill the remaining slots by
+    their recent reward, then approved and stored cards. When unjudged queries
+    alone exceed ``keep``, all of them are returned and no judged query fits.
+    """
+    active = [item for item in stats if item.status == _ACTIVE]
+    judged = sorted(
+        (item for item in active if item.attempts >= 2),
+        key=lambda item: (-item.recent_reward, -item.approved, -item.stored, item.query),
+    )
+    unjudged = sorted(
+        (item for item in active if item.attempts < 2),
+        key=lambda item: item.query,
+    )
+    room = max(keep - len(unjudged), 0)
+    return [*judged[:room], *unjudged]
+
+
+def _survivor_queries(stats: Sequence[QueryPerformance], keep: int) -> list[str]:
+    """Return the query strings of :func:`_survivor_stats`."""
+    return [item.query for item in _survivor_stats(stats, keep)]
 
 
 def _rank(stats: Sequence[QueryPerformance], limit: int) -> list[str]:
@@ -262,11 +283,11 @@ def _rank(stats: Sequence[QueryPerformance], limit: int) -> list[str]:
 
 def _policy_updates(
     rows: Sequence[Row],
-    runs: dict[str, list[_Run]],
+    runs: dict[str, list[QueryRun]],
     language: str,
     now: datetime,
     cooldown_days: int,
-    retire_after: int,
+    survivors: Collection[str],
 ) -> list[tuple[str, str | None, int, str | None, str, str, str]]:
     """Build the journal updates of the fresh-yield query policy."""
     updates: list[tuple[str, str | None, int, str | None, str, str, str]] = []
@@ -277,7 +298,7 @@ def _policy_updates(
             language,
             now,
             cooldown_days,
-            retire_after,
+            survivors,
         )
         if update is not None:
             updates.append(update)
@@ -286,29 +307,41 @@ def _policy_updates(
 
 def _policy_update(
     row: Row,
-    runs: list[_Run],
+    runs: list[QueryRun],
     language: str,
     now: datetime,
     cooldown_days: int,
-    retire_after: int,
+    survivors: Collection[str],
 ) -> tuple[str, str | None, int, str | None, str, str, str] | None:
-    """Return the new journal state of one query, or ``None`` without changes."""
+    """Return the new journal state of one query, or ``None`` without changes.
+
+    Only a new finished run changes the attempt state, so a repeated call in
+    the planning tick is idempotent. A judged query outside the survivors
+    cools down; an expired cooldown becomes active again and gets a chance
+    without being judged until it finishes another run. Legacy ``retired``
+    rows are never revived or reclassified here.
+    """
     status = str(row["status"])
+    if status == _RETIRED:
+        return None
     cooldown = _parse_time(row["cooldown_until"])
     attempts = int(row["attempts"])
     last_used = _parse_time(row["last_used_at"])
     newest = runs[-1].finished_at if runs else None
-    if newest is not None and (last_used is None or newest > last_used):
+    expired = status == _COOLING and cooldown is not None and cooldown <= now
+    fresh_run = newest is not None and (last_used is None or newest > last_used)
+    if expired:
+        status, cooldown = _ACTIVE, None
+        if fresh_run:
+            attempts = len(runs)
+            last_used = newest
+    elif fresh_run:
         attempts = len(runs)
         last_used = newest
-        if _trailing_empty(runs) >= retire_after:
-            status, cooldown = _RETIRED, None
-        elif attempts >= 2 and _fresh_ratio(runs[-1]) < _FRESH_SHARE:
-            status, cooldown = _COOLING, now + timedelta(days=cooldown_days)
-        else:
+        if str(row["query"]) in survivors:
             status, cooldown = _ACTIVE, None
-    elif status == _COOLING and cooldown is not None and cooldown <= now:
-        status, cooldown = _ACTIVE, None
+        else:
+            status, cooldown = _COOLING, now + timedelta(days=cooldown_days)
     else:
         return None
     return (
@@ -320,18 +353,3 @@ def _policy_update(
         language,
         str(row["query"]),
     )
-
-
-def _trailing_empty(runs: Sequence[_Run]) -> int:
-    """Count the newest attempts that produced no downloaded video."""
-    empty = 0
-    for run in reversed(runs):
-        if run.downloaded > 0:
-            break
-        empty += 1
-    return empty
-
-
-def _fresh_ratio(run: _Run) -> float:
-    """Return the share of new links in the newest attempt."""
-    return run.stored / run.links if run.links > 0 else 0.0

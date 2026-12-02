@@ -3,6 +3,24 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
+
+
+@dataclass(frozen=True, slots=True)
+class QueryRun:
+    """One finished run of a query inside a cycle.
+
+    A run stopped by a network error is not stored here: the topic is not at
+    fault, so it neither lowers the reward nor starts a cooldown.
+    """
+
+    finished_at: datetime
+    links: int
+    dups: int
+    stored: int
+    downloaded: int
+    browser_seconds: float
+    stop_reason: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,9 +48,11 @@ class QueryPerformance:
 
     ``reward`` is the downloaded count over the minutes the browser spent on
     the query, so a fast query with one download beats a slow query with one
-    download. Attempts and browser time come from cycle runs, videos from the
-    cards those cycles stored; a run interrupted by a network failure is not
-    counted, because the topic is not at fault.
+    download. ``recent_reward`` is the same ratio over the last two finished
+    runs, the measure the selection uses to judge a topic. Attempts and
+    browser time come from cycle runs, videos from the cards those cycles
+    stored; a run interrupted by a network failure is not counted, because the
+    topic is not at fault.
     """
 
     language: str
@@ -49,6 +69,8 @@ class QueryPerformance:
     browser_seconds: float
     reward: float
     cooldown_until: str | None
+    recent_runs: tuple[QueryRun, ...] = ()
+    recent_reward: float = 0.0
 
     @property
     def fresh(self) -> bool:
@@ -64,4 +86,4 @@ class QueryBatch:
     analysis: str = ""
 
 
-__all__ = ["QueryBatch", "QueryPerformance", "QueryStat"]
+__all__ = ["QueryBatch", "QueryPerformance", "QueryRun", "QueryStat"]

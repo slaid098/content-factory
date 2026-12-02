@@ -15,6 +15,7 @@ from content_factory.schemas.supplier.runtime import CycleQuery
 from content_factory.schemas.supplier.video import DownloadedVideo
 from content_factory.services.supplier.cycles import open_cycle
 from content_factory.services.supplier.query_journal import (
+    _policy_keep,
     analyse_next_cycle,
     apply_query_policy,
     cycle_stats,
@@ -26,8 +27,10 @@ from content_factory.services.supplier.query_journal import (
     record_attempts,
     record_cycle_query,
     refresh_states,
+    select_survivors,
     sync_seed_queries,
 )
+from content_factory.services.supplier.query_state import CYCLE_KEEP, ZERO_CYCLE_KEEP
 from content_factory.services.supplier.repository import Repository
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -431,6 +434,26 @@ def _journal_row(db_path: Path, query: str) -> tuple[str, str | None, int]:
     )
 
 
+def _journal_times(db_path: Path, query: str) -> tuple[str, str | None, int, str | None]:
+    """Read the full attempt state of one journal query."""
+    connection = connect(db_path)
+    try:
+        row = connection.execute(
+            "SELECT status, cooldown_until, attempts, last_used_at FROM supplier_queries "
+            "WHERE language = 'ru' AND query = ?",
+            (query,),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert row is not None
+    return (
+        str(row["status"]),
+        None if row["cooldown_until"] is None else str(row["cooldown_until"]),
+        int(row["attempts"]),
+        None if row["last_used_at"] is None else str(row["last_used_at"]),
+    )
+
+
 def _perf(
     query: str,
     *,
@@ -438,6 +461,8 @@ def _perf(
     reward: float,
     stored: int = 0,
     status: str = "active",
+    recent_reward: float | None = None,
+    approved: int = 0,
 ) -> QueryPerformance:
     """Build one cycle statistic without a database."""
     return QueryPerformance(
@@ -448,13 +473,14 @@ def _perf(
         links=0,
         dups=0,
         stored=stored,
-        found=0,
-        approved=0,
+        found=approved,
+        approved=approved,
         downloaded=1 if reward else 0,
         rejections=(),
         browser_seconds=60.0,
         reward=reward,
         cooldown_until=None,
+        recent_reward=reward if recent_reward is None else recent_reward,
     )
 
 
@@ -479,6 +505,31 @@ def test_cycle_reward_uses_downloads_per_browser_minute(tmp_path: Path) -> None:
     assert stats["быстрый"].reward == 1.0
     assert stats["медленный"].reward == 0.5
     assert rank_queries(list(stats.values()), 2) == ["быстрый", "медленный"]
+
+
+def test_cycle_stats_keep_the_last_two_runs_old_first(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    for index in range(3):
+        moment = _NOW + timedelta(days=index)
+        cycle_id = open_cycle(db_path, "ru", ["тема"], now=moment)
+        _record(
+            db_path,
+            cycle_id,
+            "тема",
+            finished_at=moment,
+            browser_seconds=30.0 * (index + 1),
+        )
+        if index > 0:
+            _cycle_video(db_path, f"video-{index}", "тема", cycle_id=cycle_id)
+
+    stat = cycle_stats(db_path, "ru")[0]
+
+    assert stat.attempts == 3
+    assert [run.browser_seconds for run in stat.recent_runs] == [60.0, 90.0]
+    assert [run.downloaded for run in stat.recent_runs] == [1, 1]
+    assert stat.recent_reward == 0.8
+    assert stat.reward == 2 / 3
+    assert stat.recent_runs[-1].stop_reason == "done"
 
 
 def test_cycle_stats_ignore_downloads_without_a_cycle(tmp_path: Path) -> None:
@@ -515,53 +566,117 @@ def test_rank_queries_skips_cooling_and_retired() -> None:
     assert rank_queries([cooling, retired, active], 5) == ["рабочий"]
 
 
-def test_two_low_yield_attempts_cool_the_query_once(tmp_path: Path) -> None:
+def test_one_attempt_stays_and_two_low_yield_attempts_cool_the_worst(
+    tmp_path: Path,
+) -> None:
     db_path = _db(tmp_path)
-    first = open_cycle(db_path, "ru", ["тема"], now=_NOW)
-    _record(db_path, first, "тема", finished_at=_NOW, links=100, stored=2)
+    queries = [f"тема-{index}" for index in range(7)]
+    first = open_cycle(db_path, "ru", queries, now=_NOW)
+    for index, query in enumerate(queries):
+        _record(
+            db_path,
+            first,
+            query,
+            finished_at=_NOW + timedelta(seconds=index),
+            links=100,
+            stored=10 - index,
+        )
 
-    changed = apply_query_policy(db_path, "ru", _NOW, cooldown_days=7, retire_after=3)
+    apply_query_policy(db_path, "ru", _NOW, cooldown_days=7)
 
-    status, cooldown, attempts = _journal_row(db_path, "тема")
-    assert changed == ("тема",)
-    assert (status, cooldown, attempts) == ("active", None, 1)
+    assert all(_journal_row(db_path, query)[2] == 1 for query in queries)
+    assert all(_journal_row(db_path, query)[0] == "active" for query in queries)
 
-    second = open_cycle(db_path, "ru", ["тема"], now=_NOW + _DAY)
-    _record(db_path, second, "тема", finished_at=_NOW + _DAY, links=100, stored=2)
+    second = open_cycle(db_path, "ru", queries, now=_NOW + _DAY)
+    for index, query in enumerate(queries):
+        _record(
+            db_path,
+            second,
+            query,
+            finished_at=_NOW + _DAY + timedelta(seconds=index),
+            links=100,
+            stored=10 - index,
+        )
+        if index < 6:
+            _cycle_video(db_path, f"video-{index}", query, cycle_id=second)
 
-    changed = apply_query_policy(db_path, "ru", _NOW + _DAY, cooldown_days=7, retire_after=3)
+    apply_query_policy(db_path, "ru", _NOW + _DAY, cooldown_days=7)
 
-    status, cooldown, attempts = _journal_row(db_path, "тема")
-    assert changed == ("тема",)
-    assert status == "cooling"
-    assert cooldown == (_NOW + _DAY + timedelta(days=7)).isoformat()
-    assert attempts == 2
-
-    apply_query_policy(
-        db_path, "ru", _NOW + _DAY + timedelta(hours=1), cooldown_days=7, retire_after=3
-    )
-
-    assert _journal_row(db_path, "тема")[1] == cooldown
+    assert _journal_row(db_path, "тема-6")[0] == "cooling"
+    assert _journal_row(db_path, "тема-6")[1] == (_NOW + _DAY + timedelta(days=7)).isoformat()
+    assert _journal_row(db_path, "тема-0")[0] == "active"
+    assert all(_journal_row(db_path, query)[2] == 2 for query in queries)
 
 
 def test_expired_cooldown_reactivates_the_query(tmp_path: Path) -> None:
     db_path = _db(tmp_path)
     first = open_cycle(db_path, "ru", ["тема"], now=_NOW)
     _record(db_path, first, "тема", finished_at=_NOW, links=100, stored=1)
-    second = open_cycle(db_path, "ru", ["тема"], now=_NOW + _DAY)
-    _record(db_path, second, "тема", finished_at=_NOW + _DAY, links=100, stored=1)
-    apply_query_policy(db_path, "ru", _NOW + _DAY, cooldown_days=7, retire_after=3)
+
+    connection = connect(db_path)
+    try:
+        connection.execute(
+            """
+            UPDATE supplier_queries
+            SET status = 'cooling', cooldown_until = ?
+            WHERE language = 'ru' AND query = 'тема'
+            """,
+            ((_NOW + _DAY).isoformat(),),
+        )
+        connection.commit()
+    finally:
+        connection.close()
 
     apply_query_policy(
         db_path,
         "ru",
-        _NOW + _DAY + timedelta(days=8),
+        _NOW + _DAY + timedelta(hours=1),
         cooldown_days=7,
-        retire_after=3,
     )
 
     assert _journal_row(db_path, "тема")[0] == "active"
     assert rank_queries(cycle_stats(db_path, "ru"), 5) == ["тема"]
+
+
+def test_second_policy_apply_without_a_new_run_changes_nothing(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    cycle_id = open_cycle(db_path, "ru", ["тема"], now=_NOW)
+    _record(db_path, cycle_id, "тема", finished_at=_NOW, links=100, stored=1)
+    apply_query_policy(db_path, "ru", _NOW, cooldown_days=7)
+    before = _journal_times(db_path, "тема")
+
+    changed = apply_query_policy(
+        db_path,
+        "ru",
+        _NOW + timedelta(hours=1),
+        cooldown_days=7,
+    )
+
+    assert changed == ()
+    assert _journal_times(db_path, "тема") == before
+
+
+def test_legacy_retired_query_is_not_revived_by_the_policy(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    cycle_id = open_cycle(db_path, "ru", ["тема"], now=_NOW)
+    _record(db_path, cycle_id, "тема", finished_at=_NOW, links=100, stored=1)
+    connection = connect(db_path)
+    try:
+        connection.execute(
+            """
+            UPDATE supplier_queries
+            SET status = 'retired', attempts = 3
+            WHERE language = 'ru' AND query = 'тема'
+            """
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    changed = apply_query_policy(db_path, "ru", _NOW, cooldown_days=7)
+
+    assert changed == ()
+    assert _journal_times(db_path, "тема")[0] == "retired"
 
 
 def test_network_error_does_not_cool_or_lower_the_reward(tmp_path: Path) -> None:
@@ -581,7 +696,7 @@ def test_network_error_does_not_cool_or_lower_the_reward(tmp_path: Path) -> None
         stop_reason="error",
     )
 
-    changed = apply_query_policy(db_path, "ru", _NOW + _DAY, cooldown_days=7, retire_after=3)
+    changed = apply_query_policy(db_path, "ru", _NOW + _DAY, cooldown_days=7)
     stat = cycle_stats(db_path, "ru")[0]
 
     assert changed == ("тема",)
@@ -589,20 +704,21 @@ def test_network_error_does_not_cool_or_lower_the_reward(tmp_path: Path) -> None
     assert stat.attempts == 1
     assert stat.browser_seconds == 60.0
     assert stat.reward == 1.0
+    assert len(stat.recent_runs) == 1
 
 
-def test_three_empty_attempts_retire_the_query(tmp_path: Path) -> None:
+def test_three_empty_attempts_do_not_retire_the_query(tmp_path: Path) -> None:
     db_path = _db(tmp_path)
     for index in range(3):
         moment = _NOW + timedelta(days=index)
         cycle_id = open_cycle(db_path, "ru", ["тема"], now=moment)
         _record(db_path, cycle_id, "тема", finished_at=moment, links=10, stored=0)
-        apply_query_policy(db_path, "ru", moment, cooldown_days=7, retire_after=3)
+        apply_query_policy(db_path, "ru", moment, cooldown_days=7)
 
     status, cooldown, attempts = _journal_row(db_path, "тема")
 
-    assert (status, cooldown, attempts) == ("retired", None, 3)
-    assert rank_queries(cycle_stats(db_path, "ru"), 5) == []
+    assert (status, cooldown, attempts) == ("active", None, 3)
+    assert rank_queries(cycle_stats(db_path, "ru"), 5) == ["тема"]
 
 
 def test_analysing_a_cycle_applies_the_policy_in_the_same_transaction(
@@ -625,8 +741,113 @@ def test_analysing_a_cycle_applies_the_policy_in_the_same_transaction(
         db_path,
         _NOW + _DAY,
         cooldown_days=7,
-        retire_after=3,
     )
 
     assert funnel is not None
     assert _journal_row(db_path, "тема")[2] == 1
+
+
+def test_select_survivors_keeps_six_of_ten_judged_queries() -> None:
+    stats = [
+        _perf(
+            f"запрос-{index}",
+            attempts=2,
+            reward=float(index),
+            recent_reward=float(index),
+        )
+        for index in range(10)
+    ]
+
+    assert select_survivors(stats, 6) == [
+        "запрос-9",
+        "запрос-8",
+        "запрос-7",
+        "запрос-6",
+        "запрос-5",
+        "запрос-4",
+    ]
+
+
+def test_select_survivors_keeps_four_unjudged_and_two_best_judged() -> None:
+    unjudged = [_perf(f"новый-{index}", attempts=1, reward=0.0) for index in range(4)]
+    judged = [
+        _perf(f"старый-{index}", attempts=2, reward=float(index), recent_reward=float(index))
+        for index in range(6)
+    ]
+
+    assert select_survivors([*judged, *unjudged], 6) == [
+        "старый-5",
+        "старый-4",
+        "новый-0",
+        "новый-1",
+        "новый-2",
+        "новый-3",
+    ]
+
+
+def test_select_survivors_returns_all_unjudged_when_they_exceed_keep() -> None:
+    unjudged = [_perf(f"новый-{index}", attempts=1, reward=0.0) for index in range(8)]
+    judged = [_perf("старый", attempts=2, reward=100.0, recent_reward=100.0)]
+
+    assert select_survivors([*judged, *unjudged], 6) == [f"новый-{index}" for index in range(8)]
+
+
+def test_two_zero_cycles_keep_only_two_survivors(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    queries = [f"тема-{index}" for index in range(10)]
+    for cycle_index in range(2):
+        moment = _NOW + timedelta(days=cycle_index)
+        cycle_id = open_cycle(db_path, "ru", queries, now=moment)
+        for index, query in enumerate(queries):
+            _record(
+                db_path,
+                cycle_id,
+                query,
+                finished_at=moment + timedelta(seconds=index),
+                links=10,
+                stored=10 - index,
+            )
+        connection = connect(db_path)
+        try:
+            connection.execute(
+                "UPDATE supplier_cycles SET status = 'closed', closed_at = ? WHERE id = ?",
+                ((moment + _DAY / 2).isoformat(), cycle_id),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    apply_query_policy(db_path, "ru", _NOW + _DAY, cooldown_days=7)
+
+    statuses = [_journal_row(db_path, query)[0] for query in queries]
+    assert statuses[:2] == ["active", "active"]
+    assert statuses[2:] == ["cooling"] * 8
+
+
+def test_one_zero_cycle_does_not_lower_the_regular_keep(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    for index, downloaded in enumerate((0, 1)):
+        moment = _NOW + timedelta(days=index)
+        query = f"тема-{index}"
+        cycle_id = open_cycle(db_path, "ru", [query], now=moment)
+        _record(db_path, cycle_id, query, finished_at=moment, links=10, stored=1)
+        if downloaded:
+            _cycle_video(db_path, f"video-{index}", query, cycle_id=cycle_id)
+        connection = connect(db_path)
+        try:
+            connection.execute(
+                "UPDATE supplier_cycles SET status = 'closed', closed_at = ? WHERE id = ?",
+                ((moment + timedelta(hours=1)).isoformat(), cycle_id),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    connection = connect(db_path)
+    try:
+        keep = _policy_keep(connection, "ru")
+    finally:
+        connection.close()
+
+    assert keep == CYCLE_KEEP
+    assert keep != ZERO_CYCLE_KEEP
