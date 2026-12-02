@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -16,8 +17,11 @@ from content_factory.exceptions.supplier import LlmError
 from content_factory.flows.queries import flow as module
 from content_factory.schemas.notify.alert import AlertKind
 from content_factory.schemas.supplier.query import QueryBatch
+from content_factory.schemas.supplier.runtime import CycleQuery
 from content_factory.services.supplier import alerting, querygen
 from content_factory.services.supplier import queries_tick as tick
+from content_factory.services.supplier.cycles import close_cycle, open_cycle
+from content_factory.services.supplier.query_journal import record_cycle_query
 
 
 def _query_settings() -> QueryGeneratorSettings:
@@ -36,11 +40,14 @@ def _patch_flow(
     tmp_path: Path,
     *,
     plan: dict[str, int] | None = None,
+    batch: int = 20,
 ) -> None:
     """Route the flow to a temporary data root and a fixed production plan."""
     settings = Settings(data_dir=tmp_path)
+    runtime = make_runtime()
+    runtime = replace(runtime, run=replace(runtime.run, batch=batch))
     monkeypatch.setattr(module, "get_settings", lambda: settings)
-    monkeypatch.setattr(module, "load_runtime_config", lambda path: make_runtime())
+    monkeypatch.setattr(module, "load_runtime_config", lambda path: runtime)
     monkeypatch.setattr(module, "load_query_settings", _query_settings)
     monkeypatch.setattr(tick, "count_general_stock", lambda *args, **kwargs: {"ru": 0})
     monkeypatch.setattr(
@@ -107,6 +114,60 @@ def _closed_cycle(
         connection.close()
 
 
+def _ready_cycle(db_path: Path, cycle_id: int, opened_at: datetime) -> None:
+    """Seed one open cycle whose only query already finished."""
+    seed_cycle(db_path, [f"запрос-{cycle_id}"], opened_at=opened_at, cycle_id=cycle_id)
+    connection = connect(db_path)
+    try:
+        connection.execute(
+            """
+            UPDATE supplier_cycle_queries
+            SET finished_at = ?, links = 10, stored = 1, browser_seconds = 60,
+                stop_reason = 'done'
+            WHERE cycle_id = ?
+            """,
+            ((opened_at + timedelta(minutes=5)).isoformat(), cycle_id),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _two_judged_cycles(db_path: Path, queries: list[str]) -> int:
+    """Seed two closed cycles where every query has one finished run."""
+    now = datetime.now(UTC)
+    cycle_id = 0
+    for index in range(2):
+        moment = now - timedelta(days=2 - index)
+        cycle_id = open_cycle(db_path, "ru", queries, now=moment)
+        for position, query in enumerate(queries):
+            record_cycle_query(
+                db_path,
+                CycleQuery(
+                    cycle_id=cycle_id,
+                    language="ru",
+                    query=query,
+                    position=position + 1,
+                    started_at=None,
+                    finished_at=None,
+                    links=0,
+                    dups=0,
+                    stored=0,
+                    browser_seconds=0.0,
+                    stop_reason=None,
+                ),
+                started_at=moment,
+                now=moment + timedelta(seconds=position),
+                links=40,
+                dups=0,
+                stored=50 - position,
+                browser_seconds=60.0,
+                stop_reason="done",
+            )
+        close_cycle(db_path, cycle_id, now=moment + timedelta(minutes=5))
+    return cycle_id
+
+
 def _flow_run(tmp_path: Path) -> object:
     connection = connect(_db(tmp_path))
     try:
@@ -152,6 +213,19 @@ def test_enough_stock_ends_the_tick_without_a_cycle(
     assert _cycles(tmp_path) == []
 
 
+def test_enough_stock_still_closes_and_analyses_a_ready_cycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_flow(monkeypatch, tmp_path, plan={})
+    _ready_cycle(_db(tmp_path), 1, datetime.now(UTC) - timedelta(hours=1))
+
+    result = module.queries.fn()
+
+    assert result == "enough_stock"
+    assert [(item["id"], item["status"]) for item in _cycles(tmp_path)] == [(1, "analysed")]
+
+
 def test_an_open_cycle_ends_the_tick_without_generation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -183,7 +257,7 @@ def test_a_starter_batch_opens_the_first_cycle(
     monkeypatch: pytest.MonkeyPatch,
     log_records: list[dict[str, object]],
 ) -> None:
-    _patch_flow(monkeypatch, tmp_path)
+    _patch_flow(monkeypatch, tmp_path, batch=100)
     calls: list[dict[str, object]] = []
 
     def generate(
@@ -217,7 +291,7 @@ def test_a_starter_batch_opens_the_first_cycle(
 
     assert result == "started"
     assert calls[0]["starter"] is True
-    assert calls[0]["count"] == 20
+    assert calls[0]["count"] == 10
     assert calls[0]["stats"] == []
     cycles = _cycles(tmp_path)
     assert [(item["id"], item["status"]) for item in cycles] == [(1, "open")]
@@ -227,6 +301,131 @@ def test_a_starter_batch_opens_the_first_cycle(
     assert (row["taken"], row["produced"]) == (3, 1)
     messages = " ".join(str(record["message"]) for record in log_records)
     assert "стартовые темы" in messages
+
+
+def test_plan_queries_asks_for_four_when_six_survive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = _db(tmp_path)
+    queries = [f"тема-{index}" for index in range(10)]
+    cycle_id = _two_judged_cycles(db_path, queries)
+    connection = connect(db_path)
+    try:
+        connection.execute(
+            """
+            INSERT INTO videos (
+                video_id, language, url, author, query, status, cycle_id,
+                discovered_at, updated_at
+            ) VALUES ('video-1', 'ru', ?, 'author', 'тема-0', 'downloaded', ?, ?, ?)
+            """,
+            (
+                "https://www.tiktok.com/@author/video/video-1",
+                cycle_id,
+                datetime.now(UTC).isoformat(),
+                datetime.now(UTC).isoformat(),
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    calls: list[int] = []
+
+    def generate(
+        language: str,
+        count: int,
+        recent: object,
+        stats: object,
+        settings: object,
+        *,
+        starter: bool,
+    ) -> QueryBatch:
+        calls.append(count)
+        return QueryBatch(tuple(f"новая-{index}" for index in range(count)), "")
+
+    monkeypatch.setattr(tick, "generate_cycle_queries", generate)
+    monkeypatch.setattr(
+        tick,
+        "validate_queries",
+        lambda language, queries, recent, settings: list(queries),
+    )
+
+    planned, starter, _, selected = tick._plan_queries(
+        db_path,
+        "ru",
+        _query_settings(),
+        datetime.now(UTC),
+    )
+
+    assert starter is False
+    assert selected == 6
+    assert calls == [4]
+    assert len(planned) == 10
+
+
+def test_a_long_model_answer_is_capped_at_the_cycle_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_flow(monkeypatch, tmp_path)
+    db_path = _db(tmp_path)
+    queries = [f"тема-{index}" for index in range(10)]
+    cycle_id = _two_judged_cycles(db_path, queries)
+    connection = connect(db_path)
+    try:
+        connection.execute(
+            """
+            INSERT INTO videos (
+                video_id, language, url, author, query, status, cycle_id,
+                discovered_at, updated_at
+            ) VALUES ('video-1', 'ru', ?, 'author', 'тема-0', 'downloaded', ?, ?, ?)
+            """,
+            (
+                "https://www.tiktok.com/@author/video/video-1",
+                cycle_id,
+                datetime.now(UTC).isoformat(),
+                datetime.now(UTC).isoformat(),
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    def generate(
+        language: str,
+        count: int,
+        recent: object,
+        stats: object,
+        settings: object,
+        *,
+        starter: bool,
+    ) -> QueryBatch:
+        return QueryBatch(tuple(f"новая-{index}" for index in range(8)), "")
+
+    monkeypatch.setattr(tick, "generate_cycle_queries", generate)
+    monkeypatch.setattr(
+        tick,
+        "validate_queries",
+        lambda language, queries, recent, settings: list(queries),
+    )
+
+    result = module.queries.fn()
+
+    assert result == "opened"
+    connection = connect(db_path)
+    try:
+        row = connection.execute(
+            """
+            SELECT COUNT(*) AS total
+            FROM supplier_cycle_queries AS q
+            JOIN supplier_cycles AS c ON c.id = q.cycle_id
+            WHERE c.status = 'open'
+            """
+        ).fetchone()
+    finally:
+        connection.close()
+    assert row is not None
+    assert row["total"] == tick._CYCLE_BATCH
 
 
 def test_a_short_batch_still_opens_the_cycle(
