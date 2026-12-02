@@ -12,7 +12,7 @@ import pytest
 from pydantic import SecretStr
 
 from content_factory.config.settings import QueryGeneratorSettings
-from content_factory.exceptions.supplier import LlmError
+from content_factory.exceptions.supplier import LlmError, LlmResponseError
 from content_factory.services.supplier import llm
 from content_factory.services.supplier.llm import chat_json
 
@@ -211,7 +211,7 @@ def test_chat_json_rejects_unusable_content(
 ) -> None:
     _use_transport(monkeypatch, lambda request: _content_response(content))
 
-    with pytest.raises(LlmError):
+    with pytest.raises(LlmResponseError):
         chat_json(_settings(), [{"role": "user", "content": "x"}])
 
 

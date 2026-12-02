@@ -7,7 +7,7 @@ action, so the mapping is cheap to test and cannot sleep inside a flow.
 
 from __future__ import annotations
 
-from content_factory.exceptions.supplier import PermanentVideoError
+from content_factory.exceptions.supplier import LlmResponseError, PermanentVideoError
 from content_factory.schemas.notify.alert import AlertKind
 from content_factory.schemas.supplier.policy import FailureAction
 from content_factory.services.supplier.alerting import classify_crash
@@ -37,19 +37,6 @@ _TRANSIENT_MARKERS = (
     "сеть",
     "временно недоступ",
     "llm недоступ",
-)
-# An unusable model answer is a transport-level retry, not a broken step: the
-# next tick sends the same request again without a pause or an alert.
-_MODEL_RESPONSE_MARKERS = (
-    "llm вернул не json",
-    "llm вернул битый json",
-    "llm вернул не объект",
-    "llm не вернул choices",
-    "llm вернул неверный choice",
-    "llm не вернул сообщение",
-    "llm вернул пустой ответ",
-    "классификатор вернул не объект",
-    "классификатор не вернул",
 )
 _SEARCH_MARKERS = ("поиск недоступен", "search unavailable", "search is unavailable")
 _BALANCE_MARKERS = (
@@ -118,11 +105,11 @@ def classify_failure(error: Exception, *, captcha_streak: int = 0) -> FailureAct
     """Map a failed tick to its pause, alert and reason.
 
     Network errors, rate limits and timeouts retry on the next tick without a
-    pause or an alert. An unusable model answer retries the same way. A captcha
-    pauses the collector, an unreachable search or MCP pauses the failing step,
-    and an external cause such as an empty LLM balance, a full disk or missing
-    permissions pauses the step for a day. A broken link is a row-level
-    rejection and never alerts.
+    pause or an alert. An unusable model answer (``LlmResponseError``) retries
+    the same way. A captcha pauses the collector, an unreachable search or MCP
+    pauses the failing step, and an external cause such as an empty LLM balance,
+    a full disk or missing permissions pauses the step for a day. A broken link
+    is a row-level rejection and never alerts.
 
     Args:
         error: Exception caught by the flow.
@@ -134,12 +121,12 @@ def classify_failure(error: Exception, *, captcha_streak: int = 0) -> FailureAct
     """
     if isinstance(error, PermanentVideoError):
         return FailureAction(0.0, None, "битая ссылка")
+    if isinstance(error, LlmResponseError):
+        return FailureAction(0.0, None, "нечитаемый ответ модели: повтор на следующем тике")
 
     message = str(error).lower()
     if any(marker in message for marker in _CAPTCHA_MARKERS):
         return captcha_action(streak=captcha_streak)
-    if any(marker in message for marker in _MODEL_RESPONSE_MARKERS):
-        return FailureAction(0.0, None, "нечитаемый ответ модели: повтор на следующем тике")
     if any(marker in message for marker in _TRANSIENT_MARKERS):
         return FailureAction(0.0, None, "сеть, 429 или 5xx: повтор на следующем тике")
     if any(marker in message for marker in _SEARCH_MARKERS):

@@ -21,4 +21,18 @@ class LlmError(SupplierError):
     """
 
 
-__all__ = ["BrokenLinkError", "LlmError", "PermanentVideoError"]
+class LlmResponseError(LlmError):
+    """Raised when the model answered with a shape the caller cannot read.
+
+    The message names the broken part and never carries the response body.
+    The failure policy treats this as a transport-level retry: the next tick
+    sends the same request again without a pause or an alert.
+    """
+
+
+__all__ = [
+    "BrokenLinkError",
+    "LlmError",
+    "LlmResponseError",
+    "PermanentVideoError",
+]

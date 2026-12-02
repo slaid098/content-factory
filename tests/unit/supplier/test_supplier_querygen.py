@@ -9,7 +9,7 @@ import pytest
 from pydantic import SecretStr
 
 from content_factory.config.settings import QueryGeneratorSettings
-from content_factory.exceptions.supplier import LlmError
+from content_factory.exceptions.supplier import LlmError, LlmResponseError
 from content_factory.schemas.supplier.query import QueryPerformance, QueryStat
 from content_factory.services.supplier import querygen
 
@@ -129,7 +129,7 @@ def test_validate_queries_rejects_a_bad_payload(
 ) -> None:
     _capture(monkeypatch, {"rejected": []})
 
-    with pytest.raises(LlmError):
+    with pytest.raises(LlmResponseError):
         querygen.validate_queries("ru", ["спорт дома"], [], _settings())
 
 
@@ -259,7 +259,7 @@ def test_generate_cycle_queries_rejects_a_bad_shape(
 ) -> None:
     _capture(monkeypatch, {"analysis": "только анализ"})
 
-    with pytest.raises(LlmError):
+    with pytest.raises(LlmResponseError):
         querygen.generate_cycle_queries("ru", 3, [], [], _settings())
 
 

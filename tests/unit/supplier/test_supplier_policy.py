@@ -5,7 +5,12 @@ from __future__ import annotations
 import pytest
 
 from content_factory.exceptions.errors import SupplierError
-from content_factory.exceptions.supplier import BrokenLinkError, LlmError, PermanentVideoError
+from content_factory.exceptions.supplier import (
+    BrokenLinkError,
+    LlmError,
+    LlmResponseError,
+    PermanentVideoError,
+)
 from content_factory.schemas.notify.alert import AlertKind
 from content_factory.services.supplier.policy import (
     BROKEN_LINK_PAUSE_SECONDS,
@@ -42,18 +47,22 @@ def test_network_and_rate_limit_retry_without_pause_or_alert(error: SupplierErro
 @pytest.mark.parametrize(
     "error",
     [
-        LlmError("LLM вернул пустой ответ"),
-        LlmError("LLM вернул битый JSON"),
-        LlmError("LLM вернул не объект"),
-        LlmError("LLM вернул не JSON"),
-        LlmError("LLM не вернул choices"),
-        LlmError("LLM вернул неверный choice"),
-        LlmError("LLM не вернул сообщение"),
-        LlmError("классификатор вернул не объект"),
-        LlmError("классификатор не вернул language_ok"),
+        LlmResponseError("LLM вернул пустой ответ"),
+        LlmResponseError("LLM вернул битый JSON"),
+        LlmResponseError("LLM вернул не объект"),
+        LlmResponseError("LLM вернул не JSON"),
+        LlmResponseError("LLM не вернул choices"),
+        LlmResponseError("LLM вернул неверный choice"),
+        LlmResponseError("LLM не вернул сообщение"),
+        LlmResponseError("классификатор вернул не объект"),
+        LlmResponseError("классификатор не вернул language_ok"),
+        LlmResponseError("модель не вернула список запросов"),
+        LlmResponseError("модель не вернула accepted"),
     ],
 )
-def test_unusable_model_answer_retries_without_pause_or_alert(error: LlmError) -> None:
+def test_unusable_model_answer_retries_without_pause_or_alert(
+    error: LlmResponseError,
+) -> None:
     action = classify_failure(error)
 
     assert action.pause_seconds == 0.0

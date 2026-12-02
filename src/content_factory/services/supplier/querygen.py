@@ -14,7 +14,7 @@ from collections.abc import Sequence
 
 from content_factory.config.settings import QueryGeneratorSettings
 from content_factory.constants import language_label
-from content_factory.exceptions.supplier import LlmError
+from content_factory.exceptions.supplier import LlmResponseError
 from content_factory.schemas.supplier.query import QueryBatch, QueryPerformance, QueryStat
 from content_factory.services.supplier.llm import chat_json
 from content_factory.services.supplier.query_language import (
@@ -159,7 +159,7 @@ def _query_list(payload: object) -> list[str]:
     """Read the query list from an array or a ``{"queries": [...]}`` object."""
     value = payload.get("queries") if isinstance(payload, dict) else payload
     if not isinstance(value, list):
-        raise LlmError("модель не вернула список запросов")
+        raise LlmResponseError("модель не вернула список запросов")
     return [_normalize(item) for item in value if isinstance(item, str) and item.strip()]
 
 
@@ -172,7 +172,7 @@ def _accepted(payload: object) -> list[str]:
     else:
         value = None
     if not isinstance(value, list):
-        raise LlmError("модель не вернула accepted")
+        raise LlmResponseError("модель не вернула accepted")
     return [item for item in value if isinstance(item, str)]
 
 

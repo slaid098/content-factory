@@ -16,7 +16,7 @@ from content_factory.exceptions.supplier import LlmError
 from content_factory.flows.queries import flow as module
 from content_factory.schemas.notify.alert import AlertKind
 from content_factory.schemas.supplier.query import QueryBatch
-from content_factory.services.supplier import alerting
+from content_factory.services.supplier import alerting, querygen
 from content_factory.services.supplier import queries_tick as tick
 
 
@@ -416,22 +416,14 @@ def test_an_open_cycle_of_a_saturated_language_does_not_block_a_deficit_language
     ]
 
 
-@pytest.mark.parametrize(
-    "message",
-    [
-        "LLM временно недоступен или не ответил вовремя",
-        "LLM вернул пустой ответ",
-    ],
-)
-def test_retryable_llm_error_is_an_empty_tick_without_pause_or_alert(
+def test_transient_llm_error_is_an_empty_tick_without_pause_or_alert(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    message: str,
 ) -> None:
     _patch_flow(monkeypatch, tmp_path)
 
     def fail(*args: object, **kwargs: object) -> QueryBatch:
-        raise LlmError(message)
+        raise LlmError("LLM временно недоступен или не ответил вовремя")
 
     monkeypatch.setattr(tick, "generate_cycle_queries", fail)
     alerts: list[AlertKind] = []
@@ -452,6 +444,37 @@ def test_retryable_llm_error_is_an_empty_tick_without_pause_or_alert(
     assert row["error"] is None
     assert _flow_state(tmp_path, "queries") is None
     assert alerts == []
+
+
+def test_bad_shape_querygen_answer_is_an_empty_tick_without_pause_or_alert(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_flow(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        querygen,
+        "chat_json",
+        lambda *args, **kwargs: {"analysis": "только анализ"},
+    )
+    alerts: list[AlertKind] = []
+    now = datetime.now(UTC)
+
+    def send(kind: AlertKind, text: str, **kwargs: object) -> datetime:
+        alerts.append(kind)
+        return now
+
+    monkeypatch.setattr(alerting, "send_critical", send)
+
+    result = module.queries.fn()
+
+    assert result == "llm_error"
+    row = _flow_run(tmp_path)
+    assert row is not None
+    assert row["status"] == "empty"
+    assert row["error"] is None
+    assert _flow_state(tmp_path, "queries") is None
+    assert alerts == []
+    assert _cycles(tmp_path) == []
 
 
 def test_llm_failure_leaves_the_cycle_untouched(
