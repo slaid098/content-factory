@@ -3,7 +3,9 @@
 The description is classified by the text model; the frames are scored by
 Clef. The prompt, the description, the frames and the API key never reach the
 logs; an unusable answer becomes :class:`LlmResponseError` without the
-response body.
+response body. The prompt text is one language; only the target language code
+and its label change with the profile. Machine JSON keys and rejection reasons
+stay English.
 """
 
 from __future__ import annotations
@@ -14,12 +16,18 @@ from content_factory.config.settings import ClassifierSettings
 from content_factory.constants import language_label
 from content_factory.exceptions.supplier import LlmError, LlmResponseError
 from content_factory.schemas.supplier.results import Verdict
-from content_factory.services.supplier.clef import ClefClient
+from content_factory.services.supplier.clef import (
+    QUESTIONS as CLEF_QUESTIONS,
+)
+from content_factory.services.supplier.clef import (
+    ClefClient,
+)
 from content_factory.services.supplier.llm import chat_json
 
-_FLAGS = ("language_ok", "adult", "children", "off_topic")
+_FLAGS = ("language_ok", "children", "teenagers", "nudity")
+_QUESTIONS = tuple(CLEF_QUESTIONS)
 _RESPONSE_SHAPE = (
-    '{"language_ok": bool, "adult": bool, "children": bool, "off_topic": bool, "reason": "..."}'
+    '{"language_ok": bool, "children": bool, "teenagers": bool, "nudity": bool, "reason": "..."}'
 )
 _FRAME_THRESHOLD = 0.5
 
@@ -49,10 +57,10 @@ def classify_description(
     """
     text = description.strip()
     if not text:
-        return Verdict(language_ok=True, adult=True, children=False, off_topic=False)
+        return Verdict(language_ok=True, children=False, teenagers=False, nudity=False)
     messages = [
         {"role": "system", "content": _system_prompt(language)},
-        {"role": "user", "content": _user_prompt(query, text)},
+        {"role": "user", "content": _user_prompt(language, query, text)},
     ]
     payload = chat_json(settings, messages, model=settings.model)
     return _verdict(payload)
@@ -64,7 +72,7 @@ def classify_frames(
 ) -> Verdict:
     """Check the extracted frames of a downloaded video with Clef.
 
-    Every frame is sent to Clef; the highest score of a question over all
+    Every frame is sent to Clef; the highest score of each question over all
     frames decides. A score of exactly ``0.5`` rejects the video. Clef sees
     images only and cannot hear the audio, so the frame check never judges the
     language.
@@ -74,8 +82,8 @@ def classify_frames(
         settings: Classifier settings with the endpoint and the Clef model.
 
     Returns:
-        The frame verdict: ``language_ok`` always true, ``adult`` the inverse
-        of ``off_topic``.
+        The frame verdict: ``language_ok`` always true and the three content
+        bans by their highest scores.
 
     Raises:
         LlmError: There are no frames, Clef failed or it returned an answer
@@ -85,19 +93,18 @@ def classify_frames(
     if not images:
         raise LlmError("нет кадров для проверки")
     client = ClefClient(settings)
-    children = 0.0
-    off_topic = 0.0
+    scores: dict[str, float] = dict.fromkeys(_QUESTIONS, 0.0)
     for image in images:
-        scores = client.scores(image)
-        children = max(children, scores["children"])
-        off_topic = max(off_topic, scores["off_topic"])
-    return _frame_verdict(children, off_topic)
+        frame_scores = client.scores(image)
+        for question in _QUESTIONS:
+            scores[question] = max(scores[question], frame_scores[question])
+    return _frame_verdict(scores["children"], scores["teenagers"], scores["nudity"])
 
 
 def _system_prompt(language: str) -> str:
     """Build the system prompt of the description check."""
     name = language_label(language)
-    return f"""You classify TikTok videos for an adult dating content channel.
+    return f"""You classify TikTok videos for a short-form video channel.
 Return only a JSON object without markdown:
 {_RESPONSE_SHAPE}
 Language: {language} ({name}).
@@ -105,47 +112,51 @@ Language: {language} ({name}).
 Rules:
 - language_ok: true only when the video description is in {language} ({name});
   false only on an explicit sign of another language;
-- adult: true when the topic is adult everyday life, such as relationships,
-  dating, work, home, money, health, travel and hobbies; false only when it is
-  clearly not meant for an adult audience;
-- children: true only when a child or a minor is clearly mentioned;
-- off_topic: true only when the text is clearly unrelated to adult
-  everyday life;
-- Do not reject on a guess: a flag may be negative only on an explicit sign
-  in the video description.
+- children: true only when a child under 13 is clearly mentioned;
+- teenagers: true only when a teenager aged 13-17 is clearly mentioned;
+- nudity: true only when nudity or an explicitly sexual shot is clearly
+  mentioned;
+- Do not reject on a guess: children, teenagers and nudity may be true only
+  on an explicit sign in the video description.
 - reason: one short sentence naming the explicit sign, or an empty string.
 Return JSON only, with no explanation."""
 
 
-def _user_prompt(query: str, description: str) -> str:
-    """Build the user prompt with the description text."""
-    return f"Search query: {query}\nDescription:\n{description}"
+def _user_prompt(language: str, query: str, description: str) -> str:
+    """Build the user prompt with the language and the description text."""
+    name = language_label(language)
+    return f"Language: {language} ({name}).\nSearch query: {query}\nDescription:\n{description}"
 
 
-def _frame_verdict(children: float, off_topic: float) -> Verdict:
+def _frame_verdict(children: float, teenagers: float, nudity: float) -> Verdict:
     """Turn the highest frame scores into the verdict of the video."""
     child = children >= _FRAME_THRESHOLD
-    unrelated = off_topic >= _FRAME_THRESHOLD
+    teenager = teenagers >= _FRAME_THRESHOLD
+    nude = nudity >= _FRAME_THRESHOLD
     return Verdict(
         language_ok=True,
-        adult=not unrelated,
         children=child,
-        off_topic=unrelated,
-        reason=_frame_reason(children, off_topic, child, unrelated),
+        teenagers=teenager,
+        nudity=nude,
+        reason=_frame_reason(children, teenagers, nudity, child, teenager, nude),
     )
 
 
 def _frame_reason(
     children: float,
-    off_topic: float,
+    teenagers: float,
+    nudity: float,
     child: bool,
-    unrelated: bool,
+    teenager: bool,
+    nude: bool,
 ) -> str:
     """Name the first question that rejected the frames."""
     if child:
         return f"children {children:.2f}"
-    if unrelated:
-        return f"off_topic {off_topic:.2f}"
+    if teenager:
+        return f"teenagers {teenagers:.2f}"
+    if nude:
+        return f"nudity {nudity:.2f}"
     return ""
 
 
@@ -157,9 +168,9 @@ def _verdict(payload: object) -> Verdict:
     reason = payload.get("reason")
     return Verdict(
         language_ok=flags["language_ok"],
-        adult=flags["adult"],
         children=flags["children"],
-        off_topic=flags["off_topic"],
+        teenagers=flags["teenagers"],
+        nudity=flags["nudity"],
         reason=reason.strip() if isinstance(reason, str) else "",
     )
 

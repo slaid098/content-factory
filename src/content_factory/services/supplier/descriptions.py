@@ -1,9 +1,9 @@
 """Description gate of approved supplier videos.
 
 The text model checks an approved video before the download flow takes it,
-so an off-topic description never reaches the stock. The check is independent
-of the metadata filter budget: the downloader takes any approved row, and a
-skipped description check would let it through.
+so a description that names a child, a teenager or nudity never reaches the
+stock. The check is independent of the metadata filter budget: the downloader
+takes any approved row, and a skipped description check would let it through.
 """
 
 from __future__ import annotations
@@ -74,8 +74,8 @@ def _description_reason(verdict: Verdict) -> str | None:
         return "classifier_language"
     if verdict.children:
         return "classifier_children"
-    if not verdict.adult:
-        return "classifier_adult"
-    if verdict.off_topic:
-        return "classifier_off_topic"
+    if verdict.teenagers:
+        return "classifier_teenagers"
+    if verdict.nudity:
+        return "classifier_nudity"
     return None

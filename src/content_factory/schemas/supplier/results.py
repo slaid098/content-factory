@@ -89,15 +89,15 @@ class BatchReport:
 class Verdict:
     """One classifier answer about a video.
 
-    ``adult`` is true when the topic is adult everyday life; ``language_ok``
-    is false only on an explicit sign of another language. The download tick
-    maps these flags to rejection reasons.
+    ``language_ok`` is false only on an explicit sign of another language;
+    ``children``, ``teenagers`` and ``nudity`` are the three content bans. The
+    download tick maps these flags to rejection reasons.
     """
 
     language_ok: bool
-    adult: bool
     children: bool
-    off_topic: bool
+    teenagers: bool
+    nudity: bool
     reason: str = ""
 
 
