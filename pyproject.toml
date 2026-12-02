@@ -423,3 +423,43 @@ reason = "CLI партии оверлеев: stdout — контракт выв�
 check_id = "orm_in_core"
 path = "src/content_factory/services/generator/overlay_cli.py"
 reason = "CLI берёт общий generator lock через db.lock (fcntl); ORM-моделей нет"
+
+# run_language — шаг legacy-конвейера stock_topup: он удаляется в #237 вместе
+# с pipeline.py, поэтому длину мёртвой ветки не режем. Серверный тик собран
+# отдельно в filter_batch/download_batch.
+[[tool.audit.ignore]]
+check_id = "function_length"
+path = "src/content_factory/services/supplier/pipeline.py"
+reason = "legacy run_language удаляется в #237; новый тик живёт в filter_batch/download_batch"
+
+# Repository — единственный писатель таблиц videos и downloads. Статус строки
+# и её строка скачивания меняются одной транзакцией (save_download,
+# remove_download), lease-условие общее для всех записей; разделение класса
+# разорвало бы транзакцию и продублировало _owned_where.
+[[tool.audit.ignore]]
+check_id = "god_class"
+path = "src/content_factory/services/supplier/repository.py"
+reason = "единственный писатель videos/downloads: статус и downloads пишутся одной транзакцией"
+
+# filter/download — Prefect-entrypoint серверного тика по контракту issue #235:
+# их запускает deployment, а не импорт из кода. В prefect.yaml entrypoint'ов
+# пока нет — регистрация деплоймента вынесена в отдельный issue (#237). Путь
+# подавления — каталог flow: строка с flows/<имя>/flow.py в конфиге сама
+# выглядела бы для движка ссылкой и прятала находку вместо подавления.
+[[tool.audit.ignore]]
+check_id = "dead_subflow"
+path = "src/content_factory/flows/filter"
+reason = "Prefect-entrypoint по контракту #235; регистрация деплоймента — отдельный issue #237, импорт не способ запуска flow"
+
+[[tool.audit.ignore]]
+check_id = "dead_subflow"
+path = "src/content_factory/flows/download"
+reason = "Prefect-entrypoint по контракту #235; регистрация деплоймента — отдельный issue #237, импорт не способ запуска flow"
+
+# flows/shared — общий журнал тиков двух server-only flow, а не доменный flow:
+# собственного flow.py у пакета нет. Правило требует flow.py в каждой папке
+# flows/, поэтому общий вспомогательный пакет гасится точечно.
+[[tool.audit.ignore]]
+check_id = "flows_dir_layout"
+path = "src/content_factory/flows/shared"
+reason = "общий вспомогательный пакет тиков, не доменный flow: flow.py ему не нужен"

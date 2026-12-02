@@ -34,6 +34,8 @@ from content_factory.schemas.supplier.results import (
     ProduceResult,
     StopReason,
 )
+from content_factory.services.supplier.download_batch import download_batch
+from content_factory.services.supplier.filter_batch import filter_batch
 from content_factory.services.supplier.mcp import McpClient
 from content_factory.services.supplier.pipeline import run_language
 from content_factory.services.supplier.query_cycle import (
@@ -396,3 +398,6 @@ def _result(
         stop_reason=reason,
         blocked_until=blocked_until,
     )
+
+
+__all__ = ["download_batch", "filter_batch", "produce"]

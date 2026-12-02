@@ -30,6 +30,7 @@ from content_factory.schemas.supplier.video import (
 )
 from content_factory.services.stock import stock_files
 from content_factory.services.supplier import classifier, pipeline
+from content_factory.services.supplier import frames as frames_module
 from content_factory.services.supplier.pipeline import run_language
 from content_factory.services.supplier.quarantine import quarantine_path
 from content_factory.services.supplier.repository import Repository
@@ -203,7 +204,7 @@ def _frames(
             raise error
         return frames if frames is not None else (b"one", b"two", b"three")
 
-    monkeypatch.setattr(pipeline, "extract_frames", extract)
+    monkeypatch.setattr(frames_module, "extract_frames", extract)
     return calls
 
 
@@ -451,7 +452,7 @@ def test_quarantine_moves_the_file_to_the_shared_path(tmp_path: Path) -> None:
     source.parent.mkdir(parents=True)
     source.write_bytes(b"video")
 
-    destination = pipeline._quarantine(cfg, source)
+    destination = frames_module.quarantine_file(cfg, source)
 
     assert destination == quarantine_path(cfg.db_path, cfg.language, source.name)
     assert destination is not None

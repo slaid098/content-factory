@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
+from content_factory.db.supplier_lease import claim_batch, release_batch
 from content_factory.exceptions.errors import SupplierError
 from content_factory.schemas.database.port import Connection, Row
 from content_factory.schemas.supplier.results import FilterDecision
+from content_factory.schemas.supplier.runtime import ClaimedVideo
 from content_factory.schemas.supplier.video import (
     STATUS_APPROVED,
     STATUS_DOWNLOADED,
@@ -19,6 +22,7 @@ from content_factory.schemas.supplier.video import (
     STATUS_REJECTED,
     VIDEO_STATUSES,
     DownloadedVideo,
+    QueuedVideo,
     Video,
     VideoMetadata,
     utcnow,
@@ -52,6 +56,110 @@ def _row_to_video(row: Row) -> Video:
         language=str(row["language"]),
         discovered_at=str(row["discovered_at"]),
         description=str(row["description"] or ""),
+    )
+
+
+def _row_to_queued_video(row: Row) -> QueuedVideo:
+    """Build a queued video from one selected row."""
+    return QueuedVideo(video=_row_to_video(row), status=str(row["status"]))
+
+
+def _owned_where(
+    video_id: str,
+    *,
+    owner: str | None,
+    expected_status: str | None,
+    now: str,
+) -> tuple[str, list[object]]:
+    """Build the row condition of a leased status write.
+
+    A write of a leased tick must match its owner and the status it saw, so a
+    tick that lost the lease cannot overwrite a newer result. A legacy write
+    without an owner may only touch a row that no tick currently leases.
+    """
+    clauses = ["video_id = ?"]
+    params: list[object] = [video_id]
+    if owner is None:
+        clauses.append("(lease_owner IS NULL OR lease_until <= ?)")
+        params.append(now)
+    else:
+        clauses.append("lease_owner = ?")
+        params.append(owner)
+    if expected_status is not None:
+        clauses.append("status = ?")
+        params.append(expected_status)
+    return " AND ".join(clauses), params
+
+
+def _sibling_lease(owner: str | None, now: str) -> tuple[str, list[object]]:
+    """Build the lease filter of rows rejected because their author is used.
+
+    A leased tick keeps the siblings of a parallel tick and expired rows; a
+    legacy write without an owner only skips rows leased right now.
+    """
+    if owner is None:
+        return "(lease_owner IS NULL OR lease_until <= ?)", [now]
+    return "(lease_owner IS NULL OR lease_owner = ? OR lease_until <= ?)", [owner, now]
+
+
+def _write_download(
+    conn: Connection,
+    item: DownloadedVideo,
+    *,
+    now: str,
+    owner: str | None,
+    where: str,
+    where_params: list[object],
+) -> None:
+    """Write the download row, its status and the same-author rejections.
+
+    All three statements run on one connection: a partial state would leave a
+    download without its video status or a second author in the queue.
+    """
+    cursor = conn.execute(
+        f"""
+        UPDATE videos
+        SET status = ?, reject_reason = NULL, updated_at = ?
+        WHERE {where}
+        """,
+        (STATUS_DOWNLOADED, now, *where_params),
+    )
+    if cursor.rowcount == 0:
+        raise SupplierError(
+            "не удалось записать скачивание "
+            f"{item.video.video_id}: видео не найдено или аренда потеряна"
+        )
+    conn.execute(
+        """
+        INSERT INTO downloads (video_id, sha256, path, size, downloaded_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (
+            item.video.video_id,
+            item.sha256,
+            item.path,
+            item.size,
+            now,
+        ),
+    )
+    sibling_lease, sibling_params = _sibling_lease(owner, now)
+    conn.execute(
+        f"""
+        UPDATE videos
+        SET status = ?, reject_reason = ?, updated_at = ?
+        WHERE author = ? AND video_id <> ? AND status IN (?, ?)
+          AND {sibling_lease}
+        """,
+        (
+            STATUS_REJECTED,
+            "author_used",
+            now,
+            item.video.author,
+            item.video.video_id,
+            STATUS_FOUND,
+            STATUS_APPROVED,
+            *sibling_params,
+        ),
     )
 
 
@@ -118,6 +226,9 @@ class Repository:
         video: Video,
         metadata: VideoMetadata,
         decision: FilterDecision,
+        *,
+        owner: str | None = None,
+        expected_status: str | None = None,
     ) -> None:
         """Сохранить метаданные и решение фильтра.
 
@@ -125,17 +236,27 @@ class Repository:
             video: Видео, чья строка обновляется.
             metadata: Метаданные страницы видео.
             decision: Результат контентных фильтров.
+            owner: Lease owner of the tick; ``None`` keeps the legacy
+                unleased write.
+            expected_status: Status the tick saw before deciding.
 
         Raises:
-            SupplierError: Строка видео не найдена или запись не удалась.
+            SupplierError: Строка видео не найдена, аренда потеряна или
+                запись не удалась.
         """
         status = STATUS_APPROVED if decision.approved else STATUS_REJECTED
         reason = None if decision.approved else decision.reason
         now = utcnow()
+        where, where_params = _owned_where(
+            video.video_id,
+            owner=owner,
+            expected_status=expected_status,
+            now=now,
+        )
         try:
             with _connect(self._db_path) as conn:
                 cursor = conn.execute(
-                    """
+                    f"""
                     UPDATE videos SET
                         url = ?,
                         views = ?,
@@ -149,7 +270,7 @@ class Repository:
                         status = ?,
                         reject_reason = ?,
                         updated_at = ?
-                    WHERE video_id = ?
+                    WHERE {where}
                     """,
                     (
                         metadata.url or video.url,
@@ -164,83 +285,101 @@ class Repository:
                         status,
                         reason,
                         now,
-                        video.video_id,
+                        *where_params,
                     ),
                 )
                 if cursor.rowcount == 0:
-                    raise SupplierError(f"видео не найдено: {video.video_id}")
+                    raise SupplierError(f"видео не найдено или аренда потеряна: {video.video_id}")
         except DatabaseError as ex:
             raise SupplierError(f"не удалось сохранить решение {video.video_id}: {ex}") from ex
 
-    def save_rejection(self, video: Video, reason: str) -> None:
+    def save_rejection(
+        self,
+        video: Video,
+        reason: str,
+        *,
+        owner: str | None = None,
+        expected_status: str | None = None,
+    ) -> None:
         """Пометить видео отклонённым.
 
         Args:
             video: Видео для обновления.
             reason: Машиночитаемая причина отказа.
+            owner: Lease owner of the tick; ``None`` keeps the legacy
+                unleased write.
+            expected_status: Status the tick saw before rejecting.
         """
-        self._set_status(video.video_id, STATUS_REJECTED, reason)
+        self._set_status(
+            video.video_id,
+            STATUS_REJECTED,
+            reason,
+            owner=owner,
+            expected_status=expected_status,
+        )
 
-    def save_failure(self, video: Video, reason: str) -> None:
+    def save_failure(
+        self,
+        video: Video,
+        reason: str,
+        *,
+        owner: str | None = None,
+        expected_status: str | None = None,
+    ) -> None:
         """Пометить видео неудачным.
 
         Args:
             video: Видео для обновления.
             reason: Машиночитаемая причина сбоя.
+            owner: Lease owner of the tick; ``None`` keeps the legacy
+                unleased write.
+            expected_status: Status the tick saw before marking the failure.
         """
-        self._set_status(video.video_id, STATUS_FAILED, reason)
+        self._set_status(
+            video.video_id,
+            STATUS_FAILED,
+            reason,
+            owner=owner,
+            expected_status=expected_status,
+        )
 
-    def save_download(self, item: DownloadedVideo) -> None:
-        """Сохранить скачивание и отклонить другие видео того же автора.
+    def save_download(
+        self,
+        item: DownloadedVideo,
+        *,
+        owner: str | None = None,
+        expected_status: str | None = None,
+    ) -> None:
+        """Сохранить скачивание и отклонить других видео того же автора.
 
         Запись скачивания, смена статуса видео и отказ остальных видео автора
         выполняются одной транзакцией: частичное состояние недопустимо.
 
         Args:
             item: Запись о скачанном видео.
+            owner: Lease owner of the tick; ``None`` keeps the legacy
+                unleased write.
+            expected_status: Status the tick saw before downloading.
 
         Raises:
-            SupplierError: Скачивание или автор конфликтуют с базой.
+            SupplierError: Скачивание, аренда или автор конфликтуют с базой.
         """
         now = utcnow()
+        where, where_params = _owned_where(
+            item.video.video_id,
+            owner=owner,
+            expected_status=expected_status,
+            now=now,
+        )
         try:
             with _connect(self._db_path) as conn:
-                conn.execute(
-                    """
-                    INSERT INTO downloads (video_id, sha256, path, size, downloaded_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (
-                        item.video.video_id,
-                        item.sha256,
-                        item.path,
-                        item.size,
-                        now,
-                    ),
-                )
-                conn.execute(
-                    """
-                    UPDATE videos
-                    SET status = ?, reject_reason = NULL, updated_at = ?
-                    WHERE video_id = ?
-                    """,
-                    (STATUS_DOWNLOADED, now, item.video.video_id),
-                )
-                conn.execute(
-                    """
-                    UPDATE videos
-                    SET status = ?, reject_reason = ?, updated_at = ?
-                    WHERE author = ? AND video_id <> ? AND status IN (?, ?)
-                    """,
-                    (
-                        STATUS_REJECTED,
-                        "author_used",
-                        now,
-                        item.video.author,
-                        item.video.video_id,
-                        STATUS_FOUND,
-                        STATUS_APPROVED,
-                    ),
+                _write_download(
+                    conn,
+                    item,
+                    now=now,
+                    owner=owner,
+                    where=where,
+                    where_params=where_params,
                 )
         except DatabaseError as ex:
             raise SupplierError(
@@ -357,6 +496,99 @@ class Repository:
             raise SupplierError(f"не удалось прочитать видео: {ex}") from ex
         return [_row_to_video(row) for row in rows]
 
+    def queued_videos(self, video_ids: Iterable[str]) -> tuple[QueuedVideo, ...]:
+        """Return claimed queue rows in the order they were discovered.
+
+        Args:
+            video_ids: Identifiers returned by :meth:`claim`.
+
+        Returns:
+            Rows that still exist, each with its current status.
+
+        Raises:
+            SupplierError: The query failed.
+        """
+        ids = tuple(video_ids)
+        if not ids:
+            return ()
+        placeholders = ", ".join("?" for _ in ids)
+        query = f"""
+            SELECT video_id, url, author, query, language, discovered_at,
+                   description, status
+            FROM videos
+            WHERE video_id IN ({placeholders})
+            ORDER BY discovered_at, video_id
+        """
+        try:
+            with _connect(self._db_path) as conn:
+                rows = conn.execute(query, ids).fetchall()
+        except DatabaseError as ex:
+            raise SupplierError(f"не удалось прочитать очередь: {ex}") from ex
+        return tuple(_row_to_queued_video(row) for row in rows)
+
+    def claim(
+        self,
+        status: str,
+        *,
+        limit: int,
+        owner: str,
+        now: datetime,
+        ttl: float,
+    ) -> tuple[ClaimedVideo, ...]:
+        """Lease queued rows of one status for one tick.
+
+        A lease never changes the video status: only the scenario that brings
+        the row to a result writes it. Rows of a crashed tick return to the
+        queue when their lease expires.
+
+        Args:
+            status: Status to claim, usually ``found`` or ``approved``.
+            limit: Maximum number of rows to claim.
+            owner: Identifier of the claiming tick.
+            now: Current aware UTC time.
+            ttl: Lease length in seconds.
+
+        Returns:
+            Claimed rows; an empty tuple when the queue has no free row.
+
+        Raises:
+            SupplierError: The claim failed.
+        """
+        try:
+            with _connect(self._db_path) as conn:
+                return claim_batch(
+                    conn,
+                    status=status,
+                    limit=limit,
+                    owner=owner,
+                    now=now,
+                    ttl=ttl,
+                )
+        except DatabaseError as ex:
+            raise SupplierError(f"не удалось арендовать строки {status}: {ex}") from ex
+
+    def release(self, video_ids: Iterable[str], *, owner: str) -> int:
+        """Drop the lease of ``owner`` on the given rows.
+
+        Rows leased by another owner keep their lease, so a tick cannot
+        release work of a parallel one.
+
+        Args:
+            video_ids: Rows to release.
+            owner: Owner whose lease is cleared.
+
+        Returns:
+            Number of released rows.
+
+        Raises:
+            SupplierError: The release failed.
+        """
+        try:
+            with _connect(self._db_path) as conn:
+                return release_batch(conn, video_ids, owner=owner)
+        except DatabaseError as ex:
+            raise SupplierError(f"не удалось снять аренду: {ex}") from ex
+
     def video_duration(self, video_id: str) -> int | None:
         """Вернуть длительность видео в секундах, если она известна.
 
@@ -375,45 +607,88 @@ class Repository:
             return None
         return int(row["duration"])
 
-    def remove_download(self, video_id: str, reason: str) -> None:
-        """Удалить скачивание и пометить видео отклонённым одной транзакцией.
+    def remove_download(
+        self,
+        video_id: str,
+        reason: str | None,
+        *,
+        status: str = STATUS_REJECTED,
+        owner: str | None = None,
+        expected_status: str | None = None,
+    ) -> None:
+        """Delete a download and write the outcome status in one transaction.
 
         Args:
-            video_id: Видео, чьё скачивание удаляется.
-            reason: Машиночитаемая причина отказа.
+            video_id: Video whose download row is deleted.
+            reason: Machine-readable rejection reason; ``None`` on requeue.
+            status: New status: ``rejected`` for a refusal, ``approved`` to
+                return the video to the download queue.
+            owner: Lease owner of the tick; ``None`` keeps the legacy
+                unleased write.
+            expected_status: Status the tick saw before removing the download.
 
         Raises:
-            SupplierError: Удаление или обновление не удалось.
+            ValueError: The status is neither ``rejected`` nor ``approved``.
+            SupplierError: The row is missing, the lease is lost or the
+                update failed.
         """
+        if status not in (STATUS_APPROVED, STATUS_REJECTED):
+            raise ValueError(f"недопустимый статус возврата: {status}")
         now = utcnow()
-        try:
-            with _connect(self._db_path) as conn:
-                conn.execute("DELETE FROM downloads WHERE video_id = ?", (video_id,))
-                conn.execute(
-                    """
-                    UPDATE videos
-                    SET status = ?, reject_reason = ?, updated_at = ?
-                    WHERE video_id = ?
-                    """,
-                    (STATUS_REJECTED, reason, now, video_id),
-                )
-        except DatabaseError as ex:
-            raise SupplierError(f"не удалось удалить скачивание {video_id}: {ex}") from ex
-
-    def _set_status(self, video_id: str, status: str, reason: str | None) -> None:
-        """Set one video status, raising when the row is missing."""
+        where, where_params = _owned_where(
+            video_id,
+            owner=owner,
+            expected_status=expected_status,
+            now=now,
+        )
         try:
             with _connect(self._db_path) as conn:
                 cursor = conn.execute(
-                    """
+                    f"""
                     UPDATE videos
                     SET status = ?, reject_reason = ?, updated_at = ?
-                    WHERE video_id = ?
+                    WHERE {where}
                     """,
-                    (status, reason, utcnow(), video_id),
+                    (status, reason, now, *where_params),
                 )
                 if cursor.rowcount == 0:
-                    raise SupplierError(f"видео не найдено: {video_id}")
+                    raise SupplierError(
+                        "не удалось удалить скачивание "
+                        f"{video_id}: видео не найдено или аренда потеряна"
+                    )
+                conn.execute("DELETE FROM downloads WHERE video_id = ?", (video_id,))
+        except DatabaseError as ex:
+            raise SupplierError(f"не удалось удалить скачивание {video_id}: {ex}") from ex
+
+    def _set_status(
+        self,
+        video_id: str,
+        status: str,
+        reason: str | None,
+        *,
+        owner: str | None = None,
+        expected_status: str | None = None,
+    ) -> None:
+        """Set one video status, raising when the row or lease is missing."""
+        now = utcnow()
+        where, where_params = _owned_where(
+            video_id,
+            owner=owner,
+            expected_status=expected_status,
+            now=now,
+        )
+        try:
+            with _connect(self._db_path) as conn:
+                cursor = conn.execute(
+                    f"""
+                    UPDATE videos
+                    SET status = ?, reject_reason = ?, updated_at = ?
+                    WHERE {where}
+                    """,
+                    (status, reason, now, *where_params),
+                )
+                if cursor.rowcount == 0:
+                    raise SupplierError(f"видео не найдено или аренда потеряна: {video_id}")
         except DatabaseError as ex:
             raise SupplierError(f"не удалось обновить видео {video_id}: {ex}") from ex
 

@@ -407,7 +407,7 @@ def test_build_supplier_config_merges_env_runtime_and_paths(tmp_path: Path) -> N
         session=SessionConfig(queries=7, duration=300.0),
         search=SearchConfig(max_queries=7, pause=2.0, scrolls=8),
         filter=FilterConfig(max=11, pause=0.5),
-        download=DownloadConfig(workers=3, pause=0.25),
+        download=DownloadConfig(workers=3, max=60, pause=0.25),
         captcha=CaptchaConfig(streak=3, pause=1800.0, long_pause=21600.0),
         alerts=AlertsConfig(cooldown=3600.0),
         languages={"ru": LanguageConfig(enabled=True, stock_target=100)},

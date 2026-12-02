@@ -159,6 +159,7 @@ def _build(data: Mapping[str, Any]) -> RuntimeConfig:
         ),
         download=DownloadConfig(
             workers=_int(download, "workers", "download.workers", minimum=1, maximum=8),
+            max=_int(download, "max", "download.max", minimum=1, maximum=10000),
             pause=_duration(download, "pause", "download.pause"),
         ),
         captcha=CaptchaConfig(
