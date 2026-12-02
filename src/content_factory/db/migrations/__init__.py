@@ -16,6 +16,7 @@ MIGRATION_MODULES = (
     "content_factory.db.migrations.0011_supplier_queries",
     "content_factory.db.migrations.0012_supplier_runtime",
     "content_factory.db.migrations.0013_supplier_cycle_indexes",
+    "content_factory.db.migrations.0014_retention",
 )
 
 __all__ = ["MIGRATION_MODULES"]

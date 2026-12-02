@@ -77,6 +77,7 @@ def _video(
     status: str,
     query: str = "query",
     reason: str | None = None,
+    description: str = "",
 ) -> None:
     """Insert one video row with the given cycle and status."""
     connection = connect(db_path)
@@ -85,8 +86,8 @@ def _video(
             """
             INSERT INTO videos (
                 video_id, language, url, author, query, status, cycle_id,
-                reject_reason, discovered_at, updated_at
-            ) VALUES (?, 'ru', ?, ?, ?, ?, ?, ?, ?, ?)
+                reject_reason, description, discovered_at, updated_at
+            ) VALUES (?, 'ru', ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 video_id,
@@ -96,6 +97,7 @@ def _video(
                 status,
                 cycle_id,
                 reason,
+                description,
                 _NOW.isoformat(),
                 _NOW.isoformat(),
             ),
@@ -117,6 +119,20 @@ def _status(db_path: Path, video_id: str) -> tuple[str, str | None]:
         connection.close()
     assert row is not None
     return str(row["status"]), None if row["reject_reason"] is None else str(row["reject_reason"])
+
+
+def _description(db_path: Path, video_id: str) -> str:
+    """Read the stored description of one video."""
+    connection = connect(db_path)
+    try:
+        row = connection.execute(
+            "SELECT description FROM videos WHERE video_id = ?",
+            (video_id,),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert row is not None
+    return str(row["description"])
 
 
 def _cycle_row(db_path: Path, cycle_id: int) -> tuple[str, str | None, str | None]:
@@ -214,8 +230,8 @@ def test_close_cycle_rejects_only_its_own_leftover_cards(tmp_path: Path) -> None
     db_path = _db(tmp_path)
     first = open_cycle(db_path, "ru", ["первый"], now=_NOW)
     second = open_cycle(db_path, "ru", ["второй"], now=_NOW)
-    _video(db_path, "leftover", cycle_id=first, status="found")
-    _video(db_path, "downloaded", cycle_id=first, status="downloaded")
+    _video(db_path, "leftover", cycle_id=first, status="found", description="лишнее")
+    _video(db_path, "downloaded", cycle_id=first, status="downloaded", description="нужное")
     _video(db_path, "other", cycle_id=second, status="found")
 
     assert close_cycle(db_path, first, now=_NOW + _HOUR, reject_reason="cycle_timeout")
@@ -223,6 +239,9 @@ def test_close_cycle_rejects_only_its_own_leftover_cards(tmp_path: Path) -> None
     assert _status(db_path, "leftover") == ("rejected", "cycle_timeout")
     assert _status(db_path, "downloaded") == ("downloaded", None)
     assert _status(db_path, "other") == ("found", None)
+    assert _description(db_path, "leftover") == ""
+    assert _description(db_path, "downloaded") == "нужное"
+    assert _description(db_path, "other") == ""
     assert _cycle_row(db_path, first)[0] == "closed"
     assert _cycle_row(db_path, second)[0] == "open"
 

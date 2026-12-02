@@ -223,6 +223,14 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/supplier/query_journal.py"
 reason = "SQLite-адаптер журнала: db.connection.connect — единая фабрика, не ORM"
 
+# retention.py — такой же SQLite-адаптер, как repository и query_journal:
+# уборка открывает соединение через общую фабрику db.connection и удаляет
+# строки таблиц. ORM-моделей и обхода слоя здесь нет.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/supplier/retention.py"
+reason = "SQLite-адаптер уборки: db.connection.connect — единая фабрика, не ORM"
+
 [[tool.audit.ignore]]
 check_id = "orm_in_core"
 path = "src/content_factory/services/delivery/jobs.py"
@@ -287,6 +295,11 @@ reason = "миграция подключается по строке из MIGRA
 [[tool.audit.ignore]]
 check_id = "dead_module"
 path = "src/content_factory/db/migrations/0013_supplier_cycle_indexes.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
+[[tool.audit.ignore]]
+check_id = "dead_module"
+path = "src/content_factory/db/migrations/0014_retention.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
 
 # Цикл добора и его запросы объявлены контрактом issue #232 вместе с

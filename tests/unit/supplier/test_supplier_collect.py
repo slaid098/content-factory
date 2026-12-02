@@ -14,6 +14,7 @@ from tests.unit.supplier.supplier_helpers import (
 
 from content_factory.config.settings import Settings
 from content_factory.db.connection import connect
+from content_factory.db.errors import DatabaseError
 from content_factory.exceptions.errors import SupplierError
 from content_factory.schemas.config.runtime import LanguageConfig, RuntimeConfig, SessionConfig
 from content_factory.schemas.database.port import Row
@@ -31,6 +32,7 @@ from content_factory.schemas.supplier.collect import (
 from content_factory.schemas.supplier.search import QuerySpec
 from content_factory.schemas.supplier.video import STATUS_FOUND, Video
 from content_factory.services.supplier import collect as module
+from content_factory.services.supplier import retention
 from content_factory.services.supplier.repository import Repository
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -168,20 +170,61 @@ def test_no_open_cycle_does_not_open_the_browser(
     assert result.outcome is CollectOutcome.NO_QUERIES
 
 
-def test_open_cycle_of_a_saturated_language_is_skipped(
+def test_open_cycle_is_collected_even_when_the_stock_is_full(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(module, "count_general_stock", lambda *args: {"ru": 100, "en": 0})
-    monkeypatch.setattr(module, "plan_production", lambda *args: {"en": 5})
+    monkeypatch.setattr(module, "count_general_stock", lambda *args: {"ru": 100, "en": 50})
+    monkeypatch.setattr(module, "plan_production", lambda *args: {})
     seed_cycle(
         tmp_path / _DB,
-        ["насыщенный"],
+        ["добираем"],
         opened_at=_NOW - timedelta(hours=1),
         cycle_id=1,
         language="ru",
     )
-    seed_cycle(tmp_path / _DB, ["дефицитный"], opened_at=_NOW, cycle_id=2, language="en")
+    seen: list[str] = []
+
+    def fake_run(
+        cfg: object,
+        session: object,
+        spec: QuerySpec,
+        cycle_id: int,
+        sink: object,
+        **kwargs: object,
+    ) -> QueryOutcome:
+        seen.append(spec.query)
+        return QueryOutcome(links=1, stored=1)
+
+    monkeypatch.setattr(module, "run_cycle_query", fake_run)
+
+    result = _collect(tmp_path, monkeypatch, FakeMcp())
+
+    assert result.outcome is CollectOutcome.DONE
+    assert seen == ["добираем"]
+
+
+def test_oldest_executed_cycle_does_not_hide_the_next_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(module, "count_general_stock", lambda *args: {"ru": 100, "en": 50})
+    monkeypatch.setattr(module, "plan_production", lambda *args: {})
+    seed_cycle(
+        tmp_path / _DB,
+        ["исполненный"],
+        opened_at=_NOW - timedelta(hours=2),
+        cycle_id=1,
+        language="ru",
+        started={"исполненный"},
+    )
+    seed_cycle(
+        tmp_path / _DB,
+        ["незапущенный"],
+        opened_at=_NOW - timedelta(hours=1),
+        cycle_id=2,
+        language="en",
+    )
     seen: list[str] = []
 
     def fake_run(
@@ -206,7 +249,131 @@ def test_open_cycle_of_a_saturated_language_is_skipped(
     result = _collect(tmp_path, monkeypatch, FakeMcp(), runtime=runtime)
 
     assert result.outcome is CollectOutcome.DONE
-    assert seen == ["дефицитный"]
+    assert seen == ["незапущенный"]
+
+
+def test_second_open_cycle_of_the_same_language_is_collected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(module, "count_general_stock", lambda *args: {"ru": 100})
+    monkeypatch.setattr(module, "plan_production", lambda *args: {})
+    seed_cycle(
+        tmp_path / _DB,
+        ["исполненный"],
+        opened_at=_NOW - timedelta(hours=2),
+        cycle_id=1,
+        started={"исполненный"},
+    )
+    seed_cycle(
+        tmp_path / _DB,
+        ["незапущенный"],
+        opened_at=_NOW - timedelta(hours=1),
+        cycle_id=2,
+    )
+    seen: list[str] = []
+
+    def fake_run(
+        cfg: object,
+        session: object,
+        spec: QuerySpec,
+        cycle_id: int,
+        sink: object,
+        **kwargs: object,
+    ) -> QueryOutcome:
+        seen.append(spec.query)
+        return QueryOutcome(links=1, stored=1)
+
+    monkeypatch.setattr(module, "run_cycle_query", fake_run)
+
+    result = _collect(tmp_path, monkeypatch, FakeMcp())
+
+    assert result.outcome is CollectOutcome.DONE
+    assert seen == ["незапущенный"]
+
+
+def test_open_cycle_of_an_unknown_language_is_skipped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(module, "count_general_stock", lambda *args: {"ru": 100})
+    monkeypatch.setattr(module, "plan_production", lambda *args: {})
+    seed_cycle(tmp_path / _DB, ["чужой"], opened_at=_NOW, language="de")
+    monkeypatch.setattr(module, "McpClient", lambda *args, **kwargs: pytest.fail("browser"))
+
+    result = module.collect_window(
+        runtime=make_runtime(),
+        settings=_settings(tmp_path),
+        supplier_settings=make_supplier_settings(),
+        now=_NOW,
+    )
+
+    assert result.outcome is CollectOutcome.NO_QUERIES
+
+
+def test_open_cycle_of_a_disabled_language_is_skipped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(module, "count_general_stock", lambda *args: {"ru": 100})
+    monkeypatch.setattr(module, "plan_production", lambda *args: {})
+    seed_cycle(tmp_path / _DB, ["выключенный"], opened_at=_NOW, language="en")
+    monkeypatch.setattr(module, "McpClient", lambda *args, **kwargs: pytest.fail("browser"))
+
+    result = module.collect_window(
+        runtime=make_runtime(),
+        settings=_settings(tmp_path),
+        supplier_settings=make_supplier_settings(),
+        now=_NOW,
+    )
+
+    assert result.outcome is CollectOutcome.NO_QUERIES
+
+
+def test_cleanup_runs_before_the_stock_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    def cleanup(*args: object) -> int:
+        calls.append("cleanup")
+        return 0
+
+    def counts(*args: object) -> dict[str, int]:
+        calls.append("stock")
+        return {"ru": 100}
+
+    monkeypatch.setattr(module, "cleanup_safely", cleanup)
+    monkeypatch.setattr(module, "count_general_stock", counts)
+
+    result = module.collect_window(
+        runtime=make_runtime(),
+        settings=_settings(tmp_path),
+        supplier_settings=make_supplier_settings(),
+        now=_NOW,
+    )
+
+    assert result.outcome is CollectOutcome.ENOUGH_STOCK
+    assert calls == ["cleanup", "stock"]
+
+
+def test_cleanup_error_does_not_block_the_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_cycle(tmp_path / _DB, ["первый"], opened_at=_NOW)
+
+    def fail(*args: object) -> int:
+        raise DatabaseError("database is locked")
+
+    monkeypatch.setattr(retention, "cleanup_if_due", fail)
+    monkeypatch.setattr(module, "run_cycle_query", lambda *args, **kwargs: QueryOutcome())
+
+    result = _collect(tmp_path, monkeypatch, FakeMcp())
+
+    assert result.outcome is CollectOutcome.DONE
+    assert result.queries_run == 1
 
 
 def test_empty_open_cycle_does_not_open_the_browser(

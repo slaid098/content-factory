@@ -273,5 +273,34 @@ def test_supplier_runtime_migration_skips_a_missing_videos_table(tmp_path: Path)
             assert connection.has_table(table) is True
         assert "0012" in applied_versions(connection)
         assert "0013" in applied_versions(connection)
+        assert "0014" in applied_versions(connection)
     finally:
         connection.close()
+
+
+def test_retention_migration_adds_the_stamp_and_is_idempotent(tmp_path: Path) -> None:
+    db_path = tmp_path / "db" / "db.sqlite3"
+    connection = connect(db_path)
+    try:
+        assert "last_cleanup_at" in connection.columns("runtime_state")
+        migration = importlib.import_module("content_factory.db.migrations.0014_retention")
+        migration.apply(connection)
+        migration.apply(connection)
+
+        indexes = {
+            str(row["name"])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            ).fetchall()
+        }
+    finally:
+        connection.close()
+
+    assert {
+        "idx_videos_status_updated",
+        "idx_downloads_path",
+        "idx_stock_items_delivered",
+        "idx_supplier_cycles_status_closed",
+        "idx_flow_runs_finished",
+        "idx_supplier_queries_unused",
+    } <= indexes
