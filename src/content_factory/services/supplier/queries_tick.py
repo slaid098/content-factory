@@ -41,8 +41,8 @@ from content_factory.services.supplier.query_journal import (
     analyse_next_cycle,
     apply_query_policy,
     cycle_stats,
-    rank_queries,
     recent_queries,
+    select_survivors,
 )
 from content_factory.services.supplier.querygen import generate_cycle_queries, validate_queries
 
@@ -51,7 +51,8 @@ _COLLECT_FLOW = "collect"
 _STREAK_LIMIT = 3
 _HISTORY_LIMIT = 20
 _PAUSE_HOURS = 24
-_MIN_BATCH = 3
+_CYCLE_BATCH = 10
+_CYCLE_KEEP = 6
 _RECENT_LIMIT = 50
 
 
@@ -80,14 +81,6 @@ def run_queries_tick(
     """
     moment = now or datetime.now(UTC)
     db_path = settings.data_dir / DB_DIR / DB_FILENAME
-    counts = count_general_stock(settings.data_dir / CONTENT_DIR, runtime.languages)
-    plan = plan_production(counts, runtime.languages, runtime.run.batch)
-    if not plan:
-        logger.bind(outcome=QueriesOutcome.ENOUGH_STOCK.value, counts=counts).info(
-            "Остатки на цели, цикл запросов не открывается"
-        )
-        return QueriesTickResult(QueriesOutcome.ENOUGH_STOCK)
-
     state = _read_state(db_path)
     paused_until = None if state is None else state.paused_until
     if paused_until is not None and moment < paused_until:
@@ -103,10 +96,18 @@ def run_queries_tick(
         db_path,
         moment,
         cooldown_days=query_settings.cooldown_days,
-        retire_after=query_settings.retire_after,
     )
     if funnel is not None:
         _log_funnel(funnel)
+
+    counts = count_general_stock(settings.data_dir / CONTENT_DIR, runtime.languages)
+    plan = plan_production(counts, runtime.languages, runtime.run.batch)
+    if not plan:
+        logger.bind(outcome=QueriesOutcome.ENOUGH_STOCK.value, counts=counts).info(
+            "Остатки на цели, цикл запросов не открывается"
+        )
+        return QueriesTickResult(QueriesOutcome.ENOUGH_STOCK)
+
     history = cycle_history(db_path, _HISTORY_LIMIT)
     fresh = _since_pause(history, state)
     if zero_streak(fresh, _STREAK_LIMIT) >= _STREAK_LIMIT:
@@ -305,28 +306,30 @@ def _plan_queries(
         language,
         now,
         cooldown_days=settings.cooldown_days,
-        retire_after=settings.retire_after,
     )
     stats = cycle_stats(db_path, language)
     recent = recent_queries(db_path, language, _RECENT_LIMIT)
-    batch = max(_MIN_BATCH, runtime.run.batch)
     starter = not stats
-    selected = [] if starter else rank_queries(stats, batch)
-    count = batch if starter else max(_MIN_BATCH, batch - len(selected))
-    generated = generate_cycle_queries(
-        language,
-        count,
-        recent,
-        stats,
-        settings,
-        starter=starter,
-    )
-    accepted = validate_queries(language, generated.queries, recent, settings)
-    if generated.analysis:
-        logger.bind(language=language, analysis=generated.analysis).info(
-            "Анализ модели по воронке запросов: {}", generated.analysis
+    selected = select_survivors(stats, _CYCLE_KEEP)
+    count = _CYCLE_BATCH - len(selected)
+    analysis = ""
+    accepted: list[str] = []
+    if count > 0:
+        generated = generate_cycle_queries(
+            language,
+            count,
+            recent,
+            stats,
+            settings,
+            starter=starter,
         )
-    return _merge(selected, accepted), starter, generated.analysis, len(selected)
+        accepted = validate_queries(language, generated.queries, recent, settings)
+        analysis = generated.analysis
+        if analysis:
+            logger.bind(language=language, analysis=analysis).info(
+                "Анализ модели по воронке запросов: {}", analysis
+            )
+    return _merge(selected, accepted), starter, analysis, len(selected)
 
 
 def _no_queries(

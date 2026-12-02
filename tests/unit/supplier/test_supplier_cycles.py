@@ -277,7 +277,6 @@ def test_analyse_claims_a_closed_cycle_once(tmp_path: Path) -> None:
         db_path,
         _NOW + 2 * _HOUR,
         cooldown_days=7,
-        retire_after=3,
     )
 
     assert funnel is not None
@@ -291,7 +290,6 @@ def test_analyse_claims_a_closed_cycle_once(tmp_path: Path) -> None:
             db_path,
             _NOW + 3 * _HOUR,
             cooldown_days=7,
-            retire_after=3,
         )
         is None
     )

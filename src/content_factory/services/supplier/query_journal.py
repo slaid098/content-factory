@@ -18,7 +18,7 @@ from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
 from content_factory.exceptions.errors import SupplierError
 from content_factory.schemas.database.port import Connection
-from content_factory.schemas.supplier.query import QueryPerformance, QueryStat
+from content_factory.schemas.supplier.query import QueryPerformance, QueryRun, QueryStat
 from content_factory.schemas.supplier.runtime import CycleFunnel, CycleQuery
 from content_factory.schemas.supplier.video import STATUS_DOWNLOADED
 from content_factory.services.supplier.cycles import (
@@ -34,9 +34,9 @@ from content_factory.services.supplier.query_state import (
     _performance,
     _policy_updates,
     _rank,
-    _Run,
     _state_updates,
     _statistics,
+    _survivor_queries,
     _time_text,
     _to_datetime,
 )
@@ -487,27 +487,41 @@ def rank_queries(stats: Sequence[QueryPerformance], limit: int) -> list[str]:
     return _rank(stats, limit)
 
 
+def select_survivors(stats: Sequence[QueryPerformance], keep: int) -> list[str]:
+    """Pick the active queries the next cycle keeps.
+
+    Args:
+        stats: Cycle statistics from :func:`cycle_stats`.
+        keep: How many judged queries may survive together with the unjudged
+            ones.
+
+    Returns:
+        Query strings: the best judged queries by recent reward, approved and
+        stored cards, then every query with fewer than two attempts. When the
+        unjudged queries alone exceed ``keep``, all of them are returned.
+    """
+    return _survivor_queries(stats, keep)
+
+
 def apply_query_policy(
     db_path: Path,
     language: str,
     now: datetime | str,
     *,
     cooldown_days: int,
-    retire_after: int,
 ) -> tuple[str, ...]:
     """Update statuses and cooldowns from the newest cycle output.
 
-    A query cools down when its last attempt produced fewer than five percent
-    of new links after two attempts, and retires after ``retire_after``
-    attempts in a row without a downloaded video. An expired cooldown gives
-    the query one more chance.
+    A query that has finished a new run is judged together with the rest of
+    the language: the survivors stay active, the rest cool down for
+    ``cooldown_days``. A query with fewer than two attempts is never judged.
+    An expired cooldown gives the query another chance. No query is retired.
 
     Args:
         db_path: Path to the operational database.
         language: Language code of the queries.
         now: Current UTC moment as a datetime or an ISO string.
         cooldown_days: Cooling pause in days.
-        retire_after: Empty attempts in a row that retire a query.
 
     Returns:
         Queries whose journal row changed.
@@ -523,7 +537,6 @@ def apply_query_policy(
                 language,
                 moment,
                 cooldown_days=cooldown_days,
-                retire_after=retire_after,
             )
         )
 
@@ -533,7 +546,6 @@ def analyse_next_cycle(
     now: datetime | str,
     *,
     cooldown_days: int,
-    retire_after: int,
 ) -> CycleFunnel | None:
     """Claim one closed cycle, read its funnel and apply the query policy.
 
@@ -545,7 +557,6 @@ def analyse_next_cycle(
         db_path: Path to the operational database.
         now: Current UTC moment as a datetime or an ISO string.
         cooldown_days: Cooling pause in days.
-        retire_after: Empty attempts in a row that retire a query.
 
     Returns:
         The funnel of the analysed cycle, or ``None`` without one.
@@ -580,17 +591,16 @@ def analyse_next_cycle(
                 str(row["language"]),
                 moment,
                 cooldown_days=cooldown_days,
-                retire_after=retire_after,
             )
         return funnel
 
 
-def _cycle_runs(connection: Connection, language: str) -> dict[str, list[_Run]]:
+def _cycle_runs(connection: Connection, language: str) -> dict[str, list[QueryRun]]:
     """Read finished, non-network cycle runs grouped by query."""
     rows = connection.execute(
         """
         SELECT r.cycle_id, r.query, r.finished_at, r.links, r.dups, r.stored,
-               r.browser_seconds,
+               r.browser_seconds, r.stop_reason,
                (SELECT COUNT(*)
                 FROM videos AS v
                 WHERE v.cycle_id = r.cycle_id
@@ -604,17 +614,18 @@ def _cycle_runs(connection: Connection, language: str) -> dict[str, list[_Run]]:
         """,
         (STATUS_DOWNLOADED, language),
     ).fetchall()
-    runs: dict[str, list[_Run]] = {}
+    runs: dict[str, list[QueryRun]] = {}
     for row in rows:
         finished_at = _to_datetime(str(row["finished_at"]))
         runs.setdefault(str(row["query"]), []).append(
-            _Run(
+            QueryRun(
                 finished_at=finished_at,
                 links=int(row["links"] or 0),
                 dups=int(row["dups"] or 0),
                 stored=int(row["stored"] or 0),
                 browser_seconds=float(row["browser_seconds"] or 0.0),
                 downloaded=int(row["downloaded"] or 0),
+                stop_reason=None if row["stop_reason"] is None else str(row["stop_reason"]),
             )
         )
     return runs
@@ -673,13 +684,16 @@ def _rejection_funnels(
     return {query: tuple(items) for query, items in reasons.items()}
 
 
+_CYCLE_KEEP = 6
+_ZERO_CYCLE_KEEP = 2
+
+
 def _apply_policy(
     connection: Connection,
     language: str,
     now: datetime,
     *,
     cooldown_days: int,
-    retire_after: int,
 ) -> list[str]:
     """Apply the fresh-yield policy inside an open transaction."""
     rows = connection.execute(
@@ -693,7 +707,19 @@ def _apply_policy(
     if not rows:
         return []
     runs = _cycle_runs(connection, language)
-    updates = _policy_updates(rows, runs, language, now, cooldown_days, retire_after)
+    funnels = _video_funnels(connection, language)
+    stats = [
+        _performance(
+            language,
+            row,
+            runs.get(str(row["query"]), []),
+            funnels.get(str(row["query"]), _Funnel()),
+            (),
+        )
+        for row in rows
+    ]
+    survivors = set(_survivor_queries(stats, _policy_keep(connection, language)))
+    updates = _policy_updates(rows, runs, language, now, cooldown_days, survivors)
     if updates:
         connection.executemany(
             """
@@ -705,6 +731,38 @@ def _apply_policy(
             updates,
         )
     return [update[6] for update in updates]
+
+
+def _policy_keep(connection: Connection, language: str) -> int:
+    """Return the survivor limit from the two newest finished cycles.
+
+    Two cycles in a row without a downloaded video mean the current themes do
+    not work: only the two best queries stay, the model fills the other eight
+    slots. Otherwise the experiment keeps its regular six. Only cycles of the
+    same language count, because every language has its own journal.
+    """
+    rows = connection.execute(
+        """
+        SELECT c.id,
+               (SELECT COUNT(*) FROM videos AS v
+                WHERE v.cycle_id = c.id AND v.status = ?) AS downloaded
+        FROM supplier_cycles AS c
+        WHERE c.language = ?
+          AND c.status IN ('closed', 'analysed')
+          AND EXISTS (
+              SELECT 1 FROM supplier_cycle_queries AS q
+              WHERE q.cycle_id = c.id AND q.finished_at IS NOT NULL
+          )
+        ORDER BY COALESCE(c.closed_at, c.opened_at) DESC, c.id DESC
+        LIMIT 2
+        """,
+        (STATUS_DOWNLOADED, language),
+    ).fetchall()
+    if len(rows) < 2:
+        return _CYCLE_KEEP
+    if all(int(row["downloaded"] or 0) == 0 for row in rows):
+        return _ZERO_CYCLE_KEEP
+    return _CYCLE_KEEP
 
 
 __all__ = [
@@ -719,5 +777,6 @@ __all__ = [
     "record_attempts",
     "record_cycle_query",
     "refresh_states",
+    "select_survivors",
     "sync_seed_queries",
 ]
