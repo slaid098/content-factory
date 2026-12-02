@@ -12,7 +12,7 @@ Times are aware UTC and stored as ISO 8601, the same shape as
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from datetime import datetime, timedelta
 
 from content_factory.db.connection import Connection
@@ -24,6 +24,7 @@ SET lease_owner = ?, lease_until = ?
 WHERE video_id IN (
     SELECT video_id FROM videos
     WHERE status = ?
+      {languages}
       AND (lease_until IS NULL OR lease_until <= ?)
     ORDER BY discovered_at, video_id
     LIMIT ?
@@ -47,6 +48,7 @@ def claim_batch(
     owner: str,
     now: datetime,
     ttl: float,
+    languages: Collection[str] | None = None,
 ) -> tuple[ClaimedVideo, ...]:
     """Lease up to ``limit`` queued rows of one status for ``owner``.
 
@@ -54,6 +56,8 @@ def claim_batch(
     (``lease_until <= now``), so a crashed tick never blocks the queue. A
     non-positive ``limit`` claims nothing, a non-positive ``ttl`` leaves the
     lease already expired and the next claim takes the row again.
+    ``languages`` limits the claim to the languages that still have a
+    production deficit; an empty collection claims nothing.
 
     Args:
         conn: Open connection to the operational database.
@@ -62,17 +66,28 @@ def claim_batch(
         owner: Identifier of the claiming tick.
         now: Current aware UTC time.
         ttl: Lease length in seconds.
+        languages: Languages that may supply the batch; ``None`` keeps every
+            language.
 
     Returns:
         Claimed rows; an empty tuple when the queue has no free row.
     """
     if limit <= 0:
         return ()
+    allowed = None if languages is None else tuple(languages)
+    if allowed is not None and not allowed:
+        return ()
     lease_until = now + timedelta(seconds=ttl)
     lock = "FOR UPDATE SKIP LOCKED" if conn.dialect == "postgres" else ""
+    language_filter = ""
+    language_params: tuple[object, ...] = ()
+    if allowed is not None:
+        placeholders = ", ".join("?" for _ in allowed)
+        language_filter = f"AND language IN ({placeholders})"
+        language_params = allowed
     rows = conn.execute(
-        _CLAIM.format(lock=lock),
-        (owner, lease_until.isoformat(), status, now.isoformat(), limit),
+        _CLAIM.format(languages=language_filter, lock=lock),
+        (owner, lease_until.isoformat(), status, *language_params, now.isoformat(), limit),
     ).fetchall()
     conn.commit()
     return tuple(

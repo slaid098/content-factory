@@ -315,6 +315,26 @@ def test_next_cycle_queries_reads_only_the_oldest_open_cycle(tmp_path: Path) -> 
     assert [(item.cycle_id, item.query) for item in queries] == [(1, "старый")]
 
 
+def test_next_cycle_queries_skips_a_language_without_a_deficit(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    seed_cycle(
+        db_path,
+        ["насыщенный"],
+        opened_at=_NOW - _DAY,
+        cycle_id=1,
+        language="ru",
+    )
+    seed_cycle(db_path, ["дефицитный"], opened_at=_NOW, cycle_id=2, language="en")
+
+    queries = next_cycle_queries(db_path, _NOW, 10, languages=("en",))
+
+    assert [(item.cycle_id, item.language, item.query) for item in queries] == [
+        (2, "en", "дефицитный")
+    ]
+    assert next_cycle_queries(db_path, _NOW, 10, languages=("de",)) == []
+    assert next_cycle_queries(db_path, _NOW, 10, languages=()) == []
+
+
 def _cycle_query(cycle_id: int, query: str) -> CycleQuery:
     """Build the planned row of one cycle query."""
     return CycleQuery(

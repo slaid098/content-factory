@@ -1,0 +1,65 @@
+"""Contracts of the Prefect deployment manifest.
+
+The four supplier steps are independent deployments: each has its own tick
+and its own concurrency slot. A missing deployment silently stops a step, so
+the manifest is checked as data, without importing Prefect.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+_ROOT = Path(__file__).resolve().parents[2]
+_MANIFEST = _ROOT / "prefect.yaml"
+_SUPPLIER = {
+    "collect": ("src/content_factory/flows/collect/flow.py", "collect"),
+    "filter": ("src/content_factory/flows/filter/flow.py", "filter_batch"),
+    "download": ("src/content_factory/flows/download/flow.py", "download_batch"),
+    "queries": ("src/content_factory/flows/queries/flow.py", "queries"),
+}
+
+
+def _deployments() -> list[dict[str, Any]]:
+    return yaml.safe_load(_MANIFEST.read_text(encoding="utf-8"))["deployments"]
+
+
+def _deployment(name: str) -> dict[str, Any]:
+    return next(item for item in _deployments() if item["name"] == name)
+
+
+def test_four_supplier_deployments_run_every_fifteen_minutes() -> None:
+    for name in _SUPPLIER:
+        deployment = _deployment(name)
+
+        assert deployment["work_pool"]["name"] == "content-factory"
+        assert deployment["concurrency_limit"] == 1
+        assert deployment["schedules"] == [
+            {
+                "slug": "every-15-minutes",
+                "cron": "*/15 * * * *",
+                "timezone": "UTC",
+                "active": True,
+            }
+        ]
+
+
+def test_supplier_entrypoints_exist() -> None:
+    for name, (path, flow_name) in _SUPPLIER.items():
+        deployment = _deployment(name)
+        entrypoint = f"{path}:{flow_name}"
+
+        assert deployment["entrypoint"] == entrypoint
+        assert (_ROOT / path).is_file()
+
+        source = (_ROOT / path).read_text(encoding="utf-8")
+        assert f"def {flow_name}(" in source
+
+
+def test_legacy_stock_topup_is_not_registered() -> None:
+    names = [item["name"] for item in _deployments()]
+
+    assert "stock_topup" not in names
+    assert not any("stock_topup" in str(item.get("entrypoint", "")) for item in _deployments())

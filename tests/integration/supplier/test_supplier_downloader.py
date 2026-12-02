@@ -9,7 +9,7 @@ from loguru import logger
 from tests.unit.supplier.supplier_helpers import make_config, make_metadata, make_video
 
 from content_factory.exceptions.errors import ConfigError, SupplierError
-from content_factory.exceptions.supplier import PermanentVideoError
+from content_factory.exceptions.supplier import BrokenLinkError, PermanentVideoError
 from content_factory.schemas.supplier.results import DownloadResult, FilterDecision
 from content_factory.schemas.supplier.settings import SupplierConfig
 from content_factory.schemas.supplier.video import (
@@ -22,6 +22,7 @@ from content_factory.services.supplier.downloader import (
     Downloader,
     _clean_error,
     _fetch_to_tmp,
+    _looks_broken,
     _match_filter,
     _sanitize,
     _throttled_worker,
@@ -333,6 +334,30 @@ def test_download_videos_rejects_permanent_not_video(
     assert result.rejected == 1
     assert result.failed == 0
     assert sink.rejections == [(video, "not_video")]
+    assert sink.failures == []
+
+
+def test_download_videos_rejects_a_gone_link_as_broken(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = make_config(tmp_path)
+    video = make_video()
+
+    def fake_fetch(_video: Video, config: SupplierConfig) -> tuple[Path, str, int]:
+        del config
+        raise BrokenLinkError("Video unavailable")
+
+    monkeypatch.setattr(downloader, "_fetch_to_tmp", fake_fetch)
+    sink = FakeSink()
+
+    result = download_videos(cfg, [video], sink)
+
+    assert result.downloaded == ()
+    assert result.rejected == 1
+    assert result.broken == 1
+    assert result.failed == 0
+    assert sink.rejections == [(video, "broken_link")]
     assert sink.failures == []
 
 
@@ -676,6 +701,13 @@ def test_sanitize_hides_username_without_password() -> None:
 def test_clean_error_strips_prefix_and_uses_class_name() -> None:
     assert _clean_error(ValueError("ERROR: bad"), "") == "bad"
     assert _clean_error(ValueError(""), "") == "ValueError"
+
+
+def test_looks_broken_distinguishes_gone_links_from_network_errors() -> None:
+    assert _looks_broken(Exception("ERROR: [TikTok] Video unavailable"))
+    assert _looks_broken(Exception("HTTP Error 404: Not Found"))
+    assert not _looks_broken(Exception("Connection reset by peer"))
+    assert not _looks_broken(Exception("Read timed out"))
 
 
 def test_match_filter_rejects_playlists_and_photo_posts() -> None:

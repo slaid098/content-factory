@@ -118,6 +118,10 @@ def _fake_downloader(
             for video in videos:
                 sink.save_rejection(video, "not_video")
             return DownloadResult(rejected=len(videos))
+        if outcome == "broken":
+            for video in videos:
+                sink.save_rejection(video, "broken_link")
+            return DownloadResult(rejected=len(videos), broken=len(videos))
         if outcome == "failed":
             return DownloadResult(failed=len(videos))
         items: list[DownloadedVideo] = []
@@ -345,12 +349,32 @@ def test_language_without_deficit_keeps_the_row_in_the_queue(
 
     report = _run(tmp_path, runtime=runtime)
 
-    assert report.taken == 1
+    assert report.taken == 0
     assert report.produced == 0
-    assert report.skipped == 1
+    assert report.skipped == 0
     assert calls == []
     assert _row(repo) == (STATUS_APPROVED, None, None)
     assert _downloads(repo) == 0
+
+
+def test_broken_link_is_rejected_and_counted_for_the_download_pause(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    _approved(repo, "1", "alice")
+    _approved(repo, "2", "bob")
+    _approved(repo, "3", "carol")
+    _fake_downloader(monkeypatch, outcome="broken")
+
+    report = _run(tmp_path)
+
+    assert report.taken == 3
+    assert report.produced == 0
+    assert report.broken == 3
+    assert _row(repo, "1")[:2] == (STATUS_REJECTED, "broken_link")
+    assert _row(repo, "2")[:2] == (STATUS_REJECTED, "broken_link")
+    assert _row(repo, "3")[:2] == (STATUS_REJECTED, "broken_link")
 
 
 def test_not_video_is_rejected_with_its_reason(
@@ -385,8 +409,9 @@ def test_reached_target_is_not_downloaded_on_the_next_tick(
     second = _run(tmp_path, runtime=runtime)
 
     assert first.produced == 1
+    assert second.taken == 0
     assert second.produced == 0
-    assert second.skipped == 1
+    assert second.skipped == 0
     assert _row(repo, "1")[0] == STATUS_DOWNLOADED
     assert _row(repo, "2")[0] == STATUS_APPROVED
 

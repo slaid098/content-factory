@@ -18,15 +18,16 @@ from loguru import logger
 from content_factory.config.settings import QueryGeneratorSettings, Settings
 from content_factory.constants import CONTENT_DIR, DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
-from content_factory.db.runtime_state import load_alert_times, save_alert_time
+from content_factory.db.runtime_state import load_state, save_state
 from content_factory.db.supplier_flow_state import pause_flow, read_flow_state
 from content_factory.schemas.config.runtime import RuntimeConfig
 from content_factory.schemas.notify.alert import AlertKind
+from content_factory.schemas.supplier.policy import FailureAction
 from content_factory.schemas.supplier.runtime import CycleFunnel, FlowState
 from content_factory.schemas.supplier.tick import QueriesOutcome, QueriesTickResult
-from content_factory.services.notify.service import send_critical
 from content_factory.services.planner.service import plan_production
 from content_factory.services.stock.service import count_general_stock
+from content_factory.services.supplier.alerting import alert_result
 from content_factory.services.supplier.cycles import (
     close_cycle,
     cycle_history,
@@ -110,13 +111,18 @@ def run_queries_tick(
     fresh = _since_pause(history, state)
     if zero_streak(fresh, _STREAK_LIMIT) >= _STREAK_LIMIT:
         return _zero_pause(db_path, settings, runtime, history, moment)
-    if open_cycles(db_path):
-        logger.bind(outcome=QueriesOutcome.CYCLE_OPEN.value).info(
-            "Открытый цикл ещё не закрыт, новые запросы не генерируются"
-        )
+    open_languages = {
+        cycle.language for cycle in open_cycles(db_path) if cycle.language is not None
+    }
+    targets = [language for language in plan if language not in open_languages]
+    if not targets:
+        logger.bind(
+            outcome=QueriesOutcome.CYCLE_OPEN.value,
+            languages=sorted(open_languages),
+        ).info("У каждого языка с дефицитом уже открыт цикл, новые запросы не генерируются")
         return QueriesTickResult(QueriesOutcome.CYCLE_OPEN)
 
-    language = next(iter(plan))
+    language = targets[0]
     return _open_next_cycle(db_path, language, runtime, settings, query_settings, moment)
 
 
@@ -174,9 +180,21 @@ def _zero_pause(
 ) -> QueriesTickResult:
     """Pause the collector and the query step after three empty cycles."""
     until = now + timedelta(hours=_PAUSE_HOURS)
-    text = _zero_text(history, until)
-    _pause(db_path, until=until, reason=text, now=now)
-    _send_alert(db_path, settings, runtime, AlertKind.ZERO_PRODUCTION, text, now)
+    action = FailureAction(
+        pause_seconds=_PAUSE_HOURS * 60 * 60,
+        alert=AlertKind.ZERO_PRODUCTION,
+        reason="три закрытых цикла подряд без скачанных видео",
+    )
+    _pause(db_path, until=until, reason=action.reason, now=now)
+    _notify(
+        db_path,
+        settings,
+        runtime,
+        action,
+        history=history,
+        next_run_at=until,
+        now=now,
+    )
     logger.bind(outcome=QueriesOutcome.ZERO_PAUSE.value, paused_until=until).warning(
         "Три закрытых цикла подряд без скачиваний: пауза до {}",
         until,
@@ -184,25 +202,47 @@ def _zero_pause(
     return QueriesTickResult(QueriesOutcome.ZERO_PAUSE)
 
 
-def _zero_text(history: list[CycleFunnel], until: datetime) -> str:
-    """Build the four-part pause alert: cause, last success, delta, next run."""
+def _notify(
+    db_path: Path,
+    settings: Settings,
+    runtime: RuntimeConfig,
+    action: FailureAction,
+    *,
+    history: list[CycleFunnel],
+    next_run_at: datetime,
+    now: datetime,
+) -> None:
+    """Send the four-part alert of a paused or empty query step."""
     latest = history[0] if history else None
     previous = history[1] if len(history) > 1 else None
     success = next((item for item in history if item.downloaded > 0), None)
     delta = (latest.downloaded if latest is not None else 0) - (
         previous.downloaded if previous is not None else 0
     )
-    last_success = (
-        f"{success.closed_at.isoformat()} (цикл {success.cycle_id})"
-        if success is not None and success.closed_at is not None
-        else "нет"
-    )
-    return (
-        "причина: три закрытых цикла подряд без скачанных видео\n"
-        f"последний успех: {last_success}\n"
-        f"дельта: {delta:+d} к прошлому циклу (скачано {latest.downloaded if latest else 0})\n"
-        f"следующий запуск: {until.isoformat()}"
-    )
+    last_success = success.closed_at if success is not None else None
+    connection = connect(db_path)
+    try:
+        state = load_state(connection)
+        if last_success is None:
+            stored = read_flow_state(connection, _FLOW)
+            last_success = None if stored is None else stored.last_success_at
+        if action.alert is None:
+            return
+        state = alert_result(
+            connection,
+            state,
+            kind=action.alert,
+            reason=action.reason,
+            last_success_at=last_success,
+            delta=delta,
+            next_run_at=next_run_at,
+            settings=settings,
+            runtime=runtime,
+            now=now,
+        )
+        save_state(connection, state)
+    finally:
+        connection.close()
 
 
 def _pause(db_path: Path, *, until: datetime, reason: str, now: datetime) -> None:
@@ -211,31 +251,6 @@ def _pause(db_path: Path, *, until: datetime, reason: str, now: datetime) -> Non
     try:
         for flow in (_COLLECT_FLOW, _FLOW):
             pause_flow(connection, flow, until=until, reason=reason, now=now)
-    finally:
-        connection.close()
-
-
-def _send_alert(
-    db_path: Path,
-    settings: Settings,
-    runtime: RuntimeConfig,
-    kind: AlertKind,
-    text: str,
-    now: datetime,
-) -> None:
-    """Send one critical alert inside its cooldown."""
-    connection = connect(db_path)
-    try:
-        sent_at = send_critical(
-            kind,
-            text,
-            settings=settings,
-            last_sent=load_alert_times(connection),
-            cooldown=runtime.alerts.cooldown,
-            now=now,
-        )
-        if sent_at is not None:
-            save_alert_time(connection, kind.value, sent_at)
     finally:
         connection.close()
 
@@ -322,13 +337,20 @@ def _no_queries(
     now: datetime,
 ) -> QueriesTickResult:
     """Alert that the model produced no query and keep the step unpaused."""
-    text = (
-        "причина: модель не дала ни одного валидного запроса\n"
-        "последний успех: см. журнал циклов\n"
-        "дельта: 0\n"
-        "следующий запуск: следующий тик, без паузы"
+    action = FailureAction(
+        pause_seconds=0.0,
+        alert=AlertKind.NO_QUERIES,
+        reason="модель не дала ни одного валидного запроса",
     )
-    _send_alert(db_path, settings, runtime, AlertKind.NO_QUERIES, text, now)
+    _notify(
+        db_path,
+        settings,
+        runtime,
+        action,
+        history=[],
+        next_run_at=now + timedelta(seconds=runtime.run.interval),
+        now=now,
+    )
     logger.bind(outcome=QueriesOutcome.NO_QUERIES.value, language=language).warning(
         "Нет валидных запросов для {}, цикл не открыт",
         language,

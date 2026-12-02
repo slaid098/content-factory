@@ -10,13 +10,59 @@ pull:
       directory: /app
 
 deployments:
-  - name: stock_topup
-    description: "Плановый добор стока по языкам"
-    entrypoint: src/content_factory/flows/stock_topup/flow.py:stock_topup
+  # Четыре независимых шага поставщика. Тик планировщика — это проверка
+  # работы, а не гарантия запуска: шаг сам решает по очереди и паузе
+  # flow_state, делать ли что-то. Пустой тик завершается сразу.
+  - name: collect
+    description: "Окно сборщика: поиск карточек в браузере"
+    entrypoint: src/content_factory/flows/collect/flow.py:collect
     work_pool:
       name: content-factory
-    # Тик планировщика каждые 15 минут. Производство запускает сам flow,
-    # если истёк config.run.interval; холостые тики выходят сразу.
+    # Тик каждые 15 минут. Браузер открывается только при дефиците стока и
+    # наличии неисполненных запросов открытого цикла; окно ограничено
+    # session.duration.
+    schedules:
+      - slug: every-15-minutes
+        cron: "*/15 * * * *"
+        timezone: UTC
+        active: true
+    concurrency_limit: 1
+
+  - name: filter
+    description: "Фильтр метаданных найденных видео без браузера"
+    entrypoint: src/content_factory/flows/filter/flow.py:filter_batch
+    work_pool:
+      name: content-factory
+    # Тик каждые 15 минут. Берёт партию found, пишет решения и отпускает
+    # остаток; браузер этому шагу не нужен.
+    schedules:
+      - slug: every-15-minutes
+        cron: "*/15 * * * *"
+        timezone: UTC
+        active: true
+    concurrency_limit: 1
+
+  - name: download
+    description: "Скачивание одобренных видео, кадры и добор стока"
+    entrypoint: src/content_factory/flows/download/flow.py:download_batch
+    work_pool:
+      name: content-factory
+    # Тик каждые 15 минут. Язык без дефицита не берётся: строки остаются
+    # в очереди до следующего тика.
+    schedules:
+      - slug: every-15-minutes
+        cron: "*/15 * * * *"
+        timezone: UTC
+        active: true
+    concurrency_limit: 1
+
+  - name: queries
+    description: "Планирование запросов: закрытие циклов и генерация партии"
+    entrypoint: src/content_factory/flows/queries/flow.py:queries
+    work_pool:
+      name: content-factory
+    # Тик каждые 15 минут. Пока открыт предыдущий цикл, новые запросы не
+    # генерируются; пауза после нулевой серии живёт в flow_state.
     schedules:
       - slug: every-15-minutes
         cron: "*/15 * * * *"
@@ -30,7 +76,7 @@ deployments:
     work_pool:
       name: content-factory
     # Отдельный тик каждые 10 минут: названия нужны раньше, чем следующий
-    # добор стока, и не должны ждать долгого stock_topup.
+    # добор стока, и не должны ждать долгого шага поставщика.
     schedules:
       - slug: every-10-minutes
         cron: "*/10 * * * *"

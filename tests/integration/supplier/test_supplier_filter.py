@@ -243,7 +243,7 @@ def test_filter_stops_at_deadline_without_probing() -> None:
     assert sink.decisions == []
 
 
-def test_gone_video_fails_once_without_retry() -> None:
+def test_gone_video_is_rejected_once_without_retry() -> None:
     video = make_video("1")
     sink = FakeSink()
     calls: list[str] = []
@@ -261,9 +261,11 @@ def test_gone_video_fails_once_without_retry() -> None:
         probe=probe,
     )
 
-    assert result.failed == 1
+    assert result.rejected == 1
+    assert result.broken == 1
+    assert result.failed == 0
     assert calls == [video.url]
-    assert sink.failures == [(video, "metadata_gone")]
+    assert sink.rejections == [(video, "broken_link")]
 
 
 def test_failed_author_does_not_stop_other_authors() -> None:

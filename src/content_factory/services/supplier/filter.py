@@ -38,15 +38,6 @@ def _record_decision(
         )
 
 
-def _record_failure(sink: FilterSink, video: Video, reason: str) -> None:
-    try:
-        sink.save_failure(video, reason)
-    except SupplierError as ex:
-        logger.bind(error=ex, error_type=type(ex).__name__).error(
-            "Не удалось сохранить ошибку фильтра {}", video.video_id
-        )
-
-
 def _record_rejection(sink: FilterSink, video: Video, reason: str) -> None:
     try:
         sink.save_rejection(video, reason)
@@ -94,10 +85,11 @@ def _process_author(
     sink: FilterSink,
     probe: ProbeFn,
     deadline: float | None,
-) -> tuple[list[Video], int, int]:
+) -> tuple[list[Video], int, int, int]:
     approved: list[Video] = []
     rejected = 0
     failed = 0
+    broken = 0
 
     for video in videos:
         if len(approved) >= _MAX_VIDEOS_PER_AUTHOR:
@@ -115,8 +107,9 @@ def _process_author(
                 error=ex,
                 error_type=type(ex).__name__,
             ).warning("Видео {} недоступно: {}", video.video_id, ex)
-            _record_failure(sink, video, "metadata_gone")
-            failed += 1
+            _record_rejection(sink, video, "broken_link")
+            rejected += 1
+            broken += 1
             continue
         if metadata is None:
             # Сеть, 407 и таймауты — не постоянная ошибка: видео остаётся
@@ -134,7 +127,7 @@ def _process_author(
                 "Видео {} отклонено: {}", video.video_id, decision.reason
             )
 
-    return approved, rejected, failed
+    return approved, rejected, failed, broken
 
 
 def filter_videos(
@@ -192,19 +185,26 @@ def filter_videos(
     probe_fn = probe or _default_probe(cfg)
     approved: list[Video] = []
     failed = 0
+    broken = 0
 
     with ThreadPoolExecutor(max_workers=cfg.probe_workers) as pool:
         results = pool.map(
             lambda items: _process_author(cfg, items, sink, probe_fn, deadline),
             groups.values(),
         )
-        for author_approved, author_rejected, author_failed in results:
+        for author_approved, author_rejected, author_failed, author_broken in results:
             approved.extend(author_approved)
             rejected += author_rejected
             failed += author_failed
+            broken += author_broken
 
     approved.sort(key=lambda video: order[video.video_id])
-    return FilterResult(approved=tuple(approved), rejected=rejected, failed=failed)
+    return FilterResult(
+        approved=tuple(approved),
+        rejected=rejected,
+        failed=failed,
+        broken=broken,
+    )
 
 
 class Filter:

@@ -76,8 +76,8 @@ src/content_factory/flows/titles/flow.py:titles
 ## Расписание
 
 Deployment `titles` запускается каждые 10 минут по UTC с
-`concurrency_limit: 1`. Воркер держит два слота (`--limit 2`), чтобы долгий
-`stock_topup` не блокировал тики названий; каждый deployment при этом
+`concurrency_limit: 1`. Воркер держит два слота (`--limit 2`), чтобы
+долгий шаг поставщика не блокировал тики названий; каждый deployment при этом
 выполняет не больше одного run.
 
 ```yaml

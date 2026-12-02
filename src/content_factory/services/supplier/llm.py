@@ -17,7 +17,7 @@ import httpx
 from pydantic import SecretStr
 from tenacity import Retrying, retry_if_exception_type, stop_after_attempt, wait_exponential
 
-from content_factory.exceptions.supplier import LlmError
+from content_factory.exceptions.supplier import LlmError, LlmResponseError
 
 _ATTEMPTS = 3
 _PRINTABLE_KEY_RANGE = range(33, 127)
@@ -114,7 +114,7 @@ def _request(
     except httpx.LocalProtocolError:
         raise LlmError("не удалось отправить запрос к LLM") from None
     except (httpx.TransportError, httpx.TimeoutException) as ex:
-        raise _TransientLlmError("LLM недоступен или не ответил вовремя") from ex
+        raise _TransientLlmError("LLM временно недоступен или не ответил вовремя") from ex
     except httpx.InvalidURL as ex:
         raise LlmError("неверный адрес LLM") from ex
     _check_status(response)
@@ -136,30 +136,30 @@ def _parse_response(response: httpx.Response) -> Any:
     try:
         payload = response.json()
     except ValueError as ex:
-        raise LlmError("LLM вернул не JSON") from ex
+        raise LlmResponseError("LLM вернул не JSON") from ex
     content = _strip_fence(_message_content(payload))
     try:
         return json.loads(content)
     except json.JSONDecodeError as ex:
-        raise LlmError("LLM вернул битый JSON") from ex
+        raise LlmResponseError("LLM вернул битый JSON") from ex
 
 
 def _message_content(payload: object) -> str:
     """Extract the non-empty message content from a chat-completions body."""
     if not isinstance(payload, dict):
-        raise LlmError("LLM вернул не объект")
+        raise LlmResponseError("LLM вернул не объект")
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices:
-        raise LlmError("LLM не вернул choices")
+        raise LlmResponseError("LLM не вернул choices")
     first = choices[0]
     if not isinstance(first, dict):
-        raise LlmError("LLM вернул неверный choice")
+        raise LlmResponseError("LLM вернул неверный choice")
     message = first.get("message")
     if not isinstance(message, dict):
-        raise LlmError("LLM не вернул сообщение")
+        raise LlmResponseError("LLM не вернул сообщение")
     content = message.get("content")
     if not isinstance(content, str) or not content.strip():
-        raise LlmError("LLM вернул пустой ответ")
+        raise LlmResponseError("LLM вернул пустой ответ")
     return content
 
 

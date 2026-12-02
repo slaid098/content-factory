@@ -79,10 +79,11 @@ def collect_window(
     """
     moment = now or datetime.now(UTC)
     db_path = settings.data_dir / DB_DIR / DB_FILENAME
-    if _enough_stock(runtime, settings):
+    plan = _production_plan(runtime, settings)
+    if not plan:
         return CollectResult(CollectOutcome.ENOUGH_STOCK)
 
-    planned = next_cycle_queries(db_path, moment, None)
+    planned = next_cycle_queries(db_path, moment, None, languages=tuple(plan))
     queries = planned[: runtime.session.queries]
     if not queries:
         logger.bind(outcome=CollectOutcome.NO_QUERIES.value).info(
@@ -133,15 +134,15 @@ def collect_window(
         _close_own_session(mcp, profile_id, opened.session_id, supplier_settings)
 
 
-def _enough_stock(runtime: RuntimeConfig, settings: Settings) -> bool:
-    """Return whether the stock already covers the production plan."""
+def _production_plan(runtime: RuntimeConfig, settings: Settings) -> dict[str, int]:
+    """Return the production deficits that may spend browser time."""
     counts = count_general_stock(settings.data_dir / CONTENT_DIR, runtime.languages)
-    if plan_production(counts, runtime.languages, runtime.run.batch):
-        return False
-    logger.bind(outcome=CollectOutcome.ENOUGH_STOCK.value, counts=counts).info(
-        "Остатки на цели, окно сборщика не открывается"
-    )
-    return True
+    plan = plan_production(counts, runtime.languages, runtime.run.batch)
+    if not plan:
+        logger.bind(outcome=CollectOutcome.ENOUGH_STOCK.value, counts=counts).info(
+            "Остатки на цели, окно сборщика не открывается"
+        )
+    return plan
 
 
 def _mcp_client(supplier_settings: SupplierSettings) -> McpClient:
@@ -171,6 +172,7 @@ def _run_window(
     dups = 0
     stored = 0
     outcome = CollectOutcome.DONE
+    failure: SupplierError | None = None
 
     for query in queries:
         if time.monotonic() >= deadline:
@@ -195,6 +197,7 @@ def _run_window(
         stored += query_outcome.stored
         if query_outcome.stop_reason is not QueryStopReason.DONE:
             outcome = _window_outcome(query_outcome.stop_reason)
+            failure = query_outcome.error
             break
         if queries_run < len(queries) and time.monotonic() >= deadline:
             outcome = CollectOutcome.DEADLINE
@@ -207,6 +210,7 @@ def _run_window(
         links=links,
         dups=dups,
         stored=stored,
+        error=failure,
     )
 
 
@@ -295,14 +299,20 @@ def _window_outcome(reason: QueryStopReason) -> CollectOutcome:
 
 
 def _unavailable(ex: SupplierError, profile_id: str) -> CollectResult:
-    """Log a failed MCP call and return the unavailable outcome."""
+    """Keep the original failure so the flow can classify it.
+
+    A network error, an HTTP 429/5xx or a timeout must retry on the next tick
+    without a pause, while a real MCP outage and an unavailable search have
+    their own pauses. Turning every failure into a synthetic MCP error here
+    would hide those differences from the failure policy.
+    """
     logger.bind(
         error=ex,
         error_type=type(ex).__name__,
         profile_id=profile_id,
         outcome=CollectOutcome.MCP_UNAVAILABLE.value,
-    ).warning("MCP недоступен, окно сборщика прервано")
-    return CollectResult(CollectOutcome.MCP_UNAVAILABLE)
+    ).warning("Вызов MCP прервал окно сборщика")
+    return CollectResult(CollectOutcome.MCP_UNAVAILABLE, error=ex)
 
 
 def _busy_window(snapshot: SessionSnapshot, profile_id: str) -> CollectResult | None:

@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
+from content_factory.exceptions.errors import SupplierError
+
 
 class QueryStopReason(StrEnum):
     """Why one search query of a collector window stopped."""
@@ -17,12 +19,18 @@ class QueryStopReason(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class QueryOutcome:
-    """Counters of one query run inside a collector window."""
+    """Counters of one query run inside a collector window.
+
+    ``error`` keeps the original failure of an ERROR stop so the flow can
+    classify it as a network retry, an unavailable search or a real MCP
+    failure instead of treating every error as an unavailable browser.
+    """
 
     stop_reason: QueryStopReason = QueryStopReason.DONE
     links: int = 0
     dups: int = 0
     stored: int = 0
+    error: SupplierError | None = None
 
 
 class CollectOutcome(StrEnum):
@@ -42,7 +50,10 @@ class CollectResult:
     """Result of one collector window.
 
     ``skipped`` counts the planned queries the tick left for the next one,
-    so the flow journal shows how much of the window survived.
+    so the flow journal shows how much of the window survived. ``error`` is
+    the original failure of an unavailable window; ``None`` means the step
+    stopped without an exception (enough stock, no queries, a busy profile or
+    a deadline).
     """
 
     outcome: CollectOutcome
@@ -51,6 +62,7 @@ class CollectResult:
     links: int = 0
     dups: int = 0
     stored: int = 0
+    error: SupplierError | None = None
 
 
 __all__ = [

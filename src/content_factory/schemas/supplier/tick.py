@@ -20,9 +20,12 @@ class TickResult:
     report: BatchReport
     status: str
     error: str | None = None
+    paused: bool = False
 
     def code(self) -> str:
         """Return the flow result code of the tick."""
+        if self.paused:
+            return "paused"
         return "failed" if self.error is not None else self.report.code()
 
 

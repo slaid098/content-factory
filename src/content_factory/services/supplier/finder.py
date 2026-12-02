@@ -5,8 +5,7 @@ from __future__ import annotations
 import random
 import re
 import time
-from collections.abc import Callable, Sequence
-from datetime import UTC, datetime, timedelta
+from collections.abc import Callable
 
 from loguru import logger
 
@@ -14,20 +13,20 @@ from content_factory.config.settings import ClassifierSettings, load_classifier_
 from content_factory.exceptions.errors import ConfigError, SupplierError
 from content_factory.schemas.supplier.captcha import CaptchaKind, CaptchaVerdict
 from content_factory.schemas.supplier.collect import QueryOutcome, QueryStopReason
-from content_factory.schemas.supplier.ports import CollectedSink, FoundSink
-from content_factory.schemas.supplier.progress import FindTotals, QueryStats
-from content_factory.schemas.supplier.results import FindResult
+from content_factory.schemas.supplier.ports import CollectedSink
+from content_factory.schemas.supplier.progress import QueryStats
 from content_factory.schemas.supplier.search import QuerySpec, SearchCard
 from content_factory.schemas.supplier.settings import SupplierConfig
 from content_factory.schemas.supplier.video import Video
-from content_factory.services.supplier.captcha import classify_page
+from content_factory.services.supplier.captcha import (
+    classify_page,
+)
 from content_factory.services.supplier.captcha import (
     looks_like_captcha_text as _looks_like_captcha_text,
 )
 from content_factory.services.supplier.captcha import (
     looks_like_captcha_url as _looks_like_captcha_url,
 )
-from content_factory.services.supplier.mcp import McpClient
 from content_factory.services.supplier.mcp_session import McpSession
 
 _HOME_URL = "https://www.tiktok.com/"
@@ -39,9 +38,6 @@ _SEARCH_INPUT_SELECTOR = 'input[name="q"]:visible'
 # страница из одних фото считается пустой и запрос падает по таймауту.
 _CARD_SELECTOR = 'a[href*="/video/"]:visible, a[href*="/photo/"]:visible'
 _NO_MORE_MARKERS = ("результатов больше нет", "no more results")
-_CAPTCHA_EXTRA_PAUSE_CHANCE = 0.15
-_CAPTCHA_EXTRA_PAUSE_MIN = 20.0
-_CAPTCHA_EXTRA_PAUSE_MAX = 40.0
 _HUMAN_IDLE_CHUNK_MIN = 8.0
 _HUMAN_IDLE_CHUNK_MAX = 14.0
 
@@ -121,6 +117,17 @@ def _normalize_url(url: str) -> str:
     if value.startswith("/"):
         return f"https://www.tiktok.com{value}"
     return value
+
+
+def _remember_error(stats: QueryStats, error: SupplierError) -> None:
+    """Keep the first real failure behind the error counter.
+
+    The counter alone loses the exception, and the flow then invents an MCP
+    outage that pauses every collector for fifteen minutes. The caller owns
+    the counter; this helper only remembers the first exception it saw.
+    """
+    if stats.error is None:
+        stats.error = error
 
 
 def parse_video_url(url: str) -> tuple[str, str] | None:
@@ -207,11 +214,6 @@ def _pause(
     _sleep_human(session, random.uniform(minimum, maximum))
 
 
-def _blocked_until(cfg: SupplierConfig) -> str:
-    seconds = random.randint(cfg.captcha_cooldown_min, cfg.captcha_cooldown_max)
-    return (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat()
-
-
 def _resolve_ref(session: McpSession, ref: str) -> str | None:
     value = session.get_attribute("href", ref=ref)
     if not value:
@@ -226,10 +228,12 @@ def _store_card(
     session: McpSession,
     seen: set[str],
     store: _StoreFound,
+    stats: QueryStats,
 ) -> str:
     try:
         full_url = _resolve_ref(session, card.ref)
     except SupplierError as ex:
+        _remember_error(stats, ex)
         logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).warning(
             "Не удалось прочитать ссылку карточки по запросу «{}»", spec.query
         )
@@ -253,6 +257,7 @@ def _store_card(
     try:
         inserted = store(video)
     except SupplierError as ex:
+        _remember_error(stats, ex)
         logger.bind(error=ex, error_type=type(ex).__name__, video_id=video_id).error(
             "Не удалось сохранить видео {}", video_id
         )
@@ -300,17 +305,17 @@ def _open_search(
     if not _open_search_field(session, spec):
         if _is_captcha_page(session):
             raise _CaptchaDetected(stats)
-        stats.errors += 1
-        return False
+        raise SupplierError("поиск недоступен: поле поиска не появилось")
     try:
         session.type_text(spec.query, selector=_SEARCH_INPUT_SELECTOR, clear=True)
         session.press_key("Enter")
     except SupplierError as ex:
         stats.errors += 1
+        _remember_error(stats, ex)
         logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).warning(
             "Не удалось ввести запрос «{}»", spec.query
         )
-        return False
+        raise
     return _await_cards(
         session,
         spec,
@@ -383,6 +388,7 @@ def _read_dom(session: McpSession, spec: QuerySpec, stats: QueryStats) -> str | 
         return session.get_dom()
     except SupplierError as ex:
         stats.errors += 1
+        _remember_error(stats, ex)
         logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).warning(
             "Не удалось прочитать выдачу по запросу «{}»", spec.query
         )
@@ -403,7 +409,7 @@ def _collect_cards(
         if not card.is_video or not card.ref:
             continue
         stats.links_seen += 1
-        outcome = _store_card(card, spec, cfg, session, seen, store)
+        outcome = _store_card(card, spec, cfg, session, seen, store, stats)
         if outcome == "found":
             stats.found += 1
         elif outcome == "duplicate":
@@ -424,6 +430,7 @@ def _scroll_down(
         session.scroll("down", random.randint(600, 1100))
     except SupplierError as ex:
         stats.errors += 1
+        _remember_error(stats, ex)
         logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).warning(
             "Не удалось прокрутить выдачу по запросу «{}»", spec.query
         )
@@ -479,50 +486,6 @@ def _crawl_query(
         scrolls += 1
 
     return stats
-
-
-def _crawl_one(
-    cfg: SupplierConfig,
-    session: McpSession,
-    spec: QuerySpec,
-    seen: set[str],
-    store: _StoreFound,
-    limit: int,
-    totals: FindTotals,
-    deadline: float,
-    classifier: ClassifierSettings | None,
-) -> bool:
-    """Crawl one query and absorb its counters; False means captcha stop."""
-    try:
-        stats = _crawl_query(cfg, session, spec, seen, store, limit, deadline, classifier)
-    except _CaptchaDetected as exc:
-        totals.absorb(exc.stats)
-        totals.captcha = True
-        totals.blocked_until = _blocked_until(cfg)
-        logger.bind(query=spec.query).warning(
-            "TikTok показал капчу на запросе «{}»; finder остановлен", spec.query
-        )
-        return False
-    except SupplierError as ex:
-        totals.errors += 1
-        totals.queries_run += 1
-        logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).error(
-            "Ошибка MCP на запросе «{}»", spec.query
-        )
-        return True
-
-    totals.absorb(stats)
-    logger.bind(query=spec.query).info(
-        "Запрос «{}»: links={}, stored={}, dup={}, errors={}, empty={}, unavailable={}",
-        spec.query,
-        stats.links_seen,
-        stats.found,
-        stats.duplicates,
-        stats.errors,
-        stats.empty,
-        stats.unavailable,
-    )
-    return True
 
 
 def open_feed(session: McpSession) -> None:
@@ -590,9 +553,9 @@ def run_cycle_query(
         return _query_outcome(exc.stats, QueryStopReason.DEADLINE)
     except SupplierError as ex:
         logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).warning(
-            "Запрос «{}» прерван ошибкой MCP", spec.query
+            "Запрос «{}» прерван ошибкой", spec.query
         )
-        return QueryOutcome(stop_reason=QueryStopReason.ERROR)
+        return QueryOutcome(stop_reason=QueryStopReason.ERROR, error=ex)
     if stats.errors:
         logger.bind(
             query=spec.query,
@@ -617,135 +580,5 @@ def _query_outcome(stats: QueryStats, reason: QueryStopReason) -> QueryOutcome:
         links=stats.links_seen,
         dups=stats.duplicates,
         stored=stats.found,
+        error=stats.error,
     )
-
-
-def find_videos(
-    cfg: SupplierConfig,
-    queries: Sequence[QuerySpec],
-    limit: int,
-    sink: FoundSink,
-    mcp: McpClient,
-    *,
-    deadline: float,
-    classifier_settings: ClassifierSettings | None = None,
-) -> FindResult:
-    """Собрать видео из поисковой ленты TikTok.
-
-    Профиль BitBrowser должен быть уже открыт вызывающим кодом: за один
-    производственный прогон он открывается один раз на все языки. Сессия
-    ограничена ``cfg.session_queries`` запросами и моментом ``deadline``.
-
-    Args:
-        cfg: Настройки MCP, профиля, сессии и пауз.
-        queries: Поисковые запросы в порядке выполнения.
-        limit: Максимум новых видео, которые нужно сохранить.
-        sink: Получатель найденных видео.
-        mcp: Открытый клиент BitBrowser MCP.
-        deadline: Момент ``time.monotonic()``, после которого работать нельзя.
-        classifier_settings: Настройки Клева для классификации страницы; без
-            них читаются из окружения при первом таймауте карточек.
-
-    Returns:
-        Счётчики прогона и признак капчи.
-
-    Raises:
-        SupplierError: Профиль BitBrowser не настроен или главная страница
-            TikTok не открылась.
-    """
-    if not cfg.profile_id:
-        raise SupplierError("SUPPLIER_PROFILE_ID не задан: укажите ID профиля BitBrowser")
-    if limit <= 0 or not queries:
-        return FindResult()
-    if time.monotonic() >= deadline:
-        return FindResult()
-
-    session = mcp.session(cfg.profile_id)
-    open_feed(session)
-    _pause(session, cfg.page_settle_min, cfg.page_settle_max)
-    totals = FindTotals()
-    seen: set[str] = set()
-    index = 0
-
-    while (
-        index < len(queries)
-        and totals.found < limit
-        and totals.queries_run < cfg.session_queries
-        and time.monotonic() < deadline
-    ):
-        spec = queries[index]
-        index += 1
-        if not _crawl_one(
-            cfg,
-            session,
-            spec,
-            seen,
-            sink.add_found,
-            limit - totals.found,
-            totals,
-            deadline,
-            classifier_settings,
-        ):
-            break
-        if totals.found >= limit or time.monotonic() >= deadline:
-            break
-        if index < len(queries):
-            _sleep_human(session, cfg.search_pause)
-            if random.random() < _CAPTCHA_EXTRA_PAUSE_CHANCE:
-                _pause(session, _CAPTCHA_EXTRA_PAUSE_MIN, _CAPTCHA_EXTRA_PAUSE_MAX)
-
-    return FindResult(
-        found=totals.found,
-        duplicates=totals.duplicates,
-        queries_run=totals.queries_run,
-        links_seen=totals.links_seen,
-        errors=totals.errors,
-        captcha=totals.captcha,
-        blocked_until=totals.blocked_until,
-    )
-
-
-class Finder:
-    """Этап поиска: одна порция видео из ленты по списку запросов."""
-
-    def __init__(
-        self,
-        cfg: SupplierConfig,
-        sink: FoundSink,
-        mcp: McpClient,
-        classifier_settings: ClassifierSettings | None = None,
-    ) -> None:
-        """Создать этап поиска.
-
-        Args:
-            cfg: Настройки поставщика.
-            sink: Получатель найденных видео.
-            mcp: Открытый клиент BitBrowser MCP.
-            classifier_settings: Настройки Клева для классификации страницы;
-                без них читаются из окружения при первом таймауте карточек.
-        """
-        self._cfg = cfg
-        self._sink = sink
-        self._mcp = mcp
-        self._classifier_settings = classifier_settings
-
-    def find(self, queries: Sequence[QuerySpec], limit: int, deadline: float) -> FindResult:
-        """Выполнить одну порцию поиска.
-
-        Args:
-            queries: Поисковые запросы в порядке выполнения.
-            limit: Максимум новых видео.
-            deadline: Момент ``time.monotonic()``, после которого работать нельзя.
-
-        Returns:
-            Счётчики порции.
-        """
-        return find_videos(
-            self._cfg,
-            queries,
-            limit,
-            self._sink,
-            self._mcp,
-            deadline=deadline,
-            classifier_settings=self._classifier_settings,
-        )

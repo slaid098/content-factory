@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from tests.unit.flows.server_flow_helpers import imported_modules, source_text
 from tests.unit.supplier.supplier_helpers import make_runtime, make_supplier_settings
 
+from content_factory.config.settings import Settings
 from content_factory.db.connection import connect
 from content_factory.flows.filter import flow as flow_module
 from content_factory.schemas.supplier.results import BatchReport
@@ -22,7 +22,11 @@ def _patch(
     work: Callable[[], BatchReport],
 ) -> tuple[Path, dict[str, Any]]:
     data_dir = tmp_path / "app_data"
-    settings = SimpleNamespace(data_dir=data_dir)
+    settings = Settings(
+        data_dir=data_dir,
+        telegram_bot_token=None,
+        telegram_chat_id=None,
+    )
     seen: dict[str, Any] = {}
     monkeypatch.setattr(flow_module, "get_settings", lambda: settings)
     monkeypatch.setattr(flow_module, "prepare_data_dirs", lambda value: None)
@@ -116,11 +120,11 @@ def test_filter_flow_records_a_crashed_tick(
     assert "RuntimeError: boom" in str(row["error"])
 
 
-def test_filter_flow_is_metadata_only_and_uses_the_capsule_door() -> None:
+def test_filter_flow_is_metadata_only_and_uses_the_capsule_entry() -> None:
     imports = imported_modules(flow_module)
     source = source_text(flow_module)
 
-    assert "content_factory.services.supplier" in imports
+    assert "content_factory.services.supplier.service" in imports
     assert not any(
         name.endswith(("supplier.mcp", "supplier.downloader", "supplier.frames"))
         for name in imports

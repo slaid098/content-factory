@@ -18,7 +18,7 @@ src/content_factory/
   exceptions/   # ошибки сервиса
   schemas/      # типы-данные
   services/     # доменные капсулы: поставщик, сток, алерты, выдача
-  flows/        # Prefect flows: stock_topup, titles и generate_batch
+  flows/        # Prefect flows: collect, filter, download, queries, titles и generate_batch
 app_data/       # рантайм, не в git
 deploy/         # runbook Linux 1, GHCR и SFTP
 docs/           # контракты API, выдачи и названий

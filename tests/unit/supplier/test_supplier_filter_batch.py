@@ -22,8 +22,8 @@ from content_factory.exceptions.supplier import PermanentVideoError
 from content_factory.schemas.supplier.results import BatchReport, FilterDecision
 from content_factory.schemas.supplier.video import (
     STATUS_APPROVED,
-    STATUS_FAILED,
     STATUS_FOUND,
+    STATUS_REJECTED,
     Video,
     VideoMetadata,
 )
@@ -177,7 +177,7 @@ def test_network_error_keeps_the_row_found_for_the_next_tick(tmp_path: Path) -> 
     assert _row(repo, "1")[0] == STATUS_APPROVED
 
 
-def test_permanent_video_error_marks_the_row_failed(tmp_path: Path) -> None:
+def test_permanent_video_error_rejects_the_row_as_broken_link(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     video = make_video("1", "alice")
     assert repo.add_found(video)
@@ -185,9 +185,10 @@ def test_permanent_video_error_marks_the_row_failed(tmp_path: Path) -> None:
     report = _run(tmp_path, probe=_probe((video,), error=PermanentVideoError("gone")))
 
     assert report.produced == 1
-    assert report.failed == 1
-    assert report.code() == "failed:1"
-    assert _row(repo, "1")[:2] == (STATUS_FAILED, "metadata_gone")
+    assert report.failed == 0
+    assert report.broken == 1
+    assert report.code() == "done:1"
+    assert _row(repo, "1")[:2] == (STATUS_REJECTED, "broken_link")
 
 
 def test_empty_found_queue_leaves_approved_rows_to_the_download_gate(tmp_path: Path) -> None:

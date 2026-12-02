@@ -134,7 +134,7 @@ def discard_download(
         status: New video status: ``rejected`` or ``approved``.
         reason: Machine-readable rejection reason; ``None`` on requeue.
         owner: Lease owner of the download tick; ``None`` keeps the legacy
-            unleased write of the pipeline.
+            unleased write.
     """
     path = Path(item.path)
     quarantined: Path | None = quarantine_file(cfg, path) if path.exists() else None
@@ -207,7 +207,7 @@ def check_downloaded(
         requeue_unavailable: Return a video to the queue when Clef cannot
             answer; otherwise such a video is rejected as unavailable.
         owner: Lease owner of the download tick; ``None`` keeps the legacy
-            unleased write of the pipeline.
+            unleased write.
 
     Returns:
         Counters of rejected files and files returned to the queue.

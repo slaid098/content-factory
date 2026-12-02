@@ -79,8 +79,9 @@ def test_seeds_file_and_returns_defaults(tmp_path: Path) -> None:
     assert "batch" in path.read_text(encoding="utf-8")
     assert config == default_config()
     assert config.run.batch == 20
-    assert config.session.queries == 5
-    assert config.session.duration == 900.0
+    assert config.run.interval == 900.0
+    assert config.session.queries == 3
+    assert config.session.duration == 300.0
     assert config.delivery.max_count == 100
     assert config.languages["ru"].enabled is True
     assert config.languages["en"].enabled is False

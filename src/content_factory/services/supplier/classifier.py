@@ -2,7 +2,8 @@
 
 The description is classified by the text model; the frames are scored by
 Clef. The prompt, the description, the frames and the API key never reach the
-logs; an unusable answer becomes :class:`LlmError` without the response body.
+logs; an unusable answer becomes :class:`LlmResponseError` without the
+response body.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from collections.abc import Mapping, Sequence
 
 from content_factory.config.settings import ClassifierSettings
 from content_factory.constants import language_label
-from content_factory.exceptions.supplier import LlmError
+from content_factory.exceptions.supplier import LlmError, LlmResponseError
 from content_factory.schemas.supplier.results import Verdict
 from content_factory.services.supplier.clef import ClefClient
 from content_factory.services.supplier.llm import chat_json
@@ -151,7 +152,7 @@ def _frame_reason(
 def _verdict(payload: object) -> Verdict:
     """Read the required boolean flags and the optional reason."""
     if not isinstance(payload, Mapping):
-        raise LlmError("классификатор вернул не объект")
+        raise LlmResponseError("классификатор вернул не объект")
     flags = {field: _flag(payload, field) for field in _FLAGS}
     reason = payload.get("reason")
     return Verdict(
@@ -167,7 +168,7 @@ def _flag(payload: Mapping[str, object], field: str) -> bool:
     """Return one required boolean flag or fail the whole answer."""
     value = payload.get(field)
     if not isinstance(value, bool):
-        raise LlmError(f"классификатор не вернул {field}")
+        raise LlmResponseError(f"классификатор не вернул {field}")
     return value
 
 

@@ -12,7 +12,7 @@ from content_factory.config.settings import (
     load_classifier_settings,
 )
 from content_factory.exceptions.errors import ConfigError
-from content_factory.exceptions.supplier import LlmError
+from content_factory.exceptions.supplier import LlmError, LlmResponseError
 from content_factory.services.supplier import classifier
 from content_factory.services.supplier import clef as supplier_clef
 
@@ -253,13 +253,13 @@ def test_frame_client_retries_a_network_error_then_fails() -> None:
         _payload(adult="yes"),
     ],
 )
-def test_unusable_answer_is_an_llm_error(
+def test_unusable_answer_is_a_response_error(
     monkeypatch: pytest.MonkeyPatch,
     payload: object,
 ) -> None:
     _fake_chat(monkeypatch, payload)
 
-    with pytest.raises(LlmError):
+    with pytest.raises(LlmResponseError):
         classifier.classify_description("ru", "query", "text", _settings())
 
 
