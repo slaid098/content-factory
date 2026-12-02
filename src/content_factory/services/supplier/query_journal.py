@@ -286,7 +286,7 @@ def recent_queries(db_path: Path, language: str, limit: int) -> list[str]:
 def next_cycle_queries(
     db_path: Path,
     now: datetime | str,
-    limit: int,
+    limit: int | None,
 ) -> list[CycleQuery]:
     """Return the unstarted queries of the oldest open cycle.
 
@@ -297,7 +297,8 @@ def next_cycle_queries(
     Args:
         db_path: Path to the operational database.
         now: Current UTC moment as a datetime or an ISO string.
-        limit: Maximum number of queries.
+        limit: Maximum number of queries; ``None`` returns every unstarted
+            query of the cycle so the caller can count the whole remainder.
 
     Returns:
         Planned queries ordered by cycle, position and text.
@@ -305,29 +306,30 @@ def next_cycle_queries(
     Raises:
         SupplierError: The journal cannot be read.
     """
-    if limit <= 0:
+    if limit is not None and limit <= 0:
         return []
     moment = _time_text(now)
+    sql = """
+        WITH current AS (
+            SELECT id
+            FROM supplier_cycles
+            WHERE status = 'open'
+              AND opened_at <= ?
+            ORDER BY opened_at ASC, id ASC
+            LIMIT 1
+        )
+        SELECT q.cycle_id, q.language, q.query, q.position
+        FROM supplier_cycle_queries AS q
+        JOIN current AS c ON c.id = q.cycle_id
+        WHERE q.started_at IS NULL
+        ORDER BY COALESCE(q.position, 0) ASC, q.query ASC
+    """
+    params: tuple[object, ...] = (moment,)
+    if limit is not None:
+        sql += " LIMIT ?"
+        params += (limit,)
     with _journal(db_path) as connection:
-        rows = connection.execute(
-            """
-            WITH current AS (
-                SELECT id
-                FROM supplier_cycles
-                WHERE status = 'open'
-                  AND opened_at <= ?
-                ORDER BY opened_at ASC, id ASC
-                LIMIT 1
-            )
-            SELECT q.cycle_id, q.language, q.query, q.position
-            FROM supplier_cycle_queries AS q
-            JOIN current AS c ON c.id = q.cycle_id
-            WHERE q.started_at IS NULL
-            ORDER BY COALESCE(q.position, 0) ASC, q.query ASC
-            LIMIT ?
-            """,
-            (moment, limit),
-        ).fetchall()
+        rows = connection.execute(sql, params).fetchall()
     return [
         CycleQuery(
             cycle_id=int(row["cycle_id"]),

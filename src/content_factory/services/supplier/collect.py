@@ -21,6 +21,7 @@ from content_factory.config.settings import (
 from content_factory.constants import CONTENT_DIR, DB_DIR, DB_FILENAME, QUERIES_DIR
 from content_factory.exceptions.errors import SupplierError
 from content_factory.schemas.config.runtime import RuntimeConfig
+from content_factory.schemas.supplier.browser import BrowserSession, SessionSnapshot
 from content_factory.schemas.supplier.collect import (
     CollectOutcome,
     CollectResult,
@@ -54,8 +55,10 @@ def collect_window(
     """Run one short window that only searches and stores found cards.
 
     The browser opens only when the stock is short and the oldest open cycle
-    still has an unstarted query. A profile that is already open is never
-    disturbed: the window returns ``profile_busy`` before it opens anything.
+    still has an unstarted query. A profile that is already open, or that
+    another client is opening right now, is never disturbed: the window
+    returns ``profile_busy`` before it opens anything. A session whose origin
+    the server did not confirm as created by this call is left untouched.
 
     Args:
         runtime: Runtime limits from ``app_data/config/config.yaml``.
@@ -79,7 +82,8 @@ def collect_window(
         )
         return CollectResult(CollectOutcome.ENOUGH_STOCK)
 
-    queries = next_cycle_queries(db_path, moment, runtime.session.queries)
+    planned = next_cycle_queries(db_path, moment, None)
+    queries = planned[: runtime.session.queries]
     if not queries:
         logger.bind(outcome=CollectOutcome.NO_QUERIES.value).info(
             "В открытом цикле нет неисполненных запросов"
@@ -90,27 +94,43 @@ def collect_window(
     if not profile_id:
         raise SupplierError("SUPPLIER_PROFILE_ID не задан: укажите ID профиля BitBrowser")
 
+    deadline = time.monotonic() + runtime.session.duration
     mcp = McpClient(
         supplier_settings.mcp_url.strip().rstrip("/"),
         timeout=supplier_settings.mcp_timeout,
     )
     try:
-        busy = any(item.profile_id == profile_id for item in mcp.list_sessions())
+        snapshot = mcp.list_sessions()
     except SupplierError as ex:
         return _unavailable(ex, profile_id)
-    if busy:
-        logger.bind(outcome=CollectOutcome.PROFILE_BUSY.value, profile_id=profile_id).info(
-            "Профиль уже открыт, окно сборщика не запускается"
-        )
+    active = _active_session(snapshot, profile_id)
+    if active is not None or snapshot.pending_opens:
+        logger.bind(
+            outcome=CollectOutcome.PROFILE_BUSY.value,
+            profile_id=profile_id,
+            active_session=None if active is None else active.session_id,
+            idle_seconds=None if active is None else active.idle_seconds,
+            pending_opens=snapshot.pending_opens,
+        ).info("Профиль занят или открывается, окно сборщика не запускается")
         return CollectResult(CollectOutcome.PROFILE_BUSY)
 
     try:
-        session_id = mcp.open_profile(profile_id, headless=supplier_settings.headless)
+        opened = mcp.open_profile(profile_id, headless=supplier_settings.headless)
     except SupplierError as ex:
         return _unavailable(ex, profile_id)
+    if opened.created is not True:
+        logger.bind(
+            outcome=CollectOutcome.PROFILE_BUSY.value,
+            profile_id=profile_id,
+            session_id=opened.session_id,
+            created=opened.created,
+        ).warning("Сервер не подтвердил, что сессия создана этим окном: чужую сессию не трогаю")
+        return CollectResult(CollectOutcome.PROFILE_BUSY)
 
     session = mcp.session(profile_id)
     try:
+        if time.monotonic() >= deadline:
+            return CollectResult(CollectOutcome.DEADLINE, skipped=len(planned))
         try:
             open_feed(session)
         except SupplierError as ex:
@@ -118,26 +138,29 @@ def collect_window(
         return _run_window(
             session,
             queries=queries,
+            planned=len(planned),
+            deadline=deadline,
             runtime=runtime,
             settings=settings,
             supplier_settings=supplier_settings,
             db_path=db_path,
         )
     finally:
-        _close_own_session(mcp, profile_id, session_id, supplier_settings)
+        _close_own_session(mcp, profile_id, opened.session_id, supplier_settings)
 
 
 def _run_window(
     session: McpSession,
     *,
     queries: list[CycleQuery],
+    planned: int,
+    deadline: float,
     runtime: RuntimeConfig,
     settings: Settings,
     supplier_settings: SupplierSettings,
     db_path: Path,
 ) -> CollectResult:
     """Run the planned queries and journal each one in its cycle row."""
-    deadline = time.monotonic() + runtime.session.duration
     repo = Repository(db_path)
     configs: dict[str, SupplierConfig] = {}
     queries_run = 0
@@ -177,7 +200,7 @@ def _run_window(
     return CollectResult(
         outcome=outcome,
         queries_run=queries_run,
-        skipped=len(queries) - queries_run,
+        skipped=max(0, planned - queries_run),
         links=links,
         dups=dups,
         stored=stored,
@@ -275,8 +298,13 @@ def _unavailable(ex: SupplierError, profile_id: str) -> CollectResult:
         error_type=type(ex).__name__,
         profile_id=profile_id,
         outcome=CollectOutcome.MCP_UNAVAILABLE.value,
-    ).warning("MCP недоступен, окно сборщика не запускается")
+    ).warning("MCP недоступен, окно сборщика прервано")
     return CollectResult(CollectOutcome.MCP_UNAVAILABLE)
+
+
+def _active_session(snapshot: SessionSnapshot, profile_id: str) -> BrowserSession | None:
+    """Return the session of ``profile_id`` from a snapshot, if any."""
+    return next((item for item in snapshot.sessions if item.profile_id == profile_id), None)
 
 
 def _close_own_session(
@@ -287,20 +315,26 @@ def _close_own_session(
 ) -> None:
     """Close the profile only while its active session is the one we opened.
 
-    The server returns the existing session of an open profile instead of an
-    error, so closing by profile alone would close a partner's session. The
-    active session is checked again; a mismatch is logged and left untouched.
+    The session was created by this window, but the server may have handed
+    the profile to another client since. The active session is checked once
+    more, and a pending open or a different id leaves the profile untouched.
     """
     if not supplier_settings.close_profile_after_crawl:
         return
     try:
-        sessions = mcp.list_sessions()
+        snapshot = mcp.list_sessions()
     except SupplierError as ex:
         logger.bind(error=ex, error_type=type(ex).__name__, profile_id=profile_id).warning(
             "Не удалось проверить сессию перед закрытием профиля"
         )
         return
-    active = next((item for item in sessions if item.profile_id == profile_id), None)
+    if snapshot.pending_opens:
+        logger.bind(
+            profile_id=profile_id,
+            pending_opens=snapshot.pending_opens,
+        ).warning("Другой клиент открывает профиль: не закрываю")
+        return
+    active = _active_session(snapshot, profile_id)
     if active is None:
         return
     if active.session_id != session_id:
@@ -308,6 +342,8 @@ def _close_own_session(
             profile_id=profile_id,
             expected=session_id,
             active=active.session_id,
+            idle_seconds=active.idle_seconds,
+            last_activity=active.last_activity,
         ).warning("Сессия профиля сменилась: чужую сессию не закрываю")
         return
     try:
@@ -316,6 +352,12 @@ def _close_own_session(
         logger.bind(error=ex, error_type=type(ex).__name__).warning(
             "Не удалось закрыть профиль BitBrowser"
         )
+        return
+    logger.bind(
+        profile_id=profile_id,
+        session_id=session_id,
+        idle_seconds=active.idle_seconds,
+    ).info("Профиль закрыт после окна сборщика")
 
 
 __all__ = ["collect_window"]

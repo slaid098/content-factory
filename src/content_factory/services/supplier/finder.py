@@ -593,6 +593,20 @@ def run_cycle_query(
             "Запрос «{}» прерван ошибкой MCP", spec.query
         )
         return QueryOutcome(stop_reason=QueryStopReason.ERROR)
+    if stats.errors:
+        logger.bind(
+            query=spec.query,
+            errors=stats.errors,
+            links=stats.links_seen,
+            stored=stats.found,
+        ).warning(
+            "Запрос «{}» завершился с ошибками MCP: ошибок {}, ссылок {}, сохранено {}",
+            spec.query,
+            stats.errors,
+            stats.links_seen,
+            stats.found,
+        )
+        return _query_outcome(stats, QueryStopReason.ERROR)
     return _query_outcome(stats, QueryStopReason.DONE)
 
 

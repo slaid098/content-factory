@@ -956,9 +956,10 @@ def _run_cycle(
     *,
     deadline: float = _DEADLINE,
     mcp_seconds: float = 30.0,
+    cfg: SupplierConfig | None = None,
 ) -> QueryOutcome:
     return run_cycle_query(
-        _cfg(scrolls=0),
+        cfg if cfg is not None else _cfg(scrolls=0),
         mcp,
         _query(),
         7,
@@ -1016,3 +1017,33 @@ def test_run_cycle_query_reports_an_mcp_error() -> None:
     result = _run_cycle(mcp, FakeCycleSink())
 
     assert result.stop_reason is QueryStopReason.ERROR
+
+
+def test_run_cycle_query_reports_a_search_input_error() -> None:
+    mcp = FakeMcp(visible_input=False, click_error=SupplierError("click"))
+
+    result = _run_cycle(mcp, FakeCycleSink())
+
+    assert result.stop_reason is QueryStopReason.ERROR
+    assert result.links == 0
+    assert result.stored == 0
+
+
+def test_run_cycle_query_reports_a_dom_error() -> None:
+    mcp = FakeMcp(dom_errors=[SupplierError("dom")])
+
+    result = _run_cycle(mcp, FakeCycleSink())
+
+    assert result.stop_reason is QueryStopReason.ERROR
+    assert result.links == 0
+    assert result.stored == 0
+
+
+def test_run_cycle_query_reports_a_scroll_error_with_the_cards_it_stored() -> None:
+    mcp = FakeMcp(scroll_error=SupplierError("scroll"))
+
+    result = _run_cycle(mcp, FakeCycleSink(), cfg=_cfg(scrolls=1))
+
+    assert result.stop_reason is QueryStopReason.ERROR
+    assert result.links == 2
+    assert result.stored == 2

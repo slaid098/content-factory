@@ -17,7 +17,11 @@ from content_factory.db.connection import connect
 from content_factory.exceptions.errors import SupplierError
 from content_factory.schemas.config.runtime import RuntimeConfig, SessionConfig
 from content_factory.schemas.database.port import Row
-from content_factory.schemas.supplier.browser import BrowserSession
+from content_factory.schemas.supplier.browser import (
+    BrowserSession,
+    OpenedProfile,
+    SessionSnapshot,
+)
 from content_factory.schemas.supplier.collect import (
     CollectOutcome,
     CollectResult,
@@ -50,31 +54,43 @@ class FakeMcp:
         self,
         *,
         before: list[BrowserSession] | None = None,
+        pending_before: int = 0,
+        pending_after: int = 0,
         opened: str = "own",
-        active: str = "own",
+        created: bool | None = True,
+        active: str | None = None,
         fail: str | None = None,
     ) -> None:
         self.before = list(before or [])
+        self.pending_before = pending_before
+        self.pending_after = pending_after
         self.opened = opened
-        self.active = active
+        self.created = created
+        self.active = opened if active is None else active
         self.fail = fail
         self.calls: list[tuple[object, ...]] = []
         self.page = FakePage()
         self.is_open = False
 
-    def list_sessions(self) -> list[BrowserSession]:
+    def list_sessions(self) -> SessionSnapshot:
         if self.fail == "list":
             raise SupplierError("list")
         if self.is_open:
-            return [BrowserSession("profile-1", self.active)]
-        return list(self.before)
+            return SessionSnapshot(
+                sessions=(BrowserSession("profile-1", self.active),),
+                pending_opens=self.pending_after,
+            )
+        return SessionSnapshot(
+            sessions=tuple(self.before),
+            pending_opens=self.pending_before,
+        )
 
-    def open_profile(self, profile_id: str, headless: bool = False) -> str:
+    def open_profile(self, profile_id: str, headless: bool = False) -> OpenedProfile:
         if self.fail == "open":
             raise SupplierError("open")
         self.calls.append(("open_profile", profile_id, headless))
         self.is_open = True
-        return self.opened
+        return OpenedProfile(session_id=self.opened, created=self.created)
 
     def close_profile(self, profile_id: str) -> None:
         self.calls.append(("close_profile", profile_id))
@@ -183,6 +199,53 @@ def test_profile_busy_does_not_open_or_close_it(
     assert mcp.page.navigations == []
 
 
+def test_pending_open_does_not_open_the_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_cycle(tmp_path / _DB, ["первый"], opened_at=_NOW)
+    mcp = FakeMcp(pending_before=1)
+
+    result = _collect(tmp_path, monkeypatch, mcp)
+
+    assert result.outcome is CollectOutcome.PROFILE_BUSY
+    assert mcp.count("open_profile") == 0
+    assert mcp.count("close_profile") == 0
+
+
+def test_session_created_elsewhere_between_check_and_open_is_not_used(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A partner's open may finish after the pre-check; its session is theirs."""
+    seed_cycle(tmp_path / _DB, ["первый"], opened_at=_NOW)
+    mcp = FakeMcp(opened="partner", created=False, active="partner")
+    monkeypatch.setattr(module, "run_cycle_query", lambda *args, **kwargs: pytest.fail("foreign"))
+
+    result = _collect(tmp_path, monkeypatch, mcp)
+
+    assert result.outcome is CollectOutcome.PROFILE_BUSY
+    assert mcp.count("session") == 0
+    assert mcp.count("close_profile") == 0
+    assert mcp.page.navigations == []
+
+
+def test_open_without_a_created_flag_is_not_used(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without the server's ownership statement the session is left alone."""
+    seed_cycle(tmp_path / _DB, ["первый"], opened_at=_NOW)
+    mcp = FakeMcp(opened="unknown", created=None, active="unknown")
+    monkeypatch.setattr(module, "run_cycle_query", lambda *args, **kwargs: pytest.fail("unproven"))
+
+    result = _collect(tmp_path, monkeypatch, mcp)
+
+    assert result.outcome is CollectOutcome.PROFILE_BUSY
+    assert mcp.count("session") == 0
+    assert mcp.count("close_profile") == 0
+
+
 def test_own_session_is_closed_after_the_window(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -208,6 +271,21 @@ def test_foreign_session_is_never_closed(
 ) -> None:
     seed_cycle(tmp_path / _DB, ["первый"], opened_at=_NOW)
     mcp = FakeMcp(opened="own", active="partner")
+    monkeypatch.setattr(module, "run_cycle_query", lambda *args, **kwargs: QueryOutcome())
+
+    result = _collect(tmp_path, monkeypatch, mcp)
+
+    assert result.outcome is CollectOutcome.DONE
+    assert mcp.count("close_profile") == 0
+
+
+def test_pending_open_at_close_leaves_the_profile_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another client may be opening the profile while we are about to close it."""
+    seed_cycle(tmp_path / _DB, ["первый"], opened_at=_NOW)
+    mcp = FakeMcp(pending_after=1)
     monkeypatch.setattr(module, "run_cycle_query", lambda *args, **kwargs: QueryOutcome())
 
     result = _collect(tmp_path, monkeypatch, mcp)
@@ -265,7 +343,7 @@ def test_window_runs_session_queries_and_journals_them(
 
     assert result.outcome is CollectOutcome.DONE
     assert result.queries_run == 3
-    assert result.skipped == 0
+    assert result.skipped == 1
     assert result.links == 6
     assert result.dups == 3
     assert result.stored == 3

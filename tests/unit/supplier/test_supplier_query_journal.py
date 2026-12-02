@@ -209,6 +209,18 @@ def test_next_cycle_queries_honours_the_limit(tmp_path: Path) -> None:
     assert next_cycle_queries(db_path, _NOW, 0) == []
 
 
+def test_next_cycle_queries_returns_the_whole_remainder_without_a_limit(
+    tmp_path: Path,
+) -> None:
+    db_path = _db(tmp_path)
+    seed_cycle(db_path, ["первый", "второй", "третий"], opened_at=_NOW, started={"второй"})
+
+    assert [item.query for item in next_cycle_queries(db_path, _NOW, None)] == [
+        "первый",
+        "третий",
+    ]
+
+
 def test_next_cycle_queries_skips_closed_and_future_cycles(tmp_path: Path) -> None:
     db_path = _db(tmp_path)
     seed_cycle(db_path, ["закрытый"], opened_at=_NOW, status="closed")
