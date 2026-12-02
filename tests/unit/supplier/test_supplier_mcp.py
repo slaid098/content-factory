@@ -10,6 +10,11 @@ from typing import Any
 import pytest
 
 from content_factory.exceptions.errors import SupplierError
+from content_factory.schemas.supplier.browser import (
+    BrowserSession,
+    OpenedProfile,
+    SessionSnapshot,
+)
 from content_factory.services.supplier.mcp import McpClient
 from content_factory.services.supplier.mcp_session import McpSession
 
@@ -472,3 +477,107 @@ def test_wait_for_selector_without_timeout(monkeypatch: pytest.MonkeyPatch) -> N
     _session().wait_for_selector("a[href]")
     _assert_request(requests[0], "POST", "/api/v1/sessions/p/wait_for_selector")
     assert _body(requests[0]) == {"selector": "a[href]"}
+
+
+def test_open_profile_returns_the_session_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_urlopen(monkeypatch, {"session_id": "sess", "status": "opened"})
+
+    assert McpClient("http://mcp").open_profile("profile-1") == OpenedProfile(
+        session_id="sess",
+        created=None,
+    )
+
+
+@pytest.mark.parametrize("created", [True, False])
+def test_open_profile_reads_the_created_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    created: bool,
+) -> None:
+    _patch_urlopen(monkeypatch, {"session_id": "sess", "created": created})
+
+    opened = McpClient("http://mcp").open_profile("profile-1")
+
+    assert opened.created is created
+
+
+def test_open_profile_rejects_a_malformed_created_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_urlopen(monkeypatch, {"session_id": "sess", "created": "yes"})
+
+    with pytest.raises(SupplierError, match="created"):
+        McpClient("http://mcp").open_profile("profile-1")
+
+
+def test_open_profile_requires_a_session_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_urlopen(monkeypatch, {"status": "opened"})
+
+    with pytest.raises(SupplierError, match="session_id"):
+        McpClient("http://mcp").open_profile("profile-1")
+
+
+def test_list_sessions_reads_the_open_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests = _patch_urlopen(
+        monkeypatch,
+        {
+            "sessions": [
+                {
+                    "profile_id": "profile-1",
+                    "session_id": "sess-1",
+                    "last_activity": 1767225600.5,
+                    "idle_seconds": 3,
+                }
+            ],
+            "pending_opens": 2,
+        },
+    )
+
+    snapshot = McpClient("http://mcp").list_sessions()
+
+    _assert_request(requests[0], "GET", "/api/v1/sessions")
+    assert snapshot == SessionSnapshot(
+        sessions=(
+            BrowserSession(
+                profile_id="profile-1",
+                session_id="sess-1",
+                last_activity=1767225600.5,
+                idle_seconds=3.0,
+            ),
+        ),
+        pending_opens=2,
+    )
+
+
+def test_list_sessions_tolerates_a_missing_idle_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_urlopen(
+        monkeypatch,
+        {"sessions": [{"profile_id": "profile-1", "session_id": "sess-1"}]},
+    )
+
+    snapshot = McpClient("http://mcp").list_sessions()
+
+    assert snapshot.pending_opens == 0
+    assert snapshot.sessions[0].idle_seconds is None
+    assert snapshot.sessions[0].last_activity is None
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"pending_opens": 0},
+        {"sessions": "not a list"},
+        {"sessions": ["not an object"]},
+        {"sessions": [{"profile_id": "profile-1"}]},
+        {"sessions": [{"session_id": "sess-1"}]},
+        {"sessions": [], "pending_opens": -1},
+        {"sessions": [], "pending_opens": "2"},
+    ],
+)
+def test_list_sessions_rejects_a_malformed_response(
+    monkeypatch: pytest.MonkeyPatch,
+    payload: object,
+) -> None:
+    _patch_urlopen(monkeypatch, payload)
+
+    with pytest.raises(SupplierError, match="sessions response"):
+        McpClient("http://mcp").list_sessions()

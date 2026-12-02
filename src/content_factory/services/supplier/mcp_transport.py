@@ -54,6 +54,10 @@ class McpTransport:
         """Вернуть настроенный корень MCP-сервера."""
         return self._base_url
 
+    def sessions_path(self) -> str:
+        """Return the path of the list of open sessions."""
+        return "/api/v1/sessions"
+
     def session_path(self, profile_id: str, action: str) -> str:
         """Собрать путь действия внутри сессии профиля."""
         return f"/api/v1/sessions/{_quote(profile_id)}/{action}"

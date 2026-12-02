@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 
 from loguru import logger
@@ -13,7 +13,8 @@ from loguru import logger
 from content_factory.config.settings import ClassifierSettings, load_classifier_settings
 from content_factory.exceptions.errors import ConfigError, SupplierError
 from content_factory.schemas.supplier.captcha import CaptchaKind, CaptchaVerdict
-from content_factory.schemas.supplier.ports import FoundSink
+from content_factory.schemas.supplier.collect import QueryOutcome, QueryStopReason
+from content_factory.schemas.supplier.ports import CollectedSink, FoundSink
 from content_factory.schemas.supplier.progress import FindTotals, QueryStats
 from content_factory.schemas.supplier.results import FindResult
 from content_factory.schemas.supplier.search import QuerySpec, SearchCard
@@ -56,6 +57,17 @@ class _CaptchaDetected(Exception):
     def __init__(self, stats: QueryStats) -> None:
         super().__init__("captcha")
         self.stats = stats
+
+
+class _DeadlineReached(Exception):
+    """Internal signal: the window leaves no time for one MCP call."""
+
+    def __init__(self, stats: QueryStats) -> None:
+        super().__init__("deadline")
+        self.stats = stats
+
+
+_StoreFound = Callable[[Video], bool]
 
 
 def parse_search_dom(dom: str) -> list[SearchCard]:
@@ -213,7 +225,7 @@ def _store_card(
     cfg: SupplierConfig,
     session: McpSession,
     seen: set[str],
-    sink: FoundSink,
+    store: _StoreFound,
 ) -> str:
     try:
         full_url = _resolve_ref(session, card.ref)
@@ -239,7 +251,7 @@ def _store_card(
         language=cfg.language,
     )
     try:
-        inserted = sink.add_found(video)
+        inserted = store(video)
     except SupplierError as ex:
         logger.bind(error=ex, error_type=type(ex).__name__, video_id=video_id).error(
             "Не удалось сохранить видео {}", video_id
@@ -280,6 +292,9 @@ def _open_search(
     spec: QuerySpec,
     stats: QueryStats,
     classifier: ClassifierSettings | None,
+    *,
+    deadline: float | None = None,
+    mcp_seconds: float = 0.0,
 ) -> bool:
     """Ввести запрос в строку поиска и дождаться первой выдачи."""
     if not _open_search_field(session, spec):
@@ -296,7 +311,14 @@ def _open_search(
             "Не удалось ввести запрос «{}»", spec.query
         )
         return False
-    return _await_cards(session, spec, stats, classifier)
+    return _await_cards(
+        session,
+        spec,
+        stats,
+        classifier,
+        deadline=deadline,
+        mcp_seconds=mcp_seconds,
+    )
 
 
 def _await_cards(
@@ -304,6 +326,9 @@ def _await_cards(
     spec: QuerySpec,
     stats: QueryStats,
     classifier: ClassifierSettings | None,
+    *,
+    deadline: float | None = None,
+    mcp_seconds: float = 0.0,
 ) -> bool:
     """Wait for the result cards and classify the page when they never come.
 
@@ -311,12 +336,21 @@ def _await_cards(
     card timeout takes exactly one screenshot and asks Clef; an empty page is
     counted as ``empty``, a page Clef cannot judge as ``unavailable``. Neither
     raises: the next query or the next tick continues the work.
+
+    With a window deadline the screenshot and the Clef call start only when
+    the rest of the window still fits one MCP call: a nearly expired window
+    stops the query instead of starting work it cannot finish.
     """
     try:
         session.wait_for_selector(_CARD_SELECTOR, timeout_ms=20_000)
     except SupplierError:
         if _is_captcha_page(session):
             raise _CaptchaDetected(stats) from None
+        if deadline is not None and deadline - time.monotonic() < mcp_seconds:
+            logger.bind(query=spec.query).warning(
+                "Дедлайн окна не оставляет времени на классификацию запроса «{}»", spec.query
+            )
+            raise _DeadlineReached(stats) from None
         settings = classifier if classifier is not None else _load_classifier_settings()
         verdict = _classify_page_after_timeout(session, settings)
         if verdict.kind is CaptchaKind.CAPTCHA:
@@ -361,22 +395,22 @@ def _collect_cards(
     spec: QuerySpec,
     session: McpSession,
     seen: set[str],
-    sink: FoundSink,
-    limit: int,
+    store: _StoreFound,
+    limit: int | None,
     stats: QueryStats,
 ) -> None:
     for card in parse_search_dom(dom):
         if not card.is_video or not card.ref:
             continue
         stats.links_seen += 1
-        outcome = _store_card(card, spec, cfg, session, seen, sink)
+        outcome = _store_card(card, spec, cfg, session, seen, store)
         if outcome == "found":
             stats.found += 1
         elif outcome == "duplicate":
             stats.duplicates += 1
         else:
             stats.errors += 1
-        if stats.found >= limit:
+        if limit is not None and stats.found >= limit:
             break
 
 
@@ -403,13 +437,22 @@ def _crawl_query(
     session: McpSession,
     spec: QuerySpec,
     seen: set[str],
-    sink: FoundSink,
-    limit: int,
+    store: _StoreFound,
+    limit: int | None,
     deadline: float,
     classifier: ClassifierSettings | None,
+    *,
+    budget_seconds: float | None = None,
 ) -> QueryStats:
     stats = QueryStats()
-    if not _open_search(session, spec, stats, classifier):
+    if not _open_search(
+        session,
+        spec,
+        stats,
+        classifier,
+        deadline=deadline if budget_seconds is not None else None,
+        mcp_seconds=budget_seconds or 0.0,
+    ):
         return stats
 
     scrolls = 0
@@ -422,8 +465,8 @@ def _crawl_query(
         if _looks_like_captcha_url(_current_url(session)) or _looks_like_captcha_text(dom):
             raise _CaptchaDetected(stats)
 
-        _collect_cards(dom, cfg, spec, session, seen, sink, limit, stats)
-        if _has_no_more(dom) or stats.found >= limit:
+        _collect_cards(dom, cfg, spec, session, seen, store, limit, stats)
+        if _has_no_more(dom) or (limit is not None and stats.found >= limit):
             break
         unchanged = unchanged + 1 if len(seen) == previous else 0
         previous = len(seen)
@@ -443,7 +486,7 @@ def _crawl_one(
     session: McpSession,
     spec: QuerySpec,
     seen: set[str],
-    sink: FoundSink,
+    store: _StoreFound,
     limit: int,
     totals: FindTotals,
     deadline: float,
@@ -451,7 +494,7 @@ def _crawl_one(
 ) -> bool:
     """Crawl one query and absorb its counters; False means captcha stop."""
     try:
-        stats = _crawl_query(cfg, session, spec, seen, sink, limit, deadline, classifier)
+        stats = _crawl_query(cfg, session, spec, seen, store, limit, deadline, classifier)
     except _CaptchaDetected as exc:
         totals.absorb(exc.stats)
         totals.captcha = True
@@ -480,6 +523,101 @@ def _crawl_one(
         stats.unavailable,
     )
     return True
+
+
+def open_feed(session: McpSession) -> None:
+    """Open the TikTok home page in a ready browser session.
+
+    Args:
+        session: Page session of an open BitBrowser profile.
+
+    Raises:
+        SupplierError: The page did not open.
+    """
+    session.navigate(_HOME_URL, wait_until="domcontentloaded", timeout_ms=45_000)
+
+
+def run_cycle_query(
+    cfg: SupplierConfig,
+    session: McpSession,
+    spec: QuerySpec,
+    cycle_id: int,
+    sink: CollectedSink,
+    *,
+    deadline: float,
+    mcp_seconds: float,
+    classifier_settings: ClassifierSettings | None = None,
+) -> QueryOutcome:
+    """Run one search query of a collector window on a ready session.
+
+    The window owns navigation and the profile, so this function only types
+    the query, reads the cards and stores them with their cycle. A network
+    failure is not raised: the outcome carries the stop reason instead.
+
+    Args:
+        cfg: Supplier settings of the query language.
+        session: Page session of an open BitBrowser profile.
+        spec: Query to type into the TikTok search box.
+        cycle_id: Cycle the collected cards belong to.
+        sink: Destination that stores a card with its cycle.
+        deadline: ``time.monotonic()`` moment when the window must stop.
+        mcp_seconds: Longest expected duration of one MCP call.
+        classifier_settings: Clef settings for a card timeout; without them
+            they are read from the environment on the first timeout.
+
+    Returns:
+        Card counters and the reason the query stopped.
+    """
+
+    def store(video: Video) -> bool:
+        return sink.add_collected(video, cycle_id)
+
+    try:
+        stats = _crawl_query(
+            cfg,
+            session,
+            spec,
+            set(),
+            store,
+            None,
+            deadline,
+            classifier_settings,
+            budget_seconds=mcp_seconds,
+        )
+    except _CaptchaDetected as exc:
+        return _query_outcome(exc.stats, QueryStopReason.CAPTCHA)
+    except _DeadlineReached as exc:
+        return _query_outcome(exc.stats, QueryStopReason.DEADLINE)
+    except SupplierError as ex:
+        logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).warning(
+            "Запрос «{}» прерван ошибкой MCP", spec.query
+        )
+        return QueryOutcome(stop_reason=QueryStopReason.ERROR)
+    if stats.errors:
+        logger.bind(
+            query=spec.query,
+            errors=stats.errors,
+            links=stats.links_seen,
+            stored=stats.found,
+        ).warning(
+            "Запрос «{}» завершился с ошибками MCP: ошибок {}, ссылок {}, сохранено {}",
+            spec.query,
+            stats.errors,
+            stats.links_seen,
+            stats.found,
+        )
+        return _query_outcome(stats, QueryStopReason.ERROR)
+    return _query_outcome(stats, QueryStopReason.DONE)
+
+
+def _query_outcome(stats: QueryStats, reason: QueryStopReason) -> QueryOutcome:
+    """Map query counters to the collector outcome."""
+    return QueryOutcome(
+        stop_reason=reason,
+        links=stats.links_seen,
+        dups=stats.duplicates,
+        stored=stats.found,
+    )
 
 
 def find_videos(
@@ -523,7 +661,7 @@ def find_videos(
         return FindResult()
 
     session = mcp.session(cfg.profile_id)
-    session.navigate(_HOME_URL, wait_until="domcontentloaded", timeout_ms=45_000)
+    open_feed(session)
     _pause(session, cfg.page_settle_min, cfg.page_settle_max)
     totals = FindTotals()
     seen: set[str] = set()
@@ -542,7 +680,7 @@ def find_videos(
             session,
             spec,
             seen,
-            sink,
+            sink.add_found,
             limit - totals.found,
             totals,
             deadline,

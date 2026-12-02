@@ -19,6 +19,7 @@ from content_factory.db.errors import DatabaseError
 from content_factory.exceptions.errors import SupplierError
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.supplier.query import QueryStat
+from content_factory.schemas.supplier.runtime import CycleQuery
 from content_factory.services.supplier.query_state import (
     _ACTIVE,
     _clean_queries,
@@ -282,11 +283,131 @@ def recent_queries(db_path: Path, language: str, limit: int) -> list[str]:
     return [str(row["query"]) for row in rows]
 
 
+def next_cycle_queries(
+    db_path: Path,
+    now: datetime | str,
+    limit: int | None,
+) -> list[CycleQuery]:
+    """Return the unstarted queries of the oldest open cycle.
+
+    A query is unstarted while ``started_at`` is ``NULL``: a query that already
+    ran is never offered again, and a query of a closed cycle waits for the
+    cycle analysis. Only cycles opened at or before ``now`` are eligible.
+
+    Args:
+        db_path: Path to the operational database.
+        now: Current UTC moment as a datetime or an ISO string.
+        limit: Maximum number of queries; ``None`` returns every unstarted
+            query of the cycle so the caller can count the whole remainder.
+
+    Returns:
+        Planned queries ordered by cycle, position and text.
+
+    Raises:
+        SupplierError: The journal cannot be read.
+    """
+    if limit is not None and limit <= 0:
+        return []
+    moment = _time_text(now)
+    sql = """
+        WITH current AS (
+            SELECT id
+            FROM supplier_cycles
+            WHERE status = 'open'
+              AND opened_at <= ?
+            ORDER BY opened_at ASC, id ASC
+            LIMIT 1
+        )
+        SELECT q.cycle_id, q.language, q.query, q.position
+        FROM supplier_cycle_queries AS q
+        JOIN current AS c ON c.id = q.cycle_id
+        WHERE q.started_at IS NULL
+        ORDER BY COALESCE(q.position, 0) ASC, q.query ASC
+    """
+    params: tuple[object, ...] = (moment,)
+    if limit is not None:
+        sql += " LIMIT ?"
+        params += (limit,)
+    with _journal(db_path) as connection:
+        rows = connection.execute(sql, params).fetchall()
+    return [
+        CycleQuery(
+            cycle_id=int(row["cycle_id"]),
+            language=str(row["language"]),
+            query=str(row["query"]),
+            position=None if row["position"] is None else int(row["position"]),
+            started_at=None,
+            finished_at=None,
+            links=0,
+            dups=0,
+            stored=0,
+            browser_seconds=0.0,
+            stop_reason=None,
+        )
+        for row in rows
+    ]
+
+
+def record_cycle_query(
+    db_path: Path,
+    query: CycleQuery,
+    *,
+    started_at: datetime | str,
+    now: datetime | str,
+    links: int,
+    dups: int,
+    stored: int,
+    browser_seconds: float,
+    stop_reason: str,
+) -> None:
+    """Write the run of one cycle query into its planned row.
+
+    Args:
+        db_path: Path to the operational database.
+        query: Planned query whose counters are written.
+        started_at: Moment the query started.
+        now: Moment the query finished, stored as ``finished_at``.
+        links: Cards the query saw.
+        dups: Cards already known by video id.
+        stored: New rows the query inserted.
+        browser_seconds: Monotonic duration of the query.
+        stop_reason: Why the query stopped.
+
+    Raises:
+        SupplierError: The row is missing or the journal cannot be written.
+    """
+    with _journal(db_path) as connection:
+        cursor = connection.execute(
+            """
+            UPDATE supplier_cycle_queries
+            SET started_at = ?, finished_at = ?, links = ?, dups = ?, stored = ?,
+                browser_seconds = ?, stop_reason = ?
+            WHERE cycle_id = ? AND language = ? AND query = ?
+            """,
+            (
+                _time_text(started_at),
+                _time_text(now),
+                links,
+                dups,
+                stored,
+                browser_seconds,
+                stop_reason,
+                query.cycle_id,
+                query.language,
+                query.query,
+            ),
+        )
+        if cursor.rowcount == 0:
+            raise SupplierError(f"запрос цикла не найден: {query.cycle_id}/{query.query}")
+
+
 __all__ = [
+    "next_cycle_queries",
     "pick_queries",
     "query_stats",
     "recent_queries",
     "record_attempts",
+    "record_cycle_query",
     "refresh_states",
     "sync_seed_queries",
 ]

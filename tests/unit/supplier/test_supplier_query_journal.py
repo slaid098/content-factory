@@ -5,15 +5,20 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from tests.unit.supplier.supplier_helpers import make_video
+import pytest
+from tests.unit.supplier.supplier_helpers import make_video, seed_cycle
 
 from content_factory.db.connection import connect
+from content_factory.exceptions.errors import SupplierError
+from content_factory.schemas.supplier.runtime import CycleQuery
 from content_factory.schemas.supplier.video import DownloadedVideo
 from content_factory.services.supplier.query_journal import (
+    next_cycle_queries,
     pick_queries,
     query_stats,
     recent_queries,
     record_attempts,
+    record_cycle_query,
     refresh_states,
     sync_seed_queries,
 )
@@ -172,3 +177,133 @@ def test_record_attempts_sets_the_last_used_moment(tmp_path: Path) -> None:
     assert row is not None
     assert row["attempts"] == 1
     assert row["last_used_at"] == (_NOW + _DAY).isoformat()
+
+
+def test_next_cycle_queries_returns_unstarted_rows_in_position_order(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    seed_cycle(db_path, ["второй", "первый"], opened_at=_NOW, started={"второй"})
+
+    queries = next_cycle_queries(db_path, _NOW, 10)
+
+    assert [item.query for item in queries] == ["первый"]
+    assert queries[0].cycle_id == 1
+    assert queries[0].language == "ru"
+    assert queries[0].position == 2
+
+
+def test_next_cycle_queries_keeps_the_planned_position_order(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    seed_cycle(db_path, ["второй", "первый"], opened_at=_NOW)
+
+    assert [item.query for item in next_cycle_queries(db_path, _NOW, 10)] == [
+        "второй",
+        "первый",
+    ]
+
+
+def test_next_cycle_queries_honours_the_limit(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    seed_cycle(db_path, ["первый", "второй"], opened_at=_NOW)
+
+    assert [item.query for item in next_cycle_queries(db_path, _NOW, 1)] == ["первый"]
+    assert next_cycle_queries(db_path, _NOW, 0) == []
+
+
+def test_next_cycle_queries_returns_the_whole_remainder_without_a_limit(
+    tmp_path: Path,
+) -> None:
+    db_path = _db(tmp_path)
+    seed_cycle(db_path, ["первый", "второй", "третий"], opened_at=_NOW, started={"второй"})
+
+    assert [item.query for item in next_cycle_queries(db_path, _NOW, None)] == [
+        "первый",
+        "третий",
+    ]
+
+
+def test_next_cycle_queries_skips_closed_and_future_cycles(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    seed_cycle(db_path, ["закрытый"], opened_at=_NOW, status="closed")
+
+    assert next_cycle_queries(db_path, _NOW, 10) == []
+
+    seed_cycle(db_path, ["будущий"], opened_at=_NOW + _DAY, cycle_id=2)
+
+    assert next_cycle_queries(db_path, _NOW, 10) == []
+
+
+def test_record_cycle_query_writes_the_run_and_hides_the_row(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    seed_cycle(db_path, ["первый"], opened_at=_NOW)
+    query = next_cycle_queries(db_path, _NOW, 10)[0]
+    finished = _NOW + timedelta(seconds=42)
+
+    record_cycle_query(
+        db_path,
+        query,
+        started_at=_NOW,
+        now=finished,
+        links=9,
+        dups=3,
+        stored=5,
+        browser_seconds=41.5,
+        stop_reason="done",
+    )
+
+    connection = connect(db_path)
+    try:
+        row = connection.execute(
+            "SELECT started_at, finished_at, links, dups, stored, browser_seconds, stop_reason "
+            "FROM supplier_cycle_queries WHERE cycle_id = ? AND query = ?",
+            (1, "первый"),
+        ).fetchone()
+    finally:
+        connection.close()
+
+    assert row is not None
+    assert row["started_at"] == _NOW.isoformat()
+    assert row["finished_at"] == finished.isoformat()
+    assert (row["links"], row["dups"], row["stored"]) == (9, 3, 5)
+    assert row["browser_seconds"] == 41.5
+    assert row["stop_reason"] == "done"
+    assert next_cycle_queries(db_path, _NOW, 10) == []
+
+
+def test_record_cycle_query_rejects_an_unknown_row(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    query = CycleQuery(
+        cycle_id=1,
+        language="ru",
+        query="missing",
+        position=1,
+        started_at=None,
+        finished_at=None,
+        links=0,
+        dups=0,
+        stored=0,
+        browser_seconds=0.0,
+        stop_reason=None,
+    )
+
+    with pytest.raises(SupplierError, match="запрос цикла не найден"):
+        record_cycle_query(
+            db_path,
+            query,
+            started_at=_NOW,
+            now=_NOW,
+            links=0,
+            dups=0,
+            stored=0,
+            browser_seconds=0.0,
+            stop_reason="done",
+        )
+
+
+def test_next_cycle_queries_reads_only_the_oldest_open_cycle(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    seed_cycle(db_path, ["старый"], opened_at=_NOW - _DAY, cycle_id=1)
+    seed_cycle(db_path, ["новый"], opened_at=_NOW, cycle_id=2)
+
+    queries = next_cycle_queries(db_path, _NOW, 10)
+
+    assert [(item.cycle_id, item.query) for item in queries] == [(1, "старый")]

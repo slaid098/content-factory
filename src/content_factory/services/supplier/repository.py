@@ -195,6 +195,25 @@ class Repository:
         Raises:
             SupplierError: Запись не удалась.
         """
+        return self._insert(video, cycle_id=None)
+
+    def add_collected(self, video: Video, cycle_id: int) -> bool:
+        """Store a card found by the collector with its cycle id.
+
+        Args:
+            video: Card found in the search feed.
+            cycle_id: Cycle whose query produced the card.
+
+        Returns:
+            True when the row was inserted; False when the video is known.
+
+        Raises:
+            SupplierError: The insert failed.
+        """
+        return self._insert(video, cycle_id=cycle_id)
+
+    def _insert(self, video: Video, *, cycle_id: int | None) -> bool:
+        """Insert one found card unless its video id is already known."""
         now = utcnow()
         try:
             with _connect(self._db_path) as conn:
@@ -202,8 +221,8 @@ class Repository:
                     """
                     INSERT INTO videos (
                         video_id, language, url, author, query, status,
-                        discovered_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        cycle_id, discovered_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT DO NOTHING
                     """,
                     (
@@ -213,6 +232,7 @@ class Repository:
                         video.author,
                         video.query,
                         STATUS_FOUND,
+                        cycle_id,
                         video.discovered_at or now,
                         now,
                     ),

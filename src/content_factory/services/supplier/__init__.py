@@ -10,9 +10,11 @@ from content_factory.services.supplier.queries import (
     parse_language_queries,
     read_language_queries,
 )
+from content_factory.services.supplier.service import collect_window
 
 __all__ = [
     "QUARANTINE_MAX_AGE_SECONDS",
+    "collect_window",
     "parse_language_queries",
     "read_language_queries",
     "run_download_batch",

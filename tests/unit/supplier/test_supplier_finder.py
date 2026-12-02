@@ -11,6 +11,7 @@ from tests.unit.supplier.supplier_helpers import make_config
 from content_factory.config.settings import ClassifierSettings
 from content_factory.exceptions.errors import SupplierError
 from content_factory.schemas.supplier.captcha import CaptchaKind, CaptchaVerdict
+from content_factory.schemas.supplier.collect import QueryOutcome, QueryStopReason
 from content_factory.schemas.supplier.progress import QueryStats
 from content_factory.schemas.supplier.results import FindResult
 from content_factory.schemas.supplier.search import QuerySpec
@@ -27,6 +28,7 @@ from content_factory.services.supplier.finder import (
     find_videos,
     parse_search_dom,
     parse_video_url,
+    run_cycle_query,
 )
 
 VIDEO_URL = "https://www.tiktok.com/@alice/video/111"
@@ -933,3 +935,115 @@ def test_find_videos_counts_crawl_error(
     assert result.errors == 1
     assert result.queries_run == 1
     assert result.found == 0
+
+
+class FakeCycleSink:
+    def __init__(self, existing: set[str] | None = None) -> None:
+        self.items: list[tuple[Video, int]] = []
+        self._existing = set(existing or ())
+
+    def add_collected(self, video: Video, cycle_id: int) -> bool:
+        self.items.append((video, cycle_id))
+        if video.video_id in self._existing:
+            return False
+        self._existing.add(video.video_id)
+        return True
+
+
+def _run_cycle(
+    mcp: FakeMcp,
+    sink: FakeCycleSink,
+    *,
+    deadline: float = _DEADLINE,
+    mcp_seconds: float = 30.0,
+    cfg: SupplierConfig | None = None,
+) -> QueryOutcome:
+    return run_cycle_query(
+        cfg if cfg is not None else _cfg(scrolls=0),
+        mcp,
+        _query(),
+        7,
+        sink,
+        deadline=deadline,
+        mcp_seconds=mcp_seconds,
+    )
+
+
+def test_run_cycle_query_stores_cards_with_their_cycle() -> None:
+    sink = FakeCycleSink()
+
+    result = _run_cycle(FakeMcp(), sink)
+
+    assert result.stop_reason is QueryStopReason.DONE
+    assert result.links == 2
+    assert result.stored == 2
+    assert result.dups == 0
+    assert [cycle_id for _, cycle_id in sink.items] == [7, 7]
+    assert [video.query for video, _ in sink.items] == ["test query", "test query"]
+
+
+def test_run_cycle_query_counts_known_cards_as_duplicates() -> None:
+    sink = FakeCycleSink(existing={"111"})
+
+    result = _run_cycle(FakeMcp(), sink)
+
+    assert result.stored == 1
+    assert result.dups == 1
+
+
+def test_run_cycle_query_reports_captcha() -> None:
+    mcp = FakeMcp(doms=[CAPTCHA_DOM], card_error=SupplierError("timeout"))
+
+    result = _run_cycle(mcp, FakeCycleSink())
+
+    assert result.stop_reason is QueryStopReason.CAPTCHA
+
+
+def test_run_cycle_query_skips_classification_at_the_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("content_factory.services.supplier.finder.time.monotonic", lambda: 100.0)
+    mcp = FakeMcp(card_error=SupplierError("timeout"), doms=["<div>empty</div>"])
+
+    result = _run_cycle(mcp, FakeCycleSink(), deadline=110.0, mcp_seconds=30.0)
+
+    assert result.stop_reason is QueryStopReason.DEADLINE
+    assert mcp.count("screenshot") == 0
+
+
+def test_run_cycle_query_reports_an_mcp_error() -> None:
+    mcp = FakeMcp(card_error=SupplierError("timeout"), dom_errors=[SupplierError("dom")])
+
+    result = _run_cycle(mcp, FakeCycleSink())
+
+    assert result.stop_reason is QueryStopReason.ERROR
+
+
+def test_run_cycle_query_reports_a_search_input_error() -> None:
+    mcp = FakeMcp(visible_input=False, click_error=SupplierError("click"))
+
+    result = _run_cycle(mcp, FakeCycleSink())
+
+    assert result.stop_reason is QueryStopReason.ERROR
+    assert result.links == 0
+    assert result.stored == 0
+
+
+def test_run_cycle_query_reports_a_dom_error() -> None:
+    mcp = FakeMcp(dom_errors=[SupplierError("dom")])
+
+    result = _run_cycle(mcp, FakeCycleSink())
+
+    assert result.stop_reason is QueryStopReason.ERROR
+    assert result.links == 0
+    assert result.stored == 0
+
+
+def test_run_cycle_query_reports_a_scroll_error_with_the_cards_it_stored() -> None:
+    mcp = FakeMcp(scroll_error=SupplierError("scroll"))
+
+    result = _run_cycle(mcp, FakeCycleSink(), cfg=_cfg(scrolls=1))
+
+    assert result.stop_reason is QueryStopReason.ERROR
+    assert result.links == 2
+    assert result.stored == 2

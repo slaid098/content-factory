@@ -17,6 +17,14 @@ class FoundSink(Protocol):
         ...
 
 
+class CollectedSink(Protocol):
+    """Destination for cards collected by the cycle window."""
+
+    def add_collected(self, video: Video, cycle_id: int) -> bool:
+        """Save one card with its cycle and return whether it was new."""
+        ...
+
+
 class FilterSink(Protocol):
     """Destination for filter decisions."""
 
