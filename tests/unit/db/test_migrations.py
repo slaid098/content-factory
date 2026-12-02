@@ -272,5 +272,6 @@ def test_supplier_runtime_migration_skips_a_missing_videos_table(tmp_path: Path)
         for table in ("supplier_cycles", "supplier_cycle_queries", "flow_runs", "flow_state"):
             assert connection.has_table(table) is True
         assert "0012" in applied_versions(connection)
+        assert "0013" in applied_versions(connection)
     finally:
         connection.close()

@@ -13,11 +13,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from content_factory.schemas.database.port import Connection, Row
-from content_factory.schemas.supplier.query import QueryStat
+from content_factory.schemas.supplier.query import QueryPerformance, QueryStat
 
 _ACTIVE = "active"
 _COOLING = "cooling"
 _RETIRED = "retired"
+_FRESH_SHARE = 0.05
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +28,18 @@ class _Funnel:
     found: int = 0
     approved: int = 0
     downloaded: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _Run:
+    """One finished cycle run of a query."""
+
+    finished_at: datetime
+    links: int
+    dups: int
+    stored: int
+    browser_seconds: float
+    downloaded: int
 
 
 def _funnel(connection: Connection, language: str) -> dict[str, _Funnel]:
@@ -189,3 +202,136 @@ def _parse_time(value: object) -> datetime | None:
 def _optional_text(value: object) -> str | None:
     """Return a stored nullable text value."""
     return None if value is None else str(value)
+
+
+def _reward(downloaded: int, browser_seconds: float) -> float:
+    """Return downloads per browser minute, never counting less than a minute."""
+    return downloaded / max(max(float(browser_seconds), 0.0) / 60.0, 1.0)
+
+
+def _performance(
+    language: str,
+    row: Row,
+    runs: Sequence[_Run],
+    funnel: _Funnel,
+    rejections: Sequence[tuple[str, int]],
+) -> QueryPerformance:
+    """Build the cycle-era performance of one journal row."""
+    cycle_attempts = len(runs)
+    journal_attempts = int(row["attempts"])
+    browser_seconds = sum(item.browser_seconds for item in runs)
+    return QueryPerformance(
+        language=language,
+        query=str(row["query"]),
+        status=str(row["status"]),
+        attempts=cycle_attempts if cycle_attempts else journal_attempts,
+        links=sum(item.links for item in runs),
+        dups=sum(item.dups for item in runs),
+        stored=sum(item.stored for item in runs),
+        found=funnel.found,
+        approved=funnel.approved,
+        downloaded=funnel.downloaded,
+        rejections=tuple(rejections),
+        browser_seconds=browser_seconds,
+        reward=_reward(funnel.downloaded, browser_seconds),
+        cooldown_until=_optional_text(row["cooldown_until"]),
+    )
+
+
+def _rank(stats: Sequence[QueryPerformance], limit: int) -> list[str]:
+    """Rank active queries by reward and reserve a slot for a fresh one.
+
+    A fresh query has no attempts and therefore no reward; without the
+    research slot it would never reach a batch. When at least one slot is
+    available, the best fresh query takes it even if a tried query had a
+    higher reward.
+    """
+    if limit <= 0:
+        return []
+    eligible = [item for item in stats if item.status == _ACTIVE]
+    ordered = sorted(eligible, key=lambda item: (-item.reward, -item.stored, item.query))
+    chosen = ordered[:limit]
+    fresh = next((item for item in ordered if item.fresh), None)
+    if fresh is not None and all(item.query != fresh.query for item in chosen):
+        chosen = [*chosen[: limit - 1], fresh]
+    return [
+        item.query
+        for item in sorted(chosen, key=lambda item: (-item.reward, -item.stored, item.query))
+    ]
+
+
+def _policy_updates(
+    rows: Sequence[Row],
+    runs: dict[str, list[_Run]],
+    language: str,
+    now: datetime,
+    cooldown_days: int,
+    retire_after: int,
+) -> list[tuple[str, str | None, int, str | None, str, str, str]]:
+    """Build the journal updates of the fresh-yield query policy."""
+    updates: list[tuple[str, str | None, int, str | None, str, str, str]] = []
+    for row in rows:
+        update = _policy_update(
+            row,
+            runs.get(str(row["query"]), []),
+            language,
+            now,
+            cooldown_days,
+            retire_after,
+        )
+        if update is not None:
+            updates.append(update)
+    return updates
+
+
+def _policy_update(
+    row: Row,
+    runs: list[_Run],
+    language: str,
+    now: datetime,
+    cooldown_days: int,
+    retire_after: int,
+) -> tuple[str, str | None, int, str | None, str, str, str] | None:
+    """Return the new journal state of one query, or ``None`` without changes."""
+    status = str(row["status"])
+    cooldown = _parse_time(row["cooldown_until"])
+    attempts = int(row["attempts"])
+    last_used = _parse_time(row["last_used_at"])
+    newest = runs[-1].finished_at if runs else None
+    if newest is not None and (last_used is None or newest > last_used):
+        attempts = len(runs)
+        last_used = newest
+        if _trailing_empty(runs) >= retire_after:
+            status, cooldown = _RETIRED, None
+        elif attempts >= 2 and _fresh_ratio(runs[-1]) < _FRESH_SHARE:
+            status, cooldown = _COOLING, now + timedelta(days=cooldown_days)
+        else:
+            status, cooldown = _ACTIVE, None
+    elif status == _COOLING and cooldown is not None and cooldown <= now:
+        status, cooldown = _ACTIVE, None
+    else:
+        return None
+    return (
+        status,
+        cooldown.astimezone(UTC).isoformat() if cooldown is not None else None,
+        attempts,
+        last_used.astimezone(UTC).isoformat() if last_used is not None else None,
+        now.astimezone(UTC).isoformat(),
+        language,
+        str(row["query"]),
+    )
+
+
+def _trailing_empty(runs: Sequence[_Run]) -> int:
+    """Count the newest attempts that produced no downloaded video."""
+    empty = 0
+    for run in reversed(runs):
+        if run.downloaded > 0:
+            break
+        empty += 1
+    return empty
+
+
+def _fresh_ratio(run: _Run) -> float:
+    """Return the share of new links in the newest attempt."""
+    return run.stored / run.links if run.links > 0 else 0.0

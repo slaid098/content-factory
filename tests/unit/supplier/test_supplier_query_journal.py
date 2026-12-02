@@ -10,12 +10,18 @@ from tests.unit.supplier.supplier_helpers import make_video, seed_cycle
 
 from content_factory.db.connection import connect
 from content_factory.exceptions.errors import SupplierError
+from content_factory.schemas.supplier.query import QueryPerformance
 from content_factory.schemas.supplier.runtime import CycleQuery
 from content_factory.schemas.supplier.video import DownloadedVideo
+from content_factory.services.supplier.cycles import open_cycle
 from content_factory.services.supplier.query_journal import (
+    analyse_next_cycle,
+    apply_query_policy,
+    cycle_stats,
     next_cycle_queries,
     pick_queries,
     query_stats,
+    rank_queries,
     recent_queries,
     record_attempts,
     record_cycle_query,
@@ -307,3 +313,300 @@ def test_next_cycle_queries_reads_only_the_oldest_open_cycle(tmp_path: Path) -> 
     queries = next_cycle_queries(db_path, _NOW, 10)
 
     assert [(item.cycle_id, item.query) for item in queries] == [(1, "старый")]
+
+
+def _cycle_query(cycle_id: int, query: str) -> CycleQuery:
+    """Build the planned row of one cycle query."""
+    return CycleQuery(
+        cycle_id=cycle_id,
+        language="ru",
+        query=query,
+        position=1,
+        started_at=None,
+        finished_at=None,
+        links=0,
+        dups=0,
+        stored=0,
+        browser_seconds=0.0,
+        stop_reason=None,
+    )
+
+
+def _record(
+    db_path: Path,
+    cycle_id: int,
+    query: str,
+    *,
+    finished_at: datetime,
+    links: int = 10,
+    dups: int = 0,
+    stored: int = 0,
+    browser_seconds: float = 60.0,
+    stop_reason: str = "done",
+) -> None:
+    """Record one finished cycle query."""
+    record_cycle_query(
+        db_path,
+        _cycle_query(cycle_id, query),
+        started_at=finished_at - timedelta(seconds=browser_seconds),
+        now=finished_at,
+        links=links,
+        dups=dups,
+        stored=stored,
+        browser_seconds=browser_seconds,
+        stop_reason=stop_reason,
+    )
+
+
+def _cycle_video(
+    db_path: Path,
+    video_id: str,
+    query: str,
+    *,
+    cycle_id: int | None,
+    status: str = "downloaded",
+) -> None:
+    """Insert one video of a cycle query with the given status."""
+    connection = connect(db_path)
+    try:
+        connection.execute(
+            """
+            INSERT INTO videos (
+                video_id, language, url, author, query, status, cycle_id,
+                discovered_at, updated_at
+            ) VALUES (?, 'ru', ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                video_id,
+                f"https://www.tiktok.com/@author-{video_id}/video/{video_id}",
+                f"author-{video_id}",
+                query,
+                status,
+                cycle_id,
+                _NOW.isoformat(),
+                _NOW.isoformat(),
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _journal_row(db_path: Path, query: str) -> tuple[str, str | None, int]:
+    """Read the status, cooldown and attempts of one journal query."""
+    connection = connect(db_path)
+    try:
+        row = connection.execute(
+            "SELECT status, cooldown_until, attempts FROM supplier_queries "
+            "WHERE language = 'ru' AND query = ?",
+            (query,),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert row is not None
+    return (
+        str(row["status"]),
+        None if row["cooldown_until"] is None else str(row["cooldown_until"]),
+        int(row["attempts"]),
+    )
+
+
+def _perf(
+    query: str,
+    *,
+    attempts: int,
+    reward: float,
+    stored: int = 0,
+    status: str = "active",
+) -> QueryPerformance:
+    """Build one cycle statistic without a database."""
+    return QueryPerformance(
+        language="ru",
+        query=query,
+        status=status,
+        attempts=attempts,
+        links=0,
+        dups=0,
+        stored=stored,
+        found=0,
+        approved=0,
+        downloaded=1 if reward else 0,
+        rejections=(),
+        browser_seconds=60.0,
+        reward=reward,
+        cooldown_until=None,
+    )
+
+
+def test_cycle_reward_uses_downloads_per_browser_minute(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    cycle_id = open_cycle(db_path, "ru", ["быстрый", "медленный"], now=_NOW)
+    _record(
+        db_path, cycle_id, "быстрый", finished_at=_NOW + timedelta(seconds=10), browser_seconds=30.0
+    )
+    _record(
+        db_path,
+        cycle_id,
+        "медленный",
+        finished_at=_NOW + timedelta(seconds=20),
+        browser_seconds=120.0,
+    )
+    _cycle_video(db_path, "1", "быстрый", cycle_id=cycle_id)
+    _cycle_video(db_path, "2", "медленный", cycle_id=cycle_id)
+
+    stats = {item.query: item for item in cycle_stats(db_path, "ru")}
+
+    assert stats["быстрый"].reward == 1.0
+    assert stats["медленный"].reward == 0.5
+    assert rank_queries(list(stats.values()), 2) == ["быстрый", "медленный"]
+
+
+def test_cycle_stats_ignore_downloads_without_a_cycle(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    sync_seed_queries(db_path, "ru", ["старый"], _NOW)
+    _cycle_video(db_path, "1", "старый", cycle_id=None)
+
+    stat = cycle_stats(db_path, "ru")[0]
+
+    assert stat.downloaded == 0
+    assert stat.reward == 0.0
+
+
+def test_rank_queries_reserves_a_slot_for_a_fresh_query() -> None:
+    top = _perf("касса", attempts=5, reward=10.0, stored=3)
+    fresh = _perf("новый", attempts=0, reward=0.0)
+
+    assert rank_queries([top, fresh], 2) == ["касса", "новый"]
+    assert rank_queries([top, fresh], 1) == ["новый"]
+
+
+def test_rank_queries_breaks_equal_reward_by_stored_cards() -> None:
+    small = _perf("малый", attempts=2, reward=0.5, stored=1)
+    large = _perf("большой", attempts=2, reward=0.5, stored=4)
+
+    assert rank_queries([small, large], 2) == ["большой", "малый"]
+
+
+def test_rank_queries_skips_cooling_and_retired() -> None:
+    cooling = _perf("кулдаун", attempts=2, reward=5.0, status="cooling")
+    retired = _perf("пенсия", attempts=3, reward=5.0, status="retired")
+    active = _perf("рабочий", attempts=1, reward=1.0)
+
+    assert rank_queries([cooling, retired, active], 5) == ["рабочий"]
+
+
+def test_two_low_yield_attempts_cool_the_query_once(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    first = open_cycle(db_path, "ru", ["тема"], now=_NOW)
+    _record(db_path, first, "тема", finished_at=_NOW, links=100, stored=2)
+
+    changed = apply_query_policy(db_path, "ru", _NOW, cooldown_days=7, retire_after=3)
+
+    status, cooldown, attempts = _journal_row(db_path, "тема")
+    assert changed == ("тема",)
+    assert (status, cooldown, attempts) == ("active", None, 1)
+
+    second = open_cycle(db_path, "ru", ["тема"], now=_NOW + _DAY)
+    _record(db_path, second, "тема", finished_at=_NOW + _DAY, links=100, stored=2)
+
+    changed = apply_query_policy(db_path, "ru", _NOW + _DAY, cooldown_days=7, retire_after=3)
+
+    status, cooldown, attempts = _journal_row(db_path, "тема")
+    assert changed == ("тема",)
+    assert status == "cooling"
+    assert cooldown == (_NOW + _DAY + timedelta(days=7)).isoformat()
+    assert attempts == 2
+
+    apply_query_policy(
+        db_path, "ru", _NOW + _DAY + timedelta(hours=1), cooldown_days=7, retire_after=3
+    )
+
+    assert _journal_row(db_path, "тема")[1] == cooldown
+
+
+def test_expired_cooldown_reactivates_the_query(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    first = open_cycle(db_path, "ru", ["тема"], now=_NOW)
+    _record(db_path, first, "тема", finished_at=_NOW, links=100, stored=1)
+    second = open_cycle(db_path, "ru", ["тема"], now=_NOW + _DAY)
+    _record(db_path, second, "тема", finished_at=_NOW + _DAY, links=100, stored=1)
+    apply_query_policy(db_path, "ru", _NOW + _DAY, cooldown_days=7, retire_after=3)
+
+    apply_query_policy(
+        db_path,
+        "ru",
+        _NOW + _DAY + timedelta(days=8),
+        cooldown_days=7,
+        retire_after=3,
+    )
+
+    assert _journal_row(db_path, "тема")[0] == "active"
+    assert rank_queries(cycle_stats(db_path, "ru"), 5) == ["тема"]
+
+
+def test_network_error_does_not_cool_or_lower_the_reward(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    first = open_cycle(db_path, "ru", ["тема"], now=_NOW)
+    _record(db_path, first, "тема", finished_at=_NOW, links=10, stored=5)
+    _cycle_video(db_path, "1", "тема", cycle_id=first)
+    second = open_cycle(db_path, "ru", ["тема"], now=_NOW + _DAY)
+    _record(
+        db_path,
+        second,
+        "тема",
+        finished_at=_NOW + _DAY,
+        links=500,
+        stored=500,
+        browser_seconds=600.0,
+        stop_reason="error",
+    )
+
+    changed = apply_query_policy(db_path, "ru", _NOW + _DAY, cooldown_days=7, retire_after=3)
+    stat = cycle_stats(db_path, "ru")[0]
+
+    assert changed == ("тема",)
+    assert _journal_row(db_path, "тема")[0] == "active"
+    assert stat.attempts == 1
+    assert stat.browser_seconds == 60.0
+    assert stat.reward == 1.0
+
+
+def test_three_empty_attempts_retire_the_query(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    for index in range(3):
+        moment = _NOW + timedelta(days=index)
+        cycle_id = open_cycle(db_path, "ru", ["тема"], now=moment)
+        _record(db_path, cycle_id, "тема", finished_at=moment, links=10, stored=0)
+        apply_query_policy(db_path, "ru", moment, cooldown_days=7, retire_after=3)
+
+    status, cooldown, attempts = _journal_row(db_path, "тема")
+
+    assert (status, cooldown, attempts) == ("retired", None, 3)
+    assert rank_queries(cycle_stats(db_path, "ru"), 5) == []
+
+
+def test_analysing_a_cycle_applies_the_policy_in_the_same_transaction(
+    tmp_path: Path,
+) -> None:
+    db_path = _db(tmp_path)
+    cycle_id = open_cycle(db_path, "ru", ["тема"], now=_NOW)
+    _record(db_path, cycle_id, "тема", finished_at=_NOW, links=100, stored=1)
+    connection = connect(db_path)
+    try:
+        connection.execute(
+            "UPDATE supplier_cycles SET status = 'closed', closed_at = ? WHERE id = ?",
+            ((_NOW + _DAY).isoformat(), cycle_id),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    funnel = analyse_next_cycle(
+        db_path,
+        _NOW + _DAY,
+        cooldown_days=7,
+        retire_after=3,
+    )
+
+    assert funnel is not None
+    assert _journal_row(db_path, "тема")[2] == 1

@@ -30,6 +30,31 @@ class SupplierCycle:
 
 
 @dataclass(frozen=True, slots=True)
+class CycleFunnel:
+    """Counters of one supplier cycle, from its queries and its videos.
+
+    ``queries`` is how many queries the cycle planned, ``executed`` how many
+    of them the collector already ran; ``found`` counts every card the cycle
+    stored, while ``approved`` and ``downloaded`` follow the video statuses.
+    """
+
+    cycle_id: int
+    language: str | None
+    status: str | None
+    opened_at: datetime | None
+    closed_at: datetime | None
+    queries: int
+    executed: int
+    links: int
+    dups: int
+    stored: int
+    found: int
+    approved: int
+    downloaded: int
+    browser_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
 class CycleQuery:
     """One search query of a cycle with its funnel counters."""
 

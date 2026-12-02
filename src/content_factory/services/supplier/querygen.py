@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from content_factory.config.settings import QueryGeneratorSettings
 from content_factory.constants import language_label
 from content_factory.exceptions.supplier import LlmError
-from content_factory.schemas.supplier.query import QueryStat
+from content_factory.schemas.supplier.query import QueryBatch, QueryPerformance, QueryStat
 from content_factory.services.supplier.llm import chat_json
 from content_factory.services.supplier.query_language import (
     _has_child_topic,
@@ -25,6 +25,7 @@ from content_factory.services.supplier.query_language import (
 
 _RECENT_LIMIT = 50
 _RANK_LIMIT = 5
+_FUNNEL_LIMIT = 50
 
 
 def generate_queries(
@@ -53,8 +54,61 @@ def generate_queries(
         {"role": "system", "content": _generate_system(language)},
         {"role": "user", "content": _generate_user(count, recent, stats)},
     ]
-    payload = chat_json(settings, messages, temperature=0.9)
+    payload = chat_json(
+        settings,
+        messages,
+        temperature=0.9,
+    )
     return _query_list(payload)
+
+
+def generate_cycle_queries(
+    language: str,
+    count: int,
+    recent: Sequence[str],
+    stats: Sequence[QueryPerformance],
+    settings: QueryGeneratorSettings,
+    *,
+    starter: bool = False,
+) -> QueryBatch:
+    """Ask the model for a cycle batch with the funnel of previous queries.
+
+    The prompt carries a table of attempts, links, duplicates, stored cards,
+    found, approved and downloaded videos, rejection reasons and browser
+    seconds, so the model can keep working themes and drop dead ones. The
+    answer is ``{"queries": [...], "analysis": "..."}``; the analysis explains
+    the choice and is logged by the caller, never stored as an error.
+
+    Args:
+        language: Language code of the queries.
+        count: How many queries to request.
+        recent: Recently known queries; the last 50 reach the prompt.
+        stats: Cycle statistics of the language; empty for a starter batch.
+        settings: Query generator settings with the endpoint fields.
+        starter: Ask for a first batch of different everyday topics without
+            funnel history.
+
+    Returns:
+        The queries and the short model analysis.
+
+    Raises:
+        LlmError: The model failed or returned an unusable shape.
+    """
+    messages = [
+        {"role": "system", "content": _cycle_system(language, starter=starter)},
+        {
+            "role": "user",
+            "content": _cycle_user(count, recent, stats, starter=starter),
+        },
+    ]
+    payload = chat_json(
+        settings,
+        messages,
+        temperature=0.9,
+        reasoning_effort=settings.reasoning_effort,
+        max_tokens=settings.max_tokens,
+    )
+    return QueryBatch(queries=tuple(_query_list(payload)), analysis=_analysis(payload))
 
 
 def validate_queries(
@@ -139,6 +193,99 @@ def _ranked_block(stats: Sequence[QueryStat], *, best: bool) -> str:
     return "\n".join(f"- {item.query} ({item.score:.3f})" for item in ordered) or "- none"
 
 
+def _analysis(payload: object) -> str:
+    """Read the optional analysis of a cycle batch answer."""
+    if not isinstance(payload, dict):
+        return ""
+    value = payload.get("analysis")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _funnel_table(stats: Sequence[QueryPerformance]) -> str:
+    """Render the per-query funnel of previous cycles as a markdown table."""
+    header = (
+        "| query | attempts | links | dups | stored | found | approved | "
+        "downloaded | rejections | browser_s |\n"
+        "|---|---:|---:|---:|---:|---:|---:|---:|---|---:|"
+    )
+    ordered = sorted(stats, key=lambda item: (-item.reward, -item.stored, item.query))[
+        :_FUNNEL_LIMIT
+    ]
+    return "\n".join([header, *(_funnel_row(item) for item in ordered)])
+
+
+def _funnel_row(item: QueryPerformance) -> str:
+    """Render one query as a markdown table row."""
+    cells = (
+        _cell(item.query),
+        str(item.attempts),
+        str(item.links),
+        str(item.dups),
+        str(item.stored),
+        str(item.found),
+        str(item.approved),
+        str(item.downloaded),
+        _rejection_cell(item.rejections),
+        f"{item.browser_seconds:.1f}",
+    )
+    return "| " + " | ".join(cells) + " |"
+
+
+def _rejection_cell(rejections: Sequence[tuple[str, int]]) -> str:
+    """Render rejection reasons of one query for a table cell."""
+    if not rejections:
+        return "-"
+    return _cell("; ".join(f"{reason}: {count}" for reason, count in rejections))
+
+
+def _cell(value: str) -> str:
+    """Keep one table cell on one line and out of the column separator."""
+    return " ".join(value.split()).replace("|", "/") or "-"
+
+
+def _cycle_system(language: str, *, starter: bool) -> str:
+    """Build the system prompt of the cycle batch generator."""
+    name = language_label(language)
+    intro = (
+        "Start the first search cycle for TikTok search. There is no history "
+        "yet, so cover different everyday topics."
+        if starter
+        else "Plan one search cycle for TikTok search from the performance table."
+    )
+    return f"""{intro}
+Return a JSON object:
+{{"queries": ["..."], "analysis": "..."}}.
+Language: {language} ({name}).
+Topic: adult everyday life, such as relationships, work, home, money, health,
+travel and hobbies.
+Rules:
+- Write every query in {language} ({name}).
+- Never mention children, kids, school, kindergarten, teenagers or minors.
+- Never use brand names, product names, celebrity names, hashtags or links.
+- Every query must be 2 to 80 characters long.
+- Do not repeat or paraphrase the recent queries below.
+- The analysis is one or two sentences about the table: which themes still
+  work, which failed and why the new queries differ.
+Return JSON only, with no explanation."""
+
+
+def _cycle_user(
+    count: int,
+    recent: Sequence[str],
+    stats: Sequence[QueryPerformance],
+    *,
+    starter: bool,
+) -> str:
+    """Build the user prompt of the cycle generator with the funnel table."""
+    history = "No previous queries: this is the starter batch." if starter else _funnel_table(stats)
+    return (
+        f"Generate {max(1, count)} new queries.\n"
+        f"Last 50 queries:\n{_recent_block(recent)}\n"
+        f"Performance table:\n{history}\n"
+        "Do not repeat any query from these lists."
+    )
+
+
 def _generate_system(language: str) -> str:
     """Build the generation system prompt."""
     name = language_label(language)
@@ -192,4 +339,4 @@ def _validate_user(candidates: Sequence[str], recent: Sequence[str]) -> str:
     )
 
 
-__all__ = ["generate_queries", "validate_queries"]
+__all__ = ["generate_cycle_queries", "generate_queries", "validate_queries"]

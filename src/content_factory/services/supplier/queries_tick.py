@@ -1,0 +1,369 @@
+"""One tick of the independent query flow: close, analyse and open a cycle.
+
+The tick is a retry, not a loop: it closes the cycles that finished, analyses
+at most one closed cycle in the same transaction that stamps it, and opens a
+new cycle only while no previous one is open. A series of three closed cycles
+without a downloaded video pauses the collector and the query step instead of
+spending more browser time; the pause lives in ``flow_state`` and the flow
+ends, so nothing sleeps inside the tick.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from loguru import logger
+
+from content_factory.config.settings import QueryGeneratorSettings, Settings
+from content_factory.constants import CONTENT_DIR, DB_DIR, DB_FILENAME
+from content_factory.db.connection import connect
+from content_factory.db.runtime_state import load_alert_times, save_alert_time
+from content_factory.db.supplier_flow_state import pause_flow, read_flow_state
+from content_factory.schemas.config.runtime import RuntimeConfig
+from content_factory.schemas.notify.alert import AlertKind
+from content_factory.schemas.supplier.runtime import CycleFunnel, FlowState
+from content_factory.schemas.supplier.tick import QueriesOutcome, QueriesTickResult
+from content_factory.services.notify.service import send_critical
+from content_factory.services.planner.service import plan_production
+from content_factory.services.stock.service import count_general_stock
+from content_factory.services.supplier.cycles import (
+    close_cycle,
+    cycle_history,
+    expired_cycles,
+    open_cycle,
+    open_cycles,
+    ready_cycles,
+    zero_streak,
+)
+from content_factory.services.supplier.query_journal import (
+    analyse_next_cycle,
+    apply_query_policy,
+    cycle_stats,
+    rank_queries,
+    recent_queries,
+)
+from content_factory.services.supplier.querygen import generate_cycle_queries, validate_queries
+
+_FLOW = "queries"
+_COLLECT_FLOW = "collect"
+_STREAK_LIMIT = 3
+_HISTORY_LIMIT = 20
+_PAUSE_HOURS = 24
+_MIN_BATCH = 3
+_RECENT_LIMIT = 50
+
+
+def run_queries_tick(
+    *,
+    runtime: RuntimeConfig,
+    settings: Settings,
+    query_settings: QueryGeneratorSettings,
+    now: datetime | None = None,
+) -> QueriesTickResult:
+    """Run the ordered steps of one query planning tick.
+
+    Args:
+        runtime: Runtime limits from ``app_data/config/config.yaml``.
+        settings: Service settings with the data root and the alert chat.
+        query_settings: Query generator settings from ``QUERIES_*``.
+        now: Current aware UTC moment; ``datetime.now(UTC)`` without it.
+
+    Returns:
+        Outcome code, opened cycle and the model analysis, if any.
+
+    Raises:
+        SupplierError: The cycle journal cannot be read or written.
+        LlmError: The model is unavailable; the current cycle is untouched and
+            the next tick retries.
+    """
+    moment = now or datetime.now(UTC)
+    db_path = settings.data_dir / DB_DIR / DB_FILENAME
+    counts = count_general_stock(settings.data_dir / CONTENT_DIR, runtime.languages)
+    plan = plan_production(counts, runtime.languages, runtime.run.batch)
+    if not plan:
+        logger.bind(outcome=QueriesOutcome.ENOUGH_STOCK.value, counts=counts).info(
+            "Остатки на цели, цикл запросов не открывается"
+        )
+        return QueriesTickResult(QueriesOutcome.ENOUGH_STOCK)
+
+    state = _read_state(db_path)
+    paused_until = None if state is None else state.paused_until
+    if paused_until is not None and moment < paused_until:
+        logger.bind(outcome=QueriesOutcome.PAUSED.value, paused_until=paused_until).info(
+            "Шаг запросов на паузе до {}",
+            paused_until,
+        )
+        return QueriesTickResult(QueriesOutcome.PAUSED)
+
+    _close_ready(db_path, moment)
+    _close_expired(db_path, moment, state)
+    funnel = analyse_next_cycle(
+        db_path,
+        moment,
+        cooldown_days=query_settings.cooldown_days,
+        retire_after=query_settings.retire_after,
+    )
+    if funnel is not None:
+        _log_funnel(funnel)
+    history = cycle_history(db_path, _HISTORY_LIMIT)
+    fresh = _since_pause(history, state)
+    if zero_streak(fresh, _STREAK_LIMIT) >= _STREAK_LIMIT:
+        return _zero_pause(db_path, settings, runtime, history, moment)
+    if open_cycles(db_path):
+        logger.bind(outcome=QueriesOutcome.CYCLE_OPEN.value).info(
+            "Открытый цикл ещё не закрыт, новые запросы не генерируются"
+        )
+        return QueriesTickResult(QueriesOutcome.CYCLE_OPEN)
+
+    language = next(iter(plan))
+    return _open_next_cycle(db_path, language, runtime, settings, query_settings, moment)
+
+
+def _read_state(db_path: Path) -> FlowState | None:
+    """Read the stored pause of the query step."""
+    connection = connect(db_path)
+    try:
+        return read_flow_state(connection, _FLOW)
+    finally:
+        connection.close()
+
+
+def _close_ready(db_path: Path, now: datetime) -> None:
+    """Close every cycle whose queries and videos reached a terminal state."""
+    for cycle in ready_cycles(db_path):
+        if close_cycle(db_path, cycle.id, now=now):
+            logger.bind(cycle_id=cycle.id, language=cycle.language).info(
+                "Цикл {} закрыт: все запросы исполнены, все видео в терминальном статусе",
+                cycle.id,
+            )
+
+
+def _close_expired(db_path: Path, now: datetime, state: FlowState | None) -> None:
+    """Close cycles older than the fuse and reject their leftover cards."""
+    pause_start = state.updated_at if state is not None and state.paused_until else None
+    pause_end = state.paused_until if state is not None else None
+    for cycle in expired_cycles(db_path, now, pause_start=pause_start, pause_end=pause_end):
+        if close_cycle(db_path, cycle.id, now=now, reject_reason="cycle_timeout"):
+            logger.bind(cycle_id=cycle.id, language=cycle.language, reason="cycle_timeout").warning(
+                "Цикл {} открыт дольше суток: остаток видео отклонён по cycle_timeout",
+                cycle.id,
+            )
+
+
+def _since_pause(history: list[CycleFunnel], state: FlowState | None) -> list[CycleFunnel]:
+    """Drop cycles closed before the last stored pause.
+
+    The cycles that triggered a zero-production pause must not trigger it
+    again as soon as the pause ends: only new cycles count towards the next
+    streak.
+    """
+    if state is None or state.pause_reason is None:
+        return history
+    return [
+        item for item in history if item.closed_at is not None and item.closed_at > state.updated_at
+    ]
+
+
+def _zero_pause(
+    db_path: Path,
+    settings: Settings,
+    runtime: RuntimeConfig,
+    history: list[CycleFunnel],
+    now: datetime,
+) -> QueriesTickResult:
+    """Pause the collector and the query step after three empty cycles."""
+    until = now + timedelta(hours=_PAUSE_HOURS)
+    text = _zero_text(history, until)
+    _pause(db_path, until=until, reason=text, now=now)
+    _send_alert(db_path, settings, runtime, AlertKind.ZERO_PRODUCTION, text, now)
+    logger.bind(outcome=QueriesOutcome.ZERO_PAUSE.value, paused_until=until).warning(
+        "Три закрытых цикла подряд без скачиваний: пауза до {}",
+        until,
+    )
+    return QueriesTickResult(QueriesOutcome.ZERO_PAUSE)
+
+
+def _zero_text(history: list[CycleFunnel], until: datetime) -> str:
+    """Build the four-part pause alert: cause, last success, delta, next run."""
+    latest = history[0] if history else None
+    previous = history[1] if len(history) > 1 else None
+    success = next((item for item in history if item.downloaded > 0), None)
+    delta = (latest.downloaded if latest is not None else 0) - (
+        previous.downloaded if previous is not None else 0
+    )
+    last_success = (
+        f"{success.closed_at.isoformat()} (цикл {success.cycle_id})"
+        if success is not None and success.closed_at is not None
+        else "нет"
+    )
+    return (
+        "причина: три закрытых цикла подряд без скачанных видео\n"
+        f"последний успех: {last_success}\n"
+        f"дельта: {delta:+d} к прошлому циклу (скачано {latest.downloaded if latest else 0})\n"
+        f"следующий запуск: {until.isoformat()}"
+    )
+
+
+def _pause(db_path: Path, *, until: datetime, reason: str, now: datetime) -> None:
+    """Store the pause of both steps that spend browser time."""
+    connection = connect(db_path)
+    try:
+        for flow in (_COLLECT_FLOW, _FLOW):
+            pause_flow(connection, flow, until=until, reason=reason, now=now)
+    finally:
+        connection.close()
+
+
+def _send_alert(
+    db_path: Path,
+    settings: Settings,
+    runtime: RuntimeConfig,
+    kind: AlertKind,
+    text: str,
+    now: datetime,
+) -> None:
+    """Send one critical alert inside its cooldown."""
+    connection = connect(db_path)
+    try:
+        sent_at = send_critical(
+            kind,
+            text,
+            settings=settings,
+            last_sent=load_alert_times(connection),
+            cooldown=runtime.alerts.cooldown,
+            now=now,
+        )
+        if sent_at is not None:
+            save_alert_time(connection, kind.value, sent_at)
+    finally:
+        connection.close()
+
+
+def _open_next_cycle(
+    db_path: Path,
+    language: str,
+    runtime: RuntimeConfig,
+    service_settings: Settings,
+    settings: QueryGeneratorSettings,
+    now: datetime,
+) -> QueriesTickResult:
+    """Rank the journal, top it up from the model and open the next cycle."""
+    queries, starter, analysis, selected = _plan_queries(
+        db_path,
+        language,
+        runtime,
+        settings,
+        now,
+    )
+    if not queries:
+        return _no_queries(db_path, service_settings, runtime, language, now)
+    cycle_id = open_cycle(db_path, language, queries, now=now)
+    outcome = QueriesOutcome.STARTED if starter else QueriesOutcome.OPENED
+    logger.bind(
+        outcome=outcome.value,
+        language=language,
+        cycle_id=cycle_id,
+        queries=len(queries),
+        generated=len(queries) - selected,
+        ranked=selected,
+    ).info("Открыт цикл {} для {}: {} запросов", cycle_id, language, len(queries))
+    return QueriesTickResult(
+        outcome,
+        language=language,
+        queries=len(queries),
+        cycle_id=cycle_id,
+        analysis=analysis,
+    )
+
+
+def _plan_queries(
+    db_path: Path,
+    language: str,
+    runtime: RuntimeConfig,
+    settings: QueryGeneratorSettings,
+    now: datetime,
+) -> tuple[list[str], bool, str, int]:
+    """Build the next batch from the ranked journal and the model."""
+    apply_query_policy(
+        db_path,
+        language,
+        now,
+        cooldown_days=settings.cooldown_days,
+        retire_after=settings.retire_after,
+    )
+    stats = cycle_stats(db_path, language)
+    recent = recent_queries(db_path, language, _RECENT_LIMIT)
+    batch = max(_MIN_BATCH, runtime.run.batch)
+    starter = not stats
+    selected = [] if starter else rank_queries(stats, batch)
+    count = batch if starter else max(_MIN_BATCH, batch - len(selected))
+    generated = generate_cycle_queries(
+        language,
+        count,
+        recent,
+        stats,
+        settings,
+        starter=starter,
+    )
+    accepted = validate_queries(language, generated.queries, recent, settings)
+    if generated.analysis:
+        logger.bind(language=language, analysis=generated.analysis).info(
+            "Анализ модели по воронке запросов: {}", generated.analysis
+        )
+    return _merge(selected, accepted), starter, generated.analysis, len(selected)
+
+
+def _no_queries(
+    db_path: Path,
+    settings: Settings,
+    runtime: RuntimeConfig,
+    language: str,
+    now: datetime,
+) -> QueriesTickResult:
+    """Alert that the model produced no query and keep the step unpaused."""
+    text = (
+        "причина: модель не дала ни одного валидного запроса\n"
+        "последний успех: см. журнал циклов\n"
+        "дельта: 0\n"
+        "следующий запуск: следующий тик, без паузы"
+    )
+    _send_alert(db_path, settings, runtime, AlertKind.NO_QUERIES, text, now)
+    logger.bind(outcome=QueriesOutcome.NO_QUERIES.value, language=language).warning(
+        "Нет валидных запросов для {}, цикл не открыт",
+        language,
+    )
+    return QueriesTickResult(QueriesOutcome.NO_QUERIES, language=language)
+
+
+def _merge(selected: list[str], accepted: list[str]) -> list[str]:
+    """Merge ranked and generated queries without case-insensitive repeats."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for query in [*selected, *accepted]:
+        key = query.casefold()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        result.append(query)
+    return result
+
+
+def _log_funnel(funnel: CycleFunnel) -> None:
+    """Log the analysed funnel with its counters."""
+    logger.bind(
+        cycle_id=funnel.cycle_id,
+        language=funnel.language,
+        queries=funnel.queries,
+        executed=funnel.executed,
+        links=funnel.links,
+        dups=funnel.dups,
+        stored=funnel.stored,
+        found=funnel.found,
+        approved=funnel.approved,
+        downloaded=funnel.downloaded,
+        browser_seconds=round(funnel.browser_seconds, 2),
+    ).info("Воронка цикла {}: {}", funnel.cycle_id, funnel.downloaded)
+
+
+__all__ = ["run_queries_tick"]

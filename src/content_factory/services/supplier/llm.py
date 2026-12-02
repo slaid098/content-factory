@@ -41,6 +41,8 @@ def chat_json(
     *,
     model: str | None = None,
     temperature: float = 0.0,
+    reasoning_effort: str | None = None,
+    max_tokens: int | None = None,
 ) -> Any:
     """Send one chat-completions request and return its decoded JSON content.
 
@@ -49,6 +51,10 @@ def chat_json(
         messages: Chat messages in the OpenAI-compatible format.
         model: Model name; the settings model is used when omitted.
         temperature: Sampling temperature passed to the API.
+        reasoning_effort: Optional reasoning effort; the payload carries it
+            only when it is set, so clients without the field stay unchanged.
+        max_tokens: Optional answer token limit; the payload carries it only
+            when it is set.
 
     Returns:
         The value parsed from the assistant message content.
@@ -57,12 +63,16 @@ def chat_json(
         LlmError: The endpoint failed after every attempt, rejected the
             request or returned an unusable JSON content.
     """
-    payload = {
+    payload: dict[str, Any] = {
         "model": _model_name(settings, model),
         "messages": _messages(messages),
         "temperature": temperature,
         "stream": False,
     }
+    if reasoning_effort is not None:
+        payload["reasoning_effort"] = reasoning_effort
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
     headers = {"Content-Type": "application/json"}
     authorization = _authorization(settings)
     if authorization is not None:

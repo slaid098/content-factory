@@ -18,12 +18,23 @@ from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
 from content_factory.exceptions.errors import SupplierError
 from content_factory.schemas.database.port import Connection
-from content_factory.schemas.supplier.query import QueryStat
-from content_factory.schemas.supplier.runtime import CycleQuery
+from content_factory.schemas.supplier.query import QueryPerformance, QueryStat
+from content_factory.schemas.supplier.runtime import CycleFunnel, CycleQuery
+from content_factory.schemas.supplier.video import STATUS_DOWNLOADED
+from content_factory.services.supplier.cycles import (
+    _CYCLE_ANALYSED,
+    _CYCLE_CLOSED,
+    _cycle_funnel,
+)
 from content_factory.services.supplier.query_state import (
     _ACTIVE,
     _clean_queries,
+    _Funnel,
     _funnel,
+    _performance,
+    _policy_updates,
+    _rank,
+    _Run,
     _state_updates,
     _statistics,
     _time_text,
@@ -401,10 +412,292 @@ def record_cycle_query(
             raise SupplierError(f"запрос цикла не найден: {query.cycle_id}/{query.query}")
 
 
+def cycle_stats(db_path: Path, language: str) -> list[QueryPerformance]:
+    """Return the fresh-yield performance of every journal query.
+
+    Attempts, links, duplicates, stored cards and browser time come from the
+    cycle runs, while found, approved and downloaded counters come from the
+    video funnel. A run stopped by a network error is ignored: the topic is
+    not at fault, so the failure neither lowers the reward nor starts a
+    cooldown.
+
+    Args:
+        db_path: Path to the operational database.
+        language: Language code of the queries.
+
+    Returns:
+        Statistics ordered by reward and stored cards, descending.
+
+    Raises:
+        SupplierError: The journal cannot be read.
+    """
+    with _journal(db_path) as connection:
+        rows = connection.execute(
+            """
+            SELECT query, status, attempts, last_used_at, cooldown_until
+            FROM supplier_queries
+            WHERE language = ?
+            """,
+            (language,),
+        ).fetchall()
+        runs = _cycle_runs(connection, language)
+        funnels = _video_funnels(connection, language)
+        rejections = _rejection_funnels(connection, language)
+    stats = [
+        _performance(
+            language,
+            row,
+            runs.get(str(row["query"]), []),
+            funnels.get(str(row["query"]), _Funnel()),
+            rejections.get(str(row["query"]), ()),
+        )
+        for row in rows
+    ]
+    stats.sort(key=lambda item: (-item.reward, -item.stored, item.query))
+    return stats
+
+
+def rank_queries(stats: Sequence[QueryPerformance], limit: int) -> list[str]:
+    """Pick active queries by reward and keep one research slot for a fresh one.
+
+    Args:
+        stats: Cycle statistics from :func:`cycle_stats`.
+        limit: How many queries the batch needs.
+
+    Returns:
+        Query strings of the batch in ranking order.
+    """
+    return _rank(stats, limit)
+
+
+def apply_query_policy(
+    db_path: Path,
+    language: str,
+    now: datetime | str,
+    *,
+    cooldown_days: int,
+    retire_after: int,
+) -> tuple[str, ...]:
+    """Update statuses and cooldowns from the newest cycle output.
+
+    A query cools down when its last attempt produced fewer than five percent
+    of new links after two attempts, and retires after ``retire_after``
+    attempts in a row without a downloaded video. An expired cooldown gives
+    the query one more chance.
+
+    Args:
+        db_path: Path to the operational database.
+        language: Language code of the queries.
+        now: Current UTC moment as a datetime or an ISO string.
+        cooldown_days: Cooling pause in days.
+        retire_after: Empty attempts in a row that retire a query.
+
+    Returns:
+        Queries whose journal row changed.
+
+    Raises:
+        SupplierError: The journal cannot be read or written.
+    """
+    moment = _to_datetime(now)
+    with _journal(db_path) as connection:
+        return tuple(
+            _apply_policy(
+                connection,
+                language,
+                moment,
+                cooldown_days=cooldown_days,
+                retire_after=retire_after,
+            )
+        )
+
+
+def analyse_next_cycle(
+    db_path: Path,
+    now: datetime | str,
+    *,
+    cooldown_days: int,
+    retire_after: int,
+) -> CycleFunnel | None:
+    """Claim one closed cycle, read its funnel and apply the query policy.
+
+    The claim, both reads and the policy write run in one transaction: the
+    ``analysed_at`` stamp is written together with the data it describes, so
+    a second tick can never analyse the same cycle again.
+
+    Args:
+        db_path: Path to the operational database.
+        now: Current UTC moment as a datetime or an ISO string.
+        cooldown_days: Cooling pause in days.
+        retire_after: Empty attempts in a row that retire a query.
+
+    Returns:
+        The funnel of the analysed cycle, or ``None`` without one.
+
+    Raises:
+        SupplierError: The journal cannot be read or written.
+    """
+    moment = _to_datetime(now)
+    moment_text = _time_text(moment)
+    with _journal(db_path) as connection:
+        row = connection.execute(
+            """
+            UPDATE supplier_cycles
+            SET status = ?, analysed_at = ?, updated_at = ?
+            WHERE id = (
+                SELECT id
+                FROM supplier_cycles
+                WHERE status = ? AND analysed_at IS NULL
+                ORDER BY COALESCE(closed_at, opened_at) ASC, id ASC
+                LIMIT 1
+            ) AND analysed_at IS NULL
+            RETURNING id, language
+            """,
+            (_CYCLE_ANALYSED, moment_text, moment_text, _CYCLE_CLOSED),
+        ).fetchone()
+        if row is None:
+            return None
+        funnel = _cycle_funnel(connection, int(row["id"]))
+        if row["language"] is not None:
+            _apply_policy(
+                connection,
+                str(row["language"]),
+                moment,
+                cooldown_days=cooldown_days,
+                retire_after=retire_after,
+            )
+        return funnel
+
+
+def _cycle_runs(connection: Connection, language: str) -> dict[str, list[_Run]]:
+    """Read finished, non-network cycle runs grouped by query."""
+    rows = connection.execute(
+        """
+        SELECT r.cycle_id, r.query, r.finished_at, r.links, r.dups, r.stored,
+               r.browser_seconds,
+               (SELECT COUNT(*)
+                FROM videos AS v
+                WHERE v.cycle_id = r.cycle_id
+                  AND v.query = r.query
+                  AND v.status = ?) AS downloaded
+        FROM supplier_cycle_queries AS r
+        WHERE r.language = ?
+          AND r.finished_at IS NOT NULL
+          AND COALESCE(r.stop_reason, '') <> 'error'
+        ORDER BY r.finished_at ASC, r.cycle_id ASC
+        """,
+        (STATUS_DOWNLOADED, language),
+    ).fetchall()
+    runs: dict[str, list[_Run]] = {}
+    for row in rows:
+        finished_at = _to_datetime(str(row["finished_at"]))
+        runs.setdefault(str(row["query"]), []).append(
+            _Run(
+                finished_at=finished_at,
+                links=int(row["links"] or 0),
+                dups=int(row["dups"] or 0),
+                stored=int(row["stored"] or 0),
+                browser_seconds=float(row["browser_seconds"] or 0.0),
+                downloaded=int(row["downloaded"] or 0),
+            )
+        )
+    return runs
+
+
+def _video_funnels(connection: Connection, language: str) -> dict[str, _Funnel]:
+    """Read the video funnel of one language grouped by query."""
+    rows = connection.execute(
+        """
+        SELECT query,
+               COUNT(*) AS found,
+               SUM(CASE WHEN status IN ('approved', 'downloaded') THEN 1 ELSE 0 END)
+                   AS approved,
+               SUM(CASE WHEN status = 'downloaded' THEN 1 ELSE 0 END) AS downloaded
+        FROM videos
+        WHERE language = ?
+          AND cycle_id IS NOT NULL
+        GROUP BY query
+        """,
+        (language,),
+    ).fetchall()
+    return {
+        str(row["query"]): _Funnel(
+            found=int(row["found"]),
+            approved=int(row["approved"] or 0),
+            downloaded=int(row["downloaded"] or 0),
+        )
+        for row in rows
+    }
+
+
+def _rejection_funnels(
+    connection: Connection,
+    language: str,
+) -> dict[str, tuple[tuple[str, int], ...]]:
+    """Read rejected card counts of one language grouped by query and reason."""
+    rows = connection.execute(
+        """
+        SELECT query, reject_reason, COUNT(*) AS total
+        FROM videos
+        WHERE language = ?
+          AND cycle_id IS NOT NULL
+          AND status = 'rejected'
+          AND reject_reason IS NOT NULL
+          AND reject_reason <> ''
+        GROUP BY query, reject_reason
+        ORDER BY query ASC, total DESC, reject_reason ASC
+        """,
+        (language,),
+    ).fetchall()
+    reasons: dict[str, list[tuple[str, int]]] = {}
+    for row in rows:
+        reasons.setdefault(str(row["query"]), []).append(
+            (str(row["reject_reason"]), int(row["total"]))
+        )
+    return {query: tuple(items) for query, items in reasons.items()}
+
+
+def _apply_policy(
+    connection: Connection,
+    language: str,
+    now: datetime,
+    *,
+    cooldown_days: int,
+    retire_after: int,
+) -> list[str]:
+    """Apply the fresh-yield policy inside an open transaction."""
+    rows = connection.execute(
+        """
+        SELECT query, status, attempts, last_used_at, cooldown_until
+        FROM supplier_queries
+        WHERE language = ?
+        """,
+        (language,),
+    ).fetchall()
+    if not rows:
+        return []
+    runs = _cycle_runs(connection, language)
+    updates = _policy_updates(rows, runs, language, now, cooldown_days, retire_after)
+    if updates:
+        connection.executemany(
+            """
+            UPDATE supplier_queries
+            SET status = ?, cooldown_until = ?, attempts = ?, last_used_at = ?,
+                updated_at = ?
+            WHERE language = ? AND query = ?
+            """,
+            updates,
+        )
+    return [update[6] for update in updates]
+
+
 __all__ = [
+    "analyse_next_cycle",
+    "apply_query_policy",
+    "cycle_stats",
     "next_cycle_queries",
     "pick_queries",
     "query_stats",
+    "rank_queries",
     "recent_queries",
     "record_attempts",
     "record_cycle_query",

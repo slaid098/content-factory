@@ -217,10 +217,11 @@ class TitlesSettings(_OpenAIEndpointSettings):
 class QueryGeneratorSettings(_OpenAIEndpointSettings):
     """Settings of the supplier query generator read from ``QUERIES_*``.
 
-    The model, the timeout and the two journal policies are per task; the key
-    and the address come from the shared ``OPENAI_*`` variables. ``retire_after``
-    accepts 2..20 but must stay above 2: a query needs two empty attempts, a
-    cooldown and then one last attempt before it is retired.
+    The model, the reasoning effort, the token limit, the timeout and the two
+    journal policies are per task; the key and the address come from the
+    shared ``OPENAI_*`` variables. ``retire_after`` accepts 2..20 but must
+    stay above 2: a query needs two empty attempts, a cooldown and then one
+    last attempt before it is retired.
     """
 
     model_config = SettingsConfigDict(
@@ -237,6 +238,8 @@ class QueryGeneratorSettings(_OpenAIEndpointSettings):
         le=300,
         validation_alias="QUERIES_TIMEOUT",
     )
+    reasoning_effort: Literal["none", "low", "high", "max"] = "max"
+    max_tokens: int = Field(default=4000, ge=1)
     cooldown_days: int = Field(default=7, ge=1, le=90)
     retire_after: int = Field(default=3, ge=2, le=20)
 
