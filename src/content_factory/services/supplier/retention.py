@@ -68,7 +68,7 @@ _DELIVERED_PAIRS = """
 SELECT d.video_id, s.path AS stock_path
 FROM downloads AS d
 JOIN videos AS v ON v.video_id = d.video_id
-JOIN stock_items AS s ON s.path LIKE '%' || d.sha256 || '.mp4'
+JOIN stock_items AS s ON s.path LIKE ? || d.sha256 || '.mp4'
 WHERE v.status = 'downloaded'
   AND s.delivered_at IS NOT NULL
   AND s.delivered_at < ?
@@ -86,7 +86,7 @@ WHERE s.delivered_at IS NOT NULL
       FROM downloads AS d
       JOIN videos AS v ON v.video_id = d.video_id
       WHERE v.status = 'downloaded'
-        AND s.path LIKE '%' || d.sha256 || '.mp4'
+        AND s.path LIKE ? || d.sha256 || '.mp4'
   )
 ORDER BY s.path
 LIMIT ?
@@ -372,7 +372,7 @@ def _delete_delivered(
     used = 0
     limit = min(video_batches, download_batches, stock_batches)
     for _ in range(limit):
-        rows = connection.execute(_DELIVERED_PAIRS, (cutoff, BATCH)).fetchall()
+        rows = connection.execute(_DELIVERED_PAIRS, ("%", cutoff, BATCH)).fetchall()
         if not rows:
             break
         ids = list(dict.fromkeys(str(row["video_id"]) for row in rows))
@@ -419,7 +419,7 @@ def _delete_stock(
     deleted = 0
     last_path = ""
     for _ in range(max_batches):
-        rows = connection.execute(_DELIVERED_STOCK, (cutoff, last_path, BATCH)).fetchall()
+        rows = connection.execute(_DELIVERED_STOCK, (cutoff, last_path, "%", BATCH)).fetchall()
         if not rows:
             break
         paths = [str(row["path"]) for row in rows]
