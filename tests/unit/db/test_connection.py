@@ -34,7 +34,7 @@ _SQL_PREFIXES = (
     "WITH",
     "PRAGMA",
 )
-_SQL_LITERAL_WITH_QUESTION = re.compile(r"'[^']*\?[^']*'")
+_SQL_STRING_LITERAL = re.compile(r"'(?:[^']|'')*'")
 
 
 def test_placeholders_are_translated_for_postgres() -> None:
@@ -54,9 +54,30 @@ def test_sql_string_literals_have_no_question_marks() -> None:
             sql = node.value.lstrip()
             if not sql.upper().startswith(_SQL_PREFIXES):
                 continue
-            if _SQL_LITERAL_WITH_QUESTION.search(sql):
+            if _string_literals_with_question(sql):
                 offenders.append(f"{path.relative_to(_SRC)}:{node.lineno}")
     assert offenders == []
+
+
+def _string_literals_with_question(sql: str) -> list[str]:
+    """Return the SQL string literals that contain a question mark.
+
+    Quotes are paired first: a ``?`` between two literals is a placeholder,
+    while only a ``?`` inside a paired literal is a defect for ``_to_postgres``.
+    """
+    return [literal for literal in _SQL_STRING_LITERAL.findall(sql) if "?" in literal]
+
+
+@pytest.mark.parametrize(
+    ("sql", "found"),
+    [
+        ("SELECT * FROM t WHERE name = 'why?'", ["'why?'"]),
+        ("SELECT * FROM t WHERE name = 'it''s?'", ["'it''s?'"]),
+        ("SELECT * FROM t WHERE a = 'x' AND b = ? || c || '.mp4'", []),
+    ],
+)
+def test_string_literal_question_detection(sql: str, found: list[str]) -> None:
+    assert _string_literals_with_question(sql) == found
 
 
 def test_settings_accept_postgres_dsn(monkeypatch: pytest.MonkeyPatch) -> None:
