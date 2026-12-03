@@ -92,8 +92,10 @@ class FakeMcp:
         doms: list[str] | None = None,
         hrefs: dict[str, str | None] | None = None,
         input_waits: list[Exception | None] | None = None,
+        searchbox_errors: list[Exception | None] | None = None,
         card_error: Exception | None = None,
         click_error: Exception | None = None,
+        click_errors: list[Exception | None] | None = None,
         type_errors: list[Exception | None] | None = None,
         navigate_error: Exception | None = None,
         dom_errors: list[Exception | None] | None = None,
@@ -115,8 +117,10 @@ class FakeMcp:
             "r6": PHOTO_URL,
         }
         self._input_waits = list(input_waits or [])
+        self._searchbox_errors = list(searchbox_errors or [])
         self._card_error = card_error
         self._click_error = click_error
+        self._click_errors = list(click_errors or [])
         self._type_errors = list(type_errors or [])
         self._navigate_error = navigate_error
         self._dom_errors = list(dom_errors or [])
@@ -162,6 +166,10 @@ class FakeMcp:
         timeout_ms: int | None = None,
     ) -> None:
         self.calls.append(("wait_for_selector", selector, timeout_ms))
+        if selector == '[role="searchbox"]' and self._searchbox_errors:
+            error = self._searchbox_errors.pop(0)
+            if error is not None:
+                raise error
         if selector == 'input[name="q"]:visible':
             if self._input_waits:
                 error = self._input_waits.pop(0)
@@ -182,7 +190,11 @@ class FakeMcp:
         selector: str | None = None,
     ) -> None:
         self.calls.append(("click", ref, selector))
-        if self._click_error is not None:
+        if self._click_errors:
+            error = self._click_errors.pop(0)
+            if error is not None:
+                raise error
+        elif self._click_error is not None:
             raise self._click_error
         if selector == '[role="searchbox"]':
             self._visible_input = True
@@ -481,6 +493,71 @@ def test_run_cycle_query_keeps_a_card_network_error_for_the_policy() -> None:
     action = classify_failure(error)
     assert action.pause_seconds == 0.0
     assert action.alert is None
+
+
+def test_run_cycle_query_retries_a_failed_search_click() -> None:
+    mcp = FakeMcp(
+        visible_input=False,
+        click_errors=[SupplierError("MCP click failed: connection"), None],
+    )
+    sink = FakeCycleSink()
+
+    result = _run_cycle(mcp, sink)
+
+    assert result.stop_reason is QueryStopReason.DONE
+    assert result.links == 2
+    assert result.stored == 2
+    assert mcp.count("click") == 2
+
+
+def test_run_cycle_query_retries_when_the_search_button_is_not_rendered() -> None:
+    mcp = FakeMcp(
+        visible_input=False,
+        searchbox_errors=[SupplierError("MCP wait_for_selector not found"), None],
+    )
+    sink = FakeCycleSink()
+
+    result = _run_cycle(mcp, sink)
+
+    assert result.stop_reason is QueryStopReason.DONE
+    assert result.stored == 2
+    assert mcp.count("click") == 1
+
+
+def test_run_cycle_query_retries_when_the_click_does_not_open_the_field() -> None:
+    mcp = FakeMcp(
+        visible_input=False,
+        input_waits=[SupplierError("search input is hidden")] * 4,
+    )
+
+    result = _run_cycle(mcp, FakeCycleSink())
+
+    assert result.stop_reason is QueryStopReason.ERROR
+    assert isinstance(result.error, SupplierError)
+    assert "поиск недоступен" in str(result.error)
+    assert mcp.count("click") == 3
+
+
+def test_run_cycle_query_reports_search_unavailable_after_three_clicks() -> None:
+    mcp = FakeMcp(visible_input=False, click_error=SupplierError("timeout"))
+
+    result = _run_cycle(mcp, FakeCycleSink())
+
+    assert result.stop_reason is QueryStopReason.ERROR
+    assert isinstance(result.error, SupplierError)
+    assert "поиск недоступен" in str(result.error)
+    assert "timeout" in str(result.error)
+    assert mcp.count("click") == 3
+    assert classify_failure(result.error).pause_seconds == 0.0
+
+
+def test_run_cycle_query_does_not_click_when_search_input_is_visible() -> None:
+    mcp = FakeMcp()
+
+    result = _run_cycle(mcp, FakeCycleSink())
+
+    assert result.stop_reason is QueryStopReason.DONE
+    assert mcp.count("click") == 0
 
 
 def test_run_cycle_query_reports_a_search_input_error() -> None:

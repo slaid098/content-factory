@@ -34,6 +34,9 @@ _SEARCH_BOX_SELECTOR = '[role="searchbox"]'
 # Свёрнутая шапка держит input[name="q"] в DOM, но он не виден. Ждём и печатаем
 # ровно в видимое поле: невидимое не должно считаться найденным.
 _SEARCH_INPUT_SELECTOR = 'input[name="q"]:visible'
+_SEARCH_FIELD_ATTEMPTS = 3
+_SEARCH_BOX_WAIT_MS = 10_000
+_SEARCH_INPUT_WAIT_MS = 10_000
 # Выдача «Лучшее» смешивает видео и фото: ждём любую видимую карточку, иначе
 # страница из одних фото считается пустой и запрос падает по таймауту.
 _CARD_SELECTOR = 'a[href*="/video/"]:visible, a[href*="/photo/"]:visible'
@@ -266,21 +269,63 @@ def _store_card(
 
 
 def _open_search_field(session: McpSession, spec: QuerySpec) -> bool:
-    """Открыть поле поиска кликом по строке, если оно ещё не открыто."""
+    """Открыть поле поиска кликом по строке, если оно ещё не открыто.
+
+    Кнопка поиска может ещё не отрисоваться, а одиночный клик — упасть на
+    коротком сбое MCP. Поэтому кнопка ожидается, клик повторяется, а поле
+    проверяется после каждой попытки: повтор не должен стоить часовой паузы.
+
+    Args:
+        session: Page session of an open BitBrowser profile.
+        spec: Query to type into the search box.
+
+    Returns:
+        ``True`` when the input field is visible.
+
+    Raises:
+        SupplierError: The field did not open after every attempt; the text
+            keeps the last MCP reason for the failure policy.
+    """
     if _search_input_ready(session, timeout_ms=2_000):
         return True
-    try:
-        session.click(selector=_SEARCH_BOX_SELECTOR)
-    except SupplierError as ex:
-        logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).debug(
-            "Клик по строке поиска не удался по запросу «{}»", spec.query
+
+    last_error: SupplierError | None = None
+    for attempt in range(1, _SEARCH_FIELD_ATTEMPTS + 1):
+        try:
+            session.wait_for_selector(_SEARCH_BOX_SELECTOR, timeout_ms=_SEARCH_BOX_WAIT_MS)
+            session.click(selector=_SEARCH_BOX_SELECTOR)
+        except SupplierError as ex:
+            last_error = ex
+            logger.bind(
+                error=ex,
+                error_type=type(ex).__name__,
+                query=spec.query,
+                attempt=attempt,
+            ).warning(
+                "Попытка {} открыть поле поиска не удалась по запросу «{}»: {}",
+                attempt,
+                spec.query,
+                ex,
+            )
+        if _search_input_ready(session, timeout_ms=_SEARCH_INPUT_WAIT_MS):
+            return True
+        logger.bind(query=spec.query, attempt=attempt).warning(
+            "Поле поиска не появилось после попытки {} по запросу «{}»",
+            attempt,
+            spec.query,
         )
-    if _search_input_ready(session, timeout_ms=10_000):
-        return True
-    logger.bind(query=spec.query).warning(
-        "Поле поиска не появилось за 10 секунд по запросу «{}»", spec.query
+
+    detail = f": {last_error}" if last_error is not None else ""
+    logger.bind(
+        query=spec.query,
+        attempts=_SEARCH_FIELD_ATTEMPTS,
+        error=last_error,
+    ).warning(
+        "Поиск недоступен после {} попыток по запросу «{}»",
+        _SEARCH_FIELD_ATTEMPTS,
+        spec.query,
     )
-    return False
+    raise SupplierError(f"поиск недоступен: поле поиска не появилось{detail}")
 
 
 def _search_input_ready(session: McpSession, *, timeout_ms: int) -> bool:
@@ -302,10 +347,12 @@ def _open_search(
     mcp_seconds: float = 0.0,
 ) -> bool:
     """Ввести запрос в строку поиска и дождаться первой выдачи."""
-    if not _open_search_field(session, spec):
+    try:
+        _open_search_field(session, spec)
+    except SupplierError:
         if _is_captcha_page(session):
-            raise _CaptchaDetected(stats)
-        raise SupplierError("поиск недоступен: поле поиска не появилось")
+            raise _CaptchaDetected(stats) from None
+        raise
     try:
         session.type_text(spec.query, selector=_SEARCH_INPUT_SELECTOR, clear=True)
         session.press_key("Enter")
