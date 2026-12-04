@@ -16,11 +16,20 @@ _DOM = "<div>лента</div>"
 _PNG = b"\x89PNG\r\n\x1a\n"
 
 
-def _settings() -> ClassifierSettings:
+def _settings(*, enabled: bool = True) -> ClassifierSettings:
     return ClassifierSettings(
         OPENAI_API_KEY=SecretStr("key"),
         OPENAI_BASE_URL="https://llm.test/v1",
+        enabled=enabled,
     )
+
+
+def _forbid_clef(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Client:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            raise AssertionError("Clef must not be created while the classifier is off")
+
+    monkeypatch.setattr(captcha, "_ClefClient", _Client)
 
 
 def _fake_scores(
@@ -121,6 +130,35 @@ def test_a_captcha_text_settles_the_page_without_clef(monkeypatch: pytest.Monkey
 
     assert verdict == CaptchaVerdict(CaptchaKind.CAPTCHA, 1.0)
     assert images == []
+
+
+@pytest.mark.parametrize(
+    ("url", "dom"),
+    [
+        ("https://www.tiktok.com/verify", _DOM),
+        (_URL, "Пожалуйста, подтвердите, что вы не робот"),
+    ],
+)
+def test_the_disabled_classifier_still_catches_a_captcha(
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+    dom: str,
+) -> None:
+    _forbid_clef(monkeypatch)
+
+    verdict = classify_page(url, dom, _PNG, _settings(enabled=False))
+
+    assert verdict == CaptchaVerdict(CaptchaKind.CAPTCHA, 1.0)
+
+
+def test_the_disabled_classifier_does_not_block_a_normal_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_clef(monkeypatch)
+
+    verdict = classify_page(_URL, _DOM, _PNG, _settings(enabled=False))
+
+    assert verdict == CaptchaVerdict(CaptchaKind.UNAVAILABLE, 0.0)
 
 
 def test_an_empty_screenshot_is_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:

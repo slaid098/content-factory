@@ -20,7 +20,7 @@ class CaptchaVerdict:
 
     ``score`` is the Clef score of the winning question. It is ``1.0`` when an
     explicit URL or text marker settled the page without a Clef call, and
-    ``0.0`` when Clef could not answer at all.
+    ``0.0`` when Clef is disabled, could not answer or gave no usable answer.
     """
 
     kind: CaptchaKind

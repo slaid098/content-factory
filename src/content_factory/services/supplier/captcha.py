@@ -1,9 +1,10 @@
 """Classification of a TikTok page from its URL, text and screenshot.
 
-Card timeouts alone cannot tell an empty feed from a blocked browser. The
-screenshot is sent to Clef only after the card wait failed and the URL and the
-visible text gave no answer; the URL and text markers settle an explicit
-verification page without spending a Clef call.
+Card timeouts alone cannot tell an empty feed from a blocked browser. The URL
+and text markers settle an explicit verification page without spending a Clef
+call. The screenshot is sent to Clef only after the card wait failed, the
+markers gave no answer, and the classifier is enabled; with
+``CLASSIFIER_ENABLED`` off the markers are the whole check.
 """
 
 from __future__ import annotations
@@ -65,22 +66,28 @@ def classify_page(
     """Classify one TikTok page from its URL, text and screenshot.
 
     The URL and the visible text are checked first: an explicit verification
-    marker settles the page without a Clef call. Otherwise the screenshot is
-    sent to Clef once; the highest question score must reach ``THRESHOLD`` and
-    be unique, or the page is ``unavailable``.
+    marker settles the page without a Clef call. With the classifier disabled
+    the check stops there: a page without a marker is ``unavailable`` and Clef
+    is never called. Otherwise the screenshot is sent to Clef once; the
+    highest question score must reach ``THRESHOLD`` and be unique, or the page
+    is ``unavailable``.
 
     Args:
         url: Current page URL.
         dom: Simplified DOM text of the page.
         png: PNG screenshot of the page.
-        settings: Classifier settings with the Clef endpoint and model.
+        settings: Classifier settings with the Clef endpoint and model; its
+            ``enabled`` flag switches the Clef call off entirely.
 
     Returns:
         The kind of the page and the score that decided it. A marker match
-        scores ``1.0``; a Clef failure or an unusable answer scores ``0.0``.
+        scores ``1.0``; a page without a marker under a disabled classifier,
+        a Clef failure or an unusable answer scores ``0.0``.
     """
     if looks_like_captcha_url(url) or looks_like_captcha_text(dom):
         return CaptchaVerdict(CaptchaKind.CAPTCHA, 1.0)
+    if not settings.enabled:
+        return CaptchaVerdict(CaptchaKind.UNAVAILABLE, 0.0)
     if not png:
         return CaptchaVerdict(CaptchaKind.UNAVAILABLE, 0.0)
     client = _ClefClient(
