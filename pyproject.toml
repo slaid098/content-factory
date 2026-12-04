@@ -314,6 +314,11 @@ check_id = "dead_module"
 path = "src/content_factory/db/migrations/0015_generator_texts.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
 
+[[tool.audit.ignore]]
+check_id = "dead_module"
+path = "src/content_factory/db/migrations/0016_not_null_cycle_keys.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
 # TextOutcome и WrittenText — результаты текстового шага, а не DTO схемы:
 # они держат приватную разобранную карточку _Overlay и вердикт Jade. Перенос
 # в schemas потребовал бы вынести туда парсер карточки и её блоки.
