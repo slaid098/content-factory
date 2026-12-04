@@ -83,6 +83,9 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+# Test directories have no __init__.py, while two suites share a file name.
+# Namespace packages give each test module its full dotted name.
+consider_namespace_packages = true
 addopts = "-ra --strict-markers -m 'not live and not e2e' --cov=content_factory --cov-report=term-missing --cov-fail-under=90"
 markers = [
   "live: tests against real external services (excluded by default)",

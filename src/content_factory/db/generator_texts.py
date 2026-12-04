@@ -10,6 +10,8 @@ connection port so SQLite and PostgreSQL behave the same.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from content_factory.schemas.generator.text import TextProvenance
@@ -22,6 +24,48 @@ _COLUMNS = (
     "prompt_sha256, rubric_sha256, verdict_score, verdict_scores, "
     "verdict_reasons, verdict_failed, attempts, created_at"
 )
+
+_REPORT_SELECT = """
+SELECT
+    texts.stock_stem,
+    titles.title,
+    texts.verdict_score,
+    texts.verdict_scores,
+    texts.verdict_failed,
+    texts.writer_model,
+    texts.judge_model,
+    texts.prompt_sha256,
+    texts.rubric_sha256,
+    texts.created_at,
+    texts.text_json
+FROM generator_texts AS texts
+INNER JOIN generator_items AS items
+    ON items.run_id = texts.run_id
+    AND items.profile = texts.profile
+    AND items.file = texts.file
+LEFT JOIN titles ON titles.sha256 = texts.stock_stem
+WHERE texts.profile = ? AND items.status = 'done'
+ORDER BY texts.created_at DESC, texts.stock_stem DESC
+LIMIT ?
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class TextReportRow:
+    """One accepted card joined with its published title and item status."""
+
+    stock_stem: str
+    title: str | None
+    score: int | None
+    scores: Mapping[str, int]
+    failed: tuple[str, ...]
+    writer_model: str
+    judge_model: str | None
+    prompt_sha256: str
+    rubric_sha256: str | None
+    created_at: str
+    text_json: str
+
 
 _INSERT = """
 INSERT INTO generator_texts (
@@ -74,6 +118,48 @@ def load_text(
         (run_id, profile, file),
     ).fetchone()
     return None if row is None else _row(row)
+
+
+def list_report_rows(
+    connection: Connection,
+    profile: str,
+    limit: int,
+) -> list[TextReportRow]:
+    """Read the newest accepted cards of one profile that became stock.
+
+    Only items with ``status = 'done'`` are reported: a text card of an item
+    that never reached the stock is not a published result. The profile is
+    bound as a statement parameter, and the joins stay one-to-one because
+    ``generator_texts`` and ``generator_items`` share the item primary key and
+    ``titles`` is unique by ``sha256``.
+
+    Args:
+        connection: Open read-only connection to the operational database.
+        profile: Profile identifier such as ``psychology/profile_9``.
+        limit: Maximum number of rows; a non-positive value reads nothing.
+
+    Returns:
+        Report rows ordered by ``created_at DESC, stock_stem DESC``.
+    """
+    if limit <= 0:
+        return []
+    rows = connection.execute(_REPORT_SELECT, (profile, limit)).fetchall()
+    return [
+        TextReportRow(
+            stock_stem=str(row["stock_stem"]),
+            title=_optional_str(row["title"]),
+            score=_optional_int(row["verdict_score"]),
+            scores=_int_map(row["verdict_scores"]),
+            failed=_str_tuple(row["verdict_failed"]),
+            writer_model=str(row["writer_model"]),
+            judge_model=_optional_str(row["judge_model"]),
+            prompt_sha256=str(row["prompt_sha256"]),
+            rubric_sha256=_optional_str(row["rubric_sha256"]),
+            created_at=str(row["created_at"]),
+            text_json=str(row["text_json"]),
+        )
+        for row in rows
+    ]
 
 
 def _params(provenance: TextProvenance) -> tuple[object, ...]:
@@ -135,11 +221,21 @@ def _optional_int(value: object) -> int | None:
 
 
 def _int_map(raw: object) -> dict[str, int]:
-    """Parse a stored JSON object of integer scores; ``NULL`` means empty."""
+    """Parse a stored JSON object of integer scores.
+
+    A missing or broken document yields an empty mapping so one bad legacy
+    row cannot stop a report.
+    """
     payload = _json(raw)
     if not isinstance(payload, dict):
         return {}
-    return {str(name): int(value) for name, value in payload.items()}
+    scores: dict[str, int] = {}
+    for name, value in payload.items():
+        try:
+            scores[str(name)] = int(value)
+        except (TypeError, ValueError):
+            return {}
+    return scores
 
 
 def _str_map(raw: object) -> dict[str, str]:
@@ -159,10 +255,13 @@ def _str_tuple(raw: object) -> tuple[str, ...]:
 
 
 def _json(raw: object) -> object:
-    """Decode one optional JSON column."""
+    """Decode one optional JSON column; a broken document means empty."""
     if raw is None:
         return None
-    return json.loads(str(raw))
+    try:
+        return json.loads(str(raw))
+    except (TypeError, ValueError):
+        return None
 
 
-__all__ = ["load_text", "save_text"]
+__all__ = ["TextReportRow", "list_report_rows", "load_text", "save_text"]
