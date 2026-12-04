@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 from dataclasses import replace
@@ -15,8 +16,10 @@ from tests.unit.generator.helpers import fixture_profile, make_profile
 from content_factory.db.generator_runs import DOWNLOADED, GeneratorItemRow
 from content_factory.exceptions.generator import GeneratorError, QaError
 from content_factory.schemas.generator.jade import CRITERIA, JadeSettings, JadeVerdict
-from content_factory.schemas.generator.text import DEFAULT_USER_MESSAGE
+from content_factory.schemas.generator.text import DEFAULT_USER_MESSAGE, TextProvenance
 from content_factory.services.generator import load_profile, media, postprocess
+from content_factory.services.generator.jade import rubric_text
+from content_factory.services.generator.profiles import text_prompt
 
 _PROFILE = "dating/profile_2"
 _RUN_ID = "20260101T000000Z"
@@ -55,6 +58,10 @@ def _verdict(passed: bool, *, score: int = 100) -> JadeVerdict:
         reasons={},
         failed=() if passed else ("hook",),
     )
+
+
+def _settings() -> SimpleNamespace:
+    return SimpleNamespace(model="writer-model", judge_model="judge-model")
 
 
 def _item(source: Path | None, *, frames: int | None = 119) -> GeneratorItemRow:
@@ -193,8 +200,8 @@ def test_make_text_handler_uses_the_jade_gate_only_for_a_jade_profile(
     )
     monkeypatch.setattr(
         postprocess,
-        "write_text",
-        lambda profile, item, run_dir, writer, gate, rng: calls.append(
+        "write_text_result",
+        lambda profile, item, run_dir, writer, gate, rng, **kwargs: calls.append(
             {"profile": profile, "item": item, "run_dir": run_dir, "writer": writer, "gate": gate}
         ),
     )
@@ -219,8 +226,8 @@ def test_make_text_handler_skips_the_gate_without_the_flag(
     monkeypatch.setattr(postprocess.jade, "card_gate", lambda *args: pytest.fail("no gate"))
     monkeypatch.setattr(
         postprocess,
-        "write_text",
-        lambda profile, item, run_dir, writer, gate, rng: gates.append(gate),
+        "write_text_result",
+        lambda profile, item, run_dir, writer, gate, rng, **kwargs: gates.append(gate),
     )
     handler = postprocess.make_text_handler(SimpleNamespace(model="writer", judge_model="judge"))
 
@@ -249,8 +256,8 @@ def test_make_text_handler_uses_the_profile_writer_model(
     seen: list[object] = []
     monkeypatch.setattr(
         postprocess,
-        "write_text",
-        lambda profile, item, run_dir, writer, gate, rng: seen.append(writer),
+        "write_text_result",
+        lambda profile, item, run_dir, writer, gate, rng, **kwargs: seen.append(writer),
     )
     handler = postprocess.make_text_handler(SimpleNamespace(model="writer", judge_model="judge"))
 
@@ -284,8 +291,8 @@ def test_make_text_handler_uses_and_reuses_the_profile_judge_model(
     gates: list[object] = []
     monkeypatch.setattr(
         postprocess,
-        "write_text",
-        lambda profile, item, run_dir, writer, gate, rng: gates.append(gate),
+        "write_text_result",
+        lambda profile, item, run_dir, writer, gate, rng, **kwargs: gates.append(gate),
     )
     handler = postprocess.make_text_handler(SimpleNamespace(model="writer", judge_model="judge"))
     cheap = SimpleNamespace(jade=JadeSettings(model="cheap"), text_model=None)
@@ -302,6 +309,32 @@ def test_make_text_handler_uses_and_reuses_the_profile_judge_model(
     assert gates[0] is not default_judge
     assert gates[2] is default_judge
     assert gates[3] is not gates[0]
+
+
+def test_make_text_handler_records_provenance_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_profile(tmp_path / "profiles", extra={"jade": True})
+    profile = load_profile("dating/profile_2", tmp_path / "profiles")
+    writer = _Writer()
+    monkeypatch.setattr(postprocess.texts, "TextClient", lambda *args, **kwargs: writer)
+    monkeypatch.setattr(
+        postprocess.jade,
+        "card_gate",
+        lambda profile, judge: lambda _: _verdict(True),
+    )
+    records: list[TextProvenance] = []
+
+    handler = postprocess.make_text_handler(_settings(), record=records.append)
+    handler(profile, _item(_source(tmp_path)), _run_dir(tmp_path))
+    handler(profile, _item(_source(tmp_path)), _run_dir(tmp_path))
+
+    assert len(records) == 1
+    assert records[0].file == _FILE
+    assert records[0].judge_model == "judge-model"
+    assert records[0].verdict_score == 100
+    assert writer.calls == 1
 
 
 def test_make_assembly_handler_sends_a_video_to_assemble_video(
@@ -383,6 +416,211 @@ def test_write_text_reuses_a_saved_card(tmp_path: Path) -> None:
     )
 
     assert result == path
+
+
+def test_write_text_result_writes_a_meta_sidecar_with_verdict_and_hashes(
+    tmp_path: Path,
+) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    run_dir = _run_dir(tmp_path)
+    verdict = _verdict(True, score=91)
+    records: list[TextProvenance] = []
+
+    result = postprocess.write_text_result(
+        profile,
+        _item(_source(tmp_path)),
+        run_dir,
+        _Writer(),
+        lambda _: verdict,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+    )
+
+    card_path = _text_path(run_dir)
+    meta_path = card_path.with_name(f"{card_path.stem}.meta.json")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    assert result.path == card_path
+    assert result.attempts == 1
+    assert result.verdict is verdict
+    assert json.loads(card_path.read_text(encoding="utf-8"))["blocks"]
+    assert len(records) == 1
+    assert meta["writer_model"] == "writer-model"
+    assert meta["judge_model"] == "judge-model"
+    assert meta["verdict_score"] == 91
+    assert meta["verdict_scores"] == dict.fromkeys(CRITERIA, 10)
+    assert meta["verdict_failed"] == []
+    assert meta["attempts"] == 1
+    assert meta["prompt_sha256"] == hashlib.sha256(text_prompt(profile).encode("utf-8")).hexdigest()
+    assert meta["rubric_sha256"] == hashlib.sha256(rubric_text(profile).encode("utf-8")).hexdigest()
+    assert meta["text_json"] == card_path.read_text(encoding="utf-8")
+
+
+def test_write_text_result_without_jade_stores_null_judge_fields(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    records: list[TextProvenance] = []
+
+    postprocess.write_text_result(
+        profile,
+        _item(_source(tmp_path)),
+        _run_dir(tmp_path),
+        _Writer(),
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+    )
+
+    assert len(records) == 1
+    provenance = records[0]
+    assert provenance.judge_model is None
+    assert provenance.rubric_sha256 is None
+    assert provenance.verdict_score is None
+    assert provenance.verdict_scores == {}
+    assert provenance.verdict_reasons == {}
+    assert provenance.verdict_failed == ()
+    assert provenance.attempts == 1
+
+
+def test_write_text_result_reuses_a_saved_card_without_recording(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    run_dir = _run_dir(tmp_path)
+    path = _text_path(run_dir)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"blocks": [{"lines": ["Текст"]}]}), encoding="utf-8")
+    records: list[TextProvenance] = []
+
+    result = postprocess.write_text_result(
+        profile,
+        _item(_source(tmp_path)),
+        run_dir,
+        _ForbiddenWriter(),
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+    )
+
+    assert result.path == path
+    assert result.attempts == 0
+    assert records == []
+    assert not path.with_name(f"{path.stem}.meta.json").exists()
+
+
+def test_sidecar_error_keeps_the_card_and_records_provenance(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    run_dir = _run_dir(tmp_path)
+    meta_path = run_dir / "text" / f"{Path(_FILE).stem}.meta.json"
+    meta_path.mkdir(parents=True)
+    records: list[TextProvenance] = []
+
+    result = postprocess.write_text_result(
+        profile,
+        _item(_source(tmp_path)),
+        run_dir,
+        _Writer(),
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+    )
+
+    assert result.path.is_file()
+    assert len(records) == 1
+
+
+def test_prompt_and_rubric_hashes_follow_the_source_text(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    first: list[TextProvenance] = []
+    second: list[TextProvenance] = []
+    rubric_a = replace(profile, jade=JadeSettings(rubric="Первая рубрика"))
+    rubric_b = replace(profile, jade=JadeSettings(rubric="Вторая рубрика"))
+
+    postprocess.write_text_result(
+        profile,
+        _item(_source(tmp_path)),
+        _run_dir(tmp_path),
+        _Writer(),
+        lambda _: _verdict(True),
+        random.Random(1),
+        settings=_settings(),
+        record=first.append,
+    )
+    (profile.dir / "text_prompt.txt").write_text("Другой текст карточки.", encoding="utf-8")
+    second_run = tmp_path / "generated" / "second"
+    postprocess.write_text_result(
+        profile,
+        _item(_source(tmp_path)),
+        second_run,
+        _Writer(),
+        lambda _: _verdict(True),
+        random.Random(1),
+        settings=_settings(),
+        record=second.append,
+    )
+
+    assert first[0].prompt_sha256 != second[0].prompt_sha256
+
+    rubrics: list[TextProvenance] = []
+    for index, candidate in enumerate((rubric_a, rubric_b)):
+        postprocess.write_text_result(
+            candidate,
+            _item(_source(tmp_path)),
+            tmp_path / "generated" / f"rubric-{index}",
+            _Writer(),
+            lambda _: _verdict(True),
+            random.Random(1),
+            settings=_settings(),
+            record=rubrics.append,
+        )
+
+    assert rubrics[0].rubric_sha256 != rubrics[1].rubric_sha256
+
+
+def test_script_title_collision_sums_writer_calls_and_keeps_the_last_verdict(
+    tmp_path: Path,
+) -> None:
+    make_profile(
+        tmp_path / "profiles",
+        extra={"production": [{"producer": "script", "type": "video"}]},
+    )
+    profile = load_profile("dating/profile_2", tmp_path / "profiles")
+    run_dir = _run_dir(tmp_path)
+    writer = _Writer(
+        [
+            "<result><block>ПЕРВЫЙ</block><block>раз</block></result>",
+            "<result><block>ПЕРВЫЙ</block><block>два</block></result>",
+            "<result><block>ВТОРОЙ</block><block>три</block></result>",
+        ]
+    )
+    accepted = _verdict(True)
+    first = replace(_item(None), producer="script")
+    second = replace(_item(None), file=_FILE2, producer="script", look_id="c02")
+
+    first_result = postprocess.write_text_result(
+        profile,
+        first,
+        run_dir,
+        writer,
+        lambda _: accepted,
+        random.Random(1),
+        settings=_settings(),
+    )
+    second_result = postprocess.write_text_result(
+        profile,
+        second,
+        run_dir,
+        writer,
+        lambda _: accepted,
+        random.Random(1),
+        settings=_settings(),
+    )
+
+    assert first_result.attempts == 1
+    assert second_result.attempts == 2
+    assert second_result.verdict is accepted
+    assert second_result.overlay.blocks[0].lines == ("ВТОРОЙ",)
 
 
 def test_write_text_asks_again_when_a_script_title_repeats(tmp_path: Path) -> None:

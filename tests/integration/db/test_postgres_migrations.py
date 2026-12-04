@@ -31,6 +31,7 @@ _TABLES = (
     "trusted_devices",
     "generator_servers",
     "generator_items",
+    "generator_texts",
     "supplier_sessions",
     "supplier_queries",
     "supplier_cycle_queries",
@@ -74,6 +75,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0012",
             "0013",
             "0014",
+            "0015",
         )
     finally:
         first.close()
@@ -96,6 +98,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0012",
             "0013",
             "0014",
+            "0015",
         )
     finally:
         second.close()

@@ -66,12 +66,12 @@ format до 5–6 только при сломанной структуре: н�
 """
 
 
-def _rubric_text(profile: Any) -> str:
+def rubric_text(profile: Any) -> str:
     """Return the rubric the judge sends for this profile.
 
     A profile with its own rubric file uses that text; every other profile
-    gets the built-in rubric. The helper stays private: ``judge_card`` is the
-    only caller.
+    gets the built-in rubric. The provenance step hashes exactly this text,
+    so the helper is public next to the judge that sends it.
     """
     settings: JadeSettings | None = profile.jade
     if settings is None:
@@ -94,7 +94,7 @@ def judge_card(profile: Any, overlay: Any, judge: TextWriter) -> JadeVerdict:
     Raises:
         TextError: The judge is unavailable or returned an unusable verdict.
     """
-    raw = judge.write(_rubric_text(profile), _card_message(text_prompt(profile), overlay))
+    raw = judge.write(rubric_text(profile), _card_message(text_prompt(profile), overlay))
     verdict = parse_verdict(raw, profile.jade)
     logger.bind(score=verdict.score, failed=verdict.failed).info("Jade: вердикт получен")
     return verdict
