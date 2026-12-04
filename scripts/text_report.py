@@ -15,10 +15,15 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 from content_factory.config.settings import get_settings
+from content_factory.constants import DB_DIR, DB_FILENAME
+from content_factory.db.connection import connect_readonly, db_exists
 from content_factory.db.errors import DatabaseError
+from content_factory.db.generator_texts import list_report_rows
 from content_factory.exceptions.errors import ConfigError
+from content_factory.schemas.generator.text_report import TextReportRow
 from content_factory.services.generator.text_report import (
     build_report,
     render_json,
@@ -64,6 +69,18 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _load_rows(data_dir: Path, profile: str, limit: int) -> list[TextReportRow]:
+    """Read the newest report rows, or none when the database is absent."""
+    db_path = data_dir / DB_DIR / DB_FILENAME
+    if not db_exists(db_path):
+        return []
+    connection = connect_readonly(db_path)
+    try:
+        return list_report_rows(connection, profile, limit)
+    finally:
+        connection.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the CLI and return a process exit code."""
     try:
@@ -74,10 +91,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"unsafe profile id: {args.profile!r}", file=sys.stderr)
         return 2
     try:
-        report = build_report(get_settings().data_dir, args.profile, args.limit)
+        rows = _load_rows(get_settings().data_dir, args.profile, args.limit)
     except (OSError, DatabaseError, ConfigError) as ex:
         print(f"failed to read the database: {ex}", file=sys.stderr)
         return 1
+    report = build_report(args.profile, rows)
     print(render_json(report) if args.json else render_text(report))
     return 0
 

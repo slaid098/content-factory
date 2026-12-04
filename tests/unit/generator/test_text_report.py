@@ -1,14 +1,17 @@
-"""Read-only text report: joins, ordering, tolerant parsing and rendering."""
+"""Read-only text report: SQL joins, tolerant parsing and pure rendering."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
+import pytest
+
 from content_factory.constants import DB_DIR, DB_FILENAME
-from content_factory.db.connection import Connection, connect
+from content_factory.db.connection import Connection, connect, connect_readonly
+from content_factory.db.generator_texts import list_report_rows
+from content_factory.schemas.generator.text_report import TextReport, TextReportRow
 from content_factory.services.generator.text_report import (
-    TextReport,
     build_report,
     render_json,
     render_text,
@@ -27,6 +30,25 @@ def _text_json(*blocks: tuple[str, ...]) -> str:
         {"blocks": [{"lines": list(block)} for block in blocks]},
         ensure_ascii=False,
     )
+
+
+def _row(**overrides: object) -> TextReportRow:
+    """Build one report row with the default accepted-card values."""
+    data: dict[str, object] = {
+        "stock_stem": "stem_new",
+        "title": "Новое название",
+        "score": 90,
+        "scores": {"hook": 9, "scene": 8},
+        "failed": (),
+        "writer_model": "ergo",
+        "judge_model": "deepseek-v4.1-flash",
+        "prompt_sha256": _PROMPT,
+        "rubric_sha256": _RUBRIC,
+        "created_at": _CREATED_NEW,
+        "text_json": _text_json(("новый блок", "вторая строка"), ("третий блок",)),
+    }
+    data.update(overrides)
+    return TextReportRow(**data)  # type: ignore[arg-type]
 
 
 def _add_text(
@@ -141,13 +163,28 @@ def _seed(db_path: Path) -> None:
         connection.close()
 
 
-def test_report_joins_titles_and_keeps_only_done_items(tmp_path: Path) -> None:
+def _read_rows(
+    db_path: Path,
+    *,
+    profile: str = _PROFILE,
+    limit: int = 20,
+) -> list[TextReportRow]:
+    """Read report rows through the database door."""
+    connection = connect_readonly(db_path)
+    try:
+        return list_report_rows(connection, profile, limit)
+    finally:
+        connection.close()
+
+
+def test_list_report_rows_joins_titles_and_keeps_only_done_items(tmp_path: Path) -> None:
     _seed(tmp_path / DB_DIR / DB_FILENAME)
 
-    report = build_report(tmp_path, _PROFILE, 20)
+    rows = _read_rows(tmp_path / DB_DIR / DB_FILENAME)
+    report = build_report(_PROFILE, rows)
 
     assert [item.stock_stem for item in report.items] == ["stem_new", "stem_old"]
-    newest = report.items[0]
+    newest = rows[0]
     assert newest.title == "Новое название"
     assert newest.score == 90
     assert newest.scores == {"hook": 9, "scene": 8}
@@ -157,12 +194,12 @@ def test_report_joins_titles_and_keeps_only_done_items(tmp_path: Path) -> None:
     assert newest.prompt_sha256 == _PROMPT
     assert newest.rubric_sha256 == _RUBRIC
     assert newest.created_at == _CREATED_NEW
-    assert newest.blocks == (("новый блок", "вторая строка"), ("третий блок",))
-    assert report.items[1].title == "Старое название"
-    assert report.items[1].failed == ("hook",)
+    assert report.items[0].blocks == (("новый блок", "вторая строка"), ("третий блок",))
+    assert rows[1].title == "Старое название"
+    assert rows[1].failed == ("hook",)
 
 
-def test_report_sorts_by_created_at_then_stem(tmp_path: Path) -> None:
+def test_list_report_rows_sorts_by_created_at_then_stem(tmp_path: Path) -> None:
     db_path = tmp_path / DB_DIR / DB_FILENAME
     connection = connect(db_path)
     try:
@@ -178,20 +215,22 @@ def test_report_sorts_by_created_at_then_stem(tmp_path: Path) -> None:
     finally:
         connection.close()
 
-    report = build_report(tmp_path, _PROFILE, 20)
+    rows = _read_rows(db_path)
 
-    assert [item.stock_stem for item in report.items] == ["stem_b", "stem_a"]
+    assert [row.stock_stem for row in rows] == ["stem_b", "stem_a"]
 
 
-def test_report_applies_the_limit(tmp_path: Path) -> None:
+def test_list_report_rows_applies_the_limit(tmp_path: Path) -> None:
     _seed(tmp_path / DB_DIR / DB_FILENAME)
 
-    report = build_report(tmp_path, _PROFILE, 1)
+    rows = _read_rows(tmp_path / DB_DIR / DB_FILENAME, limit=1)
 
-    assert [item.stock_stem for item in report.items] == ["stem_new"]
+    assert [row.stock_stem for row in rows] == ["stem_new"]
 
 
-def test_report_tolerates_null_score_title_and_empty_blocks(tmp_path: Path) -> None:
+def test_list_report_rows_tolerates_null_score_title_and_empty_blocks(
+    tmp_path: Path,
+) -> None:
     db_path = tmp_path / DB_DIR / DB_FILENAME
     connection = connect(db_path)
     try:
@@ -212,14 +251,15 @@ def test_report_tolerates_null_score_title_and_empty_blocks(tmp_path: Path) -> N
     finally:
         connection.close()
 
-    item = build_report(tmp_path, _PROFILE, 20).items[0]
+    row = _read_rows(db_path)[0]
+    item = build_report(_PROFILE, [row]).items[0]
 
-    assert item.title is None
-    assert item.score is None
-    assert item.scores == {}
-    assert item.failed == ()
-    assert item.judge_model is None
-    assert item.rubric_sha256 is None
+    assert row.title is None
+    assert row.score is None
+    assert row.scores == {}
+    assert row.failed == ()
+    assert row.judge_model is None
+    assert row.rubric_sha256 is None
     assert item.blocks == ()
 
 
@@ -253,9 +293,10 @@ def test_broken_json_columns_do_not_hide_the_row(tmp_path: Path) -> None:
     finally:
         connection.close()
 
-    report = build_report(tmp_path, _PROFILE, 20)
+    rows = _read_rows(db_path)
+    report = build_report(_PROFILE, rows)
 
-    assert [item.stock_stem for item in report.items] == ["stem_broken", "stem_shape"]
+    assert [row.stock_stem for row in rows] == ["stem_broken", "stem_shape"]
     broken, shape = report.items
     assert broken.scores == {}
     assert broken.failed == ()
@@ -266,32 +307,60 @@ def test_broken_json_columns_do_not_hide_the_row(tmp_path: Path) -> None:
     assert shape.title == "Неверная форма"
 
 
-def test_missing_database_is_an_empty_report(tmp_path: Path) -> None:
-    assert build_report(tmp_path, _PROFILE, 20) == TextReport(profile=_PROFILE, items=())
-
-
-def test_empty_database_is_an_empty_report(tmp_path: Path) -> None:
-    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+def test_empty_database_has_no_rows(tmp_path: Path) -> None:
+    db_path = tmp_path / DB_DIR / DB_FILENAME
+    connection = connect(db_path)
     connection.close()
 
-    assert build_report(tmp_path, _PROFILE, 20) == TextReport(profile=_PROFILE, items=())
+    assert _read_rows(db_path) == []
 
 
 def test_non_positive_limit_reads_nothing(tmp_path: Path) -> None:
     _seed(tmp_path / DB_DIR / DB_FILENAME)
 
-    assert build_report(tmp_path, _PROFILE, 0).items == ()
+    assert _read_rows(tmp_path / DB_DIR / DB_FILENAME, limit=0) == []
 
 
 def test_other_profile_has_no_rows(tmp_path: Path) -> None:
     _seed(tmp_path / DB_DIR / DB_FILENAME)
 
-    assert build_report(tmp_path, "dating/profile_2", 20).items == ()
+    assert _read_rows(tmp_path / DB_DIR / DB_FILENAME, profile="dating/profile_2") == []
 
 
-def test_render_text_contains_score_title_and_blocks(tmp_path: Path) -> None:
-    _seed(tmp_path / DB_DIR / DB_FILENAME)
-    report = build_report(tmp_path, _PROFILE, 1)
+def test_build_report_keeps_row_order_and_profile() -> None:
+    first = _row(stock_stem="stem_a")
+    second = _row(stock_stem="stem_b")
+
+    report = build_report(_PROFILE, [second, first])
+
+    assert report.profile == _PROFILE
+    assert [item.stock_stem for item in report.items] == ["stem_b", "stem_a"]
+
+
+def test_build_report_of_no_rows_is_empty() -> None:
+    assert build_report(_PROFILE, []) == TextReport(profile=_PROFILE, items=())
+
+
+@pytest.mark.parametrize(
+    "text_json",
+    [
+        "{not json",
+        '"просто строка"',
+        '{"blocks": "нет"}',
+        '{"blocks": [{"lines": "нет"}]}',
+        '{"blocks": [{"lines": [1]}]}',
+    ],
+)
+def test_build_report_tolerates_broken_text_json(text_json: str) -> None:
+    item = build_report(_PROFILE, [_row(text_json=text_json)]).items[0]
+
+    assert item.blocks == ()
+    assert item.title == "Новое название"
+    assert item.stock_stem == "stem_new"
+
+
+def test_render_text_contains_score_title_and_blocks() -> None:
+    report = build_report(_PROFILE, [_row()])
 
     text = render_text(report)
 
@@ -307,27 +376,22 @@ def test_render_text_contains_score_title_and_blocks(tmp_path: Path) -> None:
     assert "[2] третий блок" in text
 
 
-def test_render_text_marks_missing_values(tmp_path: Path) -> None:
-    db_path = tmp_path / DB_DIR / DB_FILENAME
-    connection = connect(db_path)
-    try:
-        _add_text(
-            connection,
-            run_id="run-null",
-            file="null.mp4",
-            stem="stem_null",
-            created_at=_CREATED_NEW,
-            score=None,
-            scores_json=None,
-            failed_json=None,
-            judge_model=None,
-            rubric_sha256=None,
-        )
-        connection.commit()
-    finally:
-        connection.close()
+def test_render_text_marks_missing_values() -> None:
+    report = build_report(
+        _PROFILE,
+        [
+            _row(
+                score=None,
+                title=None,
+                failed=(),
+                judge_model=None,
+                rubric_sha256=None,
+                text_json=_text_json(),
+            )
+        ],
+    )
 
-    text = render_text(build_report(tmp_path, _PROFILE, 20))
+    text = render_text(report)
 
     assert "—  —" in text
     assert "judge=—" in text
@@ -341,11 +405,8 @@ def test_render_text_of_empty_report_names_the_profile() -> None:
     assert render_text(report) == f"нет текстов для {_PROFILE}"
 
 
-def test_render_json_matches_the_contract(tmp_path: Path) -> None:
-    _seed(tmp_path / DB_DIR / DB_FILENAME)
-    report = build_report(tmp_path, _PROFILE, 1)
-
-    payload = json.loads(render_json(report))
+def test_render_json_matches_the_contract() -> None:
+    payload = json.loads(render_json(build_report(_PROFILE, [_row()])))
 
     assert payload == {
         "profile": _PROFILE,

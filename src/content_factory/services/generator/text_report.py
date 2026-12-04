@@ -1,77 +1,37 @@
-"""Read-only quality report of the newest accepted text cards of a profile.
+"""Pure rendering of the read-only text quality report.
 
-The report joins the stored text provenance with the published title and the
-item status, so a card is shown only after its video reached the stock. It
-never writes to the database and tolerates broken legacy JSON fields: one bad
-row must not hide the rest of the week.
+The database door loads rows and builds the report; this module only turns
+already loaded rows into text or JSON. It never writes, opens a connection or
+reads the runtime directory, so one bad legacy row must not hide the rest of
+the week.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
-from dataclasses import dataclass
-from pathlib import Path
+from collections.abc import Sequence
 from typing import Any
 
-from content_factory.constants import DB_DIR, DB_FILENAME
-from content_factory.db.connection import connect_readonly, db_exists
-from content_factory.db.generator_texts import TextReportRow, list_report_rows
+from content_factory.schemas.generator.text_report import (
+    ReportItem,
+    TextReport,
+    TextReportRow,
+)
 
 _SHORT_HASH = 8
 _MISSING = "—"
 
 
-@dataclass(frozen=True, slots=True)
-class ReportItem:
-    """One reported card ready for text or JSON rendering."""
-
-    stock_stem: str
-    title: str | None
-    score: int | None
-    scores: Mapping[str, int]
-    failed: tuple[str, ...]
-    writer_model: str
-    judge_model: str | None
-    prompt_sha256: str
-    rubric_sha256: str | None
-    created_at: str
-    blocks: tuple[tuple[str, ...], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class TextReport:
-    """Newest accepted cards of one profile."""
-
-    profile: str
-    items: tuple[ReportItem, ...]
-
-
-def build_report(data_dir: Path, profile: str, limit: int) -> TextReport:
-    """Read the newest accepted cards of one profile from the database.
-
-    A missing database or a non-positive limit is an empty report, not an
-    error. A database read failure is left to the caller, which turns it into
-    an exit code with a message on stderr.
+def build_report(profile: str, rows: Sequence[TextReportRow]) -> TextReport:
+    """Build a report from already loaded rows of one profile.
 
     Args:
-        data_dir: Root of the runtime data directory, usually ``app_data``.
         profile: Profile identifier such as ``psychology/profile_9``.
-        limit: Maximum number of rows; the CLI validates it as positive.
+        rows: Rows ordered newest first by the database door.
 
     Returns:
-        Report with items ordered newest first.
+        Report with the same order as ``rows``.
     """
-    if limit <= 0:
-        return TextReport(profile=profile, items=())
-    db_path = data_dir / DB_DIR / DB_FILENAME
-    if not db_exists(db_path):
-        return TextReport(profile=profile, items=())
-    connection = connect_readonly(db_path)
-    try:
-        rows = list_report_rows(connection, profile, limit)
-    finally:
-        connection.close()
     return TextReport(profile=profile, items=tuple(_item(row) for row in rows))
 
 
@@ -179,10 +139,4 @@ def _short(value: str | None) -> str:
     return _MISSING if not value else value[:_SHORT_HASH]
 
 
-__all__ = [
-    "ReportItem",
-    "TextReport",
-    "build_report",
-    "render_json",
-    "render_text",
-]
+__all__ = ["build_report", "render_json", "render_text"]

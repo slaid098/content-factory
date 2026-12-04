@@ -10,11 +10,10 @@ connection port so SQLite and PostgreSQL behave the same.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from content_factory.schemas.generator.text import TextProvenance
+from content_factory.schemas.generator.text_report import TextReportRow
 
 if TYPE_CHECKING:
     from content_factory.schemas.database.port import Connection, Row
@@ -48,23 +47,6 @@ WHERE texts.profile = ? AND items.status = 'done'
 ORDER BY texts.created_at DESC, texts.stock_stem DESC
 LIMIT ?
 """
-
-
-@dataclass(frozen=True, slots=True)
-class TextReportRow:
-    """One accepted card joined with its published title and item status."""
-
-    stock_stem: str
-    title: str | None
-    score: int | None
-    scores: Mapping[str, int]
-    failed: tuple[str, ...]
-    writer_model: str
-    judge_model: str | None
-    prompt_sha256: str
-    rubric_sha256: str | None
-    created_at: str
-    text_json: str
 
 
 _INSERT = """
@@ -264,4 +246,4 @@ def _json(raw: object) -> object:
         return None
 
 
-__all__ = ["TextReportRow", "list_report_rows", "load_text", "save_text"]
+__all__ = ["list_report_rows", "load_text", "save_text"]

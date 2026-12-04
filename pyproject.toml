@@ -471,6 +471,15 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/generator/resume.py"
 reason = "адаптер восстановления: читает журнал через db-репозитории, ORM-моделей нет"
 
+# text_report.py — чистый слой отчёта: БД читает операторский CLI
+# scripts/text_report.py. Граф достижимости намеренно не считает CLI входом
+# капсулы, поэтому модуль выглядит недостижимым, хотя он не мёртв и покрыт
+# тестами. Фальшивый импорт в service.py ради графа не добавляем.
+[[tool.audit.ignore]]
+check_id = "capsule_part_reachable"
+path = "src/content_factory/services/generator/text_report.py"
+reason = "у модуля ровно один вход — операторский CLI scripts/text_report.py; граф достижимости намеренно не считает CLI входом капсулы, модуль не мёртв и покрыт тестами"
+
 # overlay_cli — отдельный CLI-вход партии оверлеев: имя следующего профиля и
 # отчёт печатаются в stdout, это контракт для агента и shell, а не лог.
 [[tool.audit.ignore]]
