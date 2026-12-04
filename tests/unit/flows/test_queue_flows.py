@@ -7,11 +7,14 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from loguru import logger
 
+from content_factory.db.errors import DatabaseError
 from content_factory.flows.assembly_batch import flow as assembly_module
 from content_factory.flows.schedule import flow as schedule_module
 from content_factory.flows.text_batch import flow as text_module
 from content_factory.schemas.config.runtime import GeneratorConfig
+from content_factory.schemas.generator.text import TextProvenance
 from content_factory.schemas.steps.settings import StepName
 from content_factory.services.generator.queue import TickReport
 
@@ -25,9 +28,13 @@ class _Settings:
 class _Connection:
     def __init__(self) -> None:
         self.closed = 0
+        self.rollbacks = 0
 
     def close(self) -> None:
         self.closed += 1
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
 
 
 def _patch_common(monkeypatch: pytest.MonkeyPatch, *, scheduled: bool) -> dict[str, Any]:
@@ -42,7 +49,13 @@ def _patch_common(monkeypatch: pytest.MonkeyPatch, *, scheduled: bool) -> dict[s
         "load_generator_settings",
         lambda: SimpleNamespace(output_dir=Path("/tmp/generated"), model="m", judge_model="j"),
     )
-    monkeypatch.setattr(text_module, "make_text_handler", lambda settings: "text-handler")
+
+    def make_handler(settings: Any, *, record: Any = None) -> str:
+        del settings
+        seen["record"] = record
+        return "text-handler"
+
+    monkeypatch.setattr(text_module, "make_text_handler", make_handler)
     monkeypatch.setattr(text_module, "connect", lambda path: connection)
     seen["connection"] = connection
     monkeypatch.setattr(
@@ -86,6 +99,69 @@ def test_text_flow_honours_an_explicit_manual_tick(
 
     assert result == "done:1"
     assert seen["kwargs"]["scheduled"] is False
+
+
+def _provenance() -> TextProvenance:
+    return TextProvenance(
+        run_id="20260101T000000Z",
+        profile="dating/profile_2",
+        file="dating_profile_2_20260101T000000Z_001.mp4",
+        stock_stem="dating_profile_2_20260101T000000Z_001",
+        text_json='{"blocks": []}\n',
+        writer_model="writer",
+        judge_model=None,
+        prompt_sha256="prompt",
+        rubric_sha256=None,
+        verdict_score=None,
+        verdict_scores={},
+        verdict_reasons={},
+        verdict_failed=(),
+        attempts=1,
+        created_at="2026-01-01T00:00:00+00:00",
+    )
+
+
+def test_text_flow_recorder_saves_the_provenance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = _patch_common(monkeypatch, scheduled=True)
+    saved: list[TextProvenance] = []
+    monkeypatch.setattr(
+        text_module,
+        "save_text",
+        lambda connection, provenance: saved.append(provenance),
+    )
+    text_module.text_batch.fn()
+    provenance = _provenance()
+
+    seen["record"](provenance)
+
+    assert saved == [provenance]
+
+
+def test_text_flow_recorder_rolls_back_and_keeps_the_item_on_a_database_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = _patch_common(monkeypatch, scheduled=True)
+
+    def fail(connection: object, provenance: TextProvenance) -> None:
+        del connection, provenance
+        raise DatabaseError("boom")
+
+    monkeypatch.setattr(text_module, "save_text", fail)
+    text_module.text_batch.fn()
+    extras: list[dict[str, Any]] = []
+    sink = logger.add(
+        lambda message: extras.append(dict(message.record["extra"])),
+        level="WARNING",
+    )
+    try:
+        seen["record"](_provenance())
+    finally:
+        logger.remove(sink)
+
+    assert seen["connection"].rollbacks == 1
+    assert any(item.get("error_type") == "DatabaseError" for item in extras)
 
 
 def test_assembly_flow_runs_one_assembly_tick(

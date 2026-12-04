@@ -50,6 +50,15 @@ class _Overlay:
     blocks: tuple[_TextBlock, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class TextOutcome:
+    """Accepted card, its Jade verdict and the writer calls it took."""
+
+    overlay: _Overlay
+    verdict: JadeVerdict | None
+    attempts: int
+
+
 class TextClient:
     """OpenAI-compatible text client of the generator."""
 
@@ -142,7 +151,7 @@ def generate_overlay(
     rng: random.Random | None = None,
     sleep: Callable[[float], None] | None = None,
 ) -> _Overlay:
-    """Generate one card, retrying an unavailable model or a bad answer.
+    """Generate one card and return it, keeping the old call contract.
 
     Args:
         profile: _Profile whose ``text_prompt.txt`` drives the model.
@@ -162,6 +171,48 @@ def generate_overlay(
         TextError: Every attempt failed. Sources on disk are kept, so the
             item can be post-processed again without renting a server.
     """
+    return generate_outcome(
+        profile,
+        writer,
+        gate=gate,
+        attempts=attempts,
+        pause=pause,
+        rng=rng,
+        sleep=sleep,
+    ).overlay
+
+
+def generate_outcome(
+    profile: _Profile,
+    writer: TextWriter,
+    *,
+    gate: _Gate | None = None,
+    attempts: int = _TEXT_ATTEMPTS,
+    pause: float = _TEXT_PAUSE,
+    rng: random.Random | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> TextOutcome:
+    """Generate one card together with its verdict and writer call count.
+
+    Args:
+        profile: _Profile whose ``text_prompt.txt`` drives the model.
+        writer: Text model port.
+        gate: Jade gate that scores a parsed card; a rejected card is
+            rewritten with the verdict as feedback. ``None`` skips the gate
+            for photo posts and tests.
+        attempts: Total attempts before the item fails.
+        pause: Seconds between attempts.
+        rng: Random source for prompt spin options.
+        sleep: Pause function; tests replace it to stay fast.
+
+    Returns:
+        Accepted overlay, its verdict when the gate is set, and the number of
+        writer calls spent on it.
+
+    Raises:
+        TextError: Every attempt failed. Sources on disk are kept, so the
+            item can be post-processed again without renting a server.
+    """
     randomizer = rng or random.Random()  # noqa: S311 — prompt variety, not secrets
     waiter = sleep or time.sleep
     prompt = _spin(text_prompt(profile), randomizer)
@@ -173,9 +224,9 @@ def generate_overlay(
         except TextError as ex:
             last = str(ex)
         else:
-            overlay, feedback, last = _candidate(profile, raw, gate)
+            overlay, verdict, feedback, last = _candidate(profile, raw, gate)
             if overlay is not None:
-                return overlay
+                return TextOutcome(overlay=overlay, verdict=verdict, attempts=attempt)
         logger.bind(profile=profile.name, attempt=attempt, error=last).warning(
             "Текст не получен — повтор"
         )
@@ -188,24 +239,24 @@ def _candidate(
     profile: _Profile,
     raw: str,
     gate: _Gate | None,
-) -> tuple[_Overlay | None, str, str]:
-    """Return an accepted card, the next feedback and the failure reason."""
+) -> tuple[_Overlay | None, JadeVerdict | None, str, str]:
+    """Return an accepted card, its verdict, the next feedback and the reason."""
     overlays = parse_overlays(raw)
     if not overlays:
-        return None, "", "ответ модели не разобрался"
+        return None, None, "", "ответ модели не разобрался"
     overlay = overlays[0]
     if gate is None:
-        return overlay, "", ""
+        return overlay, None, "", ""
     try:
         verdict = gate(overlay)
     except TextError as ex:
-        return None, "", f"судья недоступен: {ex}"
+        return None, None, "", f"судья недоступен: {ex}"
     if verdict.passed:
-        return overlay, "", ""
+        return overlay, verdict, "", ""
     logger.bind(profile=profile.name, score=verdict.score, failed=verdict.failed).warning(
         "Jade: текст отклонён"
     )
-    return None, verdict.feedback(), verdict.summary()
+    return None, verdict, verdict.feedback(), verdict.summary()
 
 
 def parse_overlays(raw: str) -> tuple[_Overlay, ...]:
@@ -241,10 +292,19 @@ def save_overlay(path: Path, overlay: _Overlay) -> None:
         overlay: Parsed card.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(asdict(overlay), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    path.write_text(overlay_json(overlay), encoding="utf-8")
+
+
+def overlay_json(overlay: _Overlay) -> str:
+    """Serialize a card exactly as ``text/<stem>.json`` stores it.
+
+    Args:
+        overlay: Parsed card.
+
+    Returns:
+        JSON document with a trailing newline.
+    """
+    return json.dumps(asdict(overlay), ensure_ascii=False, indent=2) + "\n"
 
 
 def load_overlay(path: Path) -> _Overlay | None:

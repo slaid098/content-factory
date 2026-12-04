@@ -304,3 +304,48 @@ def test_retention_migration_adds_the_stamp_and_is_idempotent(tmp_path: Path) ->
         "idx_flow_runs_finished",
         "idx_supplier_queries_unused",
     } <= indexes
+
+
+def test_generator_texts_migration_creates_the_table_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "db" / "db.sqlite3"
+    connection = connect(db_path)
+    try:
+        assert connection.has_table("generator_texts")
+        assert "0015" in applied_versions(connection)
+        assert connection.columns("generator_texts") == {
+            "run_id",
+            "profile",
+            "file",
+            "stock_stem",
+            "text_json",
+            "writer_model",
+            "judge_model",
+            "prompt_sha256",
+            "rubric_sha256",
+            "verdict_score",
+            "verdict_scores",
+            "verdict_reasons",
+            "verdict_failed",
+            "attempts",
+            "created_at",
+        }
+
+        migration = importlib.import_module("content_factory.db.migrations.0015_generator_texts")
+        migration.apply(connection)
+        migration.apply(connection)
+
+        indexes = {
+            str(row["name"])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            ).fetchall()
+        }
+    finally:
+        connection.close()
+
+    assert {
+        "idx_generator_texts_stem",
+        "idx_generator_texts_profile_created",
+    } <= indexes

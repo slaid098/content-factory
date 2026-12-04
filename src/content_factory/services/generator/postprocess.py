@@ -12,9 +12,12 @@ photo is rendered over its background together with its caption sidecar.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -23,17 +26,19 @@ from PIL import Image, ImageOps
 
 from content_factory.exceptions.generator import GeneratorError, ProfileError, QaError
 from content_factory.schemas.content.delivery import ContentType
+from content_factory.schemas.generator.jade import JadeVerdict
 from content_factory.schemas.generator.pipeline import ArtifactKind, Layer
 from content_factory.schemas.generator.queue import QueueItem
-from content_factory.schemas.generator.text import TextWriter
+from content_factory.schemas.generator.text import TextProvenance, TextWriter
 from content_factory.services import production
 from content_factory.services.generator import jade, media, overlay, qa, texts
-from content_factory.services.generator.profiles import _Profile
+from content_factory.services.generator.profiles import _Profile, text_prompt
 from content_factory.services.generator.publish import publish_photo, publish_stock
 from content_factory.services.generator.texts import _Gate, _Overlay
 
 _TEXT_DIR = "text"
 _FINAL_DIR = "final"
+_META_SUFFIX = ".meta.json"
 _JPEG_QUALITY = 90
 _MAX_CAPTION_BYTES = 4096
 _TITLE_TRIES = 3
@@ -46,15 +51,33 @@ class MissingSource(GeneratorError):
     """The downloaded source of an item is gone and cannot be regenerated here."""
 
 
+@dataclass(frozen=True, slots=True)
+class WrittenText:
+    """Outcome of the text step for one item.
+
+    ``attempts`` is zero when an already saved card was reused: no writer call
+    happened in this tick.
+    """
+
+    path: Path
+    overlay: _Overlay
+    verdict: JadeVerdict | None
+    attempts: int
+
+
 def make_text_handler(
     settings: GeneratorSettings,
+    *,
+    record: Callable[[TextProvenance], None] | None = None,
 ) -> Callable[[_Profile, QueueItem, Path], Path | None]:
     """Build the per-item text work with a writer, judge and random source.
 
     The writer model is ``GENERATOR_MODEL`` unless the profile names its own
     ``text_model``. The judge model is ``GENERATOR_JUDGE_MODEL`` unless the
     profile names its own ``jade.model``; one client per model is cached for
-    the whole handler.
+    the whole handler. The optional *record* receives the provenance of a
+    freshly accepted card exactly once; a reused card calls neither the model
+    nor the recorder.
     """
     default_writer = texts.TextClient(settings)
     default_judge = texts.TextClient(settings, model=settings.judge_model, temperature=0.0)
@@ -85,7 +108,16 @@ def make_text_handler(
 
     def write(profile: _Profile, item: QueueItem, run_dir: Path) -> None:
         gate = jade.card_gate(profile, judge_for(profile)) if profile.jade else None
-        write_text(profile, item, run_dir, writer_for(profile), gate, rng)
+        write_text_result(
+            profile,
+            item,
+            run_dir,
+            writer_for(profile),
+            gate,
+            rng,
+            settings=settings,
+            record=record,
+        )
 
     return write
 
@@ -118,9 +150,11 @@ def write_text(
 
     Works for video and photo items alike. An existing ``text/<stem>.json``
     is reused as is, so a killed tick never spends another model call on the
-    same item. The internal attempts of :func:`texts.generate_overlay` stay
+    same item. The internal attempts of :func:`texts.generate_outcome` stay
     the budget of one pass: when they run out the error reaches the caller and
-    the item returns to the queue.
+    the item returns to the queue. This wrapper keeps the old signature and
+    only writes the canonical card; :func:`write_text_result` also writes the
+    provenance sidecar and reports the verdict.
 
     Args:
         profile: Loaded profile whose prompt drives the model.
@@ -136,13 +170,63 @@ def write_text(
     Raises:
         GeneratorError: The model, the Jade gate or the file write failed.
     """
+    return write_text_result(profile, item, run_dir, writer, gate, rng).path
+
+
+def write_text_result(
+    profile: _Profile,
+    item: QueueItem,
+    run_dir: Path,
+    writer: TextWriter,
+    gate: _Gate | None,
+    rng: random.Random,
+    *,
+    settings: GeneratorSettings | None = None,
+    record: Callable[[TextProvenance], None] | None = None,
+) -> WrittenText:
+    """Write the card of one item and, when asked, its provenance.
+
+    Works for video and photo items alike. The canonical ``text/<stem>.json``
+    is written first, then ``text/<stem>.meta.json`` and finally the optional
+    recorder receives the row for the database. A sidecar write error is
+    logged and never fails the item. With *settings* the provenance carries
+    the writer and judge models; without them only the card is written, which
+    keeps the old :func:`write_text` behavior.
+
+    Args:
+        profile: Loaded profile whose prompt drives the model.
+        item: Journal row of the downloaded item.
+        run_dir: Run directory that holds ``text/``.
+        writer: Text model port.
+        gate: Jade gate of a profile with the gate enabled, or ``None``.
+        rng: Random source for prompt options.
+        settings: Generator settings that name the fallback models.
+        record: Optional sink for the provenance of a freshly accepted card.
+
+    Returns:
+        Saved path, accepted card, its verdict and the writer call count.
+
+    Raises:
+        GeneratorError: The model, the Jade gate or the canonical card write
+            failed.
+    """
     path = _text_path(run_dir, item.file)
     saved = texts.load_overlay(path)
     if saved is not None:
-        return path
-    card = _generate_card(profile, item, run_dir, writer, gate, rng)
-    texts.save_overlay(path, card)
-    return path
+        return WrittenText(path=path, overlay=saved, verdict=None, attempts=0)
+    outcome = _generate_card(profile, item, run_dir, writer, gate, rng)
+    texts.save_overlay(path, outcome.overlay)
+    if settings is not None:
+        provenance = _provenance(settings, profile, item, outcome)
+        _write_meta(_meta_path(run_dir, item.file), provenance)
+        if record is not None:
+            record(provenance)
+    return WrittenText(
+        path=path,
+        overlay=outcome.overlay,
+        verdict=outcome.verdict,
+        attempts=outcome.attempts,
+    )
 
 
 def _generate_card(
@@ -152,23 +236,81 @@ def _generate_card(
     writer: TextWriter,
     gate: _Gate | None,
     rng: random.Random,
-) -> _Overlay:
+) -> texts.TextOutcome:
     """Generate one card, keeping script titles distinct within the run.
 
     The old script producer asked again when the first block repeated a title
     already saved in the run. Vast and photo items keep a single model call.
+    The attempts of every writer call are summed, because each one costs
+    money and belongs to the accepted card of the item.
     """
+    outcome = texts.generate_outcome(profile, writer, gate=gate, rng=rng)
     if item.producer != production.SCRIPT_PRODUCER:
-        return texts.generate_overlay(profile, writer, gate=gate, rng=rng)
+        return outcome
     used_titles = _saved_titles(run_dir)
-    card = texts.generate_overlay(profile, writer, gate=gate, rng=rng)
+    total = outcome.attempts
     for _ in range(_TITLE_TRIES - 1):
-        title = _title(card)
+        title = _title(outcome.overlay)
         if not title or title not in used_titles:
-            return card
+            return replace(outcome, attempts=total)
         logger.bind(profile=profile.name, title=title).warning("Заголовок повторился — ещё текст")
-        card = texts.generate_overlay(profile, writer, gate=gate, rng=rng)
-    return card
+        outcome = texts.generate_outcome(profile, writer, gate=gate, rng=rng)
+        total += outcome.attempts
+    return replace(outcome, attempts=total)
+
+
+def _provenance(
+    settings: GeneratorSettings,
+    profile: _Profile,
+    item: QueueItem,
+    outcome: texts.TextOutcome,
+) -> TextProvenance:
+    """Build the stored provenance of one freshly accepted card."""
+    verdict = outcome.verdict
+    judge_enabled = verdict is not None
+    gate = profile.jade
+    judge_model = None
+    rubric_sha256 = None
+    if judge_enabled:
+        model = gate.model if gate is not None else None
+        judge_model = model or settings.judge_model
+        rubric_sha256 = _sha256(jade.rubric_text(profile))
+    return TextProvenance(
+        run_id=item.run_id,
+        profile=item.profile,
+        file=item.file,
+        stock_stem=Path(item.file).stem,
+        text_json=texts.overlay_json(outcome.overlay),
+        writer_model=profile.text_model or settings.model,
+        judge_model=judge_model,
+        prompt_sha256=_sha256(text_prompt(profile)),
+        rubric_sha256=rubric_sha256,
+        verdict_score=None if verdict is None else verdict.score,
+        verdict_scores={} if verdict is None else dict(verdict.scores),
+        verdict_reasons={} if verdict is None else dict(verdict.reasons),
+        verdict_failed=() if verdict is None else verdict.failed,
+        attempts=outcome.attempts,
+        created_at=datetime.now(UTC).isoformat(),
+    )
+
+
+def _write_meta(path: Path, provenance: TextProvenance) -> None:
+    """Write the provenance sidecar, logging a write error without failing."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(asdict(provenance), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as ex:
+        logger.bind(path=str(path), error=str(ex), error_type=type(ex).__name__).warning(
+            "Sidecar provenance текста не записан"
+        )
+
+
+def _sha256(text: str) -> str:
+    """Return the hex SHA-256 of a UTF-8 text."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _saved_titles(run_dir: Path) -> set[str]:
@@ -178,6 +320,8 @@ def _saved_titles(run_dir: Path) -> set[str]:
         return set()
     titles: set[str] = set()
     for path in sorted(directory.glob("*.json")):
+        if path.name.endswith(_META_SUFFIX):
+            continue
         title = _title(texts.load_overlay(path))
         if title:
             titles.add(title)
@@ -317,6 +461,11 @@ def _video_layer(profile: _Profile) -> Layer:
 def _text_path(run_dir: Path, file: str) -> Path:
     """Return ``text/<stem>.json`` of one item."""
     return run_dir / _TEXT_DIR / f"{Path(file).stem}.json"
+
+
+def _meta_path(run_dir: Path, file: str) -> Path:
+    """Return ``text/<stem>.meta.json`` of one item."""
+    return run_dir / _TEXT_DIR / f"{Path(file).stem}{_META_SUFFIX}"
 
 
 def _checked_final(
@@ -529,9 +678,11 @@ def _write_sidecar(final: Path, caption: str) -> None:
 
 __all__ = [
     "MissingSource",
+    "WrittenText",
     "assemble_photo",
     "assemble_video",
     "make_assembly_handler",
     "make_text_handler",
     "write_text",
+    "write_text_result",
 ]

@@ -12,8 +12,10 @@ from tests.unit.generator.helpers import fixture_profile
 from content_factory.exceptions.generator import TextError
 from content_factory.schemas.generator.jade import CRITERIA, JadeVerdict
 from content_factory.services.generator.texts import (
+    TextOutcome,
     _Overlay,
     _TextBlock,
+    generate_outcome,
     generate_overlay,
     parse_overlays,
     save_overlay,
@@ -127,6 +129,46 @@ def test_gate_rejection_is_rewritten_with_feedback(tmp_path: Path) -> None:
     assert writer.user_prompts[0] == ""
     assert "Jade" in writer.user_prompts[1]
     assert "нет крючка" in writer.user_prompts[1]
+
+
+def test_generate_outcome_returns_the_accepted_verdict_and_writer_calls(
+    tmp_path: Path,
+) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    writer = _FeedbackWriter(
+        [f"<result><block>Вариант {index}</block></result>" for index in range(1, 5)]
+    )
+    accepted = _verdict(88, ())
+    verdicts = [
+        _verdict(70, ("total",)),
+        _verdict(74, ("hook",)),
+        _verdict(76, ("total",)),
+        accepted,
+    ]
+
+    outcome = generate_outcome(
+        profile,
+        writer,
+        gate=lambda _: verdicts.pop(0),
+        attempts=4,
+        pause=0,
+        sleep=lambda _: None,
+    )
+
+    assert isinstance(outcome, TextOutcome)
+    assert outcome.attempts == 4
+    assert outcome.verdict is accepted
+    assert outcome.overlay.blocks[0].lines == ("Вариант 4",)
+
+
+def test_generate_overlay_still_returns_only_the_card(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    writer = _Writer(["<result><block>Текст карточки</block></result>"])
+
+    overlay = generate_overlay(profile, writer, attempts=1, pause=0, sleep=lambda _: None)
+
+    assert isinstance(overlay, _Overlay)
+    assert overlay.blocks[0].lines == ("Текст карточки",)
 
 
 def test_gate_rejecting_every_attempt_fails_the_item(tmp_path: Path) -> None:

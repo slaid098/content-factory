@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 from loguru import logger
@@ -15,9 +16,51 @@ from content_factory.config.settings import (
 )
 from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
+from content_factory.db.errors import DatabaseError
+from content_factory.db.generator_texts import save_text
 from content_factory.flows.schedule.flow import scheduled_run
+from content_factory.schemas.database.port import Connection
+from content_factory.schemas.generator.text import TextProvenance
 from content_factory.schemas.steps.settings import StepName
 from content_factory.services.generator import make_text_handler, tick
+
+
+def _recorder(connection: Connection) -> Callable[[TextProvenance], None]:
+    """Bind the provenance insert to the connection already open in the tick.
+
+    A database failure never fails the text item: the card and its sidecar are
+    already on disk. The connection is rolled back best-effort, so the next
+    status update of the tick starts from a clean transaction.
+    """
+
+    def record(provenance: TextProvenance) -> None:
+        try:
+            save_text(connection, provenance)
+        except DatabaseError as ex:
+            logger.bind(
+                run_id=provenance.run_id,
+                profile=provenance.profile,
+                file=provenance.file,
+                error=str(ex),
+                error_type=type(ex).__name__,
+            ).warning("Provenance текста не записана")
+            _rollback(connection, provenance)
+
+    return record
+
+
+def _rollback(connection: Connection, provenance: TextProvenance) -> None:
+    """Roll back the shared connection after a failed provenance insert."""
+    try:
+        connection.rollback()
+    except DatabaseError as ex:
+        logger.bind(
+            run_id=provenance.run_id,
+            profile=provenance.profile,
+            file=provenance.file,
+            error=str(ex),
+            error_type=type(ex).__name__,
+        ).warning("Соединение не откатилось после ошибки provenance")
 
 
 @flow(name="text_batch")
@@ -50,7 +93,7 @@ def text_batch(scheduled_tick: bool | None = None) -> str:
             config=runtime.generator,
             now=datetime.now(UTC),
             scheduled=scheduled,
-            handler=make_text_handler(generator_settings),
+            handler=make_text_handler(generator_settings, record=_recorder(connection)),
         )
     finally:
         connection.close()
