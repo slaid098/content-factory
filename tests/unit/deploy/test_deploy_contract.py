@@ -110,6 +110,15 @@ def test_compose_delivery_contract() -> None:
     assert api["ports"] == ["127.0.0.1:8000:8000"]
 
 
+def test_compose_incidents_directory_contract() -> None:
+    init = _load("compose.yaml")["services"]["init"]
+    command = init["command"][0]
+
+    assert "mkdir -p /app/app_data/incidents" in command
+    assert "chown 10001:10001 /app/app_data/incidents" in command
+    assert "chmod 0750 /app/app_data/incidents" in command
+
+
 def test_compose_omits_security_opt_for_snap_docker() -> None:
     services = _load("compose.yaml")["services"]
 
@@ -185,7 +194,10 @@ def test_prod_dockerfile_bakes_release_identity() -> None:
 def test_prod_dockerfile_copies_the_worker_wrapper() -> None:
     dockerfile = (_ROOT / _PROD_DOCKERFILE).read_text(encoding="utf-8")
 
-    assert "COPY scripts/device_access.py scripts/prefect_worker.py ./scripts/" in dockerfile
+    assert (
+        "COPY scripts/device_access.py scripts/incidents.py scripts/prefect_worker.py ./scripts/"
+        in dockerfile
+    )
 
 
 def test_release_job_contract() -> None:
@@ -447,6 +459,7 @@ def test_prefect_declares_all_deployments() -> None:
         "overlay_batch",
         "profiles_describe",
         "generator_recovery",
+        "content-factory-incidents-prune",
     ]
 
 
@@ -530,3 +543,24 @@ def test_prefect_generator_recovery_deployment_contract() -> None:
 
     module = importlib.import_module("content_factory.flows.generator_recovery.flow")
     assert callable(module.generator_recovery)
+
+
+def test_prefect_incidents_prune_deployment_contract() -> None:
+    deployment = _deployment("content-factory-incidents-prune")
+
+    assert deployment["entrypoint"] == (
+        "src/content_factory/flows/incidents/flow.py:content_factory_incidents_prune"
+    )
+    assert deployment["work_pool"]["name"] == "content-factory"
+    assert deployment["concurrency_limit"] == 1
+    assert deployment["schedules"] == [
+        {
+            "slug": "daily",
+            "cron": "0 4 * * *",
+            "timezone": "UTC",
+            "active": True,
+        }
+    ]
+
+    module = importlib.import_module("content_factory.flows.incidents.flow")
+    assert callable(module.content_factory_incidents_prune)

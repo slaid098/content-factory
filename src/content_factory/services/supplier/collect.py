@@ -35,6 +35,7 @@ from content_factory.schemas.supplier.collect import (
 from content_factory.schemas.supplier.runtime import CycleQuery, SupplierCycle
 from content_factory.schemas.supplier.search import QuerySpec
 from content_factory.schemas.supplier.settings import SupplierConfig
+from content_factory.services.incidents import record_incident
 from content_factory.services.planner.service import plan_production
 from content_factory.services.stock.service import count_general_stock
 from content_factory.services.supplier.cycles import open_cycles
@@ -117,11 +118,7 @@ def collect_window(
     try:
         if time.monotonic() >= deadline:
             return CollectResult(CollectOutcome.DEADLINE, skipped=len(planned))
-        try:
-            open_feed(session)
-        except SupplierError as ex:
-            return _unavailable(ex, profile_id)
-        return _run_window(
+        return _feed_window(
             session,
             queries=queries,
             planned=len(planned),
@@ -130,9 +127,47 @@ def collect_window(
             settings=settings,
             supplier_settings=supplier_settings,
             db_path=db_path,
+            profile_id=profile_id,
         )
     finally:
         _close_own_session(mcp, profile_id, opened.session_id, supplier_settings)
+
+
+def _feed_window(
+    session: McpSession,
+    *,
+    queries: list[CycleQuery],
+    planned: int,
+    deadline: float,
+    runtime: RuntimeConfig,
+    settings: Settings,
+    supplier_settings: SupplierSettings,
+    db_path: Path,
+    profile_id: str,
+) -> CollectResult:
+    """Open the feed and run the window, storing evidence of a feed failure."""
+    try:
+        open_feed(session)
+    except SupplierError as ex:
+        incident_id = _record_browser_incident(
+            session,
+            error=ex,
+            error_class="feed_unavailable",
+            profile_id=profile_id,
+            settings=settings,
+        )
+        return _unavailable(ex, profile_id, incident_id=incident_id)
+    return _run_window(
+        session,
+        queries=queries,
+        planned=planned,
+        deadline=deadline,
+        runtime=runtime,
+        settings=settings,
+        supplier_settings=supplier_settings,
+        db_path=db_path,
+        profile_id=profile_id,
+    )
 
 
 def _idle_window(
@@ -220,6 +255,7 @@ def _run_window(
     settings: Settings,
     supplier_settings: SupplierSettings,
     db_path: Path,
+    profile_id: str,
 ) -> CollectResult:
     """Run the planned queries and journal each one in its cycle row."""
     repo = Repository(db_path)
@@ -260,6 +296,34 @@ def _run_window(
             outcome = CollectOutcome.DEADLINE
             break
 
+    return _window_result(
+        session,
+        outcome=outcome,
+        failure=failure,
+        queries_run=queries_run,
+        planned=planned,
+        links=links,
+        dups=dups,
+        stored=stored,
+        profile_id=profile_id,
+        settings=settings,
+    )
+
+
+def _window_result(
+    session: McpSession,
+    *,
+    outcome: CollectOutcome,
+    failure: SupplierError | None,
+    queries_run: int,
+    planned: int,
+    links: int,
+    dups: int,
+    stored: int,
+    profile_id: str,
+    settings: Settings,
+) -> CollectResult:
+    """Store the evidence of a stopped window and build its result."""
     return CollectResult(
         outcome=outcome,
         queries_run=queries_run,
@@ -268,6 +332,13 @@ def _run_window(
         dups=dups,
         stored=stored,
         error=failure,
+        incident_id=_window_incident(
+            session,
+            outcome=outcome,
+            failure=failure,
+            profile_id=profile_id,
+            settings=settings,
+        ),
     )
 
 
@@ -355,21 +426,28 @@ def _window_outcome(reason: QueryStopReason) -> CollectOutcome:
     return CollectOutcome.MCP_UNAVAILABLE
 
 
-def _unavailable(ex: SupplierError, profile_id: str) -> CollectResult:
+def _unavailable(
+    ex: SupplierError,
+    profile_id: str,
+    *,
+    incident_id: str | None = None,
+) -> CollectResult:
     """Keep the original failure so the flow can classify it.
 
     A network error, an HTTP 429/5xx or a timeout must retry on the next tick
     without a pause, while a real MCP outage and an unavailable search have
     their own pauses. Turning every failure into a synthetic MCP error here
-    would hide those differences from the failure policy.
+    would hide those differences from the failure policy. ``incident_id``
+    names the stored evidence of the same failure, when it was written.
     """
     logger.bind(
         error=ex,
         error_type=type(ex).__name__,
         profile_id=profile_id,
+        incident_id=incident_id,
         outcome=CollectOutcome.MCP_UNAVAILABLE.value,
     ).warning("Вызов MCP прервал окно сборщика")
-    return CollectResult(CollectOutcome.MCP_UNAVAILABLE, error=ex)
+    return CollectResult(CollectOutcome.MCP_UNAVAILABLE, error=ex, incident_id=incident_id)
 
 
 def _busy_window(snapshot: SessionSnapshot, profile_id: str) -> CollectResult | None:
@@ -403,6 +481,107 @@ def _ownership_unproven(opened: OpenedProfile, profile_id: str) -> bool:
 def _active_session(snapshot: SessionSnapshot, profile_id: str) -> BrowserSession | None:
     """Return the session of ``profile_id`` from a snapshot, if any."""
     return next((item for item in snapshot.sessions if item.profile_id == profile_id), None)
+
+
+def _window_incident(
+    session: McpSession,
+    *,
+    outcome: CollectOutcome,
+    failure: SupplierError | None,
+    profile_id: str,
+    settings: Settings,
+) -> str | None:
+    """Store the evidence of a browser failure that stopped the window."""
+    error_class = _incident_class(outcome, failure)
+    if error_class is None:
+        return None
+    error: BaseException | str = failure if failure is not None else "captcha"
+    return _record_browser_incident(
+        session,
+        error=error,
+        error_class=error_class,
+        profile_id=profile_id,
+        settings=settings,
+    )
+
+
+def _incident_class(outcome: CollectOutcome, failure: SupplierError | None) -> str | None:
+    """Map the stopped window to its incident class, or ``None``."""
+    if outcome is CollectOutcome.CAPTCHA:
+        return "captcha"
+    if outcome is CollectOutcome.MCP_UNAVAILABLE and failure is not None:
+        if "поиск недоступен" in str(failure).lower():
+            return "search_unavailable"
+        return "browser_error"
+    return None
+
+
+def _record_browser_incident(
+    session: McpSession,
+    *,
+    error: BaseException | str,
+    error_class: str,
+    profile_id: str,
+    settings: Settings,
+) -> str | None:
+    """Collect page facts and store one incident before the session closes.
+
+    Every evidence operation is best-effort: a failed screenshot or page
+    fact must not change the outcome of the window and must not prevent the
+    profile from being closed. Storage itself is wrapped once more so even a
+    broken capsule cannot replace the original browser error.
+    """
+    screenshot = _page_screenshot(session)
+    url = _page_url(session)
+    title = _page_title(session)
+    try:
+        return record_incident(
+            error=error,
+            error_class=error_class,
+            profile_id=profile_id,
+            screenshot=screenshot,
+            url=url,
+            title=title,
+            settings=settings,
+        )
+    except Exception as ex:
+        logger.bind(error_type=type(ex).__name__).warning(
+            "Не удалось записать инцидент браузера: {}", ex
+        )
+        return None
+
+
+def _page_screenshot(session: McpSession) -> bytes | None:
+    """Take a screenshot without letting a failure escape."""
+    try:
+        return session.screenshot()
+    except Exception as ex:
+        logger.bind(error_type=type(ex).__name__).warning(
+            "Не удалось снять скриншот для инцидента: {}", ex
+        )
+        return None
+
+
+def _page_url(session: McpSession) -> str | None:
+    """Read the current URL without letting a failure escape."""
+    try:
+        return session.url()
+    except Exception as ex:
+        logger.bind(error_type=type(ex).__name__).warning(
+            "Не удалось прочитать URL для инцидента: {}", ex
+        )
+        return None
+
+
+def _page_title(session: McpSession) -> str | None:
+    """Read the page title without letting a failure escape."""
+    try:
+        return session.title()
+    except Exception as ex:
+        logger.bind(error_type=type(ex).__name__).warning(
+            "Не удалось прочитать заголовок для инцидента: {}", ex
+        )
+        return None
 
 
 def _close_own_session(

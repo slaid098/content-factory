@@ -165,7 +165,13 @@ def _apply_outcome(
     and must not turn into a synthetic MCP pause.
     """
     if result.outcome is CollectOutcome.CAPTCHA:
-        _record_captcha(db_path, settings=settings, runtime=runtime, now=now)
+        _record_captcha(
+            db_path,
+            settings=settings,
+            runtime=runtime,
+            now=now,
+            incident_id=result.incident_id,
+        )
     elif result.outcome is CollectOutcome.DONE:
         _record_recovery(db_path, now)
     elif result.outcome is CollectOutcome.MCP_UNAVAILABLE and result.error is not None:
@@ -176,6 +182,7 @@ def _apply_outcome(
             settings=settings,
             runtime=runtime,
             now=now,
+            incident_id=result.incident_id,
         )
 
 
@@ -185,6 +192,7 @@ def _record_captcha(
     settings: Settings,
     runtime: RuntimeConfig,
     now: datetime,
+    incident_id: str | None = None,
 ) -> None:
     """Pause the collector and alert with the current captcha streak."""
     connection = connect(db_path)
@@ -204,6 +212,7 @@ def _record_captcha(
         settings=settings,
         runtime=runtime,
         now=now,
+        incident_id=incident_id,
     )
 
 

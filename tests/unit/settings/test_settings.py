@@ -14,12 +14,14 @@ from content_factory.config.settings import (
     get_settings,
     load_settings,
     load_supplier_settings,
+    prepare_data_dirs,
 )
 from content_factory.constants import (
     ARCHIVE_DIR,
     CONFIG_DIR,
     CONTENT_DIR,
     DB_DIR,
+    INCIDENTS_DIR,
     QUERIES_DIR,
 )
 from content_factory.exceptions import ConfigError
@@ -42,6 +44,8 @@ _ENV_NAMES = (
     "CONTENT_FACTORY_LOG_LEVEL",
     "CONTENT_FACTORY_DELIVERY_TOKEN",
     "CONTENT_FACTORY_DELIVERY_RETENTION_HOURS",
+    "CONTENT_FACTORY_INCIDENTS_DATA_DIR",
+    "CONTENT_FACTORY_INCIDENTS_RETENTION_DAYS",
     "TELEGRAM_BOT_TOKEN",
     "TELEGRAM_CHAT_ID",
 )
@@ -92,6 +96,8 @@ def test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.telegram_chat_id is None
     assert settings.delivery_token is None
     assert settings.delivery_retention_hours == 24
+    assert settings.incidents_data_dir is None
+    assert settings.incidents_retention_days == 14
 
 
 def test_environment_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -199,7 +205,7 @@ def test_load_settings_creates_data_directories(
     settings = load_settings()
 
     assert settings.data_dir == data_dir
-    for name in (CONFIG_DIR, DB_DIR, CONTENT_DIR, ARCHIVE_DIR, QUERIES_DIR):
+    for name in (CONFIG_DIR, DB_DIR, CONTENT_DIR, ARCHIVE_DIR, QUERIES_DIR, INCIDENTS_DIR):
         assert (data_dir / name).is_dir()
 
 
@@ -438,3 +444,53 @@ def test_build_supplier_config_merges_env_runtime_and_paths(tmp_path: Path) -> N
     assert cfg.db_path == tmp_path / "db.sqlite3"
     assert cfg.content_dir == tmp_path / "content" / "ru"
     assert cfg.language == "ru"
+
+
+def test_incidents_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_env(monkeypatch)
+
+    settings = Settings()
+
+    assert settings.incidents_data_dir is None
+    assert settings.incidents_retention_days == 14
+
+
+def test_blank_incidents_data_dir_becomes_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("CONTENT_FACTORY_INCIDENTS_DATA_DIR", "   ")
+
+    assert Settings().incidents_data_dir is None
+
+
+def test_incidents_data_dir_is_read_as_a_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("CONTENT_FACTORY_INCIDENTS_DATA_DIR", str(tmp_path / "custom"))
+
+    assert Settings().incidents_data_dir == tmp_path / "custom"
+
+
+@pytest.mark.parametrize("value", ["0", "3651"])
+def test_incidents_retention_days_is_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+    value: str,
+) -> None:
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("CONTENT_FACTORY_INCIDENTS_RETENTION_DAYS", value)
+
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_prepare_data_dirs_creates_the_incidents_directory(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _clear_env(monkeypatch)
+    settings = Settings(data_dir=tmp_path / "data")
+
+    prepare_data_dirs(settings)
+
+    assert (tmp_path / "data" / INCIDENTS_DIR).is_dir()

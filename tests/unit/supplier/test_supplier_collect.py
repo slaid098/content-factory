@@ -42,6 +42,11 @@ _DB = Path("db") / "db.sqlite3"
 class FakePage:
     def __init__(self) -> None:
         self.navigations: list[str] = []
+        self.events: list[str] = []
+        self.screenshot_bytes = b"\x89PNG\r\n\x1a\nscreenshot"
+        self.url_value = "https://www.tiktok.com/"
+        self.title_value = "TikTok"
+        self.fail_evidence: set[str] = set()
 
     def navigate(
         self,
@@ -50,6 +55,24 @@ class FakePage:
         timeout_ms: int | None = None,
     ) -> None:
         self.navigations.append(url)
+
+    def screenshot(self) -> bytes:
+        self.events.append("screenshot")
+        if "screenshot" in self.fail_evidence:
+            raise SupplierError("screenshot failed")
+        return self.screenshot_bytes
+
+    def url(self) -> str:
+        self.events.append("url")
+        if "url" in self.fail_evidence:
+            raise SupplierError("url failed")
+        return self.url_value
+
+    def title(self) -> str:
+        self.events.append("title")
+        if "title" in self.fail_evidence:
+            raise SupplierError("title failed")
+        return self.title_value
 
 
 class FakeMcp:
@@ -671,3 +694,217 @@ def test_duplicate_video_is_not_stored_twice(tmp_path: Path) -> None:
     assert row["count"] == 1
     assert row["cycle_id"] == 7
     assert row["status"] == STATUS_FOUND
+
+
+def _capture_incidents(
+    monkeypatch: pytest.MonkeyPatch,
+    mcp: FakeMcp,
+    incident_id: str = "incident-1",
+) -> list[dict[str, object]]:
+    """Capture incident call arguments and prove the session is still open."""
+    calls: list[dict[str, object]] = []
+
+    def fake_record(**kwargs: object) -> str:
+        assert mcp.count("close_profile") == 0
+        calls.append(kwargs)
+        return incident_id
+
+    monkeypatch.setattr(module, "record_incident", fake_record)
+    return calls
+
+
+def test_open_feed_failure_writes_a_feed_incident(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_cycle(tmp_path / _DB, ["первый"], opened_at=_NOW)
+    mcp = FakeMcp()
+
+    def fail_feed(session: object) -> None:
+        raise SupplierError("feed did not open")
+
+    monkeypatch.setattr(module, "open_feed", fail_feed)
+    calls = _capture_incidents(monkeypatch, mcp)
+
+    result = _collect(tmp_path, monkeypatch, mcp)
+
+    assert result.outcome is CollectOutcome.MCP_UNAVAILABLE
+    assert result.incident_id == "incident-1"
+    assert isinstance(result.error, SupplierError)
+    assert str(result.error) == "feed did not open"
+    assert calls[0]["error_class"] == "feed_unavailable"
+    assert calls[0]["screenshot"] == mcp.page.screenshot_bytes
+    assert calls[0]["url"] == "https://www.tiktok.com/"
+    assert calls[0]["title"] == "TikTok"
+    assert mcp.page.events == ["screenshot", "url", "title"]
+    assert mcp.count("close_profile") == 1
+
+
+def test_captcha_writes_a_captcha_incident(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_cycle(tmp_path / _DB, ["первый", "второй"], opened_at=_NOW)
+    monkeypatch.setattr(
+        module,
+        "run_cycle_query",
+        lambda *args, **kwargs: QueryOutcome(stop_reason=QueryStopReason.CAPTCHA),
+    )
+    mcp = FakeMcp()
+    calls = _capture_incidents(monkeypatch, mcp)
+
+    result = _collect(tmp_path, monkeypatch, mcp)
+
+    assert result.outcome is CollectOutcome.CAPTCHA
+    assert result.incident_id == "incident-1"
+    assert len(calls) == 1
+    assert calls[0]["error_class"] == "captcha"
+    assert calls[0]["error"] == "captcha"
+
+
+def test_unavailable_search_writes_a_search_incident(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_cycle(tmp_path / _DB, ["первый"], opened_at=_NOW)
+    error = SupplierError("поиск недоступен: поле поиска не появилось")
+    monkeypatch.setattr(
+        module,
+        "run_cycle_query",
+        lambda *args, **kwargs: QueryOutcome(stop_reason=QueryStopReason.ERROR, error=error),
+    )
+    mcp = FakeMcp()
+    calls = _capture_incidents(monkeypatch, mcp)
+
+    result = _collect(tmp_path, monkeypatch, mcp)
+
+    assert result.outcome is CollectOutcome.MCP_UNAVAILABLE
+    assert result.incident_id == "incident-1"
+    assert calls[0]["error_class"] == "search_unavailable"
+    assert calls[0]["error"] is error
+
+
+def test_other_query_error_writes_a_browser_incident(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_cycle(tmp_path / _DB, ["первый"], opened_at=_NOW)
+    error = SupplierError("MCP call failed: POST /dom -> connection error")
+    monkeypatch.setattr(
+        module,
+        "run_cycle_query",
+        lambda *args, **kwargs: QueryOutcome(stop_reason=QueryStopReason.ERROR, error=error),
+    )
+    mcp = FakeMcp()
+    calls = _capture_incidents(monkeypatch, mcp)
+
+    result = _collect(tmp_path, monkeypatch, mcp)
+
+    assert result.incident_id == "incident-1"
+    assert calls[0]["error_class"] == "browser_error"
+    assert calls[0]["error"] is error
+
+
+def test_quiet_outcomes_do_not_write_an_incident(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        module,
+        "record_incident",
+        lambda **kwargs: calls.append(kwargs) or "incident-1",
+    )
+    busy = FakeMcp(before=[BrowserSession("profile-1", "partner")])
+    seed_cycle(tmp_path / _DB, ["первый"], opened_at=_NOW)
+
+    busy_result = _collect(tmp_path, monkeypatch, busy)
+
+    assert busy_result.outcome is CollectOutcome.PROFILE_BUSY
+    assert busy_result.incident_id is None
+    assert calls == []
+
+
+def test_no_queries_and_deadline_do_not_write_an_incident(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        module,
+        "record_incident",
+        lambda **kwargs: calls.append(kwargs) or "incident-1",
+    )
+
+    no_queries = module.collect_window(
+        runtime=make_runtime(),
+        settings=_settings(tmp_path),
+        supplier_settings=make_supplier_settings(),
+        now=_NOW,
+    )
+
+    assert no_queries.outcome is CollectOutcome.NO_QUERIES
+    assert no_queries.incident_id is None
+    assert calls == []
+
+    seed_cycle(tmp_path / _DB, ["первый", "второй"], opened_at=_NOW)
+    monkeypatch.setattr(module.time, "monotonic", lambda: 100.0)
+    deadline = _collect(
+        tmp_path,
+        monkeypatch,
+        FakeMcp(),
+        runtime=make_runtime(session=SessionConfig(queries=5, duration=0.0)),
+    )
+
+    assert deadline.outcome is CollectOutcome.DEADLINE
+    assert deadline.incident_id is None
+    assert calls == []
+
+
+def test_record_failure_does_not_change_the_window_outcome(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_cycle(tmp_path / _DB, ["первый"], opened_at=_NOW)
+    mcp = FakeMcp()
+
+    def fail_feed(session: object) -> None:
+        raise SupplierError("feed did not open")
+
+    def fail_record(**kwargs: object) -> str:
+        raise RuntimeError("storage down")
+
+    monkeypatch.setattr(module, "open_feed", fail_feed)
+    monkeypatch.setattr(module, "record_incident", fail_record)
+
+    result = _collect(tmp_path, monkeypatch, mcp)
+
+    assert result.outcome is CollectOutcome.MCP_UNAVAILABLE
+    assert result.incident_id is None
+    assert isinstance(result.error, SupplierError)
+    assert str(result.error) == "feed did not open"
+    assert mcp.count("close_profile") == 1
+
+
+def test_screenshot_failure_does_not_change_the_window_outcome(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_cycle(tmp_path / _DB, ["первый"], opened_at=_NOW)
+    mcp = FakeMcp()
+    mcp.page.fail_evidence = {"screenshot", "url"}
+
+    def fail_feed(session: object) -> None:
+        raise SupplierError("feed did not open")
+
+    monkeypatch.setattr(module, "open_feed", fail_feed)
+    calls = _capture_incidents(monkeypatch, mcp)
+
+    result = _collect(tmp_path, monkeypatch, mcp)
+
+    assert result.outcome is CollectOutcome.MCP_UNAVAILABLE
+    assert result.incident_id == "incident-1"
+    assert calls[0]["screenshot"] is None
+    assert calls[0]["url"] is None
+    assert calls[0]["title"] == "TikTok"
+    assert mcp.count("close_profile") == 1

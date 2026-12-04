@@ -206,3 +206,75 @@ def test_collect_flow_does_not_invent_an_mcp_pause_without_an_exception(
 
     assert _flow_state(tmp_path, "collect") is None
     assert alerts == []
+
+
+def _alert_texts(
+    monkeypatch: pytest.MonkeyPatch,
+    data_dir: Path,
+    result: CollectResult,
+) -> list[str]:
+    """Run one flow result and collect the alert texts it sends."""
+    _patch(monkeypatch, data_dir, result)
+    texts: list[str] = []
+    now = datetime.now(UTC)
+
+    def send(kind: AlertKind, text: str, **kwargs: object) -> datetime:
+        texts.append(text)
+        return now
+
+    monkeypatch.setattr(alerting, "send_critical", send)
+    module.collect.fn()
+    return texts
+
+
+def test_alert_starts_with_the_project_without_an_incident(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    texts = _alert_texts(
+        monkeypatch,
+        tmp_path,
+        CollectResult(
+            CollectOutcome.MCP_UNAVAILABLE,
+            error=SupplierError("поиск недоступен: поле поиска не появилось"),
+        ),
+    )
+
+    assert len(texts) == 1
+    assert texts[0].startswith("Content Factory\n")
+    assert texts[0].splitlines()[1] == "причина: поиск недоступен"
+
+
+def test_alert_names_the_stored_incident(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    incident_id = "20260102T030405000000Z-abcdef12"
+    texts = _alert_texts(
+        monkeypatch,
+        tmp_path,
+        CollectResult(
+            CollectOutcome.MCP_UNAVAILABLE,
+            error=SupplierError("поиск недоступен: поле поиска не появилось"),
+            incident_id=incident_id,
+        ),
+    )
+
+    assert len(texts) == 1
+    assert texts[0].startswith(f"Content Factory · инцидент {incident_id}\n")
+
+
+def test_captcha_alert_names_the_stored_incident(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    incident_id = "20260102T030405000000Z-abcdef12"
+    texts = _alert_texts(
+        monkeypatch,
+        tmp_path,
+        CollectResult(CollectOutcome.CAPTCHA, incident_id=incident_id),
+    )
+
+    assert len(texts) == 1
+    assert texts[0].startswith(f"Content Factory · инцидент {incident_id}\n")
+    assert texts[0].splitlines()[1] == "причина: капча"

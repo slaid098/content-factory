@@ -61,6 +61,7 @@ def apply_failure(
     settings: Settings,
     runtime: RuntimeConfig,
     now: datetime,
+    incident_id: str | None = None,
 ) -> FailureAction:
     """Map one crashed tick to its pause and alert.
 
@@ -71,6 +72,7 @@ def apply_failure(
         settings: Settings with the bot token and the target chat.
         runtime: Runtime limits with the tick interval and alert cooldown.
         now: Current aware UTC time.
+        incident_id: Stored incident of the same failure, if any.
 
     Returns:
         The action that was applied; a network retry has no pause and no
@@ -82,7 +84,15 @@ def apply_failure(
     finally:
         connection.close()
     action = classify_failure(error, captcha_streak=state.captcha_streak)
-    apply_action(db_path, flow, action=action, settings=settings, runtime=runtime, now=now)
+    apply_action(
+        db_path,
+        flow,
+        action=action,
+        settings=settings,
+        runtime=runtime,
+        now=now,
+        incident_id=incident_id,
+    )
     return action
 
 
@@ -95,12 +105,13 @@ def apply_action(
     runtime: RuntimeConfig,
     now: datetime,
     delta: int = 0,
+    incident_id: str | None = None,
 ) -> None:
     """Store the pause of ``flow`` and send its alert, if the policy asks.
 
     The pause and the alert share one connection. The alert text always names
-    the cause, the last success, the delta and the next run, so an operator
-    can judge the tick without opening the logs.
+    the project, the cause, the last success, the delta and the next run, so
+    an operator can judge the tick without opening the logs.
 
     Args:
         db_path: Path to the operational database.
@@ -110,6 +121,7 @@ def apply_action(
         runtime: Runtime limits with the tick interval and alert cooldown.
         now: Current aware UTC time.
         delta: Change against the previous tick for the alert text.
+        incident_id: Stored incident of the same failure, if any.
     """
     interval = action.pause_seconds if action.pause_seconds > 0 else runtime.run.interval
     next_run_at = now + timedelta(seconds=interval)
@@ -146,6 +158,7 @@ def apply_action(
                 settings=settings,
                 runtime=runtime,
                 now=now,
+                incident_id=incident_id,
             )
             save_state(connection, state)
     finally:
