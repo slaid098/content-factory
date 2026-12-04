@@ -49,14 +49,30 @@ class MissingSource(GeneratorError):
 def make_text_handler(
     settings: GeneratorSettings,
 ) -> Callable[[_Profile, QueueItem, Path], Path | None]:
-    """Build the per-item text work with one writer, judge and random source."""
-    writer = texts.TextClient(settings)
+    """Build the per-item text work with a writer, judge and random source.
+
+    The writer model is ``GENERATOR_MODEL`` unless the profile names its own
+    ``text_model``. The judge model stays global: one gate must score every
+    profile by the same rules.
+    """
+    default_writer = texts.TextClient(settings)
     judge = texts.TextClient(settings, model=settings.judge_model, temperature=0.0)
     rng = random.Random()  # noqa: S311 — prompt variety, not secrets
+    writers: dict[str, texts.TextClient] = {}
+
+    def writer_for(profile: _Profile) -> texts.TextClient:
+        model = profile.text_model
+        if model is None or model == settings.model:
+            return default_writer
+        writer = writers.get(model)
+        if writer is None:
+            writer = texts.TextClient(settings, model=model)
+            writers[model] = writer
+        return writer
 
     def write(profile: _Profile, item: QueueItem, run_dir: Path) -> None:
         gate = jade.card_gate(profile, judge) if profile.jade else None
-        write_text(profile, item, run_dir, writer, gate, rng)
+        write_text(profile, item, run_dir, writer_for(profile), gate, rng)
 
     return write
 

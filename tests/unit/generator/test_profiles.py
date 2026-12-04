@@ -53,6 +53,13 @@ def test_profile_uses_shared_workflow_and_shared_font(tmp_path: Path) -> None:
     assert profile.font.name == "arialbd.ttf"
     assert profile.audio_tracks[0].name == "neutral_1.mp3"
     assert profile.negative_prompt == "blurry, low quality"
+    assert profile.text_model is None
+
+
+def test_profile_reads_its_own_text_model(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles", extra={"text_model": "ergo"})
+
+    assert profile.text_model == "ergo"
 
 
 def test_profile_workflow_overrides_shared_one(tmp_path: Path) -> None:

@@ -198,8 +198,8 @@ def test_make_text_handler_uses_the_jade_gate_only_for_a_jade_profile(
             {"profile": profile, "item": item, "run_dir": run_dir, "writer": writer, "gate": gate}
         ),
     )
-    handler = postprocess.make_text_handler(SimpleNamespace(judge_model="judge"))
-    profile = SimpleNamespace(jade=True)
+    handler = postprocess.make_text_handler(SimpleNamespace(model="writer", judge_model="judge"))
+    profile = SimpleNamespace(jade=True, text_model=None)
     item = object()
 
     handler(profile, item, Path("/tmp/run"))
@@ -222,11 +222,44 @@ def test_make_text_handler_skips_the_gate_without_the_flag(
         "write_text",
         lambda profile, item, run_dir, writer, gate, rng: gates.append(gate),
     )
-    handler = postprocess.make_text_handler(SimpleNamespace(judge_model="judge"))
+    handler = postprocess.make_text_handler(SimpleNamespace(model="writer", judge_model="judge"))
 
-    handler(SimpleNamespace(jade=False), object(), Path("/tmp/run"))
+    handler(SimpleNamespace(jade=False, text_model=None), object(), Path("/tmp/run"))
 
     assert gates == [None]
+
+
+def test_make_text_handler_uses_the_profile_writer_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[str | None] = []
+    default = object()
+    judge = object()
+    override = object()
+    by_model = {None: default, "judge": judge, "ergo": override}
+
+    def client(*args: object, **kwargs: object) -> object:
+        del args
+        model = kwargs.get("model")
+        created.append(model if isinstance(model, str) else None)
+        return by_model[model if isinstance(model, str) else None]
+
+    monkeypatch.setattr(postprocess.texts, "TextClient", client)
+    monkeypatch.setattr(postprocess.jade, "card_gate", lambda *args: None)
+    seen: list[object] = []
+    monkeypatch.setattr(
+        postprocess,
+        "write_text",
+        lambda profile, item, run_dir, writer, gate, rng: seen.append(writer),
+    )
+    handler = postprocess.make_text_handler(SimpleNamespace(model="writer", judge_model="judge"))
+
+    handler(SimpleNamespace(jade=False, text_model="ergo"), object(), Path("/tmp/run"))
+    handler(SimpleNamespace(jade=False, text_model="ergo"), object(), Path("/tmp/run"))
+    handler(SimpleNamespace(jade=False, text_model=None), object(), Path("/tmp/run"))
+
+    assert seen == [override, override, default]
+    assert created == [None, "judge", "ergo"]
 
 
 def test_make_assembly_handler_sends_a_video_to_assemble_video(
