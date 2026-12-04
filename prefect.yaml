@@ -166,3 +166,15 @@ deployments:
         timezone: UTC
         active: true
     concurrency_limit: 1
+
+  - name: content-factory-incidents-prune
+    description: "Уборка инцидентов браузера: 14 дней и лимит записей"
+    entrypoint: src/content_factory/flows/incidents/flow.py:content_factory_incidents_prune
+    work_pool:
+      name: content-factory
+    schedules:
+      - slug: daily
+        cron: "0 4 * * *"
+        timezone: UTC
+        active: true
+    concurrency_limit: 1

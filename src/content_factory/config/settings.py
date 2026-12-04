@@ -17,6 +17,7 @@ from content_factory.constants import (
     CONTENT_DIR,
     DB_DIR,
     GENERATED_DIR,
+    INCIDENTS_DIR,
     PREVIEW_DIR,
     QUERIES_DIR,
 )
@@ -53,6 +54,8 @@ class Settings(BaseSettings):
     telegram_chat_id: str | None = Field(default=None, validation_alias="TELEGRAM_CHAT_ID")
     delivery_token: str | None = None
     delivery_retention_hours: int = Field(default=24, ge=1)
+    incidents_data_dir: Path | None = None
+    incidents_retention_days: int = Field(default=14, ge=1, le=3650)
     database_url: SecretStr | None = None
     device_gate_enabled: bool = True
     device_link_ttl_hours: int = Field(default=24, ge=1, le=720)
@@ -66,6 +69,11 @@ class Settings(BaseSettings):
     @classmethod
     def _expand_user(cls, value: Path) -> Path:
         return value.expanduser()
+
+    @field_validator("incidents_data_dir")
+    @classmethod
+    def _expand_incidents_dir(cls, value: Path | None) -> Path | None:
+        return None if value is None else value.expanduser()
 
     @field_validator("git_sha", mode="before")
     @classmethod
@@ -89,6 +97,7 @@ class Settings(BaseSettings):
         "telegram_chat_id",
         "delivery_token",
         "built_at",
+        "incidents_data_dir",
         mode="before",
     )
     @classmethod
@@ -333,6 +342,7 @@ def _ensure_directories(data_dir: Path) -> None:
         QUERIES_DIR,
         GENERATED_DIR,
         PREVIEW_DIR,
+        INCIDENTS_DIR,
     ):
         path = data_dir / name
         try:

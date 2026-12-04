@@ -379,6 +379,13 @@ check_id = "one_public_class_per_file"
 path = "src/content_factory/schemas/device_trust/models.py"
 reason = "issue #145 фиксирует DeviceStatus и три DTO в одном модуле"
 
+# Контракт issue #257 фиксирует IncidentMeta и StoredIncident в одном модуле
+# schemas/incidents/store.py: это запись meta.json и её разобранный вид.
+[[tool.audit.ignore]]
+check_id = "one_public_class_per_file"
+path = "src/content_factory/schemas/incidents/store.py"
+reason = "issue #257 фиксирует IncidentMeta и StoredIncident в одном модуле схем"
+
 # Очередь уникализатора — инфраструктурный адаптер: connect(), репозиторий
 # источников и обработка DatabaseError. ORM-моделей и обхода слоя здесь нет;
 # сервисного entry service.py у капсулы нет, вход — CLI main.py.

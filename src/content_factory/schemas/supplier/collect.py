@@ -53,7 +53,8 @@ class CollectResult:
     so the flow journal shows how much of the window survived. ``error`` is
     the original failure of an unavailable window; ``None`` means the step
     stopped without an exception (enough stock, no queries, a busy profile or
-    a deadline).
+    a deadline). ``incident_id`` names the stored browser incident, when one
+    was written before the session closed.
     """
 
     outcome: CollectOutcome
@@ -63,6 +64,7 @@ class CollectResult:
     dups: int = 0
     stored: int = 0
     error: SupplierError | None = None
+    incident_id: str | None = None
 
 
 __all__ = [

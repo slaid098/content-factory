@@ -83,11 +83,13 @@ def alert_result(
     settings: Settings,
     runtime: RuntimeConfig,
     now: datetime,
+    incident_id: str | None = None,
 ) -> RuntimeState:
     """Send the four-part alert of a failed or paused tick.
 
-    The text always names the cause, the last success, the delta and the next
-    run, so an operator can judge the tick without opening the logs.
+    The text always names the project, the cause, the last success, the delta
+    and the next run, so an operator can judge the tick without opening the
+    logs. A stored incident adds its id to the first line.
 
     Args:
         connection: Open connection to the operational database.
@@ -100,6 +102,7 @@ def alert_result(
         settings: Settings with the bot token and the target chat.
         runtime: Runtime limits with the alert cooldown.
         now: Current aware UTC time.
+        incident_id: Stored incident of the same failure, if one was written.
 
     Returns:
         The state with the alert stamp, or the same state when there was
@@ -107,8 +110,12 @@ def alert_result(
     """
     if kind is None:
         return state
+    header = "Content Factory"
+    if incident_id is not None:
+        header = f"{header} · инцидент {incident_id}"
     last_success = last_success_at.isoformat() if last_success_at is not None else "нет"
     text = (
+        f"{header}\n"
         f"причина: {reason}\n"
         f"последний успех: {last_success}\n"
         f"дельта: {delta:+d}\n"
