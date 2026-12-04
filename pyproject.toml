@@ -12,6 +12,10 @@ license = { text = "MIT" }
 authors = [{ name = "slaid098" }]
 dependencies = [
   "fastapi>=0.115",
+  # FastAPI 0.165.1 вызывает _logs.get_logger(name, version, provider),
+  # а в opentelemetry-api 1.46.0 сигнатура сузилась до одного аргумента:
+  # API падает с 500 на каждом запросе. Держим совместимую ветку.
+  "opentelemetry-api<1.46",
   "uvicorn[standard]>=0.32",
   "prefect>=3.6,<3.7",
   # Prefect 3.6 импортирует backport на Python 3.12, но не объявляет его
