@@ -9,7 +9,6 @@ does not look idle.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import cast
 
 from content_factory.db.connection import Connection
 from content_factory.schemas.supplier.runtime import FlowState
@@ -69,7 +68,7 @@ def read_flow_state(conn: Connection, flow: str) -> FlowState | None:
         pause_reason=_optional_str(row["pause_reason"]),
         last_success_at=_parse_time(row["last_success_at"]),
         empty_streak=int(row["empty_streak"] or 0),
-        updated_at=cast(datetime, _parse_time(row["updated_at"])),
+        updated_at=_required_time(row["updated_at"]),
     )
 
 
@@ -135,6 +134,17 @@ def _optional_str(value: object) -> str | None:
 def _parse_time(value: object) -> datetime | None:
     """Parse an ISO 8601 timestamp stored in the database."""
     return datetime.fromisoformat(str(value)) if value is not None else None
+
+
+def _required_time(value: object) -> datetime:
+    """Parse a timestamp the schema guarantees to be present.
+
+    Raises:
+        ValueError: The stored value is ``NULL`` or not an ISO 8601 time.
+    """
+    if value is None:
+        raise ValueError("flow_state.updated_at is NULL despite migration 0016")
+    return datetime.fromisoformat(str(value))
 
 
 __all__ = ["mark_success", "pause_flow", "read_flow_state", "resume_flow"]

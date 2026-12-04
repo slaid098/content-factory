@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -349,3 +350,117 @@ def test_generator_texts_migration_creates_the_table_and_is_idempotent(
         "idx_generator_texts_stem",
         "idx_generator_texts_profile_created",
     } <= indexes
+
+
+@pytest.mark.parametrize("column", ["cycle_id", "language", "query"])
+def test_supplier_cycle_queries_rejects_a_null_key(
+    tmp_path: Path,
+    column: str,
+) -> None:
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    values: dict[str, object] = {"cycle_id": 1, "language": "ru", "query": "q"}
+    values[column] = None
+    try:
+        assert "0016" in applied_versions(connection)
+        with pytest.raises(IntegrityError):
+            connection.execute(
+                "INSERT INTO supplier_cycle_queries (cycle_id, language, query) VALUES (?, ?, ?)",
+                (values["cycle_id"], values["language"], values["query"]),
+            )
+    finally:
+        connection.close()
+
+
+def test_flow_state_requires_updated_at(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        with pytest.raises(IntegrityError):
+            connection.execute(
+                "INSERT INTO flow_state (flow) VALUES (?)",
+                ("collect",),
+            )
+    finally:
+        connection.close()
+
+
+def test_not_null_migration_keeps_legacy_rows_and_rebuilds_strict_tables(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "db" / "db.sqlite3"
+    connection = connect(db_path)
+    try:
+        connection.execute("DROP TABLE supplier_cycle_queries")
+        connection.execute("DROP TABLE flow_state")
+        connection.commit()
+        legacy = importlib.import_module("content_factory.db.migrations.0012_supplier_runtime")
+        legacy.apply(connection)
+        indexes = importlib.import_module(
+            "content_factory.db.migrations.0013_supplier_cycle_indexes"
+        )
+        indexes.apply(connection)
+        connection.execute(
+            "INSERT INTO supplier_cycle_queries (cycle_id, language, query, links) "
+            "VALUES (?, ?, ?, ?)",
+            (7, "ru", "q", 3),
+        )
+        connection.execute(
+            "INSERT INTO flow_state (flow, empty_streak, updated_at) VALUES (?, ?, NULL)",
+            ("collect", 2),
+        )
+        connection.commit()
+
+        migration = importlib.import_module(
+            "content_factory.db.migrations.0016_not_null_cycle_keys"
+        )
+        migration.apply(connection)
+        migration.apply(connection)
+        connection.commit()
+
+        query = connection.execute(
+            "SELECT cycle_id, language, query, links FROM supplier_cycle_queries"
+        ).fetchone()
+        assert query is not None
+        assert (query[0], query[1], query[2], query[3]) == (7, "ru", "q", 3)
+
+        state = connection.execute(
+            "SELECT empty_streak, updated_at FROM flow_state WHERE flow = ?",
+            ("collect",),
+        ).fetchone()
+        assert state is not None
+        assert state[0] == 2
+        assert state[1] is not None
+        assert datetime.fromisoformat(str(state[1])).tzinfo is not None
+
+        rebuilt_indexes = {
+            str(row["name"])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            ).fetchall()
+        }
+    finally:
+        connection.close()
+
+    assert "idx_supplier_cycle_queries_lookup" in rebuilt_indexes
+
+
+def test_not_null_migration_refuses_null_cycle_keys(tmp_path: Path) -> None:
+    db_path = tmp_path / "db" / "db.sqlite3"
+    connection = connect(db_path)
+    try:
+        connection.execute("DROP TABLE supplier_cycle_queries")
+        connection.commit()
+        legacy = importlib.import_module("content_factory.db.migrations.0012_supplier_runtime")
+        legacy.apply(connection)
+        connection.execute(
+            "INSERT INTO supplier_cycle_queries (cycle_id, language, query) VALUES (NULL, ?, ?)",
+            ("ru", "q"),
+        )
+        connection.commit()
+
+        migration = importlib.import_module(
+            "content_factory.db.migrations.0016_not_null_cycle_keys"
+        )
+        with pytest.raises(DatabaseError, match="NULL в ключе"):
+            migration.apply(connection)
+    finally:
+        connection.close()
