@@ -11,6 +11,7 @@ import yaml
 from tests.unit.generator.helpers import fixture_profile, make_profile
 
 from content_factory.exceptions.generator import ProfileError
+from content_factory.schemas.generator.jade import FLOORS, JadeSettings
 from content_factory.schemas.generator.pipeline import ArtifactKind, Layer
 from content_factory.services.generator.profiles import (
     _alpha,
@@ -132,9 +133,78 @@ def test_jade_gate_is_off_by_default_and_opt_in(tmp_path: Path) -> None:
     root = tmp_path / "profiles"
     make_profile(root, name="dating/profile_2")
     make_profile(root, name="psychology/profile_9", extra={"jade": True, "niche": "psychology"})
+    make_profile(root, name="dating/profile_3", extra={"jade": {}})
 
-    assert load_profile("dating/profile_2", root).jade is False
-    assert load_profile("psychology/profile_9", root).jade is True
+    assert load_profile("dating/profile_2", root).jade is None
+    assert load_profile("psychology/profile_9", root).jade == JadeSettings()
+    assert load_profile("dating/profile_3", root).jade == JadeSettings()
+
+
+def test_jade_false_disables_the_gate(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(root, extra={"jade": False})
+
+    assert load_profile("dating/profile_2", root).jade is None
+
+
+def test_jade_mapping_reads_every_override(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(
+        root,
+        extra={
+            "jade": {
+                "rubric": "jade_rubric.txt",
+                "pass_score": 85,
+                "floors": {"hook": 7},
+                "model": " clef:27b ",
+            }
+        },
+    )
+    directory = root / "dating" / "profile_2"
+    (directory / "jade_rubric.txt").write_text("Оцени по своим правилам.\n", encoding="utf-8")
+
+    settings = load_profile("dating/profile_2", root).jade
+
+    assert settings is not None
+    assert settings.rubric == "Оцени по своим правилам."
+    assert settings.pass_score == 85
+    assert settings.floors == {**FLOORS, "hook": 7}
+    assert settings.model == "clef:27b"
+
+
+def test_jade_rubric_null_keeps_the_builtin_text(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(root, extra={"jade": {"rubric": None}})
+
+    settings = load_profile("dating/profile_2", root).jade
+
+    assert settings is not None
+    assert settings.rubric is None
+
+
+def test_jade_floors_and_threshold_accept_their_bounds(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(root, extra={"jade": {"pass_score": 0, "floors": {"hook": 0}}})
+    make_profile(
+        root,
+        name="dating/profile_3",
+        extra={"jade": {"pass_score": 100, "floors": {"hook": 10}}},
+    )
+
+    low = load_profile("dating/profile_2", root).jade
+    high = load_profile("dating/profile_3", root).jade
+
+    assert low is not None and low.pass_score == 0 and low.floors["hook"] == 0
+    assert high is not None and high.pass_score == 100 and high.floors["hook"] == 10
+
+
+def test_jade_mapping_without_overrides_uses_defaults(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(root, extra={"jade": {"floors": {}}})
+
+    settings = load_profile("dating/profile_2", root).jade
+
+    assert settings == JadeSettings()
 
 
 def test_invalid_jade_flag_fails_before_rent(tmp_path: Path) -> None:
@@ -143,6 +213,66 @@ def test_invalid_jade_flag_fails_before_rent(tmp_path: Path) -> None:
 
     with pytest.raises(ProfileError, match="jade"):
         load_profile("dating/profile_2", root)
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ({"rubric": "missing.txt"}, "нет файла"),
+        ({"rubric": "/tmp/rubric.txt"}, "относительно"),
+        ({"rubric": "../rubric.txt"}, "относительно"),
+        ({"rubric": 5}, "именем файла"),
+        ({"pass_score": True}, "pass_score"),
+        ({"pass_score": 101}, "pass_score"),
+        ({"pass_score": -1}, "pass_score"),
+        ({"pass_score": 85.5}, "pass_score"),
+        ({"floors": []}, "floors"),
+        ({"floors": {"unknown": 5}}, "неизвестный критерий"),
+        ({"floors": {"hook": True}}, "floors.hook"),
+        ({"floors": {"hook": 11}}, "floors.hook"),
+        ({"floors": {"hook": -1}}, "floors.hook"),
+        ({"model": ""}, "model"),
+        ({"model": "   "}, "model"),
+        ({"model": 27}, "model"),
+        ({"unknown": 1}, "неизвестные ключи"),
+    ],
+)
+def test_bad_jade_overrides_fail_before_rent(
+    tmp_path: Path, value: dict[str, object], message: str
+) -> None:
+    root = tmp_path / "profiles"
+    make_profile(root, extra={"jade": value})
+
+    with pytest.raises(ProfileError, match=message):
+        load_profile("dating/profile_2", root)
+
+
+@pytest.mark.parametrize("content", ["", " \n"])
+def test_blank_jade_rubric_fails_before_rent(tmp_path: Path, content: str) -> None:
+    root = tmp_path / "profiles"
+    make_profile(root, extra={"jade": {"rubric": "jade_rubric.txt"}})
+    (root / "dating" / "profile_2" / "jade_rubric.txt").write_text(content, encoding="utf-8")
+
+    with pytest.raises(ProfileError, match="пустая рубрика"):
+        load_profile("dating/profile_2", root)
+
+
+def test_jade_rubric_symlink_outside_the_profile_fails_before_rent(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(root, extra={"jade": {"rubric": "jade_rubric.txt"}})
+    outside = tmp_path / "outside.txt"
+    outside.write_text("чужая рубрика", encoding="utf-8")
+    (root / "dating" / "profile_2" / "jade_rubric.txt").symlink_to(outside)
+
+    with pytest.raises(ProfileError, match="каталог профиля"):
+        load_profile("dating/profile_2", root)
+
+
+def test_jade_true_does_not_require_a_rubric_file(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(root, extra={"jade": True})
+
+    assert load_profile("dating/profile_2", root).jade == JadeSettings()
 
 
 def test_empty_niche_falls_back_to_the_profile_category(tmp_path: Path) -> None:

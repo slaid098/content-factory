@@ -2,13 +2,14 @@
 
 The writer model makes the text; a second model with its own prompt checks it
 against seven criteria and returns a JSON verdict.  A card is accepted only
-when the total score reaches :data:`PASS_SCORE` and no criterion drops below
-its floor.  A rejected card is not published: the caller shows the verdict to
-the writer and asks for a rewrite.
+when the total score reaches the threshold of the profile and no criterion
+drops below its floor.  A rejected card is not published: the caller shows
+the verdict to the writer and asks for a rewrite.
 
 The rubric deliberately receives the profile's own ``text_prompt.txt`` so one
 gate serves every profile format instead of hard-coding the seven blocks of
-the psychology cards.
+the psychology cards.  A profile may replace the built-in rubric and override
+the threshold, some floors or the judge model through its ``jade`` key.
 """
 
 from __future__ import annotations
@@ -23,8 +24,7 @@ from loguru import logger
 from content_factory.exceptions.generator import TextError
 from content_factory.schemas.generator.jade import (
     CRITERIA,
-    FLOORS,
-    PASS_SCORE,
+    JadeSettings,
     JadeVerdict,
 )
 from content_factory.schemas.generator.text import TextWriter
@@ -66,11 +66,24 @@ format до 5–6 только при сломанной структуре: н�
 """
 
 
+def rubric_text(profile: Any) -> str:
+    """Return the rubric the judge sends for this profile.
+
+    A profile with its own rubric file uses that text; every other profile
+    gets the built-in rubric.
+    """
+    settings: JadeSettings | None = profile.jade
+    if settings is None:
+        return _RUBRIC
+    return settings.rubric or _RUBRIC
+
+
 def judge_card(profile: Any, overlay: Any, judge: TextWriter) -> JadeVerdict:
     """Ask the judge model to score one card against the profile rules.
 
     Args:
-        profile: Loaded profile whose ``text_prompt.txt`` defines the format.
+        profile: Loaded profile whose ``text_prompt.txt`` defines the format
+            and whose ``jade`` settings define the rubric, floors and score.
         overlay: Parsed card of one video.
         judge: Text model port used as the independent judge.
 
@@ -80,8 +93,8 @@ def judge_card(profile: Any, overlay: Any, judge: TextWriter) -> JadeVerdict:
     Raises:
         TextError: The judge is unavailable or returned an unusable verdict.
     """
-    raw = judge.write(_RUBRIC, _card_message(text_prompt(profile), overlay))
-    verdict = parse_verdict(raw)
+    raw = judge.write(rubric_text(profile), _card_message(text_prompt(profile), overlay))
+    verdict = parse_verdict(raw, profile.jade)
     logger.bind(score=verdict.score, failed=verdict.failed).info("Jade: вердикт получен")
     return verdict
 
@@ -104,11 +117,13 @@ def card_gate(profile: Any, judge: TextWriter) -> Callable[[Any], JadeVerdict]:
     return gate
 
 
-def parse_verdict(raw: str) -> JadeVerdict:
+def parse_verdict(raw: str, settings: JadeSettings | None = None) -> JadeVerdict:
     """Parse the JSON answer of the judge and apply floors and the threshold.
 
     Args:
         raw: Raw answer of the judge model.
+        settings: Gate settings of the profile; absent keeps the shared
+            :data:`FLOORS` and :data:`PASS_SCORE`.
 
     Returns:
         Verdict with the total score, per-criterion scores and failures.
@@ -117,11 +132,12 @@ def parse_verdict(raw: str) -> JadeVerdict:
         TextError: The answer is not JSON, misses a criterion or has a score
             outside the integer range 0–10.
     """
+    rules = settings or JadeSettings()
     payload = _payload(raw)
     scores = _scores(payload)
     total = round(sum(scores.values()) * 100 / (len(CRITERIA) * _MAX_CRITERION))
-    failed = tuple(name for name in CRITERIA if scores[name] < FLOORS[name])
-    if total < PASS_SCORE:
+    failed = tuple(name for name in CRITERIA if scores[name] < rules.floors[name])
+    if total < rules.pass_score:
         failed += ("total",)
     return JadeVerdict(
         score=total,
