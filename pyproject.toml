@@ -83,6 +83,9 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+# Test directories have no __init__.py, while two suites share a file name.
+# Namespace packages give each test module its full dotted name.
+consider_namespace_packages = true
 addopts = "-ra --strict-markers -m 'not live and not e2e' --cov=content_factory --cov-report=term-missing --cov-fail-under=90"
 markers = [
   "live: tests against real external services (excluded by default)",
@@ -467,6 +470,15 @@ reason = "миграция подключается по строке из MIGRA
 check_id = "orm_in_core"
 path = "src/content_factory/services/generator/resume.py"
 reason = "адаптер восстановления: читает журнал через db-репозитории, ORM-моделей нет"
+
+# text_report.py — чистый слой отчёта: БД читает операторский CLI
+# scripts/text_report.py. Граф достижимости намеренно не считает CLI входом
+# капсулы, поэтому модуль выглядит недостижимым, хотя он не мёртв и покрыт
+# тестами. Фальшивый импорт в service.py ради графа не добавляем.
+[[tool.audit.ignore]]
+check_id = "capsule_part_reachable"
+path = "src/content_factory/services/generator/text_report.py"
+reason = "у модуля ровно один вход — операторский CLI scripts/text_report.py; граф достижимости намеренно не считает CLI входом капсулы, модуль не мёртв и покрыт тестами"
 
 # overlay_cli — отдельный CLI-вход партии оверлеев: имя следующего профиля и
 # отчёт печатаются в stdout, это контракт для агента и shell, а не лог.

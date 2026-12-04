@@ -195,8 +195,8 @@ def test_prod_dockerfile_copies_the_worker_wrapper() -> None:
     dockerfile = (_ROOT / _PROD_DOCKERFILE).read_text(encoding="utf-8")
 
     assert (
-        "COPY scripts/device_access.py scripts/incidents.py scripts/prefect_worker.py ./scripts/"
-        in dockerfile
+        "COPY scripts/device_access.py scripts/incidents.py scripts/prefect_worker.py "
+        "scripts/text_report.py ./scripts/" in dockerfile
     )
 
 
