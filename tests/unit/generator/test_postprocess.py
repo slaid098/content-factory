@@ -14,7 +14,7 @@ from tests.unit.generator.helpers import fixture_profile, make_profile
 
 from content_factory.db.generator_runs import DOWNLOADED, GeneratorItemRow
 from content_factory.exceptions.generator import GeneratorError, QaError
-from content_factory.schemas.generator.jade import CRITERIA, JadeVerdict
+from content_factory.schemas.generator.jade import CRITERIA, JadeSettings, JadeVerdict
 from content_factory.schemas.generator.text import DEFAULT_USER_MESSAGE
 from content_factory.services.generator import load_profile, media, postprocess
 
@@ -199,7 +199,7 @@ def test_make_text_handler_uses_the_jade_gate_only_for_a_jade_profile(
         ),
     )
     handler = postprocess.make_text_handler(SimpleNamespace(model="writer", judge_model="judge"))
-    profile = SimpleNamespace(jade=True, text_model=None)
+    profile = SimpleNamespace(jade=JadeSettings(), text_model=None)
     item = object()
 
     handler(profile, item, Path("/tmp/run"))
@@ -224,7 +224,7 @@ def test_make_text_handler_skips_the_gate_without_the_flag(
     )
     handler = postprocess.make_text_handler(SimpleNamespace(model="writer", judge_model="judge"))
 
-    handler(SimpleNamespace(jade=False, text_model=None), object(), Path("/tmp/run"))
+    handler(SimpleNamespace(jade=None, text_model=None), object(), Path("/tmp/run"))
 
     assert gates == [None]
 
@@ -254,12 +254,54 @@ def test_make_text_handler_uses_the_profile_writer_model(
     )
     handler = postprocess.make_text_handler(SimpleNamespace(model="writer", judge_model="judge"))
 
-    handler(SimpleNamespace(jade=False, text_model="ergo"), object(), Path("/tmp/run"))
-    handler(SimpleNamespace(jade=False, text_model="ergo"), object(), Path("/tmp/run"))
-    handler(SimpleNamespace(jade=False, text_model=None), object(), Path("/tmp/run"))
+    handler(SimpleNamespace(jade=None, text_model="ergo"), object(), Path("/tmp/run"))
+    handler(SimpleNamespace(jade=None, text_model="ergo"), object(), Path("/tmp/run"))
+    handler(SimpleNamespace(jade=None, text_model=None), object(), Path("/tmp/run"))
 
     assert seen == [override, override, default]
     assert created == [None, "judge", "ergo"]
+
+
+def test_make_text_handler_uses_and_reuses_the_profile_judge_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[str | None] = []
+    writer = object()
+    default_judge = object()
+    judges: dict[str | None, object] = {None: default_judge, "judge": default_judge}
+
+    def client(*args: object, **kwargs: object) -> object:
+        del args
+        if kwargs.get("temperature") != 0.0:
+            return writer
+        model = kwargs.get("model")
+        key = model if isinstance(model, str) else None
+        created.append(key)
+        return judges.setdefault(key, object())
+
+    monkeypatch.setattr(postprocess.texts, "TextClient", client)
+    monkeypatch.setattr(postprocess.jade, "card_gate", lambda profile, judge: judge)
+    gates: list[object] = []
+    monkeypatch.setattr(
+        postprocess,
+        "write_text",
+        lambda profile, item, run_dir, writer, gate, rng: gates.append(gate),
+    )
+    handler = postprocess.make_text_handler(SimpleNamespace(model="writer", judge_model="judge"))
+    cheap = SimpleNamespace(jade=JadeSettings(model="cheap"), text_model=None)
+    other = SimpleNamespace(jade=JadeSettings(model="other"), text_model=None)
+    default = SimpleNamespace(jade=JadeSettings(), text_model=None)
+
+    handler(cheap, object(), Path("/tmp/run"))
+    handler(cheap, object(), Path("/tmp/run"))
+    handler(default, object(), Path("/tmp/run"))
+    handler(other, object(), Path("/tmp/run"))
+
+    assert created == ["judge", "cheap", "other"]
+    assert gates[0] is gates[1]
+    assert gates[0] is not default_judge
+    assert gates[2] is default_judge
+    assert gates[3] is not gates[0]
 
 
 def test_make_assembly_handler_sends_a_video_to_assemble_video(

@@ -52,13 +52,15 @@ def make_text_handler(
     """Build the per-item text work with a writer, judge and random source.
 
     The writer model is ``GENERATOR_MODEL`` unless the profile names its own
-    ``text_model``. The judge model stays global: one gate must score every
-    profile by the same rules.
+    ``text_model``. The judge model is ``GENERATOR_JUDGE_MODEL`` unless the
+    profile names its own ``jade.model``; one client per model is cached for
+    the whole handler.
     """
     default_writer = texts.TextClient(settings)
-    judge = texts.TextClient(settings, model=settings.judge_model, temperature=0.0)
+    default_judge = texts.TextClient(settings, model=settings.judge_model, temperature=0.0)
     rng = random.Random()  # noqa: S311 — prompt variety, not secrets
     writers: dict[str, texts.TextClient] = {}
+    judges: dict[str, texts.TextClient] = {}
 
     def writer_for(profile: _Profile) -> texts.TextClient:
         model = profile.text_model
@@ -70,8 +72,19 @@ def make_text_handler(
             writers[model] = writer
         return writer
 
+    def judge_for(profile: _Profile) -> TextWriter:
+        gate = profile.jade
+        model = gate.model if gate is not None else None
+        if model is None or model == settings.judge_model:
+            return default_judge
+        judge = judges.get(model)
+        if judge is None:
+            judge = texts.TextClient(settings, model=model, temperature=0.0)
+            judges[model] = judge
+        return judge
+
     def write(profile: _Profile, item: QueueItem, run_dir: Path) -> None:
-        gate = jade.card_gate(profile, judge) if profile.jade else None
+        gate = jade.card_gate(profile, judge_for(profile)) if profile.jade else None
         write_text(profile, item, run_dir, writer_for(profile), gate, rng)
 
     return write
@@ -114,7 +127,7 @@ def write_text(
         item: Journal row of the downloaded item.
         run_dir: Run directory that holds ``text/``.
         writer: Text model port.
-        gate: Jade gate of a ``jade: true`` profile, or ``None``.
+        gate: Jade gate of a profile with the gate enabled, or ``None``.
         rng: Random source for prompt options.
 
     Returns:

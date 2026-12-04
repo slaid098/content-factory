@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 CRITERIA: tuple[str, ...] = ("hook", "scene", "punch", "voice", "audience", "variety", "format")
 """Criteria of the rubric in report order."""
@@ -21,6 +21,21 @@ FLOORS: Mapping[str, int] = {
 
 PASS_SCORE = 80
 """Lowest total score in percent of the 70-point maximum."""
+
+
+@dataclass(frozen=True, slots=True)
+class JadeSettings:
+    """Jade gate settings of one profile.
+
+    A profile may override the built-in rubric, the total threshold, some of
+    the per-criterion floors and the judge model. ``rubric`` holds the already
+    read text, not the file name.
+    """
+
+    rubric: str | None = None
+    pass_score: int = PASS_SCORE
+    floors: Mapping[str, int] = field(default_factory=lambda: dict(FLOORS))
+    model: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,4 +70,4 @@ class JadeVerdict:
         return "\n".join(lines)
 
 
-__all__ = ["CRITERIA", "FLOORS", "PASS_SCORE", "JadeVerdict"]
+__all__ = ["CRITERIA", "FLOORS", "PASS_SCORE", "JadeSettings", "JadeVerdict"]

@@ -6,16 +6,18 @@ import json
 from pathlib import Path
 
 import pytest
-from tests.unit.generator.helpers import fixture_profile
+from tests.unit.generator.helpers import fixture_profile, make_profile
 
 from content_factory.exceptions.generator import TextError
 from content_factory.schemas.generator.jade import (
     CRITERIA,
     FLOORS,
     PASS_SCORE,
+    JadeSettings,
     JadeVerdict,
 )
 from content_factory.services.generator.jade import judge_card, parse_verdict
+from content_factory.services.generator.profiles import load_profile
 from content_factory.services.generator.texts import _Overlay, _TextBlock
 
 
@@ -117,8 +119,10 @@ class _Judge:
     def __init__(self, answers: list[str | Exception]) -> None:
         self.answers = answers
         self.prompts: list[str] = []
+        self.system_prompts: list[str] = []
 
     def write(self, system_prompt: str, user_prompt: str = "") -> str:
+        self.system_prompts.append(system_prompt)
         self.prompts.append(user_prompt)
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
@@ -127,7 +131,7 @@ class _Judge:
 
 
 def test_judge_card_passes_the_profile_rules_and_the_card_text(tmp_path: Path) -> None:
-    profile = fixture_profile(tmp_path / "profiles")
+    profile = fixture_profile(tmp_path / "profiles", extra={"jade": True})
     judge = _Judge([_answer(_scores())])
 
     verdict = judge_card(profile, _card(), judge)
@@ -137,6 +141,42 @@ def test_judge_card_passes_the_profile_rules_and_the_card_text(tmp_path: Path) -
     assert "Сгенерируй текст карточки." in judge.prompts[0]
     assert "ТЫ ВСЁ ВРЕМЯ ОТЧИТЫВАЕШЬСЯ" in judge.prompts[0]
     assert "Факт 0" in judge.prompts[0]
+
+
+def test_judge_card_sends_the_profile_rubric_instead_of_the_builtin_one(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "profiles"
+    make_profile(root, extra={"jade": {"rubric": "jade_rubric.txt"}})
+    directory = root / "dating" / "profile_2"
+    (directory / "jade_rubric.txt").write_text("МОЯ РУБРИКА: оцени сцены.", encoding="utf-8")
+    profile = load_profile("dating/profile_2", root)
+    judge = _Judge([_answer(_scores())])
+
+    judge_card(profile, _card(), judge)
+
+    assert judge.system_prompts == ["МОЯ РУБРИКА: оцени сцены."]
+    assert "Jade" not in judge.system_prompts[0]
+
+
+def test_custom_floors_and_threshold_reject_what_defaults_accept() -> None:
+    raw = _answer(_scores(hook=6, scene=7))
+
+    assert parse_verdict(raw).passed is True
+
+    verdict = parse_verdict(
+        raw,
+        JadeSettings(floors={**FLOORS, "hook": 7}, pass_score=90),
+    )
+
+    assert verdict.score == 83
+    assert verdict.failed == ("hook", "total")
+
+
+def test_default_settings_keep_the_shared_floors_and_threshold() -> None:
+    raw = _answer(_scores(hook=5))
+
+    assert parse_verdict(raw, JadeSettings()).failed == parse_verdict(raw).failed == ("hook",)
 
 
 def test_floors_and_pass_score_are_the_documented_values() -> None:
