@@ -278,9 +278,16 @@ def test_card_group_gives_every_profile_its_own_report_and_source(
     written: list[str] = []
     original_downloaded = journal_type.downloaded
 
-    def downloaded(self: Any, run_id: str, profile: str, file: str, source: str) -> None:
+    def downloaded(
+        self: Any,
+        run_id: str,
+        profile: str,
+        file: str,
+        source: str,
+        frames: int | None = None,
+    ) -> None:
         written.append(file)
-        original_downloaded(self, run_id, profile, file, source)
+        original_downloaded(self, run_id, profile, file, source, frames)
 
     monkeypatch.setattr(journal_type, "downloaded", downloaded)
     try:

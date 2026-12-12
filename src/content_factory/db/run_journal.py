@@ -82,8 +82,9 @@ class RunJournalWriter(JournalWriter):
         profile: str,
         file: str,
         source: str,
+        frames: int | None = None,
     ) -> None:
-        """Record the source path immediately after the download."""
+        """Record the source path and, when measured, its frame count."""
         with self._write() as connection:
             generator_runs.mark_downloaded(
                 connection,
@@ -91,6 +92,7 @@ class RunJournalWriter(JournalWriter):
                 profile=profile,
                 file=file,
                 source_path=source,
+                frames=frames,
                 now=self._now(),
             )
 

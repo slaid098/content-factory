@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import shutil
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -29,7 +31,11 @@ from content_factory.db.lock import GENERATOR_LOCK, lock_path, try_acquire
 from content_factory.db.sources import get_source, upsert_source
 from content_factory.db.steps import get_settings as read_step_settings
 from content_factory.db.steps import get_state, upsert_settings
+from content_factory.db.stock import count_ready
+from content_factory.flows.assembly_batch.flow import assembly_batch
 from content_factory.flows.generator_recovery.flow import generator_recovery
+from content_factory.flows.text_batch import flow as text_module
+from content_factory.flows.text_batch.flow import text_batch
 from content_factory.flows.uniq_batch import batch as batch_module
 from content_factory.flows.uniq_batch.flow import uniq_batch
 from content_factory.flows.uniq_shadow.flow import uniq_shadow
@@ -37,7 +43,10 @@ from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.generator.journal import RUN_KIND_UNIQ
 from content_factory.schemas.generator.uniqueizer import SourceCandidate
 from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings
+from content_factory.services.generator import postprocess
+from content_factory.services.production import uniq as uniq_production
 from content_factory.services.steps import service
+from content_factory.services.stock import sync_stock
 
 _PROFILE = "dating/profile_2"
 _SLUG = "dating_profile_2"
@@ -54,6 +63,16 @@ def _quiet_alerts(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda _connection, _text, now: now,
     )
     monkeypatch.setattr(service, "save_alert_time", lambda *_args, **_kwargs: None)
+
+
+@pytest.fixture(autouse=True)
+def _measured_frames(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Measure every fake MP4 as the profile-length video without ffprobe."""
+    monkeypatch.setattr(
+        uniq_production,
+        "probe_media",
+        lambda path, **kwargs: SimpleNamespace(frames=119),
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -212,6 +231,73 @@ def test_batch_renders_only_auto_profiles_into_its_own_root(
     assert cursor == source.relative_to(tmp_path).as_posix()
     assert source_row is not None and source_row.use_count == 1
     assert [claim.status for claim in claims] == [uniq.COMPLETED]
+
+
+def test_canary_copy_gets_frames_and_reaches_stock_after_text_and_assembly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A successful uniq copy keeps its frame count and reaches profile stock."""
+    make_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    result = uniq_batch.fn(_PROFILE, 1)
+    outcome = _outcome(result)
+    assert outcome["status"] == "done"
+    run_id = outcome["run"]
+
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        item = generator_runs.list_items(connection, run_id)[0]
+    finally:
+        connection.close()
+    assert item.frames == 119
+    assert item.status == generator_runs.DOWNLOADED
+
+    def write_card(profile: Any, item: Any, run_dir: Path) -> None:
+        path = run_dir / "text" / f"{Path(item.file).stem}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"blocks": [{"lines": ["Текст копии"]}]}\n', encoding="utf-8")
+
+    def mix(profile: Any, overlay: Any, source: Path, output: Path, audio: Path | None) -> None:
+        del profile, overlay, audio
+        output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, output)
+
+    def check(path: Path, expected: float, expect_audio: bool = False) -> Any:
+        del expected, expect_audio
+        return SimpleNamespace(duration=119 / 24, path=path)
+
+    monkeypatch.setattr(text_module, "make_text_handler", lambda *args, **kwargs: write_card)
+    monkeypatch.setattr(postprocess.overlay, "mix", mix)
+    monkeypatch.setattr(postprocess.qa, "check_video", check)
+
+    assert text_batch.fn(scheduled_tick=False) == "done:1"
+    assert assembly_batch.fn(scheduled_tick=False) == "done:1"
+
+    published = tmp_path / CONTENT_DIR / "dating" / "ru" / item.file
+    assert published.is_file()
+    sync_stock(tmp_path)
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        assert (
+            count_ready(
+                connection,
+                tmp_path / DB_DIR / DB_FILENAME,
+                _PROFILE,
+                needs_title=False,
+            )
+            == 1
+        )
+        done = generator_runs.list_items(connection, run_id)[0]
+    finally:
+        connection.close()
+    assert done.status == generator_runs.ITEM_DONE
+    assert done.final_path == str(
+        tmp_path / "generated" / "ru" / _SLUG / run_id / "final" / item.file
+    )
 
 
 def test_batch_does_not_start_a_manual_profile(

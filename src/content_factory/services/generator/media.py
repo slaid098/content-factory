@@ -33,6 +33,7 @@ class _MediaInfo:
     has_video: bool
     has_audio: bool
     size: int
+    frames: int | None = None
 
 
 def run(command: list[str], *, timeout: float = _DEFAULT_TIMEOUT) -> None:
@@ -215,6 +216,7 @@ def _media_info(path: Path, payload: Any) -> _MediaInfo | None:
         has_video=True,
         has_audio=_first_stream(streams, "audio") is not None,
         size=size,
+        frames=_frame_count(video, duration),
     )
 
 
@@ -241,6 +243,43 @@ def _duration(payload: dict[str, Any], video: dict[str, Any]) -> float | None:
         if seconds > 0:
             return seconds
     return None
+
+
+def _frame_count(video: dict[str, Any], duration: float) -> int | None:
+    """Return the video frame count, exact or derived from duration and rate."""
+    exact = _positive_int(video.get("nb_frames"))
+    if exact is not None:
+        return exact
+    rate = _frame_rate(video.get("avg_frame_rate")) or _frame_rate(video.get("r_frame_rate"))
+    if rate <= 0:
+        return None
+    return max(1, round(duration * rate))
+
+
+def _positive_int(value: object) -> int | None:
+    """Return a positive integer parsed from an ffprobe scalar."""
+    if not isinstance(value, (int, str)):
+        return None
+    try:
+        parsed = int(value)
+    except ValueError:
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _frame_rate(value: object) -> float:
+    """Parse an ffprobe rational frame rate such as ``24000/1001``."""
+    if not isinstance(value, str):
+        return 0.0
+    numerator, _, denominator = value.partition("/")
+    try:
+        top = float(numerator)
+        bottom = float(denominator) if denominator else 1.0
+    except ValueError:
+        return 0.0
+    if top <= 0 or bottom <= 0:
+        return 0.0
+    return top / bottom
 
 
 def _capture(command: list[str], timeout: float) -> subprocess.CompletedProcess[str] | None:

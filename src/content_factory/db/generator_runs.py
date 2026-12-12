@@ -94,7 +94,7 @@ WHERE run_id = ? AND profile = ? AND file = ?
 
 _DOWNLOADED = """
 UPDATE generator_items
-SET status = ?, source_path = ?, error = NULL, updated_at = ?
+SET status = ?, frames = COALESCE(?, frames), source_path = ?, error = NULL, updated_at = ?
 WHERE run_id = ? AND profile = ? AND file = ?
   AND status IN ('planned', 'queued', 'downloaded', 'postprocessing', 'retry')
 """
@@ -284,12 +284,13 @@ def mark_downloaded(
     profile: str,
     file: str,
     source_path: str,
+    frames: int | None = None,
     now: str,
 ) -> None:
-    """Record the source path immediately after the download."""
+    """Record the source path and, when measured, the frame count."""
     connection.execute(
         _DOWNLOADED,
-        (DOWNLOADED, source_path, now, run_id, profile, file),
+        (DOWNLOADED, frames, source_path, now, run_id, profile, file),
     )
 
 

@@ -69,8 +69,9 @@ class RunJournal(Protocol):
         profile: str,
         file: str,
         source: str,
+        frames: int | None = None,
     ) -> None:
-        """Record the source path immediately after the download."""
+        """Record the source path and, when measured, its frame count."""
         ...
 
     def postprocessing(

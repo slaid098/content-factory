@@ -37,6 +37,7 @@ from content_factory.schemas.generator.pipeline import (
     PipelineContext,
 )
 from content_factory.schemas.generator.uniq import RenderedCopy, UniqStatus
+from content_factory.services.generator import probe as probe_media
 from content_factory.services.production.paths import context_run_dir
 from content_factory.services.production.uniq_engine import (
     classify_status,
@@ -216,6 +217,7 @@ class UniqProducer:
     ) -> Artifact:
         """Render, publish and journal one claimed copy."""
         copy = self._copy(connection, context, claim, language, profile, source_dir, now)
+        frames = _rendered_frames(copy)
         published, published_result = _publish_copy(copy, source_dir, filename)
         if not self._commit(
             connection,
@@ -242,7 +244,7 @@ class UniqProducer:
                     source=claim.source_path,
                 ),
             )
-        _journal(context, profile, filename, published)
+        _journal(context, profile, filename, published, frames)
         uniq.mark_journaled(connection, claim, self._clock())
         logger.bind(file=filename, profile=profile, copy_index=claim.copy_index).info(
             "Копия uniq опубликована"
@@ -251,7 +253,7 @@ class UniqProducer:
             filename,
             profile,
             published,
-            _downloaded_meta(claim, copy, published_result),
+            _downloaded_meta(claim, copy, published_result, frames),
         )
 
     def _source_failure(
@@ -397,6 +399,23 @@ class UniqProducer:
             now=now,
             lease_seconds=context.settings.uniq_lease_seconds,
         )
+
+
+def _rendered_frames(copy: RenderedCopy) -> int:
+    """Measure the frame count of a rendered copy before it is published.
+
+    The engine result does not promise media metadata, and the assembly step
+    refuses an item without a frame count. CF probes the MP4 itself instead of
+    trusting a number from the result document.
+
+    Raises:
+        UniqRetryableError: ``ffprobe`` is missing, the file is unreadable or
+            the probe reports no frame count; a later tick retries the item.
+    """
+    info = probe_media(copy.output)
+    if info is None or info.frames is None:
+        raise UniqRetryableError(f"не удалось измерить число кадров копии uniq: {copy.output.name}")
+    return info.frames
 
 
 def _publish_copy(
@@ -605,10 +624,16 @@ def _item_name(slug: str, run_id: str, seq: int) -> str:
     return f"{slug}_{run_id}_{seq:03d}_uniq.mp4"
 
 
-def _journal(context: PipelineContext, profile: str, filename: str, source: Path) -> None:
-    """Journal a valid published source immediately."""
+def _journal(
+    context: PipelineContext,
+    profile: str,
+    filename: str,
+    source: Path,
+    frames: int,
+) -> None:
+    """Journal a valid published source and its measured frame count immediately."""
     if context.journal is not None:
-        context.journal.downloaded(context.run_id, profile, filename, str(source))
+        context.journal.downloaded(context.run_id, profile, filename, str(source), frames)
 
 
 def _meta(status: str, *, error: str | None = None, source: str | None = None) -> dict[str, object]:
@@ -627,12 +652,13 @@ def _downloaded_meta(
     claim: uniq.UniqClaim,
     copy: RenderedCopy,
     published_result: Path,
+    frames: int,
 ) -> dict[str, object]:
     """Describe a valid published copy for the next pipeline layers."""
     return {
         "look_id": None,
         "seed": copy.model.seed,
-        "frames": None,
+        "frames": frames,
         "status": "downloaded",
         "error": None,
         "source": claim.source_path,

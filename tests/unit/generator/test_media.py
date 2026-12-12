@@ -76,7 +76,12 @@ def test_probe_parses_streams_and_container_duration(tmp_path: Path, monkeypatch
     payload = {
         "format": {"duration": "2.5"},
         "streams": [
-            {"codec_type": "video", "width": 512, "height": 896},
+            {
+                "codec_type": "video",
+                "width": 512,
+                "height": 896,
+                "nb_frames": "60",
+            },
             {"codec_type": "audio"},
         ],
     }
@@ -90,6 +95,7 @@ def test_probe_parses_streams_and_container_duration(tmp_path: Path, monkeypatch
 
     assert info is not None
     assert info.duration == 2.5
+    assert info.frames == 60
     assert (info.width, info.height, info.has_video, info.has_audio, info.size) == (
         512,
         896,
@@ -97,6 +103,41 @@ def test_probe_parses_streams_and_container_duration(tmp_path: Path, monkeypatch
         True,
         20,
     )
+
+
+def test_media_info_derives_frames_from_duration_and_rate(tmp_path: Path) -> None:
+    path = tmp_path / "video.mp4"
+    path.write_bytes(b"x")
+    payload = {
+        "format": {"duration": "2.5"},
+        "streams": [
+            {
+                "codec_type": "video",
+                "width": 1,
+                "height": 1,
+                "avg_frame_rate": "24000/1001",
+            }
+        ],
+    }
+
+    info = _media_info(path, payload)
+
+    assert info is not None
+    assert info.frames == 60
+
+
+def test_media_info_leaves_frames_unknown_without_frames_or_rate(tmp_path: Path) -> None:
+    path = tmp_path / "video.mp4"
+    path.write_bytes(b"x")
+    payload = {
+        "format": {"duration": "2.5"},
+        "streams": [{"codec_type": "video", "width": 1, "height": 1, "avg_frame_rate": "0/0"}],
+    }
+
+    info = _media_info(path, payload)
+
+    assert info is not None
+    assert info.frames is None
 
 
 def test_media_info_rejects_payloads_without_video(tmp_path: Path) -> None:
