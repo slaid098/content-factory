@@ -133,6 +133,18 @@ class RunJournalWriter(JournalWriter):
                 now=self._now(),
             )
 
+    def retry(self, run_id: str, profile: str, file: str, error: str) -> None:
+        """Keep the item non-terminal for the next attempt."""
+        with self._write() as connection:
+            generator_runs.mark_retry(
+                connection,
+                run_id=run_id,
+                profile=profile,
+                file=file,
+                error=error,
+                now=self._now(),
+            )
+
     def finish_run(self, run_id: str, status: str, error: str | None = None) -> None:
         """Close the run with its final status and reason."""
         with self._write() as connection:

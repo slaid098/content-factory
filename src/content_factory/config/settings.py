@@ -321,11 +321,26 @@ class GeneratorSettings(_OpenAIEndpointSettings):
     safety_nude_threshold: float = Field(default=0.3, gt=0, le=1)
     safety_frame_attempts: int = Field(default=2, ge=1, le=3)
     clef_model: str = Field(default="clef", min_length=1)
+    uniq_executable: str = Field(default="video-uniq-engine", min_length=1)
+    uniq_timeout: int = Field(default=1800, ge=1)
+    uniq_work_dir: Path | None = None
+    uniq_cwd: Path | None = None
+    uniq_lease_seconds: int = Field(default=3600, ge=60)
 
     @field_validator("output_dir")
     @classmethod
     def _expand_output_dir(cls, value: Path) -> Path:
         return value.expanduser()
+
+    @field_validator("uniq_work_dir", "uniq_cwd", mode="before")
+    @classmethod
+    def _blank_path_to_none(cls, value: object) -> object:
+        return _blank_to_none_value(value)
+
+    @field_validator("uniq_work_dir", "uniq_cwd")
+    @classmethod
+    def _expand_uniq_path(cls, value: Path | None) -> Path | None:
+        return None if value is None else value.expanduser()
 
     @field_validator("vast_api_token", "max_cost_per_hour", mode="before")
     @classmethod

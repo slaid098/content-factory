@@ -85,6 +85,10 @@ class RunJournal(Protocol):
         """Mark the item failed with its reason."""
         ...
 
+    def retry(self, run_id: str, profile: str, file: str, error: str) -> None:
+        """Keep the item non-terminal for the next attempt."""
+        ...
+
     def finish_run(self, run_id: str, status: str, error: str | None = None) -> None:
         """Close the run with its final status and reason."""
         ...

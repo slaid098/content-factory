@@ -224,6 +224,39 @@ def mark_used(connection: Connection, path: str, now: str) -> bool:
     return cursor.rowcount > 0
 
 
+def mark_used_if(
+    connection: Connection,
+    path: str,
+    sha256: str,
+    expected_use_count: int,
+    now: str,
+) -> bool:
+    """Increment the usage counter only of the exact source version claimed.
+
+    The conditional update is the commit point of one uniq copy: a source whose
+    file was replaced or already counted by another copy does not advance.
+
+    Args:
+        connection: Open connection to the operational database.
+        path: Stored relative path of the source.
+        sha256: Content hash the producer rendered.
+        expected_use_count: ``use_count`` read when the copy was claimed.
+        now: ISO 8601 moment of the successful copy.
+
+    Returns:
+        ``True`` when the row still has the hash and the expected counter.
+    """
+    cursor = connection.execute(
+        """
+        UPDATE source_items
+        SET used_at = ?, use_count = use_count + 1
+        WHERE path = ? AND sha256 = ? AND use_count = ?
+        """,
+        (now, path, sha256, expected_use_count),
+    )
+    return cursor.rowcount > 0
+
+
 def mark_missing(connection: Connection, paths: Sequence[str], now: str) -> int:
     """Mark rows whose files disappeared from the scan.
 
@@ -329,6 +362,7 @@ __all__ = [
     "list_sources",
     "mark_missing",
     "mark_used",
+    "mark_used_if",
     "set_cursor",
     "upsert_source",
 ]

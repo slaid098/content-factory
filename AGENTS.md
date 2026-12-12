@@ -125,7 +125,9 @@ Bearer, NPM токен больше не подставляет. Тесты от
   (`mp4`/`clef` в photo, `image` в video) — `ProfileError`. `dry_run`
   строит план по каждому шагу рецепта, не вызывая producers. Новый способ
   генерации подключается через реестр producers и рецепт, а не правкой
-  `generate_batch`. Подробности — `docs/generator-profiles.md`.
+  `generate_batch`. Подробности — `docs/generator-profiles.md`. Исключение —
+  `uniq`: независимый шаг с внешним `video-uniq-engine`, его нельзя объявлять
+  в `production`; эффекты, seed, диапазоны и QC принадлежат движку.
 
 ## Производство: режимы, тики и предохранитель
 
