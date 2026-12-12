@@ -10,7 +10,9 @@ fields are kept so a newer engine does not break an older CF reader.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, model_validator
@@ -83,6 +85,27 @@ class UniqResult(BaseModel):
         return self
 
 
+@dataclass(frozen=True, slots=True)
+class RenderedCopy:
+    """Validated MP4 and its result document inside one attempt directory.
+
+    Attributes:
+        output: MP4 written by the engine.
+        result: Result JSON written by the engine.
+        model: Validated result contract.
+        raw_result: Raw bytes of the result document.
+        sha256: SHA-256 of the MP4.
+        size: Size of the MP4 in bytes.
+    """
+
+    output: Path
+    result: Path
+    model: UniqResult
+    raw_result: bytes
+    sha256: str
+    size: int
+
+
 def supports_schema_version(value: object) -> bool:
     """Return whether *value* is a schema version this CF release reads."""
     return value in _SUPPORTED_SCHEMA_VERSIONS
@@ -128,6 +151,7 @@ def _text(value: object) -> str:
 
 __all__ = [
     "UNIQ_SCHEMA_VERSION",
+    "RenderedCopy",
     "UniqResult",
     "UniqStatus",
     "qc_passed",

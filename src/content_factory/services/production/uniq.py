@@ -36,11 +36,10 @@ from content_factory.schemas.generator.pipeline import (
     Layer,
     PipelineContext,
 )
-from content_factory.schemas.generator.uniq import UniqStatus
+from content_factory.schemas.generator.uniq import RenderedCopy, UniqStatus
 from content_factory.services.generator import profile_slug, validate_count
 from content_factory.services.production.paths import context_run_dir
 from content_factory.services.production.uniq_engine import (
-    RenderedCopy,
     classify_status,
     failure_text,
     read_result,
@@ -141,13 +140,74 @@ class UniqProducer:
         source_dir = run_dir / _SOURCE_DIR
         attempt_root = _attempt_root(context, run_dir, filename)
         now = self._clock()
+        claim = self._claim(
+            connection,
+            context,
+            profile,
+            language,
+            filename,
+            attempt_root,
+            seen,
+            source_dir,
+        )
+        if isinstance(claim, Artifact):
+            return claim
+        seen.add(claim.source_path)
+        try:
+            return self._publish_claim(
+                connection,
+                context,
+                claim,
+                language,
+                profile,
+                filename,
+                source_dir,
+                now,
+            )
+        except UniqSourceError as ex:
+            return self._source_failure(connection, claim, profile, filename, source_dir, ex)
+        except UniqPermanentError as ex:
+            return self._permanent_failure(connection, claim, profile, filename, source_dir, ex)
+        except UniqRetryableError as ex:
+            return self._retry_failure(
+                connection,
+                claim,
+                profile,
+                filename,
+                source_dir,
+                ex,
+                "Uniq повторит попытку",
+            )
+        except (OSError, ValueError) as ex:
+            return self._retry_failure(
+                connection,
+                claim,
+                profile,
+                filename,
+                source_dir,
+                ex,
+                "Uniq не опубликовал копию",
+            )
+
+    def _claim(
+        self,
+        connection: Any,
+        context: PipelineContext,
+        profile: str,
+        language: str,
+        filename: str,
+        attempt_root: Path,
+        seen: set[str],
+        source_dir: Path,
+    ) -> uniq.UniqClaim | Artifact:
+        """Claim one source or return the retry artifact of an empty queue."""
         try:
             claim = uniq.claim_next(
                 connection,
                 language=language,
                 profile_id=profile,
                 owner=_owner(),
-                now=now,
+                now=self._clock(),
                 lease_seconds=context.settings.uniq_lease_seconds,
                 item=filename,
                 run_id=context.run_id,
@@ -166,92 +226,123 @@ class UniqProducer:
                 source_dir,
                 _meta("retry", error="нет доступных источников uniq"),
             )
-        seen.add(claim.source_path)
-        try:
-            copy = self._copy(connection, context, claim, language, profile, source_dir, now)
-            published, published_result = self._publish(copy, source_dir, filename)
-            finished_at = self._clock()
-            if not self._commit(
+        return claim
+
+    def _publish_claim(
+        self,
+        connection: Any,
+        context: PipelineContext,
+        claim: uniq.UniqClaim,
+        language: str,
+        profile: str,
+        filename: str,
+        source_dir: Path,
+        now: datetime,
+    ) -> Artifact:
+        """Render, publish and journal one claimed copy."""
+        copy = self._copy(connection, context, claim, language, profile, source_dir, now)
+        published, published_result = self._publish(copy, source_dir, filename)
+        if not self._commit(
+            connection,
+            context,
+            claim,
+            published,
+            published_result,
+            copy,
+            self._clock(),
+        ):
+            uniq.invalidate_claim(
                 connection,
-                context,
                 claim,
+                error="источник изменился во время render",
+                now=self._clock(),
+            )
+            return _artifact(
+                filename,
+                profile,
                 published,
-                published_result,
-                copy,
-                finished_at,
-            ):
-                uniq.invalidate_claim(
-                    connection,
-                    claim,
+                _meta(
+                    "retry",
                     error="источник изменился во время render",
-                    now=self._clock(),
-                )
-                return _artifact(
-                    filename,
-                    profile,
-                    published,
-                    _meta(
-                        "retry",
-                        error="источник изменился во время render",
-                        source=claim.source_path,
-                    ),
-                )
-            _journal(context, profile, filename, published)
-            uniq.mark_journaled(connection, claim, self._clock())
-            logger.bind(file=filename, profile=profile, copy_index=claim.copy_index).info(
-                "Копия uniq опубликована"
+                    source=claim.source_path,
+                ),
             )
-            return _artifact(
-                filename,
-                profile,
-                published,
-                _downloaded_meta(claim, copy, published_result),
-            )
-        except UniqSourceError as ex:
-            uniq.invalidate_claim(connection, claim, error=str(ex), now=self._clock())
-            logger.bind(file=filename, profile=profile, error=ex).warning(
-                "Uniq отменил копию источника: {}", ex
-            )
-            return _artifact(
-                filename,
-                profile,
-                source_dir,
-                _meta("retry", error=str(ex), source=claim.source_path),
-            )
-        except UniqPermanentError as ex:
-            uniq.fail_claim(connection, claim, error=str(ex), now=self._clock())
-            logger.bind(file=filename, profile=profile, error=ex).error("Uniq отклонил задание")
-            return _artifact(
-                filename,
-                profile,
-                source_dir,
-                _meta("failed", error=str(ex), source=claim.source_path),
-            )
-        except UniqRetryableError as ex:
-            uniq.release_claim(connection, claim, error=str(ex), now=self._clock())
-            logger.bind(file=filename, profile=profile, error=ex).warning(
-                "Uniq повторит попытку: {}", ex
-            )
-            return _artifact(
-                filename,
-                profile,
-                source_dir,
-                _meta("retry", error=str(ex), source=claim.source_path),
-            )
-        except (OSError, ValueError) as ex:
-            uniq.release_claim(connection, claim, error=str(ex), now=self._clock())
-            logger.bind(
-                file=filename,
-                profile=profile,
-                error=ex,
-                error_type=type(ex).__name__,
-            ).warning("Uniq не опубликовал копию: {}", ex)
-            return _artifact(
-                filename,
-                profile,
-                source_dir,
-                _meta("retry", error=str(ex), source=claim.source_path),
-            )
+        _journal(context, profile, filename, published)
+        uniq.mark_journaled(connection, claim, self._clock())
+        logger.bind(file=filename, profile=profile, copy_index=claim.copy_index).info(
+            "Копия uniq опубликована"
+        )
+        return _artifact(
+            filename,
+            profile,
+            published,
+            _downloaded_meta(claim, copy, published_result),
+        )
+
+    def _source_failure(
+        self,
+        connection: Any,
+        claim: uniq.UniqClaim,
+        profile: str,
+        filename: str,
+        source_dir: Path,
+        error: UniqSourceError,
+    ) -> Artifact:
+        """Close the claim of an unusable source and retry the item."""
+        uniq.invalidate_claim(connection, claim, error=str(error), now=self._clock())
+        logger.bind(file=filename, profile=profile, error=error).warning(
+            "Uniq отменил копию источника: {}", error
+        )
+        return _artifact(
+            filename,
+            profile,
+            source_dir,
+            _meta("retry", error=str(error), source=claim.source_path),
+        )
+
+    def _permanent_failure(
+        self,
+        connection: Any,
+        claim: uniq.UniqClaim,
+        profile: str,
+        filename: str,
+        source_dir: Path,
+        error: UniqPermanentError,
+    ) -> Artifact:
+        """Close the claim of a rejected job and fail the item."""
+        uniq.fail_claim(connection, claim, error=str(error), now=self._clock())
+        logger.bind(file=filename, profile=profile, error=error).error("Uniq отклонил задание")
+        return _artifact(
+            filename,
+            profile,
+            source_dir,
+            _meta("failed", error=str(error), source=claim.source_path),
+        )
+
+    def _retry_failure(
+        self,
+        connection: Any,
+        claim: uniq.UniqClaim,
+        profile: str,
+        filename: str,
+        source_dir: Path,
+        error: Exception,
+        message: str,
+    ) -> Artifact:
+        """Release the claim after a transient failure and retry the item."""
+        uniq.release_claim(connection, claim, error=str(error), now=self._clock())
+        logger.bind(
+            file=filename,
+            profile=profile,
+            error=error,
+            error_type=type(error).__name__,
+        ).warning("{}: {}", message, error)
+        return _artifact(
+            filename,
+            profile,
+            source_dir,
+            _meta("retry", error=str(error), source=claim.source_path),
+        )
 
     def _copy(
         self,
@@ -379,7 +470,12 @@ def _valid_copy(claim: uniq.UniqClaim) -> RenderedCopy | None:
                 if model.status is not UniqStatus.COMPLETED:
                     continue
                 digest, size = validate_completed(model, output)
-            except (UniqPermanentError, UniqRetryableError, OSError):
+            except (UniqPermanentError, UniqRetryableError, OSError) as ex:
+                logger.bind(
+                    path=str(result),
+                    error=ex,
+                    error_type=type(ex).__name__,
+                ).debug("Кандидат uniq не прошёл проверку: {}", ex)
                 continue
             return RenderedCopy(output, result, model, raw, digest, size)
     return None
@@ -409,8 +505,12 @@ def _raise_process_failure(result: Path, process: Any) -> None:
             model, _raw = read_result(result)
         except UniqPermanentError:
             raise
-        except UniqRetryableError:
-            pass
+        except UniqRetryableError as ex:
+            logger.bind(
+                path=str(result),
+                error=ex,
+                error_type=type(ex).__name__,
+            ).debug("Результат uniq не читается, движок мог не завершить render: {}", ex)
         else:
             if model.status is not UniqStatus.COMPLETED:
                 raise classify_status(model)

@@ -10,7 +10,7 @@ output is journaled.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -18,12 +18,12 @@ from typing import TYPE_CHECKING
 from content_factory.db import generator_runs
 from content_factory.db.errors import IntegrityError
 from content_factory.db.sources import get_source, list_next_sources, mark_used_if
+from content_factory.db.uniq_claims import UniqClaim, claim_from_row
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from content_factory.db.connection import Connection
-    from content_factory.schemas.database.port import Row
     from content_factory.schemas.generator.uniqueizer import SourceItem
 
 RUNNING = "running"
@@ -142,33 +142,6 @@ _HANDLED_ITEM_STATUSES = (
 )
 
 
-@dataclass(frozen=True, slots=True)
-class UniqClaim:
-    """One claim row with the state the producer needs."""
-
-    language: str
-    profile_id: str
-    source_path: str
-    copy_index: int
-    source_sha256: str
-    attempt: int
-    status: str
-    item: str
-    run_id: str
-    attempt_dir: str | None
-    previous_attempt_dir: str | None
-    published_path: str | None
-    published_result_path: str | None
-    output_sha256: str | None
-    result_json: str | None
-    error: str | None
-    owner: str
-    lease_until: str
-    journaled: bool
-    created_at: str
-    updated_at: str
-
-
 def claim_next(
     connection: Connection,
     *,
@@ -206,116 +179,36 @@ def claim_next(
     """
     stamp = _stamp(now)
     lease_until = _stamp(now + timedelta(seconds=lease_seconds))
-    claim = _adoptable(connection, language, profile_id, exclude_sources, now)
+    claim = _take_adoptable(
+        connection,
+        language=language,
+        profile_id=profile_id,
+        owner=owner,
+        now=now,
+        stamp=stamp,
+        lease_until=lease_until,
+        item=item,
+        run_id=run_id,
+        exclude_sources=exclude_sources,
+    )
     if claim is not None:
-        if _already_journaled(connection, claim, now):
-            return claim_next(
-                connection,
-                language=language,
-                profile_id=profile_id,
-                owner=owner,
-                now=now,
-                lease_seconds=lease_seconds,
-                item=item,
-                run_id=run_id,
-                attempt_root=attempt_root,
-                exclude_sources=exclude_sources | {claim.source_path},
-            )
-        if _item_owned(
-            connection,
-            profile_id,
-            run_id,
-            item,
-            exclude=(claim.source_path, claim.copy_index),
-        ):
-            return None
-        try:
-            changed = connection.execute(
-                _ADOPT,
-                (
-                    item,
-                    run_id,
-                    owner,
-                    lease_until,
-                    stamp,
-                    profile_id,
-                    claim.source_path,
-                    claim.copy_index,
-                    COMPLETED,
-                    stamp,
-                ),
-            ).rowcount
-        except IntegrityError:
-            connection.rollback()
-            return None
-        if changed == 0:
-            connection.rollback()
-            return None
-        connection.commit()
-        return replace(
-            claim,
-            item=item,
-            run_id=run_id,
-            owner=owner,
-            lease_until=lease_until,
-            updated_at=stamp,
-        )
-    claim = _resumable(connection, language, profile_id, exclude_sources, now)
+        return claim
+    claim = _take_resumable(
+        connection,
+        language=language,
+        profile_id=profile_id,
+        owner=owner,
+        now=now,
+        stamp=stamp,
+        lease_until=lease_until,
+        item=item,
+        run_id=run_id,
+        attempt_root=attempt_root,
+        exclude_sources=exclude_sources,
+    )
     if claim is not None:
-        if _item_owned(
-            connection,
-            profile_id,
-            run_id,
-            item,
-            exclude=(claim.source_path, claim.copy_index),
-        ):
-            return None
-        attempt = claim.attempt + 1
-        attempt_dir = _attempt_dir(attempt_root, attempt)
-        try:
-            changed = connection.execute(
-                _RESUME,
-                (
-                    attempt,
-                    RUNNING,
-                    item,
-                    run_id,
-                    str(attempt_dir),
-                    claim.attempt_dir,
-                    owner,
-                    lease_until,
-                    stamp,
-                    profile_id,
-                    claim.source_path,
-                    claim.copy_index,
-                    RUNNING,
-                    RETRY,
-                    RETRY,
-                    stamp,
-                ),
-            ).rowcount
-        except IntegrityError:
-            connection.rollback()
-            return None
-        if changed == 0:
-            connection.rollback()
-            return None
-        connection.commit()
-        return replace(
-            claim,
-            attempt=attempt,
-            status=RUNNING,
-            item=item,
-            run_id=run_id,
-            attempt_dir=str(attempt_dir),
-            previous_attempt_dir=claim.attempt_dir,
-            owner=owner,
-            lease_until=lease_until,
-            error=None,
-            journaled=False,
-            updated_at=stamp,
-        )
-    source = _new_source(
+        return claim
+    return _new_source(
         connection,
         language=language,
         profile_id=profile_id,
@@ -327,7 +220,178 @@ def claim_next(
         attempt_root=attempt_root,
         exclude_sources=exclude_sources,
     )
-    return source
+
+
+def _take_adoptable(
+    connection: Connection,
+    *,
+    language: str,
+    profile_id: str,
+    owner: str,
+    now: datetime,
+    stamp: str,
+    lease_until: str,
+    item: str,
+    run_id: str,
+    exclude_sources: frozenset[str],
+) -> UniqClaim | None:
+    """Adopt the oldest finished claim whose journal entry is still missing."""
+    exclude = exclude_sources
+    while True:
+        claim = _adoptable(connection, language, profile_id, exclude, now)
+        if claim is None:
+            return None
+        if _already_journaled(connection, claim, now):
+            exclude = exclude | {claim.source_path}
+            continue
+        key = (claim.source_path, claim.copy_index)
+        if _item_owned(connection, profile_id, run_id, item, exclude=key):
+            return None
+        return _adopt_claim(
+            connection,
+            claim,
+            item=item,
+            run_id=run_id,
+            owner=owner,
+            stamp=stamp,
+            lease_until=lease_until,
+        )
+
+
+def _adopt_claim(
+    connection: Connection,
+    claim: UniqClaim,
+    *,
+    item: str,
+    run_id: str,
+    owner: str,
+    stamp: str,
+    lease_until: str,
+) -> UniqClaim | None:
+    """Take a completed claim for journaling under a fresh lease."""
+    try:
+        changed = connection.execute(
+            _ADOPT,
+            (
+                item,
+                run_id,
+                owner,
+                lease_until,
+                stamp,
+                claim.profile_id,
+                claim.source_path,
+                claim.copy_index,
+                COMPLETED,
+                stamp,
+            ),
+        ).rowcount
+    except IntegrityError:
+        connection.rollback()
+        return None
+    if changed == 0:
+        connection.rollback()
+        return None
+    connection.commit()
+    return replace(
+        claim,
+        item=item,
+        run_id=run_id,
+        owner=owner,
+        lease_until=lease_until,
+        updated_at=stamp,
+    )
+
+
+def _take_resumable(
+    connection: Connection,
+    *,
+    language: str,
+    profile_id: str,
+    owner: str,
+    now: datetime,
+    stamp: str,
+    lease_until: str,
+    item: str,
+    run_id: str,
+    attempt_root: Path,
+    exclude_sources: frozenset[str],
+) -> UniqClaim | None:
+    """Take over an expired running claim or a retry claim."""
+    claim = _resumable(connection, language, profile_id, exclude_sources, now)
+    if claim is None:
+        return None
+    key = (claim.source_path, claim.copy_index)
+    if _item_owned(connection, profile_id, run_id, item, exclude=key):
+        return None
+    return _resume_claim(
+        connection,
+        claim,
+        item=item,
+        run_id=run_id,
+        owner=owner,
+        stamp=stamp,
+        lease_until=lease_until,
+        attempt_root=attempt_root,
+    )
+
+
+def _resume_claim(
+    connection: Connection,
+    claim: UniqClaim,
+    *,
+    item: str,
+    run_id: str,
+    owner: str,
+    stamp: str,
+    lease_until: str,
+    attempt_root: Path,
+) -> UniqClaim | None:
+    """Start the next attempt of an expired or retried claim."""
+    attempt = claim.attempt + 1
+    attempt_dir = _attempt_dir(attempt_root, attempt)
+    try:
+        changed = connection.execute(
+            _RESUME,
+            (
+                attempt,
+                RUNNING,
+                item,
+                run_id,
+                str(attempt_dir),
+                claim.attempt_dir,
+                owner,
+                lease_until,
+                stamp,
+                claim.profile_id,
+                claim.source_path,
+                claim.copy_index,
+                RUNNING,
+                RETRY,
+                RETRY,
+                stamp,
+            ),
+        ).rowcount
+    except IntegrityError:
+        connection.rollback()
+        return None
+    if changed == 0:
+        connection.rollback()
+        return None
+    connection.commit()
+    return replace(
+        claim,
+        attempt=attempt,
+        status=RUNNING,
+        item=item,
+        run_id=run_id,
+        attempt_dir=str(attempt_dir),
+        previous_attempt_dir=claim.attempt_dir,
+        owner=owner,
+        lease_until=lease_until,
+        error=None,
+        journaled=False,
+        updated_at=stamp,
+    )
 
 
 def complete_claim(
@@ -500,7 +564,7 @@ def read_claim(
         _READ.format(columns=_CLAIM_COLUMNS),
         (profile_id, source_path, copy_index),
     ).fetchone()
-    return None if row is None else _claim(row)
+    return None if row is None else claim_from_row(row)
 
 
 def list_claims(connection: Connection, profile_id: str) -> list[UniqClaim]:
@@ -510,7 +574,7 @@ def list_claims(connection: Connection, profile_id: str) -> list[UniqClaim]:
         "WHERE profile_id = ? ORDER BY source_path, copy_index",
         (profile_id,),
     ).fetchall()
-    return [_claim(row) for row in rows]
+    return [claim_from_row(row) for row in rows]
 
 
 def get_uniq_cursor(connection: Connection, language: str, profile_id: str) -> str | None:
@@ -537,7 +601,7 @@ def _adoptable(
         (language, profile_id, COMPLETED, _stamp(now), _SCAN_LIMIT),
     ).fetchall()
     for row in rows:
-        claim = _claim(row)
+        claim = claim_from_row(row)
         if claim.source_path not in exclude:
             return claim
     return None
@@ -556,7 +620,7 @@ def _resumable(
         (language, profile_id, RUNNING, RETRY, RETRY, _stamp(now), _SCAN_LIMIT),
     ).fetchall()
     for row in rows:
-        claim = _claim(row)
+        claim = claim_from_row(row)
         if claim.source_path in exclude:
             continue
         if not _source_version_available(connection, claim):
@@ -603,35 +667,67 @@ def _new_source(
             if reused is not None:
                 return reused
             continue
-        attempt_dir = _attempt_dir(attempt_root, 1)
-        try:
-            connection.execute(
-                _INSERT,
-                (
-                    language,
-                    profile_id,
-                    source.path,
-                    copy_index,
-                    source.sha256,
-                    1,
-                    RUNNING,
-                    item,
-                    run_id,
-                    str(attempt_dir),
-                    owner,
-                    lease_until,
-                    stamp,
-                    stamp,
-                ),
-            )
-            connection.commit()
-        except IntegrityError:
-            connection.rollback()
-            if _item_owned(connection, profile_id, run_id, item):
-                return None
-            continue
-        return read_claim(connection, profile_id, source.path, copy_index)
+        inserted = _insert_claim(
+            connection,
+            source,
+            copy_index=copy_index,
+            language=language,
+            profile_id=profile_id,
+            owner=owner,
+            stamp=stamp,
+            lease_until=lease_until,
+            item=item,
+            run_id=run_id,
+            attempt_root=attempt_root,
+        )
+        if inserted is not None:
+            return inserted
+        if _item_owned(connection, profile_id, run_id, item):
+            return None
     return None
+
+
+def _insert_claim(
+    connection: Connection,
+    source: SourceItem,
+    *,
+    copy_index: int,
+    language: str,
+    profile_id: str,
+    owner: str,
+    stamp: str,
+    lease_until: str,
+    item: str,
+    run_id: str,
+    attempt_root: Path,
+) -> UniqClaim | None:
+    """Insert the first claim of one source copy, or return ``None`` on a race."""
+    attempt_dir = _attempt_dir(attempt_root, 1)
+    try:
+        connection.execute(
+            _INSERT,
+            (
+                language,
+                profile_id,
+                source.path,
+                copy_index,
+                source.sha256,
+                1,
+                RUNNING,
+                item,
+                run_id,
+                str(attempt_dir),
+                owner,
+                lease_until,
+                stamp,
+                stamp,
+            ),
+        )
+        connection.commit()
+    except IntegrityError:
+        connection.rollback()
+        return None
+    return read_claim(connection, profile_id, source.path, copy_index)
 
 
 def _candidates(
@@ -680,22 +776,17 @@ def _reuse_claim(
     try:
         changed = connection.execute(
             _REUSE,
-            (
-                language,
-                source.sha256,
-                attempt,
-                RUNNING,
-                item,
-                run_id,
-                str(attempt_dir),
-                owner,
-                lease_until,
-                stamp,
-                claim.profile_id,
-                claim.source_path,
-                claim.copy_index,
-                claim.status,
-                claim.source_sha256,
+            _reuse_args(
+                claim,
+                language=language,
+                source_sha256=source.sha256,
+                attempt=attempt,
+                item=item,
+                run_id=run_id,
+                attempt_dir=attempt_dir,
+                owner=owner,
+                lease_until=lease_until,
+                stamp=stamp,
             ),
         ).rowcount
     except IntegrityError:
@@ -705,10 +796,71 @@ def _reuse_claim(
         connection.rollback()
         return None
     connection.commit()
-    return replace(
+    return _reused_claim(
         claim,
         language=language,
         source_sha256=source.sha256,
+        attempt=attempt,
+        item=item,
+        run_id=run_id,
+        attempt_dir=attempt_dir,
+        owner=owner,
+        lease_until=lease_until,
+        stamp=stamp,
+    )
+
+
+def _reuse_args(
+    claim: UniqClaim,
+    *,
+    language: str,
+    source_sha256: str,
+    attempt: int,
+    item: str,
+    run_id: str,
+    attempt_dir: Path,
+    owner: str,
+    lease_until: str,
+    stamp: str,
+) -> tuple[object, ...]:
+    """Return the SQL arguments of reusing one claim for a new source version."""
+    return (
+        language,
+        source_sha256,
+        attempt,
+        RUNNING,
+        item,
+        run_id,
+        str(attempt_dir),
+        owner,
+        lease_until,
+        stamp,
+        claim.profile_id,
+        claim.source_path,
+        claim.copy_index,
+        claim.status,
+        claim.source_sha256,
+    )
+
+
+def _reused_claim(
+    claim: UniqClaim,
+    *,
+    language: str,
+    source_sha256: str,
+    attempt: int,
+    item: str,
+    run_id: str,
+    attempt_dir: Path,
+    owner: str,
+    lease_until: str,
+    stamp: str,
+) -> UniqClaim:
+    """Return the in-memory state of a claim reused for a new source version."""
+    return replace(
+        claim,
+        language=language,
+        source_sha256=source_sha256,
         attempt=attempt,
         status=RUNNING,
         item=item,
@@ -793,37 +945,6 @@ def _attempt_dir(root: Path, attempt: int) -> Path:
 def _stamp(value: datetime) -> str:
     """Return an aware datetime as an ISO 8601 UTC string."""
     return value.astimezone(UTC).isoformat()
-
-
-def _claim(row: Row) -> UniqClaim:
-    """Build one claim from a database row."""
-    return UniqClaim(
-        language=str(row["language"]),
-        profile_id=str(row["profile_id"]),
-        source_path=str(row["source_path"]),
-        copy_index=int(row["copy_index"]),
-        source_sha256=str(row["source_sha256"]),
-        attempt=int(row["attempt"]),
-        status=str(row["status"]),
-        item=str(row["item"]),
-        run_id=str(row["run_id"]),
-        attempt_dir=None if row["attempt_dir"] is None else str(row["attempt_dir"]),
-        previous_attempt_dir=(
-            None if row["previous_attempt_dir"] is None else str(row["previous_attempt_dir"])
-        ),
-        published_path=None if row["published_path"] is None else str(row["published_path"]),
-        published_result_path=(
-            None if row["published_result_path"] is None else str(row["published_result_path"])
-        ),
-        output_sha256=None if row["output_sha256"] is None else str(row["output_sha256"]),
-        result_json=None if row["result_json"] is None else str(row["result_json"]),
-        error=None if row["error"] is None else str(row["error"]),
-        owner=str(row["owner"]),
-        lease_until=str(row["lease_until"]),
-        journaled=bool(row["journaled"]),
-        created_at=str(row["created_at"]),
-        updated_at=str(row["updated_at"]),
-    )
 
 
 __all__ = [

@@ -7,7 +7,6 @@ from content_factory.services.production.qa import run as run_qa
 from content_factory.services.production.recipe import DEFAULT_RECIPE, filter_recipe, read_recipe
 from content_factory.services.production.registry import (
     SCRIPT_PRODUCER,
-    UNIQ_PRODUCER,
     VAST_PRODUCER,
     card_producer,
     default_producers,
@@ -15,7 +14,7 @@ from content_factory.services.production.registry import (
 from content_factory.services.production.reports import build_report
 
 __all__ = (
-    "DEFAULT_RECIPE", "QA_FINAL", "QA_SOURCE", "SCRIPT_PRODUCER", "UNIQ_PRODUCER",
+    "DEFAULT_RECIPE", "QA_FINAL", "QA_SOURCE", "SCRIPT_PRODUCER",
     "VAST_PRODUCER", "build_report", "card_producer", "default_checks",
     "default_producers", "filter_recipe", "group_profiles", "read_recipe",
     "run_pipeline", "run_qa",

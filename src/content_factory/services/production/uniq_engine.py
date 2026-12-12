@@ -10,7 +10,6 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -47,18 +46,6 @@ _PERMANENT_MARKERS = (
     "unsupported schema",
     "incompatible schema",
 )
-
-
-@dataclass(frozen=True, slots=True)
-class RenderedCopy:
-    """Validated MP4 and its result document inside one attempt directory."""
-
-    output: Path
-    result: Path
-    model: UniqResult
-    raw_result: bytes
-    sha256: str
-    size: int
 
 
 def run_engine(
@@ -232,7 +219,6 @@ def _is_permanent(model: UniqResult, error: str) -> bool:
 
 
 __all__ = [
-    "RenderedCopy",
     "classify_status",
     "failure_text",
     "read_result",
