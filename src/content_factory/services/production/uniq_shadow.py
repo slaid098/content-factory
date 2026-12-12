@@ -109,7 +109,7 @@ def _shadow_item(
             _meta("retry", error="нет доступных источников uniq"),
         )
     source, path, copy_index = _shadow_choice(available, seq)
-    attempt_dir = _attempt_root(context, run_dir, filename) / "attempt-1"
+    attempt_dir = (_attempt_root(context, run_dir, filename) / "attempt-1").resolve()
     try:
         return _published_shadow(
             context,

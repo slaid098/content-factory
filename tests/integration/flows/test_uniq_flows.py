@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import shutil
 import threading
 from datetime import UTC, datetime
@@ -406,6 +407,37 @@ def test_shadow_writes_only_to_its_root(
         connection.close()
     assert source_row is not None and source_row.use_count == 0
     assert _settings(tmp_path).mode is StepMode.MANUAL
+
+
+def test_shadow_relative_root_passes_absolute_paths_and_downloads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, mode=StepMode.MANUAL)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GENERATOR_UNIQ_SHADOW_DIR", "./app_data/uniq-shadow")
+    argv_path = tmp_path / "engine-argv.json"
+    monkeypatch.setenv("FAKE_UNIQ_ARGV", str(argv_path))
+    get_settings.cache_clear()
+
+    result = uniq_shadow.fn(_PROFILE, 1)
+
+    run = _outcome(result)
+    assert run["status"] == "done"
+    assert run["generated"] == "1"
+    argv = json.loads(argv_path.read_text(encoding="utf-8"))
+    paths = {flag: Path(argv[argv.index(flag) + 1]) for flag in ("--input", "--output", "--result")}
+    assert all(path.is_absolute() for path in paths.values())
+    assert paths["--output"].is_file()
+    assert paths["--result"].is_file()
+    shadow_run = tmp_path / "app_data" / "uniq-shadow" / "ru" / _SLUG / run["run"]
+    published = shadow_run / "source" / f"{_SLUG}_{run['run']}_001_uniq.mp4"
+    assert published.is_file()
+    assert published.with_name(published.name + ".uniq.json").is_file()
+    assert not (shadow_run / "app_data").exists()
 
 
 def test_shadow_preflight_failure_keeps_the_manual_mode(

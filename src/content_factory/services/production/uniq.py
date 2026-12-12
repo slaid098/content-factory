@@ -483,7 +483,15 @@ def _render_copy(
     attempt: int,
     attempt_dir: Path,
 ) -> RenderedCopy:
-    """Run the engine on *source* and validate the rendered output."""
+    """Run the engine on *source* and validate the rendered output.
+
+    The engine runs with ``cwd`` set to the attempt directory, so every path
+    passed on its command line is resolved first: a relative shadow root must
+    not turn ``--output`` and ``--result`` into paths relative to that cwd.
+    """
+    source = source.resolve()
+    output = output.resolve()
+    result = result.resolve()
     process = run_engine(
         settings.uniq_executable,
         input_path=source,
