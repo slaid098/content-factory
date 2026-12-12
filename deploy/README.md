@@ -213,10 +213,12 @@ namei -l /root/dockers/content-factory/app_data/content
 `drwx------`.
 
 `app_data/config`, `app_data/db`, `app_data/queries`, `app_data/archive`,
-`app_data/generated` и `app_data/preview` принадлежат `10001` (пользователь
-`app` в контейнере) и закрыты от остальных
-(`0750`); это делает одноразовый сервис `init` при каждом `docker compose up`.
-`archive` лежит вне SFTP-chroot `content/` и партнёру не виден.
+`app_data/generated`, `app_data/preview`, `app_data/uniq` и
+`app_data/uniq-shadow` принадлежат `10001` (пользователь `app` в контейнере)
+и закрыты от остальных (`0750`); это делает одноразовый сервис `init` при
+каждом `docker compose up`. `archive` лежит вне SFTP-chroot `content/` и
+партнёру не виден. `uniq` — выход canary-шага, `uniq-shadow` — ручных
+теневых прогонов; оба вне выдачи.
 
 ### 4.2 Каталоги языков
 

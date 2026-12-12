@@ -31,6 +31,8 @@ def apply(connection: Connection) -> None:
     Args:
         connection: Open connection whose backend is SQLite or PostgreSQL.
     """
+    if not connection.has_table("generator_runs"):
+        return
     if "run_kind" not in connection.columns("generator_runs"):
         connection.execute(_RUN_KIND_COLUMN)
 

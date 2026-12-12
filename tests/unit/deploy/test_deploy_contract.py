@@ -119,6 +119,19 @@ def test_compose_incidents_directory_contract() -> None:
     assert "chmod 0750 /app/app_data/incidents" in command
 
 
+def test_compose_uniq_directories_contract() -> None:
+    init = _load("compose.yaml")["services"]["init"]
+    lines = [line.strip() for line in init["command"][0].splitlines()]
+    mkdir = next(line for line in lines if line.startswith("mkdir -p /app/app_data/config"))
+    chown = next(line for line in lines if line.startswith("chown -R 10001:10001"))
+    chmod = next(line for line in lines if line.startswith("chmod 0750"))
+
+    for directory in ("/app/app_data/uniq", "/app/app_data/uniq-shadow"):
+        assert directory in mkdir
+        assert directory in chown
+        assert directory in chmod
+
+
 def test_compose_omits_security_opt_for_snap_docker() -> None:
     services = _load("compose.yaml")["services"]
 
