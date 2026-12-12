@@ -92,7 +92,7 @@ _DOWNLOADED = """
 UPDATE generator_items
 SET status = ?, source_path = ?, error = NULL, updated_at = ?
 WHERE run_id = ? AND profile = ? AND file = ?
-  AND status IN ('planned', 'queued', 'downloaded', 'retry')
+  AND status IN ('planned', 'queued', 'downloaded', 'postprocessing', 'retry')
 """
 
 _POSTPROCESSING = """
@@ -117,6 +117,7 @@ _RETRY = """
 UPDATE generator_items
 SET status = ?, source_path = NULL, error = ?, updated_at = ?
 WHERE run_id = ? AND profile = ? AND file = ?
+  AND status IN ('planned', 'queued', 'retry')
 """
 
 _REQUEUE = """

@@ -159,7 +159,7 @@ class UniqProducer:
             copy = self._copy(connection, context, claim, language, profile, source_dir)
             published, published_result = self._publish(copy, source_dir, filename)
             if not self._commit(connection, context, claim, published, published_result, copy):
-                uniq.fail_claim(
+                uniq.invalidate_claim(
                     connection,
                     claim,
                     error="источник изменился во время render",
@@ -187,7 +187,7 @@ class UniqProducer:
                 _downloaded_meta(claim, copy, published_result),
             )
         except UniqSourceError as ex:
-            uniq.fail_claim(connection, claim, error=str(ex), now=context.now)
+            uniq.invalidate_claim(connection, claim, error=str(ex), now=context.now)
             logger.bind(file=filename, profile=profile, error=ex).warning(
                 "Uniq отменил копию источника: {}", ex
             )

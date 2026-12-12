@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 
 from content_factory.db import generator_runs
 from content_factory.db.errors import IntegrityError
-from content_factory.db.sources import list_next_sources, mark_used_if
+from content_factory.db.sources import get_source, list_next_sources, mark_used_if
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -30,6 +30,7 @@ RUNNING = "running"
 RETRY = "retry"
 COMPLETED = "completed"
 FAILED = "failed"
+SOURCE_FAILED = "source_failed"
 
 _CLAIM_COLUMNS = (
     "language, profile_id, source_path, copy_index, source_sha256, attempt, status, "
@@ -80,6 +81,17 @@ _RELEASE = """
 UPDATE uniq_claims SET status = ?, error = ?, lease_until = ?, updated_at = ?
 WHERE profile_id = ? AND source_path = ? AND copy_index = ? AND status = ?
   AND owner = ?
+"""
+
+_REUSE = """
+UPDATE uniq_claims
+SET language = ?, source_sha256 = ?, attempt = ?, status = ?, item = ?,
+    run_id = ?, attempt_dir = ?, previous_attempt_dir = NULL,
+    published_path = NULL, published_result_path = NULL, output_sha256 = NULL,
+    result_json = NULL, error = NULL, owner = ?, lease_until = ?,
+    journaled = 0, updated_at = ?
+WHERE profile_id = ? AND source_path = ? AND copy_index = ?
+  AND status = ? AND source_sha256 = ?
 """
 
 _FAIL = """
@@ -435,10 +447,33 @@ def release_claim(
 
 def fail_claim(connection: Connection, claim: UniqClaim, *, error: str, now: datetime) -> None:
     """Close a claimed copy permanently so it cannot block the queue."""
+    _close_claim(connection, claim, status=FAILED, error=error, now=now)
+
+
+def invalidate_claim(
+    connection: Connection,
+    claim: UniqClaim,
+    *,
+    error: str,
+    now: datetime,
+) -> None:
+    """Keep a copy of a vanished or replaced source reusable for its new version."""
+    _close_claim(connection, claim, status=SOURCE_FAILED, error=error, now=now)
+
+
+def _close_claim(
+    connection: Connection,
+    claim: UniqClaim,
+    *,
+    status: str,
+    error: str,
+    now: datetime,
+) -> None:
+    """Move one owned claim out of the running state with *status*."""
     connection.execute(
         _FAIL,
         (
-            FAILED,
+            status,
             error,
             _stamp(now),
             _stamp(now),
@@ -522,8 +557,11 @@ def _resumable(
     ).fetchall()
     for row in rows:
         claim = _claim(row)
-        if claim.source_path not in exclude:
-            return claim
+        if claim.source_path in exclude:
+            continue
+        if not _source_version_available(connection, claim):
+            continue
+        return claim
     return None
 
 
@@ -548,7 +586,22 @@ def _new_source(
         if source.path in exclude_sources:
             continue
         copy_index = source.use_count + 1
-        if _claim_exists(connection, profile_id, source.path, copy_index):
+        existing = read_claim(connection, profile_id, source.path, copy_index)
+        if existing is not None:
+            reused = _reuse_claim(
+                connection,
+                existing,
+                source,
+                language=language,
+                owner=owner,
+                stamp=stamp,
+                lease_until=lease_until,
+                item=item,
+                run_id=run_id,
+                attempt_root=attempt_root,
+            )
+            if reused is not None:
+                return reused
             continue
         attempt_dir = _attempt_dir(attempt_root, 1)
         try:
@@ -594,16 +647,93 @@ def _candidates(
     return list_next_sources(connection, language, profile_id, None, _SCAN_LIMIT)
 
 
-def _claim_exists(connection: Connection, profile_id: str, path: str, copy_index: int) -> bool:
-    """Return whether any claim already holds this logical copy."""
-    row = connection.execute(
-        """
-        SELECT 1 FROM uniq_claims
-        WHERE profile_id = ? AND source_path = ? AND copy_index = ?
-        """,
-        (profile_id, path, copy_index),
-    ).fetchone()
-    return row is not None
+def _reuse_claim(
+    connection: Connection,
+    claim: UniqClaim,
+    source: SourceItem,
+    *,
+    language: str,
+    owner: str,
+    stamp: str,
+    lease_until: str,
+    item: str,
+    run_id: str,
+    attempt_root: Path,
+) -> UniqClaim | None:
+    """Move a claim of an older source version to the current one.
+
+    A source re-imported with a new hash resets ``use_count`` but keeps the old
+    claims of its path. Reusing the claim of the same copy index starts a fresh
+    attempt instead of letting the old version block the source forever. A
+    running claim with a live lease belongs to another producer and is left
+    alone; a terminal claim, or an expired running one, is taken over.
+
+    Returns:
+        The reused claim, or ``None`` when the claim still owns the copy.
+    """
+    if claim.source_sha256 == source.sha256 and claim.status != SOURCE_FAILED:
+        return None
+    if claim.status == RUNNING and claim.lease_until >= stamp:
+        return None
+    attempt = claim.attempt + 1
+    attempt_dir = _attempt_dir(attempt_root, attempt)
+    try:
+        changed = connection.execute(
+            _REUSE,
+            (
+                language,
+                source.sha256,
+                attempt,
+                RUNNING,
+                item,
+                run_id,
+                str(attempt_dir),
+                owner,
+                lease_until,
+                stamp,
+                claim.profile_id,
+                claim.source_path,
+                claim.copy_index,
+                claim.status,
+                claim.source_sha256,
+            ),
+        ).rowcount
+    except IntegrityError:
+        connection.rollback()
+        return None
+    if changed == 0:
+        connection.rollback()
+        return None
+    connection.commit()
+    return replace(
+        claim,
+        language=language,
+        source_sha256=source.sha256,
+        attempt=attempt,
+        status=RUNNING,
+        item=item,
+        run_id=run_id,
+        attempt_dir=str(attempt_dir),
+        previous_attempt_dir=None,
+        published_path=None,
+        published_result_path=None,
+        output_sha256=None,
+        result_json=None,
+        error=None,
+        owner=owner,
+        lease_until=lease_until,
+        journaled=False,
+        updated_at=stamp,
+    )
+
+
+def _source_version_available(connection: Connection, claim: UniqClaim) -> bool:
+    """Return whether the claimed source version may be rendered again."""
+    try:
+        source = get_source(connection, claim.source_path)
+    except ValueError:
+        return False
+    return source is not None and source.missing_at is None and source.sha256 == claim.source_sha256
 
 
 def _item_owned(
@@ -701,11 +831,13 @@ __all__ = [
     "FAILED",
     "RETRY",
     "RUNNING",
+    "SOURCE_FAILED",
     "UniqClaim",
     "claim_next",
     "complete_claim",
     "fail_claim",
     "get_uniq_cursor",
+    "invalidate_claim",
     "list_claims",
     "mark_journaled",
     "read_claim",

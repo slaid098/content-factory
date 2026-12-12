@@ -405,7 +405,7 @@ def test_source_disappearance_cancels_the_attempt_without_moving_the_cursor(
     assert produced[0].meta["status"] == "retry"
     cursor, claims = _db_rows(data_dir)
     assert cursor is None
-    assert claims[0].status == uniq.FAILED
+    assert claims[0].status == uniq.SOURCE_FAILED
     assert _source_row(data_dir, source).missing_at is not None
     assert _outputs(data_dir) == []
 
@@ -422,9 +422,149 @@ def test_source_hash_change_cancels_the_attempt_without_moving_the_cursor(
     assert produced[0].meta["status"] == "retry"
     cursor, claims = _db_rows(data_dir)
     assert cursor is None
-    assert claims[0].status == uniq.FAILED
+    assert claims[0].status == uniq.SOURCE_FAILED
     assert _source_row(data_dir, source).use_count == 0
     assert _outputs(data_dir) == []
+
+
+def test_returned_source_is_claimed_again_with_the_same_content(
+    tmp_path: Path,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_UNIQ_SCENARIO", "success")
+    source = _seed_sources(data_dir, 1)[0]
+    content = source.read_bytes()
+    source.unlink()
+    first, _ = _produce(data_dir, _engine(tmp_path, "success"))
+    assert first[0].meta["status"] == "retry"
+    assert _db_rows(data_dir)[1][0].status == uniq.SOURCE_FAILED
+    assert _source_row(data_dir, source).missing_at is not None
+
+    source.write_bytes(content)
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        upsert_source(
+            connection,
+            SourceCandidate(
+                path=source.relative_to(data_dir).as_posix(),
+                language=_LANGUAGE,
+                profile_id=_PROFILE,
+                sha256=hashlib.sha256(content).hexdigest(),
+                size=len(content),
+                duration=5.0,
+            ),
+            _NOW,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    second, _ = _produce(
+        data_dir,
+        _engine(tmp_path, "success"),
+        run_id="20260101T000001Z",
+    )
+
+    assert second[0].meta["status"] == "downloaded"
+    _, claims = _db_rows(data_dir)
+    assert claims[0].status == uniq.COMPLETED
+    assert claims[0].source_sha256 == hashlib.sha256(content).hexdigest()
+    assert _source_row(data_dir, source).use_count == 1
+
+
+def test_reimported_source_version_is_claimed_again(
+    tmp_path: Path,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_UNIQ_SCENARIO", "success")
+    source = _seed_sources(data_dir, 1)[0]
+    source.write_bytes(b"replaced")
+    first, _ = _produce(data_dir, _engine(tmp_path, "success"))
+    assert first[0].meta["status"] == "retry"
+    assert _db_rows(data_dir)[1][0].status == uniq.SOURCE_FAILED
+
+    content = b"reimported-version"
+    source.write_bytes(content)
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        upsert_source(
+            connection,
+            SourceCandidate(
+                path=source.relative_to(data_dir).as_posix(),
+                language=_LANGUAGE,
+                profile_id=_PROFILE,
+                sha256=hashlib.sha256(content).hexdigest(),
+                size=len(content),
+                duration=5.0,
+            ),
+            _NOW,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    second, _ = _produce(
+        data_dir,
+        _engine(tmp_path, "success"),
+        run_id="20260101T000001Z",
+    )
+
+    assert second[0].meta["status"] == "downloaded"
+    assert second[0].path.is_file()
+    _, claims = _db_rows(data_dir)
+    assert claims[0].copy_index == 1
+    assert claims[0].attempt == 2
+    assert claims[0].status == uniq.COMPLETED
+    assert claims[0].source_sha256 == hashlib.sha256(content).hexdigest()
+    assert _source_row(data_dir, source).use_count == 1
+
+
+def test_new_source_version_reuses_a_completed_copy_index(
+    tmp_path: Path,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_UNIQ_SCENARIO", "success")
+    source = _seed_sources(data_dir, 1)[0]
+    engine = _engine(tmp_path, "success")
+    first, _ = _produce(data_dir, engine)
+    assert first[0].meta["status"] == "downloaded"
+    assert _source_row(data_dir, source).use_count == 1
+
+    content = b"second-version"
+    source.write_bytes(content)
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        upsert_source(
+            connection,
+            SourceCandidate(
+                path=source.relative_to(data_dir).as_posix(),
+                language=_LANGUAGE,
+                profile_id=_PROFILE,
+                sha256=hashlib.sha256(content).hexdigest(),
+                size=len(content),
+                duration=5.0,
+            ),
+            _NOW,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    second, _ = _produce(
+        data_dir,
+        engine,
+        run_id="20260101T000001Z",
+    )
+
+    assert second[0].meta["status"] == "downloaded"
+    _, claims = _db_rows(data_dir)
+    assert claims[0].copy_index == 1
+    assert claims[0].status == uniq.COMPLETED
+    assert claims[0].source_sha256 == hashlib.sha256(content).hexdigest()
+    assert _source_row(data_dir, source).use_count == 1
 
 
 def test_orphan_and_legacy_buffer_files_are_not_ready_output(
