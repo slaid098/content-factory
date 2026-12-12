@@ -15,11 +15,14 @@ from content_factory.config.settings import (
     load_generator_settings,
     prepare_data_dirs,
 )
-from content_factory.constants import DB_DIR, DB_FILENAME
-from content_factory.db.connection import connect
+from content_factory.constants import DB_DIR
 from content_factory.db.lock import UNIQ_SHADOW_LOCK, lock_path, try_acquire
-from content_factory.db.sources import count_available_sources
 from content_factory.exceptions.generator import ProfileError
+from content_factory.flows.shared.uniq import (
+    ensure_output_root,
+    missing_sources,
+    preflight_reason,
+)
 from content_factory.schemas.generator.pipeline import (
     ArtifactKind,
     Layer,
@@ -28,9 +31,7 @@ from content_factory.schemas.generator.pipeline import (
 )
 from content_factory.services import production
 from content_factory.services.generator import choose_run_id, parse_names, validate_count
-from content_factory.services.production.registry import ProducerRegistry
-from content_factory.services.production.uniq import UniqShadowProducer
-from content_factory.services.production.uniq_engine import preflight
+from content_factory.services.production import ProducerRegistry, UniqShadowProducer
 from content_factory.services.profiles import list_profiles
 
 _LAYER = Layer("uniq", "uniq", (), ArtifactKind.VIDEO)
@@ -87,34 +88,39 @@ def _run_locked(
     count: int,
 ) -> str:
     """Render the shadow batch while the shadow lock is held."""
-    reason = _preflight(settings, loaded)
+    reason = preflight_reason(settings, [profile.name for profile in loaded])
     if reason is not None:
         logger.bind(flow="uniq_shadow", reason=reason).warning(
             "Shadow uniq не запущен: preflight движка не пройден: {}", reason
         )
         return f"preflight:{reason}"
-    connection = connect(data_dir / DB_DIR / DB_FILENAME)
-    try:
-        available = {
-            profile.name: count_available_sources(connection, profile.language, profile.name)
-            for profile in loaded
-        }
-    finally:
-        connection.close()
-    missing = [profile.name for profile in loaded if available[profile.name] == 0]
+    missing = missing_sources(
+        data_dir,
+        [(profile.name, profile.language) for profile in loaded],
+    )
     if missing:
         logger.bind(flow="uniq_shadow", profiles=missing).info(
             "Shadow uniq не запущен: нет доступных источников у {}; исход no_sources",
             ", ".join(missing),
         )
         return f"no_sources:{','.join(missing)}"
+    return _render_batch(data_dir, settings, loaded, count)
+
+
+def _render_batch(
+    data_dir: Path,
+    settings: GeneratorSettings,
+    loaded: tuple[_ShadowProfile, ...],
+    count: int,
+) -> str:
+    """Render into the shadow root and describe the outcome."""
     shadow_settings = settings.model_copy(
         update={
             "output_dir": settings.uniq_shadow_dir,
             "uniq_work_dir": None,
         }
     )
-    _ensure_root(shadow_settings.output_dir)
+    ensure_output_root(shadow_settings.output_dir, subject="shadow uniq")
     now = datetime.now(UTC)
     run_id = choose_run_id(shadow_settings.output_dir, loaded, now)
     context = PipelineContext(
@@ -159,25 +165,6 @@ def _load_profiles(data_dir: Path, value: str) -> tuple[_ShadowProfile, ...]:
             raise ProfileError(f"имя профиля неоднозначно, укажите категорию: {name}")
         resolved.append(_ShadowProfile(matches[0].id, matches[0].language))
     return tuple(resolved)
-
-
-def _preflight(settings: GeneratorSettings, profiles: tuple[_ShadowProfile, ...]) -> str | None:
-    """Return the reason of an incompatible engine, or ``None``."""
-    result = preflight(
-        settings.uniq_executable,
-        profiles=[profile.name for profile in profiles],
-        timeout=min(settings.uniq_timeout, 30),
-        cwd=settings.uniq_cwd,
-    )
-    return None if result.ok else result.reason
-
-
-def _ensure_root(root: Path) -> None:
-    """Create the shadow root before the first profile directory."""
-    try:
-        root.mkdir(parents=True, exist_ok=True)
-    except OSError as ex:
-        raise ProfileError(f"не удалось создать каталог shadow uniq {root}: {ex}") from ex
 
 
 def _counts(result: PipelineResult) -> tuple[int, int]:

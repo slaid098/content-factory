@@ -13,7 +13,10 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from content_factory.schemas.generator.journal import JournalPlanItem
+from content_factory.schemas.generator.journal import (
+    RUN_KIND_GENERATION,
+    JournalPlanItem,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -49,7 +52,8 @@ GENERATION_DONE_STATUSES = (
 )
 
 _RUN_COLUMNS = (
-    "run_id, status, profiles, count, content_type, started_at, updated_at, finished_at, error"
+    "run_id, status, profiles, count, content_type, started_at, updated_at, finished_at, error, "
+    "run_kind"
 )
 _ITEM_COLUMNS = (
     "run_id, profile, file, producer, type, look_id, seed, frames, status, "
@@ -59,8 +63,8 @@ _ITEM_COLUMNS = (
 _INSERT_RUN = """
 INSERT INTO generator_runs (
     run_id, status, profiles, count, content_type, started_at, updated_at,
-    finished_at, error
-) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+    finished_at, error, run_kind
+) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)
 """
 
 _INSERT_ITEM = """
@@ -176,6 +180,7 @@ class GeneratorRunRow:
     updated_at: str
     finished_at: str | None
     error: str | None
+    run_kind: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,8 +213,9 @@ def insert_run(
     count: int,
     content_type: str | None,
     now: str,
+    run_kind: str = RUN_KIND_GENERATION,
 ) -> None:
-    """Insert the ``running`` row of a run before any network call."""
+    """Insert the ``running`` row of a run of *run_kind* before any network call."""
     connection.execute(
         _INSERT_RUN,
         (
@@ -220,6 +226,7 @@ def insert_run(
             content_type,
             now,
             now,
+            run_kind,
         ),
     )
 
@@ -567,16 +574,25 @@ def get_run(connection: Connection, run_id: str) -> GeneratorRunRow | None:
     return None if row is None else _run_row(row)
 
 
-def list_unfinished_runs(connection: Connection) -> list[GeneratorRunRow]:
-    """Return every run that has not reached a terminal state yet."""
+def list_unfinished_runs(
+    connection: Connection,
+    *,
+    run_kind: str = RUN_KIND_GENERATION,
+) -> list[GeneratorRunRow]:
+    """Return unfinished runs of *run_kind*, oldest first.
+
+    Recovery resumes only generation runs; a uniq row is closed by the uniq
+    flow itself, so an active canary is never mistaken for an interrupted
+    generation batch.
+    """
     placeholders = ", ".join("?" for _ in _UNFINISHED_RUN_STATUSES)
     rows = connection.execute(
         f"""
         SELECT {_RUN_COLUMNS} FROM generator_runs
-        WHERE status IN ({placeholders})
+        WHERE status IN ({placeholders}) AND run_kind = ?
         ORDER BY started_at, run_id
         """,
-        _UNFINISHED_RUN_STATUSES,
+        (*_UNFINISHED_RUN_STATUSES, run_kind),
     ).fetchall()
     return [_run_row(row) for row in rows]
 
@@ -635,6 +651,7 @@ def _run_row(row: Row) -> GeneratorRunRow:
         updated_at=str(row["updated_at"]),
         finished_at=None if row["finished_at"] is None else str(row["finished_at"]),
         error=None if row["error"] is None else str(row["error"]),
+        run_kind=str(row["run_kind"]),
     )
 
 

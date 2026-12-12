@@ -12,7 +12,6 @@ import json
 import shutil
 import subprocess
 from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +19,7 @@ from pydantic import ValidationError
 
 from content_factory.exceptions.generator import UniqPermanentError, UniqRetryableError
 from content_factory.schemas.generator.uniq import (
+    PreflightResult,
     UniqResult,
     UniqStatus,
     qc_passed,
@@ -61,14 +61,6 @@ _REQUIRED_RENDER_FLAGS = (
 _PREFLIGHT_TIMEOUT = 30
 _PREFLIGHT_OUTPUT_LIMIT = 800
 _PROFILES_COMMAND = "profiles"
-
-
-@dataclass(frozen=True, slots=True)
-class PreflightResult:
-    """Verdict of the external engine check before an automatic run."""
-
-    ok: bool
-    reason: str | None = None
 
 
 def preflight(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -28,9 +29,12 @@ from content_factory.db.lock import GENERATOR_LOCK, lock_path, try_acquire
 from content_factory.db.sources import get_source, upsert_source
 from content_factory.db.steps import get_settings as read_step_settings
 from content_factory.db.steps import get_state, upsert_settings
+from content_factory.flows.generator_recovery.flow import generator_recovery
+from content_factory.flows.uniq_batch import batch as batch_module
 from content_factory.flows.uniq_batch.flow import uniq_batch
 from content_factory.flows.uniq_shadow.flow import uniq_shadow
 from content_factory.schemas.config.runtime import GeneratorConfig
+from content_factory.schemas.generator.journal import RUN_KIND_UNIQ
 from content_factory.schemas.generator.uniqueizer import SourceCandidate
 from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings
 from content_factory.services.steps import service
@@ -464,3 +468,100 @@ def test_manual_switch_keeps_created_files_and_stops_new_runs(
 
     assert uniq_batch.fn(_PROFILE, 1) == "not_auto"
     assert all(path.is_file() for path in created)
+
+
+class _RecoveryProvider:
+    """Vast.ai account with no instances; recovery must not rent or destroy."""
+
+    def list_instances(self) -> list[dict[str, Any]]:
+        return []
+
+    def destroy_instance(self, contract_id: str) -> bool:
+        raise AssertionError(f"recovery must not destroy {contract_id}")
+
+    def show_instance(self, contract_id: str) -> dict[str, Any]:
+        raise AssertionError(f"recovery must not inspect {contract_id}")
+
+    def search_offers(self, query: dict[str, Any]) -> list[dict[str, Any]]:
+        raise AssertionError("recovery must not rent")
+
+    def create_instance(self, config: dict[str, Any]) -> str:
+        raise AssertionError("recovery must not rent")
+
+
+def test_recovery_does_not_resume_an_active_uniq_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    entered = threading.Event()
+    release = threading.Event()
+    errors: list[BaseException] = []
+    seen: list[str] = []
+    original = batch_module._run_pipeline
+
+    def slow_pipeline(journal: Any, context: Any, run_id: str) -> Any:
+        seen.append(run_id)
+        entered.set()
+        if not release.wait(10):
+            raise AssertionError("uniq pipeline was not released")
+        return original(journal, context, run_id)
+
+    monkeypatch.setattr(batch_module, "_run_pipeline", slow_pipeline)
+
+    def run_batch() -> None:
+        try:
+            uniq_batch.fn(_PROFILE, 1)
+        except BaseException as ex:  # pragma: no cover - reported through errors
+            errors.append(ex)
+
+    thread = threading.Thread(target=run_batch)
+    thread.start()
+    run_id = ""
+    try:
+        assert entered.wait(10)
+        run_id = seen[0]
+        connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+        try:
+            row = generator_runs.get_run(connection, run_id)
+            items = generator_runs.list_items(connection, run_id)
+        finally:
+            connection.close()
+        assert row is not None
+        assert row.status == "running"
+        assert row.run_kind == RUN_KIND_UNIQ
+        assert items == []
+        run_dir = tmp_path / "uniq" / "ru" / _SLUG / run_id
+        assert not (run_dir / "run.json").exists()
+
+        assert generator_recovery.fn(provider=_RecoveryProvider()) == (
+            "destroyed=0 lost=0 failed=0"
+        )
+
+        connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+        try:
+            still_running = generator_runs.get_run(connection, run_id)
+            items = generator_runs.list_items(connection, run_id)
+        finally:
+            connection.close()
+        assert still_running is not None
+        assert still_running.status == "running"
+        assert items == []
+        assert not (run_dir / "run.json").exists()
+    finally:
+        release.set()
+        thread.join(timeout=10)
+
+    assert not thread.is_alive()
+    assert errors == []
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        finished = generator_runs.get_run(connection, run_id)
+    finally:
+        connection.close()
+    assert finished is not None
+    assert finished.status == "done"
+    assert (tmp_path / "uniq" / "ru" / _SLUG / run_id / "run.json").is_file()

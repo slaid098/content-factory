@@ -23,7 +23,7 @@ from content_factory.constants import DB_DIR, DB_FILENAME, SOURCES_DIR
 from content_factory.db import uniq
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
-from content_factory.db.sources import get_source, is_source_path, list_sources, mark_missing
+from content_factory.db.sources import get_source, is_source_path, mark_missing
 from content_factory.exceptions.generator import (
     ProfileError,
     UniqPermanentError,
@@ -37,7 +37,6 @@ from content_factory.schemas.generator.pipeline import (
     PipelineContext,
 )
 from content_factory.schemas.generator.uniq import RenderedCopy, UniqStatus
-from content_factory.services.generator import profile_slug, validate_count
 from content_factory.services.production.paths import context_run_dir
 from content_factory.services.production.uniq_engine import (
     classify_status,
@@ -47,6 +46,7 @@ from content_factory.services.production.uniq_engine import (
     sha256_file,
     validate_completed,
 )
+from content_factory.utils.run_id import profile_slug
 
 _SOURCE_DIR = "source"
 _RESULT_SUFFIX = ".uniq.json"
@@ -73,24 +73,7 @@ class UniqProducer:
 
     def plan_layer(self, layer: Layer, context: PipelineContext) -> tuple[Artifact, ...]:
         """Plan item names without touching the cursor or creating directories."""
-        del layer
-        artifacts: list[Artifact] = []
-        for profile in context.profiles:
-            info = _profile_info(profile, context)
-            run_dir = context_run_dir(context, info.language, profile_slug(profile))
-            for seq in range(1, context.count + 1):
-                filename = _item_name(profile_slug(profile), context.run_id, seq)
-                artifacts.append(
-                    Artifact(
-                        item=filename,
-                        profile=profile.name,
-                        kind=ArtifactKind.VIDEO,
-                        path=run_dir / _SOURCE_DIR / filename,
-                        media_type=_MEDIA_TYPE,
-                        meta=_meta("planned"),
-                    )
-                )
-        return tuple(artifacts)
+        return _plan_layer(layer, context)
 
     def produce_layer(
         self,
@@ -100,7 +83,6 @@ class UniqProducer:
     ) -> tuple[Artifact, ...]:
         """Render one claimed copy per planned item and publish valid outputs."""
         del inputs
-        validate_count(context.count)
         planned = context.planned.get(layer.name)
         artifacts: list[Artifact] = []
         seen: set[str] = set()
@@ -234,7 +216,7 @@ class UniqProducer:
     ) -> Artifact:
         """Render, publish and journal one claimed copy."""
         copy = self._copy(connection, context, claim, language, profile, source_dir, now)
-        published, published_result = self._publish(copy, source_dir, filename)
+        published, published_result = _publish_copy(copy, source_dir, filename)
         if not self._commit(
             connection,
             context,
@@ -392,33 +374,6 @@ class UniqProducer:
         digest, size = validate_completed(model, output)
         return RenderedCopy(output, result, model, raw, digest, size)
 
-    def _publish(
-        self,
-        copy: RenderedCopy,
-        source_dir: Path,
-        filename: str,
-    ) -> tuple[Path, Path]:
-        """Atomically publish a validated copy and its result sidecar."""
-        source_dir.mkdir(parents=True, exist_ok=True)
-        output = source_dir / filename
-        result = source_dir / f"{filename}{_RESULT_SUFFIX}"
-        if output.is_file() and result.is_file() and _matches(output, result, copy.sha256):
-            return output, result
-        _quarantine(output)
-        _quarantine(result)
-        temporary_output = source_dir / f".{filename}.{uuid.uuid4().hex}.tmp"
-        temporary_result = source_dir / f".{filename}.{uuid.uuid4().hex}.json.tmp"
-        try:
-            shutil.copyfile(copy.output, temporary_output)
-            temporary_result.write_bytes(copy.raw_result)
-            temporary_output.replace(output)
-            temporary_result.replace(result)
-        except OSError:
-            temporary_output.unlink(missing_ok=True)
-            temporary_result.unlink(missing_ok=True)
-            raise
-        return output, result
-
     def _commit(
         self,
         connection: Any,
@@ -444,121 +399,58 @@ class UniqProducer:
         )
 
 
-class UniqShadowProducer(UniqProducer):
-    """Render shadow copies without claims, cursor moves or a journal.
+def _publish_copy(
+    copy: RenderedCopy,
+    source_dir: Path,
+    filename: str,
+) -> tuple[Path, Path]:
+    """Atomically publish a validated copy and its result sidecar."""
+    source_dir.mkdir(parents=True, exist_ok=True)
+    output = source_dir / filename
+    result = source_dir / f"{filename}{_RESULT_SUFFIX}"
+    if output.is_file() and result.is_file() and _matches(output, result, copy.sha256):
+        return output, result
+    _quarantine(output)
+    _quarantine(result)
+    temporary_output = source_dir / f".{filename}.{uuid.uuid4().hex}.tmp"
+    temporary_result = source_dir / f".{filename}.{uuid.uuid4().hex}.json.tmp"
+    try:
+        shutil.copyfile(copy.output, temporary_output)
+        temporary_result.write_bytes(copy.raw_result)
+        temporary_output.replace(output)
+        temporary_result.replace(result)
+    except OSError:
+        temporary_output.unlink(missing_ok=True)
+        temporary_result.unlink(missing_ok=True)
+        raise
+    return output, result
 
-    The manual shadow run evaluates the engine on real profile sources, but it
-    must leave the automatic canary untouched. It therefore renders into its
-    own run directory and never commits a claim, ``use_count`` or cursor. The
-    output and result stay under the shadow root; nothing reaches stock, the
-    legacy ``unique`` buffer or the run journal.
-    """
 
-    def produce_layer(
-        self,
-        layer: Layer,
-        inputs: tuple[Artifact, ...],
-        context: PipelineContext,
-    ) -> tuple[Artifact, ...]:
-        """Render one shadow copy per planned item without touching the queue."""
-        del inputs
-        validate_count(context.count)
-        planned = context.planned.get(layer.name)
-        artifacts: list[Artifact] = []
-        connection = connect(context.data_dir / DB_DIR / DB_FILENAME)
-        try:
-            for profile in context.profiles:
-                info = _profile_info(profile, context)
-                run_dir = context_run_dir(context, info.language, profile_slug(profile))
-                names = _planned_names(planned, profile.name, run_dir, context)
-                available = _shadow_sources(
-                    connection,
-                    context,
-                    info.language,
-                    profile.name,
+def _plan_layer(layer: Layer, context: PipelineContext) -> tuple[Artifact, ...]:
+    """Plan item names of one uniq layer without touching the cursor."""
+    del layer
+    return _plan_items(context)
+
+
+def _plan_items(context: PipelineContext) -> tuple[Artifact, ...]:
+    """Plan item names of every profile without touching the cursor."""
+    artifacts: list[Artifact] = []
+    for profile in context.profiles:
+        info = _profile_info(profile, context)
+        run_dir = context_run_dir(context, info.language, profile_slug(profile))
+        for seq in range(1, context.count + 1):
+            filename = _item_name(profile_slug(profile), context.run_id, seq)
+            artifacts.append(
+                Artifact(
+                    item=filename,
+                    profile=profile.name,
+                    kind=ArtifactKind.VIDEO,
+                    path=run_dir / _SOURCE_DIR / filename,
+                    media_type=_MEDIA_TYPE,
+                    meta=_meta("planned"),
                 )
-                for seq, filename in enumerate(names, start=1):
-                    artifacts.append(
-                        self._shadow_item(
-                            context,
-                            profile.name,
-                            filename,
-                            run_dir,
-                            available,
-                            seq,
-                        )
-                    )
-        finally:
-            connection.close()
-        return tuple(artifacts)
-
-    def _shadow_item(
-        self,
-        context: PipelineContext,
-        profile: str,
-        filename: str,
-        run_dir: Path,
-        available: tuple[tuple[str, Path, int], ...],
-        seq: int,
-    ) -> Artifact:
-        """Render and publish one shadow item, or describe why it waits."""
-        source_dir = run_dir / _SOURCE_DIR
-        if not available:
-            return _artifact(
-                filename,
-                profile,
-                source_dir,
-                _meta("retry", error="нет доступных источников uniq"),
             )
-        source, path, use_count = available[(seq - 1) % len(available)]
-        copy_index = use_count + (seq - 1) // len(available) + 1
-        attempt_dir = _attempt_root(context, run_dir, filename) / "attempt-1"
-        output = attempt_dir / _OUTPUT_NAME
-        result = attempt_dir / _RESULT_NAME
-        try:
-            _discard_attempt(attempt_dir)
-            attempt_dir.mkdir(parents=True, exist_ok=True)
-            copy = _render_copy(
-                context.settings,
-                path,
-                output,
-                result,
-                profile,
-                copy_index,
-                attempt=1,
-                attempt_dir=attempt_dir,
-            )
-            published, published_result = self._publish(copy, source_dir, filename)
-        except UniqPermanentError as ex:
-            logger.bind(file=filename, profile=profile, error=ex).error("Shadow uniq отклонён")
-            return _artifact(
-                filename,
-                profile,
-                source_dir,
-                _meta("failed", error=str(ex), source=source),
-            )
-        except (UniqRetryableError, OSError, ValueError) as ex:
-            logger.bind(
-                file=filename,
-                profile=profile,
-                error=ex,
-                error_type=type(ex).__name__,
-            ).warning("Shadow uniq повторит попытку: {}", ex)
-            return _artifact(
-                filename,
-                profile,
-                source_dir,
-                _meta("retry", error=str(ex), source=source),
-            )
-        return _artifact(
-            filename,
-            profile,
-            published,
-            {
-                **_downloaded_meta_from_copy(copy, source, copy_index),
-                "result": str(published_result),
-            },
-        )
+    return tuple(artifacts)
 
 
 def _render_copy(
@@ -589,45 +481,6 @@ def _render_copy(
     model, raw = read_result(result)
     digest, size = validate_completed(model, output)
     return RenderedCopy(output, result, model, raw, digest, size)
-
-
-def _shadow_sources(
-    connection: Any,
-    context: PipelineContext,
-    language: str,
-    profile: str,
-) -> tuple[tuple[str, Path, int], ...]:
-    """Return existing profile sources as ``(stored, path, use_count)``."""
-    sources: list[tuple[str, Path, int]] = []
-    for item in list_sources(connection, language, profile):
-        if item.missing_at is not None:
-            continue
-        path = _source_file(context.data_dir, language, profile, item.path)
-        if path is not None and path.is_file():
-            sources.append((item.path, path, item.use_count))
-    return tuple(sources)
-
-
-def _downloaded_meta_from_copy(
-    copy: RenderedCopy,
-    source: str,
-    copy_index: int,
-) -> dict[str, object]:
-    """Describe a valid shadow copy without claiming it."""
-    return {
-        "look_id": None,
-        "seed": copy.model.seed,
-        "frames": None,
-        "status": "downloaded",
-        "error": None,
-        "source": source,
-        "copy_index": copy_index,
-        "attempt": 1,
-        "engine_version": copy.model.engine_version,
-        "recipe_version": copy.model.recipe_version,
-        "output_sha256": copy.sha256,
-        "bytes": copy.size,
-    }
 
 
 def _valid_copy(claim: uniq.UniqClaim) -> RenderedCopy | None:
@@ -856,4 +709,4 @@ def _stamp(value: datetime) -> str:
     return value.astimezone(UTC).isoformat()
 
 
-__all__ = ["UniqProducer", "UniqShadowProducer"]
+__all__ = ["UniqProducer"]
