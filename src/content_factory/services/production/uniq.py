@@ -141,14 +141,7 @@ class UniqProducer:
         attempt_root = _attempt_root(context, run_dir, filename)
         now = self._clock()
         claim = self._claim(
-            connection,
-            context,
-            profile,
-            language,
-            filename,
-            attempt_root,
-            seen,
-            source_dir,
+            connection, context, profile, language, filename, attempt_root, seen, source_dir
         )
         if isinstance(claim, Artifact):
             return claim
