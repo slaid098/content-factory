@@ -6,7 +6,7 @@ import hashlib
 import json
 import threading
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -26,8 +26,12 @@ from content_factory.constants import (
 )
 from content_factory.db import uniq
 from content_factory.db.connection import connect
-from content_factory.db.sources import get_cursor, get_source, upsert_source
-from content_factory.exceptions.generator import ProfileError, UniqPermanentError
+from content_factory.db.sources import get_cursor, get_source, mark_missing, upsert_source
+from content_factory.exceptions.generator import (
+    ProfileError,
+    UniqPermanentError,
+    UniqRetryableError,
+)
 from content_factory.schemas.generator.pipeline import (
     Artifact,
     ArtifactKind,
@@ -38,6 +42,7 @@ from content_factory.schemas.generator.pipeline import (
 )
 from content_factory.schemas.generator.uniq import UniqResult, UniqStatus
 from content_factory.schemas.generator.uniqueizer import SourceCandidate
+from content_factory.services.production import uniq as uniq_production
 from content_factory.services.production.recipe import read_recipe
 from content_factory.services.production.reports import build_report
 from content_factory.services.production.uniq import UniqProducer
@@ -47,7 +52,8 @@ _PROFILE = "dating/profile_2"
 _SLUG = "dating_profile_2"
 _LANGUAGE = "ru"
 _RUN_ID = "20260101T000000Z"
-_NOW = "2026-01-01T00:00:00+00:00"
+_RUN_START = datetime(2026, 1, 1, tzinfo=UTC)
+_NOW = _RUN_START.isoformat()
 _LAYER = Layer("uniq", "uniq", (), ArtifactKind.VIDEO)
 
 
@@ -88,13 +94,20 @@ def _engine(tmp_path: Path, scenario: str) -> Path:
     return uniq_fake.install(tmp_path / "fake-engine.py", scenario)
 
 
-def _settings(tmp_path: Path, engine: Path, *, timeout: int = 2) -> GeneratorSettings:
+def _settings(
+    tmp_path: Path,
+    engine: Path,
+    *,
+    timeout: int = 2,
+    lease_seconds: int = 3600,
+) -> GeneratorSettings:
     """Build generator settings pointed at the fake engine."""
     return GeneratorSettings(
         output_dir=tmp_path / "generated",
         uniq_executable=str(engine),
         uniq_timeout=timeout,
         uniq_work_dir=tmp_path / "uniq-work",
+        uniq_lease_seconds=lease_seconds,
     )
 
 
@@ -106,15 +119,17 @@ def _context(
     journal: Any = None,
     run_id: str = _RUN_ID,
     timeout: int = 2,
+    lease_seconds: int = 3600,
+    now: datetime = _RUN_START,
 ) -> PipelineContext:
     """Build one producer context."""
     return PipelineContext(
         profiles=(SimpleNamespace(name=_PROFILE),),
         count=count,
         data_dir=tmp_path,
-        settings=_settings(tmp_path, engine, timeout=timeout),
+        settings=_settings(tmp_path, engine, timeout=timeout, lease_seconds=lease_seconds),
         run_id=run_id,
-        now=datetime(2026, 1, 1, tzinfo=UTC),
+        now=now,
         journal=journal,
     )
 
@@ -165,6 +180,9 @@ def _produce(
     journal: Any = None,
     run_id: str = _RUN_ID,
     timeout: int = 2,
+    lease_seconds: int = 3600,
+    now: datetime = _RUN_START,
+    producer: UniqProducer | None = None,
 ) -> tuple[tuple[Any, ...], PipelineContext]:
     """Plan and produce one uniq layer."""
     context = _context(
@@ -174,10 +192,12 @@ def _produce(
         journal=journal,
         run_id=run_id,
         timeout=timeout,
+        lease_seconds=lease_seconds,
+        now=now,
     )
-    producer = UniqProducer()
-    context.planned["uniq"] = producer.plan_layer(_LAYER, context)
-    return producer.produce_layer(_LAYER, (), context), context
+    runner = UniqProducer() if producer is None else producer
+    context.planned["uniq"] = runner.plan_layer(_LAYER, context)
+    return runner.produce_layer(_LAYER, (), context), context
 
 
 def _db_rows(data_dir: Path) -> tuple[str | None, list[Any]]:
@@ -644,6 +664,138 @@ def test_concurrent_producers_never_share_one_logical_copy(
     for artifact in downloaded:
         assert artifact.path.is_file()
         assert (artifact.path.parent / f"{artifact.path.name}.uniq.json").is_file()
+
+
+def test_live_claim_is_not_stolen_when_the_run_start_is_old(
+    tmp_path: Path,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_UNIQ_SCENARIO", "success")
+    _seed_sources(data_dir, 1)
+    engine = _engine(tmp_path, "success")
+    run_start = _RUN_START
+    claimed_at = run_start + timedelta(hours=2)
+    lease = 60
+    first = UniqProducer(clock=lambda: claimed_at)
+    second = UniqProducer(clock=lambda: claimed_at + timedelta(seconds=1))
+    started = threading.Event()
+    release = threading.Event()
+    stolen = threading.Event()
+    real_run_engine = uniq_production.run_engine
+    first_call = True
+
+    def blocking(*args: Any, **kwargs: Any) -> Any:
+        nonlocal first_call
+        if first_call:
+            first_call = False
+            started.set()
+            assert release.wait(10)
+            return real_run_engine(*args, **kwargs)
+        stolen.set()
+        raise UniqRetryableError("второй producer вошёл в render")
+
+    monkeypatch.setattr(uniq_production, "run_engine", blocking)
+    results: list[tuple[Any, ...]] = []
+    errors: list[BaseException] = []
+
+    def run_first() -> None:
+        try:
+            results.append(
+                _produce(
+                    data_dir,
+                    engine,
+                    producer=first,
+                    lease_seconds=lease,
+                    now=run_start,
+                )[0]
+            )
+        except BaseException as ex:  # pragma: no cover - reported below
+            errors.append(ex)
+
+    thread = threading.Thread(target=run_first)
+    thread.start()
+    try:
+        assert started.wait(10)
+        _, claims = _db_rows(data_dir)
+        assert len(claims) == 1
+        assert claims[0].status == uniq.RUNNING
+        assert datetime.fromisoformat(claims[0].lease_until) == claimed_at + timedelta(
+            seconds=lease
+        )
+
+        second_artifacts, _ = _produce(
+            data_dir,
+            engine,
+            producer=second,
+            lease_seconds=lease,
+            run_id="20260101T000001Z",
+            now=run_start + timedelta(seconds=lease + 1),
+        )
+        assert second_artifacts[0].meta["status"] == "retry"
+        assert not stolen.is_set()
+    finally:
+        release.set()
+        thread.join(10)
+    assert not thread.is_alive()
+    assert errors == []
+    assert results[0][0].meta["status"] == "downloaded"
+    _, claims = _db_rows(data_dir)
+    assert claims[0].status == uniq.COMPLETED
+    assert datetime.fromisoformat(claims[0].lease_until) == claimed_at + timedelta(seconds=lease)
+
+
+def test_completed_claim_is_adoptable_only_after_journal_grace(
+    tmp_path: Path,
+    data_dir: Path,
+) -> None:
+    source = _seed_sources(data_dir, 1)[0]
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        claim = uniq.claim_next(
+            connection,
+            language=_LANGUAGE,
+            profile_id=_PROFILE,
+            owner="first",
+            now=_RUN_START,
+            lease_seconds=60,
+            item="a.mp4",
+            run_id=_RUN_ID,
+            attempt_root=tmp_path / "attempts",
+        )
+        assert claim is not None
+        assert uniq.complete_claim(
+            connection,
+            claim,
+            output_sha256="a" * 64,
+            result_json="{}",
+            published_path=tmp_path / "out.mp4",
+            published_result_path=tmp_path / "out.json",
+            now=_RUN_START,
+            lease_seconds=60,
+        )
+        mark_missing(connection, [source.relative_to(data_dir).as_posix()], _NOW)
+        connection.commit()
+        args = {
+            "language": _LANGUAGE,
+            "profile_id": _PROFILE,
+            "owner": "second",
+            "lease_seconds": 60,
+            "item": "b.mp4",
+            "run_id": "20260101T000001Z",
+            "attempt_root": tmp_path / "attempts",
+        }
+        assert uniq.claim_next(connection, now=_RUN_START + timedelta(seconds=30), **args) is None
+        adopted = uniq.claim_next(
+            connection,
+            now=_RUN_START + timedelta(seconds=61),
+            **args,
+        )
+        assert adopted is not None
+        assert adopted.copy_index == claim.copy_index
+        assert adopted.status == uniq.COMPLETED
+    finally:
+        connection.close()
 
 
 def test_second_copy_uses_the_next_copy_index(

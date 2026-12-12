@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import shutil
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -60,6 +61,16 @@ class UniqProducer:
     """Render unique copies of profile sources with the external engine."""
 
     supported_outputs = frozenset({ArtifactKind.VIDEO})
+
+    def __init__(self, clock: Callable[[], datetime] | None = None) -> None:
+        """Store the clock of claim transitions.
+
+        Args:
+            clock: Aware UTC time source; defaults to :func:`datetime.now`.
+                Every claim, lease and journal transition asks it again, so a
+                long run never reuses its start moment as the current time.
+        """
+        self._clock = _utcnow if clock is None else clock
 
     def plan_layer(self, layer: Layer, context: PipelineContext) -> tuple[Artifact, ...]:
         """Plan item names without touching the cursor or creating directories."""
@@ -129,13 +140,14 @@ class UniqProducer:
         """Claim, render and publish one item; failures stay on the artifact."""
         source_dir = run_dir / _SOURCE_DIR
         attempt_root = _attempt_root(context, run_dir, filename)
+        now = self._clock()
         try:
             claim = uniq.claim_next(
                 connection,
                 language=language,
                 profile_id=profile,
                 owner=_owner(),
-                now=context.now,
+                now=now,
                 lease_seconds=context.settings.uniq_lease_seconds,
                 item=filename,
                 run_id=context.run_id,
@@ -156,14 +168,23 @@ class UniqProducer:
             )
         seen.add(claim.source_path)
         try:
-            copy = self._copy(connection, context, claim, language, profile, source_dir)
+            copy = self._copy(connection, context, claim, language, profile, source_dir, now)
             published, published_result = self._publish(copy, source_dir, filename)
-            if not self._commit(connection, context, claim, published, published_result, copy):
+            finished_at = self._clock()
+            if not self._commit(
+                connection,
+                context,
+                claim,
+                published,
+                published_result,
+                copy,
+                finished_at,
+            ):
                 uniq.invalidate_claim(
                     connection,
                     claim,
                     error="источник изменился во время render",
-                    now=context.now,
+                    now=self._clock(),
                 )
                 return _artifact(
                     filename,
@@ -176,7 +197,7 @@ class UniqProducer:
                     ),
                 )
             _journal(context, profile, filename, published)
-            uniq.mark_journaled(connection, claim, context.now)
+            uniq.mark_journaled(connection, claim, self._clock())
             logger.bind(file=filename, profile=profile, copy_index=claim.copy_index).info(
                 "Копия uniq опубликована"
             )
@@ -187,7 +208,7 @@ class UniqProducer:
                 _downloaded_meta(claim, copy, published_result),
             )
         except UniqSourceError as ex:
-            uniq.invalidate_claim(connection, claim, error=str(ex), now=context.now)
+            uniq.invalidate_claim(connection, claim, error=str(ex), now=self._clock())
             logger.bind(file=filename, profile=profile, error=ex).warning(
                 "Uniq отменил копию источника: {}", ex
             )
@@ -198,7 +219,7 @@ class UniqProducer:
                 _meta("retry", error=str(ex), source=claim.source_path),
             )
         except UniqPermanentError as ex:
-            uniq.fail_claim(connection, claim, error=str(ex), now=context.now)
+            uniq.fail_claim(connection, claim, error=str(ex), now=self._clock())
             logger.bind(file=filename, profile=profile, error=ex).error("Uniq отклонил задание")
             return _artifact(
                 filename,
@@ -207,7 +228,7 @@ class UniqProducer:
                 _meta("failed", error=str(ex), source=claim.source_path),
             )
         except UniqRetryableError as ex:
-            uniq.release_claim(connection, claim, error=str(ex), now=context.now)
+            uniq.release_claim(connection, claim, error=str(ex), now=self._clock())
             logger.bind(file=filename, profile=profile, error=ex).warning(
                 "Uniq повторит попытку: {}", ex
             )
@@ -218,7 +239,7 @@ class UniqProducer:
                 _meta("retry", error=str(ex), source=claim.source_path),
             )
         except (OSError, ValueError) as ex:
-            uniq.release_claim(connection, claim, error=str(ex), now=context.now)
+            uniq.release_claim(connection, claim, error=str(ex), now=self._clock())
             logger.bind(
                 file=filename,
                 profile=profile,
@@ -240,6 +261,7 @@ class UniqProducer:
         language: str,
         profile: str,
         source_dir: Path,
+        now: datetime,
     ) -> RenderedCopy:
         """Adopt a valid previous output or render a new attempt."""
         adopted = _valid_copy(claim)
@@ -249,7 +271,7 @@ class UniqProducer:
             raise UniqSourceError("завершённая копия uniq потеряла output")
         source = _source_file(context.data_dir, language, profile, claim.source_path)
         if source is None or not source.is_file():
-            mark_missing(connection, [claim.source_path], _stamp(context.now))
+            mark_missing(connection, [claim.source_path], _stamp(now))
             connection.commit()
             raise UniqSourceError("источник uniq пропал с диска")
         row = get_source(connection, claim.source_path)
@@ -321,6 +343,7 @@ class UniqProducer:
         published: Path,
         published_result: Path,
         copy: RenderedCopy,
+        now: datetime,
     ) -> bool:
         """Commit a rendered copy, or verify an already completed claim."""
         if claim.status == uniq.COMPLETED:
@@ -332,7 +355,7 @@ class UniqProducer:
             result_json=copy.raw_result.decode("utf-8", errors="replace"),
             published_path=published,
             published_result_path=published_result,
-            now=context.now,
+            now=now,
             lease_seconds=context.settings.uniq_lease_seconds,
         )
 
@@ -542,6 +565,11 @@ def _discard_attempt(path: Path) -> None:
 def _owner() -> str:
     """Return a process-local claim owner identifier."""
     return f"{os.getpid()}:{uuid.uuid4().hex[:8]}"
+
+
+def _utcnow() -> datetime:
+    """Return the current aware UTC time of a claim transition."""
+    return datetime.now(UTC)
 
 
 def _stamp(value: datetime) -> str:
