@@ -29,7 +29,7 @@ from content_factory.services.delivery.packing import (
 )
 from content_factory.services.delivery.packing import discard_tmp as _discard_tmp
 from content_factory.services.delivery.packing import remove_sources as _remove_sources
-from content_factory.services.delivery.selection import select_sources as _select_sources
+from content_factory.services.delivery.selection import select_sources
 from content_factory.services.delivery.sidecars import read_job_file
 from content_factory.services.profiles import get_profile, title_policy
 from content_factory.services.stock import sync_stock
@@ -187,7 +187,7 @@ def _write_archive(
     """Select ready stock and write its archive; ``None`` when nothing matched."""
     try:
         _remove_stale(archive_path)
-        sources, titles, uniqueization = _select_sources(
+        sources, titles, uniqueization = select_sources(
             _available_sources(data_dir, language, profile_id, content_type),
             count,
             db_path=data_dir / DB_DIR / DB_FILENAME,
