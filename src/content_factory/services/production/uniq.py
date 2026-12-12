@@ -23,7 +23,7 @@ from content_factory.constants import DB_DIR, DB_FILENAME, SOURCES_DIR
 from content_factory.db import uniq
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
-from content_factory.db.sources import get_source, is_source_path, mark_missing
+from content_factory.db.sources import get_source, is_source_path, list_sources, mark_missing
 from content_factory.exceptions.generator import (
     ProfileError,
     UniqPermanentError,
@@ -444,6 +444,192 @@ class UniqProducer:
         )
 
 
+class UniqShadowProducer(UniqProducer):
+    """Render shadow copies without claims, cursor moves or a journal.
+
+    The manual shadow run evaluates the engine on real profile sources, but it
+    must leave the automatic canary untouched. It therefore renders into its
+    own run directory and never commits a claim, ``use_count`` or cursor. The
+    output and result stay under the shadow root; nothing reaches stock, the
+    legacy ``unique`` buffer or the run journal.
+    """
+
+    def produce_layer(
+        self,
+        layer: Layer,
+        inputs: tuple[Artifact, ...],
+        context: PipelineContext,
+    ) -> tuple[Artifact, ...]:
+        """Render one shadow copy per planned item without touching the queue."""
+        del inputs
+        validate_count(context.count)
+        planned = context.planned.get(layer.name)
+        artifacts: list[Artifact] = []
+        connection = connect(context.data_dir / DB_DIR / DB_FILENAME)
+        try:
+            for profile in context.profiles:
+                info = _profile_info(profile, context)
+                run_dir = context_run_dir(context, info.language, profile_slug(profile))
+                names = _planned_names(planned, profile.name, run_dir, context)
+                available = _shadow_sources(
+                    connection,
+                    context,
+                    info.language,
+                    profile.name,
+                )
+                for seq, filename in enumerate(names, start=1):
+                    artifacts.append(
+                        self._shadow_item(
+                            context,
+                            profile.name,
+                            filename,
+                            run_dir,
+                            available,
+                            seq,
+                        )
+                    )
+        finally:
+            connection.close()
+        return tuple(artifacts)
+
+    def _shadow_item(
+        self,
+        context: PipelineContext,
+        profile: str,
+        filename: str,
+        run_dir: Path,
+        available: tuple[tuple[str, Path, int], ...],
+        seq: int,
+    ) -> Artifact:
+        """Render and publish one shadow item, or describe why it waits."""
+        source_dir = run_dir / _SOURCE_DIR
+        if not available:
+            return _artifact(
+                filename,
+                profile,
+                source_dir,
+                _meta("retry", error="нет доступных источников uniq"),
+            )
+        source, path, use_count = available[(seq - 1) % len(available)]
+        copy_index = use_count + (seq - 1) // len(available) + 1
+        attempt_dir = _attempt_root(context, run_dir, filename) / "attempt-1"
+        output = attempt_dir / _OUTPUT_NAME
+        result = attempt_dir / _RESULT_NAME
+        try:
+            _discard_attempt(attempt_dir)
+            attempt_dir.mkdir(parents=True, exist_ok=True)
+            copy = _render_copy(
+                context.settings,
+                path,
+                output,
+                result,
+                profile,
+                copy_index,
+                attempt=1,
+                attempt_dir=attempt_dir,
+            )
+            published, published_result = self._publish(copy, source_dir, filename)
+        except UniqPermanentError as ex:
+            logger.bind(file=filename, profile=profile, error=ex).error("Shadow uniq отклонён")
+            return _artifact(
+                filename,
+                profile,
+                source_dir,
+                _meta("failed", error=str(ex), source=source),
+            )
+        except (UniqRetryableError, OSError, ValueError) as ex:
+            logger.bind(
+                file=filename,
+                profile=profile,
+                error=ex,
+                error_type=type(ex).__name__,
+            ).warning("Shadow uniq повторит попытку: {}", ex)
+            return _artifact(
+                filename,
+                profile,
+                source_dir,
+                _meta("retry", error=str(ex), source=source),
+            )
+        return _artifact(
+            filename,
+            profile,
+            published,
+            {
+                **_downloaded_meta_from_copy(copy, source, copy_index),
+                "result": str(published_result),
+            },
+        )
+
+
+def _render_copy(
+    settings: Any,
+    source: Path,
+    output: Path,
+    result: Path,
+    profile: str,
+    copy_index: int,
+    *,
+    attempt: int,
+    attempt_dir: Path,
+) -> RenderedCopy:
+    """Run the engine on *source* and validate the rendered output."""
+    process = run_engine(
+        settings.uniq_executable,
+        input_path=source,
+        output_path=output,
+        result_path=result,
+        profile=profile,
+        copy_index=copy_index,
+        attempt=attempt,
+        timeout=settings.uniq_timeout,
+        cwd=_engine_cwd(settings, attempt_dir),
+    )
+    if process.returncode != 0:
+        _raise_process_failure(result, process)
+    model, raw = read_result(result)
+    digest, size = validate_completed(model, output)
+    return RenderedCopy(output, result, model, raw, digest, size)
+
+
+def _shadow_sources(
+    connection: Any,
+    context: PipelineContext,
+    language: str,
+    profile: str,
+) -> tuple[tuple[str, Path, int], ...]:
+    """Return existing profile sources as ``(stored, path, use_count)``."""
+    sources: list[tuple[str, Path, int]] = []
+    for item in list_sources(connection, language, profile):
+        if item.missing_at is not None:
+            continue
+        path = _source_file(context.data_dir, language, profile, item.path)
+        if path is not None and path.is_file():
+            sources.append((item.path, path, item.use_count))
+    return tuple(sources)
+
+
+def _downloaded_meta_from_copy(
+    copy: RenderedCopy,
+    source: str,
+    copy_index: int,
+) -> dict[str, object]:
+    """Describe a valid shadow copy without claiming it."""
+    return {
+        "look_id": None,
+        "seed": copy.model.seed,
+        "frames": None,
+        "status": "downloaded",
+        "error": None,
+        "source": source,
+        "copy_index": copy_index,
+        "attempt": 1,
+        "engine_version": copy.model.engine_version,
+        "recipe_version": copy.model.recipe_version,
+        "output_sha256": copy.sha256,
+        "bytes": copy.size,
+    }
+
+
 def _valid_copy(claim: uniq.UniqClaim) -> RenderedCopy | None:
     """Return the first valid output/result pair of a claim, if any."""
     outputs = _existing_paths(
@@ -670,4 +856,4 @@ def _stamp(value: datetime) -> str:
     return value.astimezone(UTC).isoformat()
 
 
-__all__ = ["UniqProducer"]
+__all__ = ["UniqProducer", "UniqShadowProducer"]

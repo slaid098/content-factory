@@ -1,0 +1,466 @@
+"""Uniq canary and shadow flows: isolation, preflight and explicit reasons."""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+from tests.unit.generator.helpers import make_profile
+from tests.unit.production import uniq_fake
+
+from content_factory.config.settings import get_settings
+from content_factory.constants import (
+    ARCHIVE_DIR,
+    BUFFER_DIR,
+    CONTENT_DIR,
+    DB_DIR,
+    DB_FILENAME,
+    PROFILES_DIR,
+    SOURCES_DIR,
+    UNIQUE_DIR,
+)
+from content_factory.db import generator_runs, uniq
+from content_factory.db.connection import connect
+from content_factory.db.lock import GENERATOR_LOCK, lock_path, try_acquire
+from content_factory.db.sources import get_source, upsert_source
+from content_factory.db.steps import get_settings as read_step_settings
+from content_factory.db.steps import get_state, upsert_settings
+from content_factory.flows.uniq_batch.flow import uniq_batch
+from content_factory.flows.uniq_shadow.flow import uniq_shadow
+from content_factory.schemas.config.runtime import GeneratorConfig
+from content_factory.schemas.generator.uniqueizer import SourceCandidate
+from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings
+from content_factory.services.steps import service
+
+_PROFILE = "dating/profile_2"
+_SLUG = "dating_profile_2"
+_NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC).isoformat()
+_CONFIG = GeneratorConfig(target=20, refill_at=2)
+
+
+@pytest.fixture(autouse=True)
+def _quiet_alerts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the flows away from Telegram."""
+    monkeypatch.setattr(
+        service,
+        "_send_trip_alert",
+        lambda _connection, _text, now: now,
+    )
+    monkeypatch.setattr(service, "save_alert_time", lambda *_args, **_kwargs: None)
+
+
+@pytest.fixture(autouse=True)
+def _sqlite_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep these tests on the local SQLite backend."""
+    monkeypatch.delenv("CONTENT_FACTORY_DATABASE_URL", raising=False)
+
+
+def _configure(
+    monkeypatch: pytest.MonkeyPatch,
+    data_dir: Path,
+    engine: Path | None,
+    *,
+    scenario: str = "success",
+    install: bool = True,
+) -> Path | None:
+    """Point the process settings at an isolated data directory and engine."""
+    monkeypatch.setenv("CONTENT_FACTORY_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("GENERATOR_OUTPUT_DIR", str(data_dir / "generated"))
+    monkeypatch.setenv("GENERATOR_UNIQ_OUTPUT_DIR", str(data_dir / "uniq"))
+    monkeypatch.setenv("GENERATOR_UNIQ_SHADOW_DIR", str(data_dir / "shadow"))
+    monkeypatch.setenv("GENERATOR_UNIQ_WORK_DIR", str(data_dir / "uniq-work"))
+    monkeypatch.setenv("GENERATOR_UNIQ_TIMEOUT", "2")
+    if engine is None:
+        monkeypatch.delenv("GENERATOR_UNIQ_EXECUTABLE", raising=False)
+        get_settings.cache_clear()
+        return None
+    installed = uniq_fake.install(engine, scenario) if install else engine
+    monkeypatch.setenv("GENERATOR_UNIQ_EXECUTABLE", str(installed))
+    monkeypatch.setenv("FAKE_UNIQ_SCENARIO", scenario)
+    get_settings.cache_clear()
+    return installed
+
+
+def _set_step(
+    data_dir: Path,
+    *,
+    mode: StepMode = StepMode.AUTO,
+    target: int = 2,
+    refill_at: int = 0,
+) -> None:
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        upsert_settings(
+            connection,
+            StepSettings(
+                profile_id=_PROFILE,
+                step=StepName.UNIQ,
+                mode=mode,
+                target=target,
+                refill_at=refill_at,
+                photo_target=0,
+                photo_refill_at=0,
+                limit=1,
+                max_errors=3,
+                max_idle_ticks=6,
+            ),
+            _NOW,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _seed_source(data_dir: Path, name: str = "clip_01.mp4") -> Path:
+    """Create one source file and its row."""
+    content = name.encode()
+    path = data_dir / SOURCES_DIR / "ru" / _SLUG / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        upsert_source(
+            connection,
+            SourceCandidate(
+                path=path.relative_to(data_dir).as_posix(),
+                language="ru",
+                profile_id=_PROFILE,
+                sha256=hashlib.sha256(content).hexdigest(),
+                size=len(content),
+                duration=5.0,
+            ),
+            _NOW,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    return path
+
+
+def _outcome(result: str) -> dict[str, str]:
+    return dict(part.split("=", 1) for part in result.split() if "=" in part)
+
+
+def _old_cli_engine(path: Path) -> Path:
+    """Write an engine with the legacy ``--job/--result`` contract."""
+    path.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['render', '--help']:\n"
+        "    print('usage: render --job JOB --result RESULT')\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def _settings(data_dir: Path) -> Any:
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        return read_step_settings(connection, _PROFILE, StepName.UNIQ, _CONFIG)
+    finally:
+        connection.close()
+
+
+def _state(data_dir: Path) -> Any:
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        return get_state(connection, _PROFILE, StepName.UNIQ)
+    finally:
+        connection.close()
+
+
+def test_batch_renders_only_auto_profiles_into_its_own_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    source = _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    result = uniq_batch.fn(_PROFILE, 1)
+
+    run = _outcome(result)
+    assert run["status"] == "done"
+    assert run["generated"] == "1"
+    root = tmp_path / "uniq"
+    run_dir = root / "ru" / _SLUG / run["run"]
+    published = run_dir / "source" / f"{_SLUG}_{run['run']}_001_uniq.mp4"
+    assert published.is_file()
+    assert published.with_name(published.name + ".uniq.json").is_file()
+    assert (run_dir / "run.json").is_file()
+    assert list((tmp_path / "generated").iterdir()) == []
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        row = generator_runs.get_run(connection, run["run"])
+        cursor = uniq.get_uniq_cursor(connection, "ru", _PROFILE)
+        source_row = get_source(connection, source.relative_to(tmp_path).as_posix())
+        claims = uniq.list_claims(connection, _PROFILE)
+    finally:
+        connection.close()
+    assert row is not None
+    assert cursor == source.relative_to(tmp_path).as_posix()
+    assert source_row is not None and source_row.use_count == 1
+    assert [claim.status for claim in claims] == [uniq.COMPLETED]
+
+
+def test_batch_does_not_start_a_manual_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, mode=StepMode.MANUAL)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    assert uniq_batch.fn(_PROFILE, 1) == "not_auto"
+    assert not (tmp_path / "uniq").exists()
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        assert generator_runs.list_unfinished_runs(connection) == []
+    finally:
+        connection.close()
+
+
+def test_batch_reports_an_empty_source_queue_without_a_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    assert uniq_batch.fn(_PROFILE, 1) == f"no_sources:{_PROFILE}"
+    assert not (tmp_path / "uniq").exists()
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        assert generator_runs.list_unfinished_runs(connection) == []
+    finally:
+        connection.close()
+
+
+def test_batch_preflight_pauses_an_old_engine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    _seed_source(tmp_path)
+    _configure(
+        monkeypatch,
+        tmp_path,
+        _old_cli_engine(tmp_path / "old-engine.py"),
+        install=False,
+    )
+
+    result = uniq_batch.fn(_PROFILE, 1)
+
+    assert result.startswith("preflight:")
+    assert "несовместимый CLI" in result
+    assert _settings(tmp_path).mode is StepMode.MANUAL
+    assert _state(tmp_path).trip_reason is not None
+    assert not (tmp_path / "uniq").exists()
+
+
+def test_batch_preflight_pauses_a_missing_engine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, None)
+    monkeypatch.setenv("GENERATOR_UNIQ_EXECUTABLE", str(tmp_path / "missing-engine"))
+
+    result = uniq_batch.fn(_PROFILE, 1)
+
+    assert result.startswith("preflight:")
+    assert "недоступен" in result
+    assert _settings(tmp_path).mode is StepMode.MANUAL
+
+
+def test_shadow_writes_only_to_its_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, mode=StepMode.MANUAL)
+    source = _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    result = uniq_shadow.fn(_PROFILE, 1)
+
+    run = _outcome(result)
+    assert run["status"] == "done"
+    shadow_run = tmp_path / "shadow" / "ru" / _SLUG / run["run"]
+    published = shadow_run / "source" / f"{_SLUG}_{run['run']}_001_uniq.mp4"
+    assert published.is_file()
+    assert published.with_name(published.name + ".uniq.json").is_file()
+    assert not (shadow_run / "run.json").exists()
+    assert list((tmp_path / CONTENT_DIR).iterdir()) == []
+    assert list((tmp_path / ARCHIVE_DIR).iterdir()) == []
+    assert not (tmp_path / UNIQUE_DIR / "ru" / _SLUG / BUFFER_DIR).exists()
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        assert generator_runs.get_run(connection, run["run"]) is None
+        assert uniq.get_uniq_cursor(connection, "ru", _PROFILE) is None
+        assert uniq.list_claims(connection, _PROFILE) == []
+        source_row = get_source(connection, source.relative_to(tmp_path).as_posix())
+    finally:
+        connection.close()
+    assert source_row is not None and source_row.use_count == 0
+    assert _settings(tmp_path).mode is StepMode.MANUAL
+
+
+def test_shadow_preflight_failure_keeps_the_manual_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, mode=StepMode.MANUAL)
+    _seed_source(tmp_path)
+    _configure(
+        monkeypatch,
+        tmp_path,
+        _old_cli_engine(tmp_path / "old-engine.py"),
+        install=False,
+    )
+
+    result = uniq_shadow.fn(_PROFILE, 1)
+
+    assert result.startswith("preflight:")
+    assert not (tmp_path / "shadow").exists()
+    assert _settings(tmp_path).mode is StepMode.MANUAL
+    assert _state(tmp_path).trip_reason is None
+
+
+def test_shadow_reports_an_empty_source_queue(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, mode=StepMode.MANUAL)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    assert uniq_shadow.fn(_PROFILE, 1) == f"no_sources:{_PROFILE}"
+    assert not (tmp_path / "shadow").exists()
+
+
+def test_batch_keeps_a_retryable_engine_error_for_the_next_tick(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py", scenario="failed")
+
+    result = uniq_batch.fn(_PROFILE, 1)
+
+    assert "status=retry" in result
+    assert "generated=0" in result
+    assert _settings(tmp_path).mode is StepMode.AUTO
+
+
+def test_batch_pauses_on_a_permanent_engine_contract_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py", scenario="permanent")
+
+    result = uniq_batch.fn(_PROFILE, 1)
+
+    assert result.startswith("paused:")
+    assert "unknown effect" in result
+    assert _settings(tmp_path).mode is StepMode.MANUAL
+    assert _state(tmp_path).trip_reason is not None
+
+
+def test_shadow_keeps_a_permanent_engine_error_local(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, mode=StepMode.MANUAL)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py", scenario="permanent")
+
+    result = uniq_shadow.fn(_PROFILE, 1)
+
+    assert "status=failed" in result
+    run = _outcome(result)
+    published = (
+        tmp_path
+        / "shadow"
+        / "ru"
+        / _SLUG
+        / run["run"]
+        / "source"
+        / f"{_SLUG}_{run['run']}_001_uniq.mp4"
+    )
+    assert not published.exists()
+    assert _settings(tmp_path).mode is StepMode.MANUAL
+    assert _state(tmp_path).trip_reason is None
+
+
+def test_shadow_leaves_a_retryable_engine_error_local(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, mode=StepMode.MANUAL)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py", scenario="failed")
+
+    result = uniq_shadow.fn(_PROFILE, 1)
+
+    assert "status=retry" in result
+    assert _settings(tmp_path).mode is StepMode.MANUAL
+    assert _state(tmp_path).trip_reason is None
+
+
+def test_batch_does_not_share_the_generation_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    lock = try_acquire(lock_path(tmp_path / DB_DIR, GENERATOR_LOCK))
+    assert lock is not None
+    try:
+        result = uniq_batch.fn(_PROFILE, 1)
+    finally:
+        lock.release()
+
+    assert "status=done" in result
+    assert "generated=1" in result
+
+
+def test_manual_switch_keeps_created_files_and_stops_new_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    first = _outcome(uniq_batch.fn(_PROFILE, 1))
+    run_dir = tmp_path / "uniq" / "ru" / _SLUG / first["run"]
+    created = [path for path in run_dir.rglob("*") if path.is_file()]
+    assert created
+
+    _set_step(tmp_path, mode=StepMode.MANUAL)
+
+    assert uniq_batch.fn(_PROFILE, 1) == "not_auto"
+    assert all(path.is_file() for path in created)

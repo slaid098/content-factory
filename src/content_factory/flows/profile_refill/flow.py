@@ -14,7 +14,8 @@ from content_factory.config.runtime import load_runtime_config
 from content_factory.config.settings import get_settings, prepare_data_dirs
 from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
-from content_factory.db.lock import GENERATOR_LOCK, lock_path, try_acquire
+from content_factory.db.lock import GENERATOR_LOCK, UNIQ_LOCK, lock_path, try_acquire
+from content_factory.db.sources import count_available_sources
 from content_factory.db.steps import get_state, list_settings
 from content_factory.db.stock import count_ready
 from content_factory.schemas.content.delivery import ContentType
@@ -34,17 +35,25 @@ from content_factory.services.stock import sync_stock
 
 
 @flow(name="profile_refill")
-def profile_refill(starter: Callable[[str, int, ContentType], None] | None = None) -> str:
+def profile_refill(
+    starter: Callable[[str, int, ContentType], None] | None = None,
+    uniq_starter: Callable[[str, int], None] | None = None,
+) -> str:
     """Выполнить один тик добора профилей и вернуть код исхода.
 
-    Участвуют профили с режимом ``auto`` и положительной целью видео.
-    Профили перебираются по id и проверяются по остатку видео и фото:
-    первый профиль, у которого остаток не выше порога, запускает
+    Участвуют профили с режимом ``auto`` и положительной целью. Для
+    генерации профили перебираются по id и проверяются по остатку видео и
+    фото: первый профиль, у которого остаток не выше порога, запускает
     ``generate_batch`` на нехватку до цели ровно для одного типа контента.
     Внутри профиля видео проверяется раньше фото.
 
+    Независимо от решения генерации canary-профиль с ``uniq`` в ``auto``,
+    остатком не выше порога и доступными source запускает ``uniq_batch``;
+    решение генерации этим не подменяется. Общий тик остаётся один, а у
+    uniq свой lock и свой output namespace.
+
     Каждый исход записывается в guard шага: запуск — успех, пустой тик —
-    прогресс, занятый генератор — нейтральный тик, ошибка запуска — провал,
+    прогресс, занятый шаг — нейтральный тик, ошибка запуска — провал,
     выключенный добор — пропуск (``SKIPPED``). Тик с непустой нехваткой, где
     сток не вырос с прошлой синхронизации, — простой. Достигнутый предел
     переводит пару ``(профиль, шаг)`` в ``manual`` и отправляет алерт; исход
@@ -54,6 +63,8 @@ def profile_refill(starter: Callable[[str, int, ContentType], None] | None = Non
         starter: Запуск партии ``starter(profile_id, count, content_type)``;
             по умолчанию создаёт flow run ``generate_batch`` и не ждёт его
             конца.
+        uniq_starter: Запуск canary ``uniq_starter(profile_id, count)``; по
+            умолчанию создаёт flow run ``uniq_batch``.
     """
     settings = get_settings()
     prepare_data_dirs(settings)
@@ -68,9 +79,16 @@ def profile_refill(starter: Callable[[str, int, ContentType], None] | None = Non
             StepName.GENERATION,
             runtime.generator,
         )
+        uniq_settings = list_settings(
+            connection,
+            (profile.id for profile in profiles),
+            StepName.UNIQ,
+            runtime.generator,
+        )
         participants = _participants(profiles, step_settings)
+        uniq_candidates = _uniq_candidates(profiles, uniq_settings)
         now = datetime.now(UTC)
-        if not participants:
+        if not participants and not uniq_candidates:
             _record_all(connection, step_settings.values(), TickOutcome.SKIPPED, now)
             logger.bind().info(
                 "Добор профилей выключен: нет профилей в режиме auto; исход disabled"
@@ -82,20 +100,29 @@ def profile_refill(starter: Callable[[str, int, ContentType], None] | None = Non
         decision = decide_refill(profiles, step_settings, after[0], after[1])
         if decision is None:
             _record_all(connection, participants, TickOutcome.PROGRESS, now)
-            logger.bind().info(
-                "Добор профилей не нужен: у профилей в auto хватает стока; исход idle"
+            gen_code = "idle" if participants else "disabled"
+        else:
+            gen_code = _run_decision(
+                connection,
+                settings.data_dir,
+                decision,
+                step_settings[decision.profile_id],
+                before,
+                after,
+                starter,
+                now,
             )
-            return "idle"
-        return _run_decision(
+        uniq_code = _run_uniq(
             connection,
             settings.data_dir,
-            decision,
-            step_settings[decision.profile_id],
+            profiles,
+            uniq_settings,
             before,
             after,
-            starter,
+            uniq_starter,
             now,
         )
+        return _combine(gen_code, uniq_code, bool(participants))
     finally:
         connection.close()
 
@@ -110,6 +137,118 @@ def _participants(
         for settings in (step_settings.get(profile.id) for profile in profiles)
         if settings is not None and settings.mode is StepMode.AUTO and settings.target > 0
     )
+
+
+def _uniq_candidates(
+    profiles: Iterable[ProfileInfo],
+    step_settings: dict[str, StepSettings],
+) -> tuple[StepSettings, ...]:
+    """Return the uniq settings of profiles that may run the canary."""
+    return tuple(
+        settings
+        for settings in (step_settings.get(profile.id) for profile in profiles)
+        if settings is not None and settings.mode is StepMode.AUTO and settings.target > 0
+    )
+
+
+def _run_uniq(
+    connection: Connection,
+    data_dir: Path,
+    profiles: Iterable[ProfileInfo],
+    step_settings: dict[str, StepSettings],
+    before: tuple[dict[str, int], dict[str, int]],
+    after: tuple[dict[str, int], dict[str, int]],
+    starter: Callable[[str, int], None] | None,
+    now: datetime,
+) -> str | None:
+    """Start the single canary uniq batch, or leave an explicit reason."""
+    candidates = list(_uniq_candidates(profiles, step_settings))
+    if not candidates:
+        return None
+    if len(candidates) > 1:
+        logger.bind(profiles=[item.profile_id for item in candidates]).warning(
+            "Uniq canary: в режиме auto больше одного профиля; участвует первый"
+        )
+    settings = candidates[0]
+    profile = next(profile for profile in profiles if profile.id == settings.profile_id)
+    stock = after[0].get(settings.profile_id, 0)
+    if stock > settings.refill_at or stock >= settings.target:
+        _record(connection, settings, TickOutcome.PROGRESS, now)
+        logger.bind().info(
+            "Uniq canary профиля {} не нужен: остаток {}, цель {}, порог {}; исход uniq_idle",
+            settings.profile_id,
+            stock,
+            settings.target,
+            settings.refill_at,
+        )
+        return "uniq_idle"
+    available = count_available_sources(connection, profile.language, settings.profile_id)
+    if available == 0:
+        _record(connection, settings, TickOutcome.IDLE, now)
+        logger.bind(profile_id=settings.profile_id).warning(
+            "Uniq canary профиля {} не запущен: нет доступных source, остаток {}, "
+            "цель {}; исход uniq_no_sources",
+            settings.profile_id,
+            stock,
+            settings.target,
+        )
+        return f"uniq_no_sources:{settings.profile_id}"
+    lock = try_acquire(lock_path(data_dir / DB_DIR, UNIQ_LOCK))
+    if lock is None:
+        _record(connection, settings, TickOutcome.NEUTRAL, now)
+        logger.bind().info(
+            "Uniq занят: canary профиля {} отложен, остаток {}, цель {}; исход uniq_busy",
+            settings.profile_id,
+            stock,
+            settings.target,
+        )
+        return "uniq_busy"
+    lock.release()
+    start = starter or _start_uniq_deployment
+    count = settings.target - stock
+    try:
+        start(settings.profile_id, count)
+    except Exception as ex:
+        logger.bind().error(
+            "Не удалось запустить uniq canary профиля {}: {}: {}; исход uniq_start_failed",
+            settings.profile_id,
+            type(ex).__name__,
+            ex,
+        )
+        verdict = _record(
+            connection,
+            settings,
+            TickOutcome.FAILED,
+            now,
+            error=f"{type(ex).__name__}: {ex}",
+        )
+        return "uniq_trip" if verdict.reason is not None else "uniq_start_failed"
+    grew = after[0].get(settings.profile_id, 0) > before[0].get(settings.profile_id, 0)
+    verdict = _record(
+        connection,
+        settings,
+        _success_outcome(connection, settings, grew),
+        now,
+    )
+    logger.bind().info(
+        "Запущен uniq canary профиля {}: остаток {}, цель {}, порог {}, нужно {}; "
+        "исход uniq_started",
+        settings.profile_id,
+        stock,
+        settings.target,
+        settings.refill_at,
+        count,
+    )
+    return "uniq_trip" if verdict.reason is not None else f"uniq_started:{settings.profile_id}"
+
+
+def _combine(gen_code: str, uniq_code: str | None, gen_participants: bool) -> str:
+    """Join the independent generation and uniq outcomes for the tick."""
+    if uniq_code is None:
+        return gen_code
+    if not gen_participants:
+        return uniq_code
+    return f"{gen_code}|{uniq_code}"
 
 
 def _counts(
@@ -277,6 +416,15 @@ def _start_deployment(
             "count": count,
             "content_type": content_type.value,
         },
+        timeout=0,
+    )
+
+
+def _start_uniq_deployment(profile_id: str, count: int) -> None:
+    """Create a ``uniq_batch`` flow run without waiting for its end."""
+    run_deployment(
+        "uniq_batch/uniq_batch",
+        parameters={"profiles": profile_id, "count": count},
         timeout=0,
     )
 

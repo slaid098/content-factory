@@ -345,6 +345,29 @@ def test_queue_steps_start_auto_with_their_own_limit(tmp_path: Path) -> None:
     assert views[StepName.TEXT].limit == 5
     assert views[StepName.ASSEMBLY].limit == 5
     assert views[StepName.GENERATION].mode is StepMode.MANUAL
+    assert views[StepName.UNIQ].mode is StepMode.MANUAL
+    assert views[StepName.UNIQ].limit == 1
+
+
+def test_pause_moves_the_step_to_manual_with_its_reason(
+    connection: Connection,
+    _quiet_alerts: list[tuple[str, datetime]],
+) -> None:
+    service.pause(
+        connection,
+        "dating/profile_2",
+        StepName.UNIQ,
+        "движок uniq поддерживает несовместимый CLI",
+        config=_CONFIG,
+        now=_NOW,
+    )
+
+    stored = get_settings(connection, "dating/profile_2", StepName.UNIQ, _CONFIG)
+    state = get_state(connection, "dating/profile_2", StepName.UNIQ)
+    assert stored.mode is StepMode.MANUAL
+    assert state.trip_reason == "движок uniq поддерживает несовместимый CLI"
+    assert state.tripped_at == _NOW.isoformat()
+    assert any("uniq" in text for text, _sent_at in _quiet_alerts)
 
 
 def test_send_trip_alert_uses_the_shared_critical_service(

@@ -139,6 +139,105 @@ def reset(
     return updated
 
 
+def pause(
+    connection: Connection,
+    profile_id: str,
+    step: StepName,
+    reason: str,
+    *,
+    config: GeneratorConfig,
+    now: datetime,
+) -> StepSettings:
+    """Pause one profile and step with an observable reason.
+
+    A pause is not a guard trip: the counters stay as they are, but the pair
+    moves to ``manual`` and its trip reason names the incompatibility. The
+    caller still gets the critical alert of a stopped step, so a blocked
+    canary is not a silent idle.
+
+    Args:
+        connection: Open connection to the operational database.
+        profile_id: Profile identifier such as ``dating/profile_2``.
+        step: Production step to pause.
+        reason: Why the step cannot continue automatically.
+        config: Global generator goal and threshold for a missing row.
+        now: Moment of the pause.
+
+    Returns:
+        The effective settings after the pause.
+    """
+    current = read_settings(connection, profile_id, step, config)
+    updated = replace(current, mode=StepMode.MANUAL)
+    state = get_state(connection, profile_id, step)
+    moment = now.isoformat()
+    upsert_settings(connection, updated, moment)
+    upsert_state(
+        connection,
+        profile_id,
+        step,
+        replace(state, tripped_at=moment, trip_reason=reason),
+        moment,
+    )
+    connection.commit()
+    logger.bind(
+        profile_id=profile_id,
+        step=step.value,
+        reason=reason,
+    ).warning("Шаг {} профиля {} поставлен на паузу: {}", step.value, profile_id, reason)
+    _notify_trip(connection, current, reason, now)
+    return updated
+
+
+def pause_step(
+    data_dir: Path,
+    profile_id: str,
+    step: StepName,
+    reason: str,
+    *,
+    config: GeneratorConfig,
+    now: datetime | None = None,
+) -> StepView:
+    """Validate the profile, pause its step and return the effective view.
+
+    Args:
+        data_dir: Root of the runtime data directory, usually ``app_data``.
+        profile_id: Profile identifier such as ``dating/profile_2``.
+        step: Production step to pause.
+        reason: Why the step cannot continue automatically.
+        config: Global generator goal and threshold for a missing row.
+        now: Moment of the pause; defaults to UTC now.
+
+    Returns:
+        The effective settings and the current guard state.
+
+    Raises:
+        ProfileError: The profile is missing or malformed.
+    """
+    moment = now or datetime.now(UTC)
+    get_profile(data_dir, profile_id)
+    try:
+        connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    except (OSError, DatabaseError) as ex:
+        log_storage_failure(ex, "остановить", subject="настройки шага")
+        raise ProfileStorageError("не удалось остановить шаг") from ex
+    try:
+        updated = pause(
+            connection,
+            profile_id,
+            step,
+            reason,
+            config=config,
+            now=moment,
+        )
+        state = get_state(connection, profile_id, step)
+    except DatabaseError as ex:
+        log_storage_failure(ex, "остановить", subject="настройки шага")
+        raise ProfileStorageError("не удалось остановить шаг") from ex
+    finally:
+        connection.close()
+    return _view(updated, state)
+
+
 def list_step_views(
     data_dir: Path,
     config: GeneratorConfig,
@@ -410,6 +509,8 @@ def _view(settings: StepSettings, state: StepState) -> StepView:
 
 __all__ = [
     "list_step_views",
+    "pause",
+    "pause_step",
     "record_tick",
     "reset",
     "reset_step",

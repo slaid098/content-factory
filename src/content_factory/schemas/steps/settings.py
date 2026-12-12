@@ -29,6 +29,7 @@ class StepName(StrEnum):
     GENERATION = "generation"
     TEXT = "text"
     ASSEMBLY = "assembly"
+    UNIQ = "uniq"
 
 
 _QUEUE_STEPS = frozenset({StepName.TEXT, StepName.ASSEMBLY})
@@ -104,10 +105,10 @@ def default_settings(
 ) -> StepSettings:
     """Return the settings of a profile without a stored row.
 
-    The generation step starts paused and takes one item per tick. Text and
-    assembly are local queue ticks: they start automatically and take a small
-    batch. Every step follows the global generator goal and threshold and
-    keeps photo refill off. The guard limits are the project defaults.
+    The generation and uniq steps start paused. Text and assembly are local
+    queue ticks: they start automatically and take a small batch. Every step
+    follows the global generator goal and threshold and keeps photo refill
+    off. The guard limits are the project defaults.
 
     Args:
         profile_id: Profile identifier such as ``dating/profile_2``.

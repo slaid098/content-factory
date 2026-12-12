@@ -86,6 +86,15 @@ def _queue_view(profile_id: str, step: str) -> dict[str, Any]:
     }
 
 
+def _uniq_view(profile_id: str) -> dict[str, Any]:
+    return {
+        **_view(profile_id),
+        "step": "uniq",
+        "mode": "manual",
+        "limit": 1,
+    }
+
+
 def test_list_returns_every_profile_with_defaults(data_dir: Path) -> None:
     add_profile(data_dir, "dating", "profile_1")
     add_profile(data_dir, "auto", "profile_2")
@@ -99,6 +108,7 @@ def test_list_returns_every_profile_with_defaults(data_dir: Path) -> None:
             _view("auto/profile_2"),
             _queue_view("auto/profile_2", "text"),
             _queue_view("auto/profile_2", "assembly"),
+            _uniq_view("auto/profile_2"),
             {
                 **_view("dating/profile_1"),
                 "mode": "auto",
@@ -107,6 +117,7 @@ def test_list_returns_every_profile_with_defaults(data_dir: Path) -> None:
             },
             _queue_view("dating/profile_1", "text"),
             _queue_view("dating/profile_1", "assembly"),
+            _uniq_view("dating/profile_1"),
         ]
     }
 
@@ -126,6 +137,26 @@ def test_put_switches_the_mode_and_keeps_the_settings(data_dir: Path) -> None:
     assert body["mode"] == "manual"
     assert body["target"] == 5
     assert _get(_client()).json()["steps"][0]["mode"] == "manual"
+
+
+def test_put_switches_only_the_selected_uniq_profile(data_dir: Path) -> None:
+    add_profile(data_dir, "dating", "profile_1")
+    add_profile(data_dir, "dating", "profile_2")
+
+    response = _put(
+        _client(),
+        f"{_PREFIX}/dating/profile_1/uniq",
+        {"mode": "auto"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["step"] == "uniq"
+    assert response.json()["mode"] == "auto"
+    modes = {
+        (item["profile_id"], item["step"]): item["mode"] for item in _get(_client()).json()["steps"]
+    }
+    assert modes["dating/profile_1", "uniq"] == "auto"
+    assert modes["dating/profile_2", "uniq"] == "manual"
 
 
 def test_put_unknown_step_returns_422(data_dir: Path) -> None:

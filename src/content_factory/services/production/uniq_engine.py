@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import subprocess
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -45,7 +48,155 @@ _PERMANENT_MARKERS = (
     "unknown_effect",
     "unsupported schema",
     "incompatible schema",
+    "несовместим",
 )
+_REQUIRED_RENDER_FLAGS = (
+    "--input",
+    "--output",
+    "--profile",
+    "--copy-index",
+    "--attempt",
+    "--result",
+)
+_PREFLIGHT_TIMEOUT = 30
+_PREFLIGHT_OUTPUT_LIMIT = 800
+_PROFILES_COMMAND = "profiles"
+
+
+@dataclass(frozen=True, slots=True)
+class PreflightResult:
+    """Verdict of the external engine check before an automatic run."""
+
+    ok: bool
+    reason: str | None = None
+
+
+def preflight(
+    executable: str,
+    *,
+    profiles: Sequence[str] = (),
+    timeout: int = _PREFLIGHT_TIMEOUT,
+    cwd: Path | None = None,
+) -> PreflightResult:
+    """Check that the engine can run the CF render contract.
+
+    The check is deliberately cheap: it asks the engine for the help of its
+    ``render`` command and verifies the required flags. An old
+    ``--job/--result`` CLI is therefore rejected before a single item is
+    claimed. When the engine also supports the optional ``profiles --json``
+    command, every requested profile is verified as known; an engine without
+    that command keeps the render contract as the source of truth.
+
+    Args:
+        executable: Engine executable from ``GENERATOR_UNIQ_EXECUTABLE``.
+        profiles: Profile ids that the run is going to use.
+        timeout: Hard limit of each probe process in seconds.
+        cwd: Working directory of the probes, or the process directory.
+
+    Returns:
+        ``ok`` and, for an incompatible engine, a short reason safe for logs.
+    """
+    resolved = shutil.which(executable)
+    if resolved is None:
+        return PreflightResult(False, f"движок uniq недоступен: {executable}")
+    try:
+        process = subprocess.run(
+            [resolved, "render", "--help"],
+            check=False,
+            capture_output=True,
+            timeout=timeout,
+            cwd=None if cwd is None else str(cwd),
+        )
+    except subprocess.TimeoutExpired:
+        return PreflightResult(False, f"движок uniq не ответил на preflight за {timeout} с")
+    except OSError as ex:
+        return PreflightResult(False, f"движок uniq не запустился: {ex}")
+    output = _output(process)
+    if process.returncode != 0:
+        return PreflightResult(
+            False,
+            f"движок uniq не поддерживает контракт CF: render --help завершился "
+            f"с кодом {process.returncode}: {output or 'нет вывода'}",
+        )
+    missing = [flag for flag in _REQUIRED_RENDER_FLAGS if flag not in output]
+    if missing:
+        return PreflightResult(
+            False,
+            f"движок uniq поддерживает несовместимый CLI: нет флагов {', '.join(missing)}",
+        )
+    unknown = _unknown_profiles(resolved, profiles, timeout=timeout, cwd=cwd)
+    if unknown is not None:
+        return PreflightResult(False, unknown)
+    return PreflightResult(True, None)
+
+
+def is_incompatibility(text: str) -> bool:
+    """Return whether *text* names a permanent engine/contract problem."""
+    lowered = text.lower()
+    return any(marker in lowered for marker in _PERMANENT_MARKERS) or (
+        "движок uniq" in lowered and "неподдерж" in lowered
+    )
+
+
+def _unknown_profiles(
+    executable: str,
+    profiles: Sequence[str],
+    *,
+    timeout: int,
+    cwd: Path | None,
+) -> str | None:
+    """Return a reason when the optional profile list misses a profile."""
+    if not profiles:
+        return None
+    try:
+        process = subprocess.run(
+            [executable, _PROFILES_COMMAND, "--json"],
+            check=False,
+            capture_output=True,
+            timeout=timeout,
+            cwd=None if cwd is None else str(cwd),
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if process.returncode != 0:
+        return None
+    try:
+        data = json.loads(process.stdout or b"null")
+    except (UnicodeDecodeError, ValueError):
+        return None
+    known = _profile_ids(data)
+    if known is None:
+        return None
+    missing = [profile for profile in profiles if profile not in known]
+    if not missing:
+        return None
+    return f"движок uniq не знает профили: {', '.join(missing)}"
+
+
+def _profile_ids(data: Any) -> set[str] | None:
+    """Extract profile ids from the optional ``profiles`` JSON document."""
+    if isinstance(data, dict):
+        data = data.get("profiles", data.get("items"))
+    if not isinstance(data, list):
+        return None
+    ids: set[str] = set()
+    for item in data:
+        if isinstance(item, str):
+            ids.add(item)
+            continue
+        if not isinstance(item, dict):
+            continue
+        for key in ("id", "name"):
+            value = item.get(key)
+            if isinstance(value, str):
+                ids.add(value)
+    return ids
+
+
+def _output(process: subprocess.CompletedProcess[bytes]) -> str:
+    """Return a short, log-safe text of a probe process."""
+    text = (process.stdout or process.stderr).decode("utf-8", errors="replace").strip()
+    return text[-_PREFLIGHT_OUTPUT_LIMIT:]
 
 
 def run_engine(
@@ -219,8 +370,11 @@ def _is_permanent(model: UniqResult, error: str) -> bool:
 
 
 __all__ = [
+    "PreflightResult",
     "classify_status",
     "failure_text",
+    "is_incompatibility",
+    "preflight",
     "read_result",
     "run_engine",
     "sha256_file",

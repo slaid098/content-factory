@@ -2,6 +2,8 @@
 
 from content_factory.services.steps.service import (
     list_step_views,
+    pause,
+    pause_step,
     record_tick,
     reset,
     reset_step,
@@ -11,6 +13,8 @@ from content_factory.services.steps.service import (
 
 __all__ = [
     "list_step_views",
+    "pause",
+    "pause_step",
     "record_tick",
     "reset",
     "reset_step",
