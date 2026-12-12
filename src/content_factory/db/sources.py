@@ -150,6 +150,27 @@ def list_next_sources(
     return [_item(row) for row in rows]
 
 
+def count_available_sources(
+    connection: Connection,
+    language: str,
+    profile_id: str,
+) -> int:
+    """Return how many source rows of one profile are not marked missing.
+
+    The count is the queue depth a manual or auto uniq run can draw from. A
+    file that vanished from disk but is not marked yet still counts here; the
+    producer marks it missing on the next claim.
+    """
+    row = connection.execute(
+        """
+        SELECT COUNT(*) FROM source_items
+        WHERE language = ? AND profile_id = ? AND missing_at IS NULL
+        """,
+        (language, profile_id),
+    ).fetchone()
+    return 0 if row is None else int(row[0])
+
+
 def upsert_source(
     connection: Connection,
     source: SourceCandidate,
@@ -355,6 +376,7 @@ def _item(row: Row) -> SourceItem:
 
 
 __all__ = [
+    "count_available_sources",
     "get_cursor",
     "get_source",
     "is_source_path",

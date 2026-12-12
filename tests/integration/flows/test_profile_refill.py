@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,12 +13,15 @@ import yaml
 from tests.unit.common.delivery_helpers import add_title
 from tests.unit.common.profile_helpers import add_profile_photo
 
+from content_factory.constants import SOURCES_DIR
 from content_factory.db.connection import connect
-from content_factory.db.lock import GENERATOR_LOCK, lock_path, try_acquire
+from content_factory.db.lock import GENERATOR_LOCK, UNIQ_LOCK, lock_path, try_acquire
+from content_factory.db.sources import upsert_source
 from content_factory.db.steps import get_settings, get_state, upsert_settings, upsert_state
 from content_factory.flows.profile_refill.flow import profile_refill
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.content.delivery import ContentType
+from content_factory.schemas.generator.uniqueizer import SourceCandidate
 from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings, StepState
 from content_factory.services.steps import reset_step
 
@@ -65,6 +69,7 @@ def _set_step(
     root: Path,
     profile_id: str,
     *,
+    step: StepName = StepName.GENERATION,
     mode: StepMode = StepMode.AUTO,
     target: int = 20,
     refill_at: int = 2,
@@ -77,7 +82,7 @@ def _set_step(
             connection,
             StepSettings(
                 profile_id=profile_id,
-                step=StepName.GENERATION,
+                step=step,
                 mode=mode,
                 target=target,
                 refill_at=refill_at,
@@ -92,6 +97,38 @@ def _set_step(
         connection.commit()
     finally:
         connection.close()
+
+
+def _seed_source(root: Path, name: str = "clip_01.mp4") -> None:
+    """Create one source row the uniq canary can draw from."""
+    content = name.encode()
+    path = root / SOURCES_DIR / "ru" / "dating_profile_2" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    connection = connect(root / "db" / "db.sqlite3")
+    try:
+        upsert_source(
+            connection,
+            SourceCandidate(
+                path=path.relative_to(root).as_posix(),
+                language="ru",
+                profile_id="dating/profile_2",
+                sha256=hashlib.sha256(content).hexdigest(),
+                size=len(content),
+                duration=5.0,
+            ),
+            _NOW,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _uniq_recorder(calls: list[tuple[str, int]]) -> Callable[[str, int], None]:
+    def start(profile_id: str, count: int) -> None:
+        calls.append((profile_id, count))
+
+    return start
 
 
 def _touch_stock(
@@ -141,6 +178,27 @@ def _mode(root: Path, profile_id: str = "dating/profile_2") -> StepMode:
             connection,
             profile_id,
             StepName.GENERATION,
+            config=_config(),
+        ).mode
+    finally:
+        connection.close()
+
+
+def _uniq_state(root: Path, profile_id: str = "dating/profile_2") -> Any:
+    connection = connect(root / "db" / "db.sqlite3")
+    try:
+        return get_state(connection, profile_id, StepName.UNIQ)
+    finally:
+        connection.close()
+
+
+def _uniq_mode(root: Path, profile_id: str = "dating/profile_2") -> StepMode:
+    connection = connect(root / "db" / "db.sqlite3")
+    try:
+        return get_settings(
+            connection,
+            profile_id,
+            StepName.UNIQ,
             config=_config(),
         ).mode
     finally:
@@ -550,3 +608,149 @@ def test_new_stock_since_the_last_sync_counts_as_success(tmp_path: Path) -> None
     state = _state(tmp_path)
     assert state.idle_ticks == 0
     assert state.error_streak == 0
+
+
+def test_uniq_manual_profile_is_never_started(tmp_path: Path) -> None:
+    _make_profile(tmp_path)
+    _set_step(tmp_path, "dating/profile_2", target=2, refill_at=0)
+    _set_step(tmp_path, "dating/profile_2", step=StepName.UNIQ, mode=StepMode.MANUAL)
+    _seed_source(tmp_path)
+    calls: list[tuple[str, int, str]] = []
+    uniq_calls: list[tuple[str, int]] = []
+
+    outcome = profile_refill.fn(
+        starter=_recorder(calls),
+        uniq_starter=_uniq_recorder(uniq_calls),
+    )
+
+    assert outcome == "started:dating/profile_2"
+    assert uniq_calls == []
+    assert _uniq_state(tmp_path).last_tick_at is None
+
+
+def test_uniq_auto_starts_the_canary_without_generation(tmp_path: Path) -> None:
+    _make_profile(tmp_path)
+    _set_step(tmp_path, "dating/profile_2", step=StepName.UNIQ, target=3, refill_at=1)
+    _seed_source(tmp_path)
+    calls: list[tuple[str, int, str]] = []
+    uniq_calls: list[tuple[str, int]] = []
+
+    outcome = profile_refill.fn(
+        starter=_recorder(calls),
+        uniq_starter=_uniq_recorder(uniq_calls),
+    )
+
+    assert outcome == "uniq_started:dating/profile_2"
+    assert calls == []
+    assert uniq_calls == [("dating/profile_2", 3)]
+    assert _uniq_state(tmp_path).last_success_at is not None
+
+
+def test_uniq_and_generation_start_independently(tmp_path: Path) -> None:
+    _make_profile(tmp_path)
+    _set_step(tmp_path, "dating/profile_2", target=2, refill_at=0)
+    _set_step(tmp_path, "dating/profile_2", step=StepName.UNIQ, target=3, refill_at=1)
+    _seed_source(tmp_path)
+    calls: list[tuple[str, int, str]] = []
+    uniq_calls: list[tuple[str, int]] = []
+
+    outcome = profile_refill.fn(
+        starter=_recorder(calls),
+        uniq_starter=_uniq_recorder(uniq_calls),
+    )
+
+    assert outcome == "started:dating/profile_2|uniq_started:dating/profile_2"
+    assert calls == [("dating/profile_2", 2, "video")]
+    assert uniq_calls == [("dating/profile_2", 3)]
+
+
+def test_uniq_auto_without_sources_leaves_an_explicit_reason(tmp_path: Path) -> None:
+    _make_profile(tmp_path)
+    _set_step(tmp_path, "dating/profile_2", step=StepName.UNIQ, target=3, refill_at=1)
+    uniq_calls: list[tuple[str, int]] = []
+
+    outcome = profile_refill.fn(uniq_starter=_uniq_recorder(uniq_calls))
+
+    assert outcome == "uniq_no_sources:dating/profile_2"
+    assert uniq_calls == []
+    assert _uniq_state(tmp_path).idle_ticks == 1
+
+
+def test_uniq_auto_at_target_is_idle(tmp_path: Path) -> None:
+    _make_profile(tmp_path)
+    _set_step(tmp_path, "dating/profile_2", step=StepName.UNIQ, target=3, refill_at=2)
+    _touch_stock(tmp_path, 3)
+    uniq_calls: list[tuple[str, int]] = []
+
+    outcome = profile_refill.fn(uniq_starter=_uniq_recorder(uniq_calls))
+
+    assert outcome == "uniq_idle"
+    assert uniq_calls == []
+    assert _uniq_state(tmp_path).last_progress_at is not None
+
+
+def test_busy_uniq_lock_defers_the_canary(tmp_path: Path) -> None:
+    _make_profile(tmp_path)
+    _set_step(tmp_path, "dating/profile_2", step=StepName.UNIQ, target=2, refill_at=0)
+    _seed_source(tmp_path)
+    lock = try_acquire(lock_path(tmp_path / "db", UNIQ_LOCK))
+    assert lock is not None
+    uniq_calls: list[tuple[str, int]] = []
+    try:
+        outcome = profile_refill.fn(uniq_starter=_uniq_recorder(uniq_calls))
+    finally:
+        lock.release()
+
+    assert outcome == "uniq_busy"
+    assert uniq_calls == []
+    assert _uniq_state(tmp_path).last_tick_at is not None
+    assert _uniq_state(tmp_path).error_streak == 0
+
+
+def test_repeated_uniq_start_failures_trip_the_step(tmp_path: Path) -> None:
+    _make_profile(tmp_path)
+    _set_step(tmp_path, "dating/profile_2", step=StepName.UNIQ, target=2, refill_at=0)
+    _seed_source(tmp_path)
+
+    def failing(profile_id: str, count: int) -> None:
+        raise RuntimeError("prefect down")
+
+    assert profile_refill.fn(uniq_starter=failing) == "uniq_start_failed"
+    assert profile_refill.fn(uniq_starter=failing) == "uniq_start_failed"
+    outcome = profile_refill.fn(uniq_starter=failing)
+
+    state = _uniq_state(tmp_path)
+    assert outcome == "uniq_trip"
+    assert state.error_streak == 3
+    assert state.trip_reason is not None
+    assert _uniq_mode(tmp_path) is StepMode.MANUAL
+
+
+def test_reset_after_uniq_trip_keeps_manual_and_does_not_restart_the_canary(
+    tmp_path: Path,
+) -> None:
+    _make_profile(tmp_path)
+    _set_step(tmp_path, "dating/profile_2", mode=StepMode.MANUAL)
+    _set_step(tmp_path, "dating/profile_2", step=StepName.UNIQ, target=2, refill_at=0)
+    _seed_source(tmp_path)
+
+    def failing(profile_id: str, count: int) -> None:
+        raise RuntimeError("prefect down")
+
+    for _ in range(3):
+        profile_refill.fn(uniq_starter=failing)
+    assert _uniq_mode(tmp_path) is StepMode.MANUAL
+
+    reset_step(
+        tmp_path,
+        "dating/profile_2",
+        StepName.UNIQ,
+        config=_config(),
+    )
+    calls: list[tuple[str, int]] = []
+    outcome = profile_refill.fn(uniq_starter=_uniq_recorder(calls))
+
+    assert outcome == "disabled"
+    assert calls == []
+    assert _uniq_mode(tmp_path) is StepMode.MANUAL
+    assert _uniq_state(tmp_path).trip_reason is None

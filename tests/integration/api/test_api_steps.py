@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -11,13 +12,23 @@ from fastapi.testclient import TestClient
 from tests.unit.common.profile_helpers import add_profile, set_profile_step
 
 from content_factory.api.app import create_app
-from content_factory.constants import DB_DIR, DB_FILENAME
+from content_factory.constants import DB_DIR, DB_FILENAME, SOURCES_DIR
 from content_factory.db.connection import connect
-from content_factory.db.steps import get_state, upsert_state
-from content_factory.schemas.steps.settings import StepMode, StepName, StepState
+from content_factory.db.sources import upsert_source
+from content_factory.db.steps import get_state, upsert_settings, upsert_state
+from content_factory.flows.profile_refill.flow import profile_refill
+from content_factory.schemas.generator.uniqueizer import SourceCandidate
+from content_factory.schemas.steps.settings import (
+    EMPTY_STATE,
+    StepMode,
+    StepName,
+    StepSettings,
+    StepState,
+)
 
 _TOKEN = "delivery-secret"
 _PREFIX = "/api/v1/production/steps"
+_NOW = "2026-11-24T12:00:00+00:00"
 
 
 @pytest.fixture
@@ -86,6 +97,72 @@ def _queue_view(profile_id: str, step: str) -> dict[str, Any]:
     }
 
 
+def _uniq_view(profile_id: str) -> dict[str, Any]:
+    return {
+        **_view(profile_id),
+        "step": "uniq",
+        "mode": "manual",
+        "limit": 1,
+    }
+
+
+def _set_uniq_step(
+    data_dir: Path,
+    profile_id: str = "dating/profile_1",
+    *,
+    mode: StepMode = StepMode.MANUAL,
+    target: int = 3,
+    refill_at: int = 1,
+) -> None:
+    """Persist the uniq settings row of one profile."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        upsert_settings(
+            connection,
+            StepSettings(
+                profile_id=profile_id,
+                step=StepName.UNIQ,
+                mode=mode,
+                target=target,
+                refill_at=refill_at,
+                photo_target=0,
+                photo_refill_at=0,
+                limit=1,
+                max_errors=3,
+                max_idle_ticks=6,
+            ),
+            _NOW,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _seed_uniq_source(data_dir: Path, profile_id: str = "dating/profile_1") -> None:
+    """Create one source row so a canary would have work under the old reset."""
+    content = b"uniq-source"
+    path = data_dir / SOURCES_DIR / "ru" / profile_id.replace("/", "_") / "clip_01.mp4"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        upsert_source(
+            connection,
+            SourceCandidate(
+                path=path.relative_to(data_dir).as_posix(),
+                language="ru",
+                profile_id=profile_id,
+                sha256=hashlib.sha256(content).hexdigest(),
+                size=len(content),
+                duration=5.0,
+            ),
+            _NOW,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
 def test_list_returns_every_profile_with_defaults(data_dir: Path) -> None:
     add_profile(data_dir, "dating", "profile_1")
     add_profile(data_dir, "auto", "profile_2")
@@ -99,6 +176,7 @@ def test_list_returns_every_profile_with_defaults(data_dir: Path) -> None:
             _view("auto/profile_2"),
             _queue_view("auto/profile_2", "text"),
             _queue_view("auto/profile_2", "assembly"),
+            _uniq_view("auto/profile_2"),
             {
                 **_view("dating/profile_1"),
                 "mode": "auto",
@@ -107,6 +185,7 @@ def test_list_returns_every_profile_with_defaults(data_dir: Path) -> None:
             },
             _queue_view("dating/profile_1", "text"),
             _queue_view("dating/profile_1", "assembly"),
+            _uniq_view("dating/profile_1"),
         ]
     }
 
@@ -126,6 +205,26 @@ def test_put_switches_the_mode_and_keeps_the_settings(data_dir: Path) -> None:
     assert body["mode"] == "manual"
     assert body["target"] == 5
     assert _get(_client()).json()["steps"][0]["mode"] == "manual"
+
+
+def test_put_switches_only_the_selected_uniq_profile(data_dir: Path) -> None:
+    add_profile(data_dir, "dating", "profile_1")
+    add_profile(data_dir, "dating", "profile_2")
+
+    response = _put(
+        _client(),
+        f"{_PREFIX}/dating/profile_1/uniq",
+        {"mode": "auto"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["step"] == "uniq"
+    assert response.json()["mode"] == "auto"
+    modes = {
+        (item["profile_id"], item["step"]): item["mode"] for item in _get(_client()).json()["steps"]
+    }
+    assert modes["dating/profile_1", "uniq"] == "auto"
+    assert modes["dating/profile_2", "uniq"] == "manual"
 
 
 def test_put_unknown_step_returns_422(data_dir: Path) -> None:
@@ -207,6 +306,47 @@ def test_reset_returns_the_step_to_auto_and_clears_the_guard(data_dir: Path) -> 
         )
     finally:
         connection.close()
+
+
+def test_reset_uniq_returns_manual_and_clears_the_guard(data_dir: Path) -> None:
+    add_profile(data_dir, "dating", "profile_1")
+    set_profile_step(data_dir, "dating/profile_1", mode=StepMode.MANUAL)
+    _set_uniq_step(data_dir, mode=StepMode.MANUAL)
+    _seed_uniq_source(data_dir)
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        upsert_state(
+            connection,
+            "dating/profile_1",
+            StepName.UNIQ,
+            StepState(3, 6, _NOW, None, None, _NOW, "стоп"),
+            _NOW,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    response = _post(_client(), f"{_PREFIX}/dating/profile_1/uniq/reset")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["mode"] == "manual"
+    assert body["step"] == "uniq"
+    assert body["error_streak"] == 0
+    assert body["idle_ticks"] == 0
+    assert body["tripped_at"] is None
+    assert body["trip_reason"] is None
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        assert get_state(connection, "dating/profile_1", StepName.UNIQ) == EMPTY_STATE
+    finally:
+        connection.close()
+
+    calls: list[tuple[str, int]] = []
+    outcome = profile_refill.fn(uniq_starter=lambda profile, count: calls.append((profile, count)))
+
+    assert outcome == "disabled"
+    assert calls == []
 
 
 def test_reset_missing_profile_returns_422(data_dir: Path) -> None:

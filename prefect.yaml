@@ -106,6 +106,25 @@ deployments:
       name: content-factory
     concurrency_limit: 1
 
+  - name: uniq_batch
+    description: "Canary uniq: рендер копий профиля внешним движком, без расписания"
+    entrypoint: src/content_factory/flows/uniq_batch/flow.py:uniq_batch
+    work_pool:
+      name: content-factory
+    # Запускается только profile_refill через run_deployment. Отдельный
+    # output namespace и lock, чтобы не делить генерацию, run id и
+    # rotation.json. concurrency_limit держит один run на всю систему.
+    concurrency_limit: 1
+
+  - name: uniq_shadow
+    description: "Ручной shadow uniq: изолированный прогон движка без публикации"
+    entrypoint: src/content_factory/flows/uniq_shadow/flow.py:uniq_shadow
+    work_pool:
+      name: content-factory
+    # Ручной теневой прогон: journal, run.json, stock и text/assembly не
+    # трогаются, результат остаётся в shadow root.
+    concurrency_limit: 1
+
   - name: text_batch
     description: "Текстовый шаг: карточка для каждого скачанного исходника"
     entrypoint: src/content_factory/flows/text_batch/flow.py:text_batch

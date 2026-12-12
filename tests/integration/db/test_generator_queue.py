@@ -75,6 +75,42 @@ def _downloaded(tmp_path: Path, file: str = "a.mp4") -> str:
     return source
 
 
+def test_mark_downloaded_records_measured_frames_without_losing_planned_ones(
+    tmp_path: Path,
+) -> None:
+    _seed(tmp_path, (_item("a.mp4"),))
+    connection = _connect(tmp_path)
+    try:
+        generator_runs.mark_downloaded(
+            connection,
+            run_id=_RUN_ID,
+            profile=_PROFILE,
+            file="a.mp4",
+            source_path="/source/a.mp4",
+            frames=42,
+            now=_NOW,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    assert _rows(tmp_path)[0].frames == 42
+
+    connection = _connect(tmp_path)
+    try:
+        generator_runs.mark_downloaded(
+            connection,
+            run_id=_RUN_ID,
+            profile=_PROFILE,
+            file="a.mp4",
+            source_path="/source/a.mp4",
+            now=_NOW,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    assert _rows(tmp_path)[0].frames == 42
+
+
 def test_text_and_assembly_claims_move_one_item_to_done(tmp_path: Path) -> None:
     source = _downloaded(tmp_path)
     connection = _connect(tmp_path)

@@ -38,6 +38,7 @@ from content_factory.schemas.steps.settings import (
 from content_factory.services.notify.service import send_critical
 from content_factory.services.profiles import get_profile, list_profiles
 from content_factory.services.steps.guard import evaluate
+from content_factory.services.steps.pause import pause, pause_step
 from content_factory.utils.storage import log_storage_failure
 
 
@@ -119,7 +120,11 @@ def reset(
     config: GeneratorConfig,
     now: datetime,
 ) -> StepSettings:
-    """Clear the guard counters of one profile and step and return it to auto.
+    """Clear the guard counters and restore the default mode of the step.
+
+    Generation returns to ``auto``. The uniq canary returns to ``manual``:
+    reset is the documented rollback after a trip and must not restart a paid
+    external render by itself.
 
     Args:
         connection: Open connection to the operational database.
@@ -132,11 +137,16 @@ def reset(
         The effective settings after the reset; the state is empty.
     """
     current = read_settings(connection, profile_id, step, config)
-    updated = replace(current, mode=StepMode.AUTO)
+    updated = replace(current, mode=_reset_mode(step))
     upsert_settings(connection, updated, now.isoformat())
     reset_state(connection, profile_id, step)
     connection.commit()
     return updated
+
+
+def _reset_mode(step: StepName) -> StepMode:
+    """Return the mode a reset restores for one step."""
+    return StepMode.MANUAL if step is StepName.UNIQ else StepMode.AUTO
 
 
 def list_step_views(
@@ -227,7 +237,7 @@ def reset_step(
     config: GeneratorConfig,
     now: datetime | None = None,
 ) -> StepView:
-    """Validate the profile, clear its guard and return it to auto.
+    """Validate the profile, clear its guard and restore its default mode.
 
     Args:
         data_dir: Root of the runtime data directory, usually ``app_data``.
@@ -237,7 +247,8 @@ def reset_step(
         now: Moment of the change; defaults to UTC now.
 
     Returns:
-        The effective settings and the cleared guard state.
+        The effective settings and the cleared guard state; generation is
+        ``auto`` again, the uniq canary stays ``manual``.
 
     Raises:
         ProfileError: The profile is missing or malformed.
@@ -410,6 +421,8 @@ def _view(settings: StepSettings, state: StepState) -> StepView:
 
 __all__ = [
     "list_step_views",
+    "pause",
+    "pause_step",
     "record_tick",
     "reset",
     "reset_step",

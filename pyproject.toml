@@ -334,6 +334,28 @@ check_id = "dead_module"
 path = "src/content_factory/db/migrations/0016_not_null_cycle_keys.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
 
+[[tool.audit.ignore]]
+check_id = "dead_module"
+path = "src/content_factory/db/migrations/0019_generator_run_kind.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
+# Producer теневого прогона — адаптер внешнего движка, как и UniqProducer:
+# источники и публикация идут через db-порт (connection/sources), ORM-моделей
+# в капсуле нет. Вынести доступ в отдельный repository ради проверки значило
+# бы продублировать адаптер UniqProducer.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/production/uniq_shadow.py"
+reason = "адаптер shadow-прогона: чтение sources и connection через db-порт, ORM-моделей нет"
+
+# pause — адаптер шага: читает и пишет settings/state через db-порт, как и
+# service.py этой капсулы. Вынос в repository разорвал бы одну транзакцию
+# паузы и алерта.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/steps/pause.py"
+reason = "адаптер паузы шага: settings/state через db-порт, ORM-моделей нет"
+
 # TextOutcome и WrittenText — результаты текстового шага, а не DTO схемы:
 # они держат приватную разобранную карточку _Overlay и вердикт Jade. Перенос
 # в schemas потребовал бы вынести туда парсер карточки и её блоки.

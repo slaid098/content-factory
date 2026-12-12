@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ from tests.unit.common.profile_helpers import add_profile, set_profile_step
 
 from content_factory.db.connection import connect
 from content_factory.db.errors import OperationalError
-from content_factory.db.steps import get_settings, get_state, upsert_state
+from content_factory.db.steps import get_settings, get_state, upsert_settings, upsert_state
 from content_factory.exceptions.errors import ConfigError
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
@@ -288,6 +289,32 @@ def test_reset_returns_auto_and_clears_state(connection: Connection) -> None:
     assert get_state(connection, "dating/profile_2", StepName.GENERATION) == EMPTY_STATE
 
 
+def test_reset_uniq_returns_manual_and_clears_state(connection: Connection) -> None:
+    upsert_settings(
+        connection,
+        replace(_SETTINGS, step=StepName.UNIQ, mode=StepMode.AUTO),
+        _NOW.isoformat(),
+    )
+    upsert_state(
+        connection,
+        "dating/profile_2",
+        StepName.UNIQ,
+        StepState(3, 6, _NOW.isoformat(), None, None, _NOW.isoformat(), "стоп"),
+        _NOW.isoformat(),
+    )
+
+    stored = service.reset(
+        connection,
+        "dating/profile_2",
+        StepName.UNIQ,
+        config=_CONFIG,
+        now=_NOW,
+    )
+
+    assert stored.mode is StepMode.MANUAL
+    assert get_state(connection, "dating/profile_2", StepName.UNIQ) == EMPTY_STATE
+
+
 def test_reset_step_returns_the_reset_view(tmp_path: Path) -> None:
     add_profile(tmp_path, name="profile_2")
     set_profile_step(tmp_path, "dating/profile_2", target=5, refill_at=1)
@@ -345,6 +372,29 @@ def test_queue_steps_start_auto_with_their_own_limit(tmp_path: Path) -> None:
     assert views[StepName.TEXT].limit == 5
     assert views[StepName.ASSEMBLY].limit == 5
     assert views[StepName.GENERATION].mode is StepMode.MANUAL
+    assert views[StepName.UNIQ].mode is StepMode.MANUAL
+    assert views[StepName.UNIQ].limit == 1
+
+
+def test_pause_moves_the_step_to_manual_with_its_reason(
+    connection: Connection,
+    _quiet_alerts: list[tuple[str, datetime]],
+) -> None:
+    service.pause(
+        connection,
+        "dating/profile_2",
+        StepName.UNIQ,
+        "движок uniq поддерживает несовместимый CLI",
+        config=_CONFIG,
+        now=_NOW,
+    )
+
+    stored = get_settings(connection, "dating/profile_2", StepName.UNIQ, _CONFIG)
+    state = get_state(connection, "dating/profile_2", StepName.UNIQ)
+    assert stored.mode is StepMode.MANUAL
+    assert state.trip_reason == "движок uniq поддерживает несовместимый CLI"
+    assert state.tripped_at == _NOW.isoformat()
+    assert any("uniq" in text for text, _sent_at in _quiet_alerts)
 
 
 def test_send_trip_alert_uses_the_shared_critical_service(

@@ -23,6 +23,12 @@ from pathlib import Path
 args = sys.argv[1:]
 if not args or args[0] != "render":
     raise SystemExit(f"unexpected command: {args!r}")
+if args[1:] == ["--help"]:
+    print(
+        "usage: render --input IN --output OUT --profile PROFILE "
+        "--copy-index N --attempt N --result RESULT"
+    )
+    raise SystemExit(0)
 options = {args[index]: args[index + 1] for index in range(1, len(args), 2)}
 output = Path(options["--output"])
 result = Path(options["--result"])

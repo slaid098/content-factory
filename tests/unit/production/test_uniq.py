@@ -62,11 +62,20 @@ class _Journal:
 
     def __init__(self) -> None:
         self.sources: list[tuple[str, str, str]] = []
+        self.frames: list[int | None] = []
         self.retries: list[tuple[str, str, str]] = []
 
-    def downloaded(self, run_id: str, profile: str, file: str, source: str) -> None:
-        """Record one valid source."""
+    def downloaded(
+        self,
+        run_id: str,
+        profile: str,
+        file: str,
+        source: str,
+        frames: int | None = None,
+    ) -> None:
+        """Record one valid source and its measured frame count."""
         self.sources.append((profile, file, source))
+        self.frames.append(frames)
 
     def retry(self, run_id: str, profile: str, file: str, error: str) -> None:
         """Record one retryable item."""
@@ -80,6 +89,16 @@ def _sqlite_backend(monkeypatch: pytest.MonkeyPatch) -> Any:
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _measured_frames(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give every rendered fake MP4 the frame count of a real probe."""
+    monkeypatch.setattr(
+        uniq_production,
+        "probe_media",
+        lambda path, **kwargs: SimpleNamespace(frames=119),
+    )
 
 
 @pytest.fixture
@@ -261,6 +280,7 @@ def test_success_publishes_only_after_validation_and_journal(
     produced, _ = _produce(data_dir, _engine(tmp_path, "success"), journal=journal)
 
     assert produced[0].meta["status"] == "downloaded"
+    assert produced[0].meta["frames"] == 119
     output = produced[0].path
     assert output.is_file() and output.stat().st_size > 0
     assert output.parent.name == "source"
@@ -268,6 +288,7 @@ def test_success_publishes_only_after_validation_and_journal(
     assert sidecar.is_file()
     assert sha256_file(output) == produced[0].meta["output_sha256"]
     assert journal.sources == [(_PROFILE, output.name, str(output))]
+    assert journal.frames == [119]
     cursor, claims = _db_rows(data_dir)
     assert cursor == source.relative_to(data_dir).as_posix()
     assert len(claims) == 1
@@ -293,6 +314,28 @@ def test_success_publishes_only_after_validation_and_journal(
         "--title",
         "--description",
     } & set(argv)
+
+
+def test_unmeasured_copy_is_retryable_and_not_published(
+    tmp_path: Path,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A copy without a measurable frame count never reaches the journal."""
+    monkeypatch.setenv("FAKE_UNIQ_SCENARIO", "success")
+    monkeypatch.setattr(uniq_production, "probe_media", lambda path, **kwargs: None)
+    source = _seed_sources(data_dir, 1)[0]
+    journal = _Journal()
+
+    produced, _ = _produce(data_dir, _engine(tmp_path, "success"), journal=journal)
+
+    assert produced[0].meta["status"] == "retry"
+    assert "число кадров" in str(produced[0].meta["error"])
+    assert journal.sources == []
+    assert _outputs(data_dir) == []
+    _, claims = _db_rows(data_dir)
+    assert (claims[0].copy_index, claims[0].attempt, claims[0].status) == (1, 1, uniq.RETRY)
+    assert _source_row(data_dir, source).use_count == 0
 
 
 def test_qc_failure_is_retryable_and_next_attempt_uses_a_new_seed(

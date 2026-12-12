@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 
 from content_factory.db import generator_runs, generator_servers
 from content_factory.db.journal import JournalWriter
-from content_factory.schemas.generator.journal import JournalPlanItem
+from content_factory.schemas.generator.journal import RUN_KIND_GENERATION, JournalPlanItem
 
 if TYPE_CHECKING:
     from content_factory.db.connection import Connection
@@ -34,8 +34,9 @@ class RunJournalWriter(JournalWriter):
         profiles: Sequence[str],
         count: int,
         content_type: str | None,
+        run_kind: str = RUN_KIND_GENERATION,
     ) -> None:
-        """Insert the running row before the first network call."""
+        """Insert the running row of the given kind before the first network call."""
         with self._write() as connection:
             generator_runs.insert_run(
                 connection,
@@ -44,6 +45,7 @@ class RunJournalWriter(JournalWriter):
                 count=count,
                 content_type=content_type,
                 now=self._now(),
+                run_kind=run_kind,
             )
 
     def plan(self, run_id: str, items: Sequence[JournalPlanItem]) -> None:
@@ -80,8 +82,9 @@ class RunJournalWriter(JournalWriter):
         profile: str,
         file: str,
         source: str,
+        frames: int | None = None,
     ) -> None:
-        """Record the source path immediately after the download."""
+        """Record the source path and, when measured, its frame count."""
         with self._write() as connection:
             generator_runs.mark_downloaded(
                 connection,
@@ -89,6 +92,7 @@ class RunJournalWriter(JournalWriter):
                 profile=profile,
                 file=file,
                 source_path=source,
+                frames=frames,
                 now=self._now(),
             )
 

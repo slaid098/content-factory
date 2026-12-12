@@ -106,6 +106,19 @@ class RenderedCopy:
     size: int
 
 
+@dataclass(frozen=True, slots=True)
+class PreflightResult:
+    """Verdict of the external engine check before an automatic run.
+
+    Attributes:
+        ok: Whether the engine matches the CF render contract.
+        reason: Short log-safe reason when ``ok`` is false.
+    """
+
+    ok: bool
+    reason: str | None = None
+
+
 def supports_schema_version(value: object) -> bool:
     """Return whether *value* is a schema version this CF release reads."""
     return value in _SUPPORTED_SCHEMA_VERSIONS

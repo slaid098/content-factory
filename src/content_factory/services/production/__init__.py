@@ -8,14 +8,19 @@ from content_factory.services.production.recipe import DEFAULT_RECIPE, filter_re
 from content_factory.services.production.registry import (
     SCRIPT_PRODUCER,
     VAST_PRODUCER,
+    ProducerRegistry,
     card_producer,
     default_producers,
 )
 from content_factory.services.production.reports import build_report
+from content_factory.services.production.uniq import UniqProducer
+from content_factory.services.production.uniq_engine import is_incompatibility, preflight
+from content_factory.services.production.uniq_shadow import UniqShadowProducer
 
 __all__ = (
     "DEFAULT_RECIPE", "QA_FINAL", "QA_SOURCE", "SCRIPT_PRODUCER",
-    "VAST_PRODUCER", "build_report", "card_producer", "default_checks",
-    "default_producers", "filter_recipe", "group_profiles", "read_recipe",
-    "run_pipeline", "run_qa",
+    "VAST_PRODUCER", "ProducerRegistry", "UniqProducer", "UniqShadowProducer",
+    "build_report", "card_producer", "default_checks", "default_producers",
+    "filter_recipe", "group_profiles", "is_incompatibility", "preflight",
+    "read_recipe", "run_pipeline", "run_qa",
 )  # fmt: skip

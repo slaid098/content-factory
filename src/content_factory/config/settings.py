@@ -315,6 +315,8 @@ class GeneratorSettings(_OpenAIEndpointSettings):
     max_cost_per_hour: float | None = Field(default=None, gt=0)
     stale_instance_hours: int = Field(default=3, ge=1)
     output_dir: Path = Path("./app_data/generated")
+    uniq_output_dir: Path = Path("./app_data/uniq")
+    uniq_shadow_dir: Path = Path("./app_data/uniq-shadow")
     safety_enabled: bool = True
     safety_frames: int = Field(default=12, ge=3, le=24)
     safety_threshold: float = Field(default=0.5, gt=0, le=1)
@@ -327,7 +329,7 @@ class GeneratorSettings(_OpenAIEndpointSettings):
     uniq_cwd: Path | None = None
     uniq_lease_seconds: int = Field(default=3600, ge=60)
 
-    @field_validator("output_dir")
+    @field_validator("output_dir", "uniq_output_dir", "uniq_shadow_dir")
     @classmethod
     def _expand_output_dir(cls, value: Path) -> Path:
         return value.expanduser()

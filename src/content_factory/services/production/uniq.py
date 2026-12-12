@@ -37,7 +37,7 @@ from content_factory.schemas.generator.pipeline import (
     PipelineContext,
 )
 from content_factory.schemas.generator.uniq import RenderedCopy, UniqStatus
-from content_factory.services.generator import profile_slug, validate_count
+from content_factory.services.generator import probe as probe_media
 from content_factory.services.production.paths import context_run_dir
 from content_factory.services.production.uniq_engine import (
     classify_status,
@@ -47,6 +47,7 @@ from content_factory.services.production.uniq_engine import (
     sha256_file,
     validate_completed,
 )
+from content_factory.utils.run_id import profile_slug
 
 _SOURCE_DIR = "source"
 _RESULT_SUFFIX = ".uniq.json"
@@ -73,24 +74,7 @@ class UniqProducer:
 
     def plan_layer(self, layer: Layer, context: PipelineContext) -> tuple[Artifact, ...]:
         """Plan item names without touching the cursor or creating directories."""
-        del layer
-        artifacts: list[Artifact] = []
-        for profile in context.profiles:
-            info = _profile_info(profile, context)
-            run_dir = context_run_dir(context, info.language, profile_slug(profile))
-            for seq in range(1, context.count + 1):
-                filename = _item_name(profile_slug(profile), context.run_id, seq)
-                artifacts.append(
-                    Artifact(
-                        item=filename,
-                        profile=profile.name,
-                        kind=ArtifactKind.VIDEO,
-                        path=run_dir / _SOURCE_DIR / filename,
-                        media_type=_MEDIA_TYPE,
-                        meta=_meta("planned"),
-                    )
-                )
-        return tuple(artifacts)
+        return _plan_layer(layer, context)
 
     def produce_layer(
         self,
@@ -100,7 +84,6 @@ class UniqProducer:
     ) -> tuple[Artifact, ...]:
         """Render one claimed copy per planned item and publish valid outputs."""
         del inputs
-        validate_count(context.count)
         planned = context.planned.get(layer.name)
         artifacts: list[Artifact] = []
         seen: set[str] = set()
@@ -234,7 +217,8 @@ class UniqProducer:
     ) -> Artifact:
         """Render, publish and journal one claimed copy."""
         copy = self._copy(connection, context, claim, language, profile, source_dir, now)
-        published, published_result = self._publish(copy, source_dir, filename)
+        frames = _rendered_frames(copy)
+        published, published_result = _publish_copy(copy, source_dir, filename)
         if not self._commit(
             connection,
             context,
@@ -260,7 +244,7 @@ class UniqProducer:
                     source=claim.source_path,
                 ),
             )
-        _journal(context, profile, filename, published)
+        _journal(context, profile, filename, published, frames)
         uniq.mark_journaled(connection, claim, self._clock())
         logger.bind(file=filename, profile=profile, copy_index=claim.copy_index).info(
             "Копия uniq опубликована"
@@ -269,7 +253,7 @@ class UniqProducer:
             filename,
             profile,
             published,
-            _downloaded_meta(claim, copy, published_result),
+            _downloaded_meta(claim, copy, published_result, frames),
         )
 
     def _source_failure(
@@ -392,33 +376,6 @@ class UniqProducer:
         digest, size = validate_completed(model, output)
         return RenderedCopy(output, result, model, raw, digest, size)
 
-    def _publish(
-        self,
-        copy: RenderedCopy,
-        source_dir: Path,
-        filename: str,
-    ) -> tuple[Path, Path]:
-        """Atomically publish a validated copy and its result sidecar."""
-        source_dir.mkdir(parents=True, exist_ok=True)
-        output = source_dir / filename
-        result = source_dir / f"{filename}{_RESULT_SUFFIX}"
-        if output.is_file() and result.is_file() and _matches(output, result, copy.sha256):
-            return output, result
-        _quarantine(output)
-        _quarantine(result)
-        temporary_output = source_dir / f".{filename}.{uuid.uuid4().hex}.tmp"
-        temporary_result = source_dir / f".{filename}.{uuid.uuid4().hex}.json.tmp"
-        try:
-            shutil.copyfile(copy.output, temporary_output)
-            temporary_result.write_bytes(copy.raw_result)
-            temporary_output.replace(output)
-            temporary_result.replace(result)
-        except OSError:
-            temporary_output.unlink(missing_ok=True)
-            temporary_result.unlink(missing_ok=True)
-            raise
-        return output, result
-
     def _commit(
         self,
         connection: Any,
@@ -442,6 +399,115 @@ class UniqProducer:
             now=now,
             lease_seconds=context.settings.uniq_lease_seconds,
         )
+
+
+def _rendered_frames(copy: RenderedCopy) -> int:
+    """Measure the frame count of a rendered copy before it is published.
+
+    The engine result does not promise media metadata, and the assembly step
+    refuses an item without a frame count. CF probes the MP4 itself instead of
+    trusting a number from the result document.
+
+    Raises:
+        UniqRetryableError: ``ffprobe`` is missing, the file is unreadable or
+            the probe reports no frame count; a later tick retries the item.
+    """
+    info = probe_media(copy.output)
+    if info is None or info.frames is None:
+        raise UniqRetryableError(f"не удалось измерить число кадров копии uniq: {copy.output.name}")
+    return info.frames
+
+
+def _publish_copy(
+    copy: RenderedCopy,
+    source_dir: Path,
+    filename: str,
+) -> tuple[Path, Path]:
+    """Atomically publish a validated copy and its result sidecar."""
+    source_dir.mkdir(parents=True, exist_ok=True)
+    output = source_dir / filename
+    result = source_dir / f"{filename}{_RESULT_SUFFIX}"
+    if output.is_file() and result.is_file() and _matches(output, result, copy.sha256):
+        return output, result
+    _quarantine(output)
+    _quarantine(result)
+    temporary_output = source_dir / f".{filename}.{uuid.uuid4().hex}.tmp"
+    temporary_result = source_dir / f".{filename}.{uuid.uuid4().hex}.json.tmp"
+    try:
+        shutil.copyfile(copy.output, temporary_output)
+        temporary_result.write_bytes(copy.raw_result)
+        temporary_output.replace(output)
+        temporary_result.replace(result)
+    except OSError:
+        temporary_output.unlink(missing_ok=True)
+        temporary_result.unlink(missing_ok=True)
+        raise
+    return output, result
+
+
+def _plan_layer(layer: Layer, context: PipelineContext) -> tuple[Artifact, ...]:
+    """Plan item names of one uniq layer without touching the cursor."""
+    del layer
+    return _plan_items(context)
+
+
+def _plan_items(context: PipelineContext) -> tuple[Artifact, ...]:
+    """Plan item names of every profile without touching the cursor."""
+    artifacts: list[Artifact] = []
+    for profile in context.profiles:
+        info = _profile_info(profile, context)
+        run_dir = context_run_dir(context, info.language, profile_slug(profile))
+        for seq in range(1, context.count + 1):
+            filename = _item_name(profile_slug(profile), context.run_id, seq)
+            artifacts.append(
+                Artifact(
+                    item=filename,
+                    profile=profile.name,
+                    kind=ArtifactKind.VIDEO,
+                    path=run_dir / _SOURCE_DIR / filename,
+                    media_type=_MEDIA_TYPE,
+                    meta=_meta("planned"),
+                )
+            )
+    return tuple(artifacts)
+
+
+def _render_copy(
+    settings: Any,
+    source: Path,
+    output: Path,
+    result: Path,
+    profile: str,
+    copy_index: int,
+    *,
+    attempt: int,
+    attempt_dir: Path,
+) -> RenderedCopy:
+    """Run the engine on *source* and validate the rendered output.
+
+    The engine runs with ``cwd`` set to the attempt directory, so every path
+    passed on its command line is resolved first: a relative shadow root must
+    not turn ``--output`` and ``--result`` into paths relative to that cwd.
+    """
+    source = source.resolve()
+    output = output.resolve()
+    result = result.resolve()
+    process = run_engine(
+        settings.uniq_executable,
+        input_path=source,
+        output_path=output,
+        result_path=result,
+        profile=profile,
+        copy_index=copy_index,
+        attempt=attempt,
+        timeout=settings.uniq_timeout,
+        cwd=_engine_cwd(settings, attempt_dir),
+    )
+    if process.returncode != 0:
+        _raise_process_failure(result, process)
+    model, raw = read_result(result)
+    digest, size = validate_completed(model, output)
+    return RenderedCopy(output, result, model, raw, digest, size)
 
 
 def _valid_copy(claim: uniq.UniqClaim) -> RenderedCopy | None:
@@ -566,10 +632,16 @@ def _item_name(slug: str, run_id: str, seq: int) -> str:
     return f"{slug}_{run_id}_{seq:03d}_uniq.mp4"
 
 
-def _journal(context: PipelineContext, profile: str, filename: str, source: Path) -> None:
-    """Journal a valid published source immediately."""
+def _journal(
+    context: PipelineContext,
+    profile: str,
+    filename: str,
+    source: Path,
+    frames: int,
+) -> None:
+    """Journal a valid published source and its measured frame count immediately."""
     if context.journal is not None:
-        context.journal.downloaded(context.run_id, profile, filename, str(source))
+        context.journal.downloaded(context.run_id, profile, filename, str(source), frames)
 
 
 def _meta(status: str, *, error: str | None = None, source: str | None = None) -> dict[str, object]:
@@ -588,12 +660,13 @@ def _downloaded_meta(
     claim: uniq.UniqClaim,
     copy: RenderedCopy,
     published_result: Path,
+    frames: int,
 ) -> dict[str, object]:
     """Describe a valid published copy for the next pipeline layers."""
     return {
         "look_id": None,
         "seed": copy.model.seed,
-        "frames": None,
+        "frames": frames,
         "status": "downloaded",
         "error": None,
         "source": claim.source_path,

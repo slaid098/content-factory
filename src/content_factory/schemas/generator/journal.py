@@ -8,6 +8,11 @@ from typing import Protocol
 
 from content_factory.schemas.generator.server import ServerConnection
 
+RUN_KIND_GENERATION = "generation"
+"""Journal rows owned by ``generate_batch`` and its recovery."""
+RUN_KIND_UNIQ = "uniq"
+"""Journal rows owned by the independent ``uniq_batch`` step."""
+
 
 @dataclass(frozen=True, slots=True)
 class JournalPlanItem:
@@ -37,8 +42,9 @@ class RunJournal(Protocol):
         profiles: Sequence[str],
         count: int,
         content_type: str | None,
+        run_kind: str = RUN_KIND_GENERATION,
     ) -> None:
-        """Insert the running row before the first network call."""
+        """Insert the running row of the given kind before the first call."""
         ...
 
     def plan(self, run_id: str, items: Sequence[JournalPlanItem]) -> None:
@@ -63,8 +69,9 @@ class RunJournal(Protocol):
         profile: str,
         file: str,
         source: str,
+        frames: int | None = None,
     ) -> None:
-        """Record the source path immediately after the download."""
+        """Record the source path and, when measured, its frame count."""
         ...
 
     def postprocessing(

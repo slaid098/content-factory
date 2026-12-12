@@ -464,3 +464,38 @@ def test_not_null_migration_refuses_null_cycle_keys(tmp_path: Path) -> None:
             migration.apply(connection)
     finally:
         connection.close()
+
+
+def test_generator_run_kind_migration_skips_a_missing_journal_table(tmp_path: Path) -> None:
+    db_path = tmp_path / "db" / "db.sqlite3"
+    db_path.parent.mkdir(parents=True)
+    legacy = sqlite3.connect(db_path)
+    try:
+        legacy.execute(
+            "CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)"
+        )
+        legacy.executemany(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+            [(f"{version:04d}", "2026-11-24T12:00:00+00:00") for version in range(1, 19)],
+        )
+        legacy.commit()
+    finally:
+        legacy.close()
+
+    connection = connect(db_path)
+    try:
+        assert connection.has_table("generator_runs") is False
+        assert "0019" in applied_versions(connection)
+    finally:
+        connection.close()
+
+
+def test_generator_run_kind_migration_adds_the_column_once(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        migration = importlib.import_module("content_factory.db.migrations.0019_generator_run_kind")
+        assert "run_kind" in connection.columns("generator_runs")
+        migration.apply(connection)
+        assert "run_kind" in connection.columns("generator_runs")
+    finally:
+        connection.close()
