@@ -236,11 +236,24 @@ def _journal_results(
     for artifact in produced:
         key = (artifact.profile, artifact.item)
         reported.add(key)
+        status = artifact.meta.get("status")
+        if status == "retry":
+            # A transient producer failure keeps the item non-terminal: the
+            # next tick claims it again and no text or assembly work starts.
+            error = artifact.meta.get("error")
+            context.journal.retry(
+                context.run_id,
+                artifact.profile,
+                artifact.item,
+                str(error)
+                if error
+                else f"item {artifact.item} ждёт повтора слоя {item.layer.name!r}",
+            )
+            continue
         reason = reasons.get(key)
         if reason is not None:
             context.journal.failed(context.run_id, artifact.profile, artifact.item, reason)
             continue
-        status = artifact.meta.get("status")
         if status == "downloaded":
             # The generator journaled every source in its download hook; the
             # text and assembly steps own the rest of the item lifecycle.

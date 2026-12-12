@@ -30,6 +30,7 @@ class RunStatus(StrEnum):
     POSTPROCESSING = "postprocessing"
     DONE = "done"
     FAILED = "failed"
+    RETRY = "retry"
     DRY_RUN = "dry_run"
 
 

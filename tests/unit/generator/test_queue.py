@@ -299,6 +299,192 @@ def test_missing_source_fails_the_item(tmp_path: Path) -> None:
     assert "исходник не найден" in row.error
 
 
+def test_downloaded_returns_a_postprocessing_item_to_the_queue(tmp_path: Path) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path)
+    source = _run_dir(tmp_path) / "source" / "a.mp4"
+    final = _run_dir(tmp_path) / "final" / "a.mp4"
+    connection = _connect(tmp_path)
+    try:
+        generator_runs.mark_postprocessing(
+            connection,
+            run_id=_RUN_ID,
+            profile=_PROFILE,
+            file="a.mp4",
+            final_path=str(final),
+            now=_NOW.isoformat(),
+        )
+        generator_runs.mark_downloaded(
+            connection,
+            run_id=_RUN_ID,
+            profile=_PROFILE,
+            file="a.mp4",
+            source_path=str(source),
+            now=_NOW.isoformat(),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    row = _rows(tmp_path)[0]
+    assert row.status == generator_runs.DOWNLOADED
+    assert row.source_path == str(source)
+
+
+def _advance_to(connection: Connection, status: str, tmp_path: Path) -> None:
+    """Move the seeded item to *status* through the real queue transitions."""
+    now = _NOW.isoformat()
+    if status == generator_runs.DOWNLOADED:
+        return
+    if status == generator_runs.ITEM_FAILED:
+        generator_runs.mark_failed(
+            connection,
+            run_id=_RUN_ID,
+            profile=_PROFILE,
+            file="a.mp4",
+            error="сломалось",
+            now=now,
+        )
+        return
+    if status == generator_runs.POSTPROCESSING:
+        generator_runs.mark_postprocessing(
+            connection,
+            run_id=_RUN_ID,
+            profile=_PROFILE,
+            file="a.mp4",
+            final_path=str(_run_dir(tmp_path) / "final" / "a.mp4"),
+            now=now,
+        )
+        return
+    generator_runs.claim_text(
+        connection,
+        run_id=_RUN_ID,
+        profile=_PROFILE,
+        file="a.mp4",
+        now=now,
+    )
+    if status == generator_runs.TEXT_RUNNING:
+        return
+    generator_runs.mark_text_ready(
+        connection,
+        run_id=_RUN_ID,
+        profile=_PROFILE,
+        file="a.mp4",
+        now=now,
+    )
+    if status == generator_runs.TEXT_READY:
+        return
+    generator_runs.claim_assembly(
+        connection,
+        run_id=_RUN_ID,
+        profile=_PROFILE,
+        file="a.mp4",
+        now=now,
+    )
+    if status == generator_runs.ASSEMBLING:
+        return
+    generator_runs.mark_assembled(
+        connection,
+        run_id=_RUN_ID,
+        profile=_PROFILE,
+        file="a.mp4",
+        final_path="/tmp/final.mp4",
+        now=now,
+    )
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        generator_runs.DOWNLOADED,
+        generator_runs.POSTPROCESSING,
+        generator_runs.TEXT_RUNNING,
+        generator_runs.TEXT_READY,
+        generator_runs.ASSEMBLING,
+        generator_runs.ITEM_DONE,
+        generator_runs.ITEM_FAILED,
+    ],
+)
+def test_retry_does_not_reset_a_progressed_item(tmp_path: Path, status: str) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path)
+    source = _run_dir(tmp_path) / "source" / "a.mp4"
+    connection = _connect(tmp_path)
+    try:
+        _advance_to(connection, status, tmp_path)
+        generator_runs.mark_retry(
+            connection,
+            run_id=_RUN_ID,
+            profile=_PROFILE,
+            file="a.mp4",
+            error="нет доступных источников uniq",
+            now=_NOW.isoformat(),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    row = _rows(tmp_path)[0]
+    assert row.status == status
+    assert row.source_path == str(source)
+
+
+def test_retry_moves_planned_and_keeps_a_retry_item_in_the_queue(tmp_path: Path) -> None:
+    connection = _connect(tmp_path)
+    try:
+        generator_runs.insert_run(
+            connection,
+            run_id=_RUN_ID,
+            profiles=(_PROFILE,),
+            count=1,
+            content_type="video",
+            now=_NOW.isoformat(),
+        )
+        generator_runs.insert_plan(
+            connection,
+            _RUN_ID,
+            (
+                JournalPlanItem(
+                    profile=_PROFILE,
+                    file="a.mp4",
+                    producer="vast",
+                    type="video",
+                    look_id="c01",
+                    seed=7,
+                    frames=119,
+                ),
+            ),
+            _NOW.isoformat(),
+        )
+        generator_runs.mark_retry(
+            connection,
+            run_id=_RUN_ID,
+            profile=_PROFILE,
+            file="a.mp4",
+            error="нет доступных источников uniq",
+            now=_NOW.isoformat(),
+        )
+        connection.commit()
+        assert _rows(tmp_path)[0].status == generator_runs.RETRY
+
+        generator_runs.mark_retry(
+            connection,
+            run_id=_RUN_ID,
+            profile=_PROFILE,
+            file="a.mp4",
+            error="движок недоступен",
+            now=_NOW.isoformat(),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    row = _rows(tmp_path)[0]
+    assert row.status == generator_runs.RETRY
+    assert row.error == "движок недоступен"
+    assert row.source_path is None
+
+
 def test_profile_error_fails_the_item(tmp_path: Path) -> None:
     _profile(tmp_path)
     _seed(tmp_path)

@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 VAST_PRODUCER = "vast"
 SCRIPT_PRODUCER = "script"
 _CARD_PRODUCER = "card"
+UNIQ_PRODUCER = "uniq"
 
 _ProducerFactory = Callable[[], LayerProducer]
 
@@ -66,6 +67,13 @@ def _script() -> LayerProducer:
     return ScriptProducer()
 
 
+def _uniq() -> LayerProducer:
+    """Build the independent uniq copy producer."""
+    from content_factory.services.production.uniq import UniqProducer
+
+    return UniqProducer()
+
+
 def card_producer() -> CardProducer:
     """Build a photo background producer."""
     from content_factory.services.production.card import CardProducer
@@ -77,6 +85,7 @@ _BUILTINS: Mapping[str, _ProducerFactory] = {
     VAST_PRODUCER: _vast,
     SCRIPT_PRODUCER: _script,
     _CARD_PRODUCER: _card,
+    UNIQ_PRODUCER: _uniq,
 }
 
 
@@ -159,6 +168,7 @@ def reset() -> None:
 __all__ = [
     "ProducerRegistry",
     "SCRIPT_PRODUCER",
+    "UNIQ_PRODUCER",
     "available",
     "card_producer",
     "default_producers",

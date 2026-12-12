@@ -33,6 +33,18 @@ class SafetyError(GeneratorError):
     """Raised when Clef cannot check the frames of a generated source."""
 
 
+class UniqRetryableError(GeneratorError):
+    """A uniq attempt failed for a transient reason and may run again."""
+
+
+class UniqPermanentError(GeneratorError):
+    """A uniq attempt failed for a reason a retry cannot fix."""
+
+
+class UniqSourceError(GeneratorError):
+    """The claimed source is unusable; close the claim and retry the item."""
+
+
 class TextError(GeneratorError):
     """Raised when the text model is unavailable or returns an unusable answer."""
 

@@ -32,6 +32,12 @@ _PHOTO_QA = ("image",)
 _VIDEO_ONLY_QA = frozenset({"clef", "mp4"})
 _PHOTO_ONLY_QA = frozenset({"image"})
 
+# Keys that belong to the uniq engine recipe, not to the CF profile. Keeping
+# them out of CF config prevents two sources of truth for effects and seeds.
+_ENGINE_KEYS = frozenset(
+    {"effects", "filter_graph", "opacity", "params", "ranges", "recipe_version", "seed"}
+)
+
 
 def read_recipe(data: Mapping[str, Any], name: str) -> tuple[Layer, ...]:
     """Validate the ``production`` block and build its layers.
@@ -55,6 +61,7 @@ def read_recipe(data: Mapping[str, Any], name: str) -> tuple[Layer, ...]:
             or a QA check is unknown, repeated or unfit for the step type.
     """
     raw = data.get("production")
+    _reject_engine_keys(data, name, "профиля")
     if raw is None:
         return DEFAULT_RECIPE
     if not isinstance(raw, list) or not raw:
@@ -66,9 +73,15 @@ def read_recipe(data: Mapping[str, Any], name: str) -> tuple[Layer, ...]:
     for index, item in enumerate(raw, start=1):
         if not isinstance(item, dict):
             raise ProfileError(f"шаг production {index} в профиле {name} должен быть словарём")
+        _reject_engine_keys(item, name, f"шага production {index}")
         producer = str(item.get("producer") or "").strip()
         if not producer:
             raise ProfileError(f"у шага production {index} в профиле {name} нет producer")
+        if producer == registry.UNIQ_PRODUCER:
+            raise ProfileError(
+                f"producer {producer!r} в профиле {name} — независимый шаг: "
+                "его нельзя объявлять в production"
+            )
         if producer in seen:
             raise ProfileError(f"повтор producer {producer!r} в production профиля {name}")
         if producer not in allowed_producers:
@@ -96,6 +109,18 @@ def read_recipe(data: Mapping[str, Any], name: str) -> tuple[Layer, ...]:
             )
         )
     return tuple(layers)
+
+
+def _reject_engine_keys(data: Mapping[str, Any], name: str, place: str) -> None:
+    """Reject engine-owned recipe keys in CF configuration.
+
+    Raises:
+        ProfileError: The mapping holds an effect, seed, range or another key
+            that belongs to the external engine recipe.
+    """
+    found = sorted(_ENGINE_KEYS.intersection(data))
+    if found:
+        raise ProfileError(f"в {place} профиля {name} есть ключи движка uniq: {', '.join(found)}")
 
 
 def _content_type(raw: object, name: str) -> ContentType:

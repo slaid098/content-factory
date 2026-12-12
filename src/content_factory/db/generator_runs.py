@@ -32,6 +32,7 @@ POSTPROCESSING = "postprocessing"
 TEXT_RUNNING = "text_running"
 TEXT_READY = "text_ready"
 ASSEMBLING = "assembling"
+RETRY = "retry"
 ITEM_DONE = "done"
 ITEM_FAILED = "failed"
 
@@ -91,6 +92,7 @@ _DOWNLOADED = """
 UPDATE generator_items
 SET status = ?, source_path = ?, error = NULL, updated_at = ?
 WHERE run_id = ? AND profile = ? AND file = ?
+  AND status IN ('planned', 'queued', 'downloaded', 'postprocessing', 'retry')
 """
 
 _POSTPROCESSING = """
@@ -109,6 +111,13 @@ _FAILED = """
 UPDATE generator_items
 SET status = ?, error = ?, updated_at = ?
 WHERE run_id = ? AND profile = ? AND file = ?
+"""
+
+_RETRY = """
+UPDATE generator_items
+SET status = ?, source_path = NULL, error = ?, updated_at = ?
+WHERE run_id = ? AND profile = ? AND file = ?
+  AND status IN ('planned', 'queued', 'retry')
 """
 
 _REQUEUE = """
@@ -433,6 +442,19 @@ def mark_failed(
     connection.execute(_FAILED, (ITEM_FAILED, error, now, run_id, profile, file))
 
 
+def mark_retry(
+    connection: Connection,
+    *,
+    run_id: str,
+    profile: str,
+    file: str,
+    error: str,
+    now: str,
+) -> None:
+    """Keep an item non-terminal until the next producer attempt."""
+    connection.execute(_RETRY, (RETRY, error, now, run_id, profile, file))
+
+
 def requeue(
     connection: Connection,
     *,
@@ -650,6 +672,7 @@ __all__ = [
     "PLANNED",
     "POSTPROCESSING",
     "QUEUED",
+    "RETRY",
     "RUNNING",
     "TERMINAL_ITEM_STATUSES",
     "TEXT_READY",
@@ -671,6 +694,7 @@ __all__ = [
     "mark_failed",
     "mark_postprocessing",
     "mark_published",
+    "mark_retry",
     "mark_submitted",
     "mark_text_ready",
     "release_assembly",

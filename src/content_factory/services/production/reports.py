@@ -33,7 +33,7 @@ from content_factory.utils.fields import optional_int, optional_text
 
 # Local producers end at a downloaded source; their report item keeps that
 # status while the text and assembly steps finish the item later.
-_SOURCE_ONLY_PRODUCERS = frozenset({"script", "card"})
+_SOURCE_ONLY_PRODUCERS = frozenset({"script", "card", "uniq"})
 
 
 def build_report(
@@ -136,9 +136,13 @@ def _item(
     meta = artifact.meta
     if dry_run:
         status, error = RunStatus.DRY_RUN, None
+    elif meta.get("status") == "retry":
+        status, error = RunStatus.RETRY, _meta_error(artifact)
     elif not passed:
         status = RunStatus.FAILED
         error = failure.reason if failure is not None else _meta_error(artifact)
+    elif meta.get("status") == "failed":
+        status, error = RunStatus.FAILED, _meta_error(artifact)
     elif layer.producer in _SOURCE_ONLY_PRODUCERS and meta.get("status") == "downloaded":
         status, error = RunStatus.DOWNLOADED, None
     else:
@@ -175,12 +179,19 @@ def _status(dry_run: bool, items: Sequence[RunItem]) -> RunStatus:
     """Return the report status of one profile."""
     if dry_run:
         return RunStatus.DRY_RUN
-    failed = any(item.status is RunStatus.FAILED for item in items)
-    return RunStatus.FAILED if failed else RunStatus.DONE
+    if any(item.status is RunStatus.FAILED for item in items):
+        return RunStatus.FAILED
+    if any(item.status is RunStatus.RETRY for item in items):
+        return RunStatus.RETRY
+    return RunStatus.DONE
 
 
 def _totals(accepted: Sequence[Artifact], items: Sequence[RunItem]) -> RunTotals:
-    """Count finished or downloaded items, failed items and written bytes."""
+    """Count finished or downloaded items, failed items and written bytes.
+
+    A retryable item is neither generated nor failed: it stays in the queue for
+    the next tick and must not inflate either counter.
+    """
     generated = sum(1 for item in items if item.status in (RunStatus.DONE, RunStatus.DOWNLOADED))
     failed = sum(1 for item in items if item.status is RunStatus.FAILED)
     size = sum(_size(artifact.path) for artifact in accepted)

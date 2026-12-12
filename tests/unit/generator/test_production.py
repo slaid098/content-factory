@@ -141,7 +141,7 @@ def test_process_registry_restores_builtins_after_injection() -> None:
     assert "fake" in registry.available()
 
     registry.reset()
-    assert registry.available() == ("card", "script", "vast")
+    assert registry.available() == ("card", "script", "uniq", "vast")
 
 
 def test_qa_builtins_have_their_pipeline_stages() -> None:

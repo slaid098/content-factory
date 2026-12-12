@@ -547,3 +547,18 @@ reason = "отправка алертов читает cooldown и runtime_state
 check_id = "tests_layout"
 path = "tests/unit/test_prefect_manifest.py"
 reason = "контракт prefect.yaml на стыке доменов: отдельной доменной папки у манифеста нет"
+
+# uniq.py — адаптер независимого шага uniq: claim/lease и источник читаются
+# через db.uniq и db.sources, ORM-моделей и обхода слоя здесь нет. Шаг
+# вызывается оркестратором как отдельный producer и не имеет своего service.py.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/production/uniq.py"
+reason = "адаптер шага uniq: db.uniq и db.sources — порт базы, ORM-моделей нет"
+
+# Миграция 0017 подключается по строке из MIGRATION_MODULES, как остальные
+# миграции: прямой импорт модуля не требуется.
+[[tool.audit.ignore]]
+check_id = "dead_module"
+path = "src/content_factory/db/migrations/0017_uniq_claims.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
