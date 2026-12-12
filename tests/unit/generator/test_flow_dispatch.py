@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -11,11 +13,14 @@ import pytest
 from PIL import Image
 from tests.unit.generator.helpers import make_profile
 
-from content_factory.constants import PROFILES_DIR
+from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR
+from content_factory.db import generator_runs
+from content_factory.db.connection import connect
 from content_factory.db.run_journal import RunJournalWriter as journal_type
 from content_factory.exceptions.generator import GeneratorError, ProfileError
 from content_factory.flows.generate_batch import flow as generate_flow
 from content_factory.flows.generate_batch.flow import generate_batch
+from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.generator.pipeline import (
     Artifact,
@@ -23,7 +28,9 @@ from content_factory.schemas.generator.pipeline import (
     Layer,
     PipelineContext,
 )
-from content_factory.services.generator import load_profile
+from content_factory.schemas.generator.queue import TickReport
+from content_factory.schemas.steps.settings import StepName
+from content_factory.services.generator import load_profile, service
 from content_factory.services.production import registry
 
 _ENV_NAMES = (
@@ -149,6 +156,57 @@ class _BrokenProducer(_FakeProducer):
         context: PipelineContext,
     ) -> tuple[Artifact, ...]:
         raise AssertionError("producer must not be called")
+
+
+class _RetryProducer(_FakeProducer):
+    """Producer whose transient failure leaves the item for the next tick."""
+
+    def produce_layer(
+        self,
+        layer: Layer,
+        inputs: tuple[Artifact, ...],
+        context: PipelineContext,
+    ) -> tuple[Artifact, ...]:
+        return tuple(
+            replace(
+                artifact,
+                meta={**artifact.meta, "status": "retry", "error": "временный сбой ffmpeg"},
+            )
+            for artifact in super().produce_layer(layer, inputs, context)
+        )
+
+
+def _db_items(tmp_path: Path, run_id: str) -> list[generator_runs.GeneratorItemRow]:
+    """Return the journal items of one generator run."""
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        return generator_runs.list_items(connection, run_id)
+    finally:
+        connection.close()
+
+
+def _forbidden_handler(*args: object) -> Path:
+    """Fail when a retry item reaches a text or assembly tick."""
+    del args
+    raise AssertionError("retry item must not reach a local step")
+
+
+def _local_tick(tmp_path: Path, step: StepName) -> TickReport:
+    """Run one scheduled tick of a local queue."""
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        return service.tick(
+            connection,
+            step=step,
+            data_dir=tmp_path,
+            output_dir=tmp_path / "generated",
+            config=GeneratorConfig(target=20, refill_at=2),
+            now=datetime(2026, 1, 1, tzinfo=UTC),
+            scheduled=True,
+            handler=_forbidden_handler,
+        )
+    finally:
+        connection.close()
 
 
 def _recipe(*producers: str, kind: str = "video", qa: str = "clef") -> dict[str, object]:
@@ -436,6 +494,28 @@ def test_failed_item_does_not_stop_the_next_item_or_profile(tmp_path: Path) -> N
         for item in report["items"]
         if item["file"].endswith("002.mp4")
     ] == ["done", "done"]
+
+
+def test_retry_artifact_stays_queued_for_the_next_tick(tmp_path: Path) -> None:
+    make_profile(tmp_path / "profiles", extra=_recipe("fake"))
+    registry.register("fake", _RetryProducer)
+    try:
+        outcome = generate_batch.fn(profiles="dating/profile_2", count=1)
+    finally:
+        registry.reset()
+
+    assert re.fullmatch(r"run=\S+ status=done generated=0 failed=0", outcome)
+    report = _reports(tmp_path)[0]
+    assert [item["status"] for item in report["items"]] == ["retry"]
+    rows = _db_items(tmp_path, report["run_id"])
+    assert [(row.status, row.source_path, row.error) for row in rows] == [
+        (generator_runs.RETRY, None, "временный сбой ffmpeg")
+    ]
+
+    assert _local_tick(tmp_path, StepName.TEXT).claimed == 0
+    assert _local_tick(tmp_path, StepName.ASSEMBLY).claimed == 0
+    rows = _db_items(tmp_path, report["run_id"])
+    assert [(row.status, row.source_path) for row in rows] == [(generator_runs.RETRY, None)]
 
 
 def test_content_type_photo_runs_only_the_photo_chain(tmp_path: Path) -> None:

@@ -349,6 +349,54 @@ def test_malformed_result_is_retryable(
     assert _outputs(data_dir) == []
 
 
+def test_engine_failed_result_is_retryable(
+    tmp_path: Path,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_UNIQ_SCENARIO", "failed")
+    source = _seed_sources(data_dir, 1)[0]
+    journal = _Journal()
+    produced, _ = _produce(data_dir, _engine(tmp_path, "failed"), journal=journal)
+    assert produced[0].meta["status"] == "retry"
+    assert "временный сбой ffmpeg" in str(produced[0].meta["error"])
+    assert journal.sources == []
+    assert journal.retries == []
+    cursor, claims = _db_rows(data_dir)
+    assert cursor is None
+    assert len(claims) == 1
+    assert (claims[0].copy_index, claims[0].attempt, claims[0].status) == (1, 1, uniq.RETRY)
+    assert _source_row(data_dir, source).use_count == 0
+    assert _outputs(data_dir) == []
+
+
+@pytest.mark.parametrize("engine_kind", ["missing", "not-executable"])
+def test_unavailable_engine_is_retryable(
+    tmp_path: Path,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    engine_kind: str,
+) -> None:
+    monkeypatch.setenv("FAKE_UNIQ_SCENARIO", "success")
+    source = _seed_sources(data_dir, 1)[0]
+    journal = _Journal()
+    engine = tmp_path / "engine"
+    if engine_kind == "not-executable":
+        engine.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        engine.chmod(0o644)
+    produced, _ = _produce(data_dir, engine, journal=journal)
+    assert produced[0].meta["status"] == "retry"
+    assert "движок uniq" in str(produced[0].meta["error"])
+    assert journal.sources == []
+    assert journal.retries == []
+    cursor, claims = _db_rows(data_dir)
+    assert cursor is None
+    assert len(claims) == 1
+    assert claims[0].status == uniq.RETRY
+    assert _source_row(data_dir, source).use_count == 0
+    assert _outputs(data_dir) == []
+
+
 def test_empty_and_hash_mismatch_outputs_are_not_published(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
