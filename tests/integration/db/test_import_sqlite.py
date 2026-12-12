@@ -21,6 +21,19 @@ CREATE TABLE stock_items (
     delivered_at TEXT,
     request_id TEXT
 );
+CREATE TABLE stock_uniqueization (
+    path TEXT PRIMARY KEY,
+    copy_id TEXT NOT NULL UNIQUE,
+    source_sha256 TEXT NOT NULL,
+    copy_index INTEGER NOT NULL,
+    copy_sha256 TEXT NOT NULL,
+    engine_version TEXT NOT NULL,
+    recipe_version TEXT NOT NULL,
+    seed INTEGER NOT NULL,
+    effects TEXT NOT NULL,
+    qc TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE titles (
     sha256 TEXT PRIMARY KEY,
     title TEXT NOT NULL,
@@ -88,6 +101,9 @@ CREATE TABLE downloads (
 
 _SHA = "a" * 64
 _DELIVERED_AT = "2026-05-02T12:00:00+00:00"
+_UNIQ_PATH = "content/dating/ru/a.mp4"
+_COPY_ID = "b" * 64
+_COPY_SHA = "c" * 64
 
 
 def _make_source(path: Path) -> None:
@@ -101,6 +117,23 @@ def _make_source(path: Path) -> None:
             VALUES (?, ?, ?, NULL, 10, ?, ?, ?)
             """,
             ("content/general/ru/a.mp4", "ru", "general", "2026-05-01", _DELIVERED_AT, "req-1"),
+        )
+        connection.execute(
+            """
+            INSERT INTO stock_uniqueization (
+                path, copy_id, source_sha256, copy_index, copy_sha256,
+                engine_version, recipe_version, seed, effects, qc, created_at
+            )
+            VALUES (?, ?, ?, 1, ?, '0.2.0', 'recipe-1', 17, ?, ?, '2026-05-01')
+            """,
+            (
+                _UNIQ_PATH,
+                _COPY_ID,
+                _SHA,
+                _COPY_SHA,
+                '[{"name": "grain"}]',
+                '{"passed": true}',
+            ),
         )
         connection.execute(
             "INSERT INTO titles (sha256, title, norm, created_at) VALUES (?, ?, ?, ?)",
@@ -153,6 +186,45 @@ def _make_source(path: Path) -> None:
         )
 
 
+def _assert_uniqueization_row(db_path: Path) -> None:
+    connection = connect(db_path)
+    try:
+        row = connection.execute(
+            """
+            SELECT copy_id, source_sha256, copy_index, copy_sha256, engine_version,
+                   recipe_version, seed, effects, qc, created_at
+            FROM stock_uniqueization WHERE path = ?
+            """,
+            (_UNIQ_PATH,),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert row is not None
+    assert (
+        row["copy_id"],
+        row["source_sha256"],
+        row["copy_index"],
+        row["copy_sha256"],
+        row["engine_version"],
+        row["recipe_version"],
+        row["seed"],
+        row["effects"],
+        row["qc"],
+        row["created_at"],
+    ) == (
+        _COPY_ID,
+        _SHA,
+        1,
+        _COPY_SHA,
+        "0.2.0",
+        "recipe-1",
+        17,
+        '[{"name": "grain"}]',
+        '{"passed": true}',
+        "2026-05-01",
+    )
+
+
 def _assert_target_rows(db_path: Path) -> None:
     connection = connect(db_path)
     try:
@@ -179,6 +251,7 @@ def _assert_target_rows(db_path: Path) -> None:
         assert connection.execute("SELECT COUNT(*) FROM alert_cooldowns").fetchone()[0] == 1
     finally:
         connection.close()
+    _assert_uniqueization_row(db_path)
 
 
 def test_import_between_sqlite_files_is_idempotent(
@@ -192,6 +265,7 @@ def test_import_between_sqlite_files_is_idempotent(
     counts = import_sqlite(source)
     assert counts == {
         "stock_items": 1,
+        "stock_uniqueization": 1,
         "titles": 1,
         "step_settings": 1,
         "step_state": 1,
@@ -215,6 +289,7 @@ def test_import_preserves_delivered_at_into_postgres(pg: Path, tmp_path: Path) -
 
     assert counts == {
         "stock_items": 1,
+        "stock_uniqueization": 1,
         "titles": 1,
         "step_settings": 1,
         "step_state": 1,
@@ -227,6 +302,22 @@ def test_import_preserves_delivered_at_into_postgres(pg: Path, tmp_path: Path) -
     _assert_target_rows(pg)
     assert import_sqlite(source) == dict.fromkeys(counts, 0)
     _assert_target_rows(pg)
+
+
+def test_import_preserves_uniqueization_metadata_into_postgres(
+    pg: Path,
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source.sqlite3"
+    _make_source(source)
+
+    counts = import_sqlite(source)
+
+    assert counts["stock_uniqueization"] == 1
+    assert db_exists(pg) is True
+    _assert_uniqueization_row(pg)
+    assert import_sqlite(source)["stock_uniqueization"] == 0
+    _assert_uniqueization_row(pg)
 
 
 def test_cli_reports_a_missing_source(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

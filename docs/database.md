@@ -50,14 +50,17 @@ SQL во всём сервисе пишется с плейсхолдерами 
 
 ## Схема
 
-Операционных таблиц десять: `stock_items`, `titles`, `step_settings`,
-`step_state`, `runtime_state`, `alert_cooldowns`, `videos`, `downloads`,
-`source_items`, `source_cursors`. Схема описана миграциями от
-`db/migrations/0001_initial.py` до `db/migrations/0008_step_modes.py` и
-включает:
+Операционных таблиц одиннадцать: `stock_items`, `stock_uniqueization`,
+`titles`, `step_settings`, `step_state`, `runtime_state`, `alert_cooldowns`,
+`videos`, `downloads`, `source_items`, `source_cursors`. Схема описана
+миграциями от `db/migrations/0001_initial.py` до
+`db/migrations/0018_stock_uniqueization.py` и включает:
 
 - `stock_items.content_type` (`video`/`photo`) и индекс по языку, типу и
   выдаче;
+- `stock_uniqueization` — metadata уникализации опубликованного стока:
+  `copy_id`, исходный и итоговый SHA-256, индекс копии, версии движка и
+  рецепта, seed, effects и QC; PK — путь файла стока;
 - `videos.language` и частичный UNIQUE `videos(author) WHERE status =
   'downloaded'`: у одного автора не больше одного скачанного видео;
 - `downloads` с внешним ключом на `videos`;
@@ -103,9 +106,9 @@ python -m content_factory.db.migrate
 python -m content_factory.db.import_sqlite --sqlite app_data/db/db.sqlite3
 ```
 
-Импорт читает восемь операционных таблиц стока, названий, настроек шага,
-guard и служебного состояния, пишет в текущую базу (DSN) и печатает счётчики
-по таблицам.
+Импорт читает девять операционных таблиц стока, названий, настроек шага,
+guard, служебного состояния и metadata уникализации, пишет в текущую базу
+(DSN) и печатает счётчики по таблицам.
 Исходная SQLite-база должна быть на текущей схеме: `import_sqlite` открывает
 её только для чтения и миграции не применяет, поэтому сначала выполните
 `python -m content_factory.db.migrate` без DSN. Метаданные

@@ -601,7 +601,7 @@ def test_generate_batch_does_not_mix_or_publish(tmp_path: Path, monkeypatch) -> 
         raise AssertionError("generation must not touch text, video or stock")
 
     monkeypatch.setattr(postprocess.overlay, "mix", forbidden)
-    monkeypatch.setattr(postprocess, "publish_stock", forbidden)
+    monkeypatch.setattr(postprocess, "publish_copy", forbidden)
 
     result = service.generate_batch(
         profiles="dating/profile_2",
