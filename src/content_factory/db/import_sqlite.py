@@ -6,8 +6,9 @@ Usage::
 
 The source is opened read-only; the destination is the database selected by
 ``CONTENT_FACTORY_DATABASE_URL`` (PostgreSQL) or the default SQLite file. The
-copy covers the eight operational tables and runs in one transaction, so a
-failure leaves the destination untouched. Every insert uses
+copy covers the nine operational tables, including the uniqueization metadata
+of published stock, and runs in one transaction, so a failure leaves the
+destination untouched. Every insert uses
 ``ON CONFLICT DO NOTHING``, which makes a repeated import harmless and keeps
 the delivery history of rows that already exist.
 """
@@ -33,6 +34,7 @@ from content_factory.exceptions.errors import ConfigError
 # Parent tables come before their dependants: downloads references videos.
 TABLES = (
     "stock_items",
+    "stock_uniqueization",
     "titles",
     "step_settings",
     "step_state",

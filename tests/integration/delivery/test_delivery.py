@@ -26,11 +26,14 @@ from tests.unit.generator.helpers import make_profile
 
 from content_factory.config.settings import GeneratorSettings
 from content_factory.constants import ARCHIVE_DIR, CONTENT_DIR
+from content_factory.db.connection import connect
+from content_factory.db.stock import upsert_uniqueization
 from content_factory.db.video_meta import load_video_meta
 from content_factory.exceptions import DeliveryError, ProfileError
 from content_factory.schemas.content.delivery import ContentType, DeliveryJobInfo
 from content_factory.schemas.content.video import VideoMeta
 from content_factory.schemas.generator.pipeline import ArtifactKind, Layer, PipelineContext
+from content_factory.schemas.stock.uniqueization import StockUniqueization
 from content_factory.services.delivery import service as delivery_service
 from content_factory.services.delivery.archives import (
     find_archive,
@@ -135,6 +138,35 @@ def _stock_delivery(data_dir: Path, path: str) -> tuple[str | None, str | None]:
         ).fetchone()
     assert row is not None
     return (None if row[0] is None else str(row[0]), None if row[1] is None else str(row[1]))
+
+
+def _add_uniqueization(
+    data_dir: Path,
+    path: Path,
+    *,
+    copy_id: str = "a" * 64,
+    copy_index: int = 1,
+) -> StockUniqueization:
+    item = StockUniqueization(
+        path=path.relative_to(data_dir).as_posix(),
+        copy_id=copy_id,
+        source_sha256="b" * 64,
+        copy_index=copy_index,
+        copy_sha256="c" * 64,
+        engine_version="0.2.0",
+        recipe_version="recipe-1",
+        seed=17,
+        effects=[{"name": "grain", "opacity": 0.1}],
+        qc={"passed": True, "checks": {"frames": 12}},
+        created_at="2026-05-01T00:00:00+00:00",
+    )
+    connection = connect(data_dir / "db" / "db.sqlite3")
+    try:
+        upsert_uniqueization(connection, item)
+        connection.commit()
+    finally:
+        connection.close()
+    return item
 
 
 def test_deliver_builds_zip_with_stored_titles_and_removes_sources(
@@ -1789,3 +1821,116 @@ def test_producer_photo_post_is_scanned_and_delivered_with_its_text(
         assert image.size == (544, 960)
     assert scanned[0].path.exists() is False
     assert not scanned[0].path.with_suffix(".json").exists()
+
+
+def test_profile_delivery_writes_uniqueization_block_for_a_uniq_video(
+    tmp_path: Path,
+) -> None:
+    add_profile(tmp_path, "dating", "profile_1")
+    video = add_profile_video(
+        tmp_path,
+        "dating",
+        "profile_1",
+        filename="dating_profile_1_run_001_uniq.mp4",
+        data=b"uniq-video",
+    )
+    add_title(tmp_path / "db" / "db.sqlite3", "dating_profile_1_run_001_uniq", "Название")
+    item = _add_uniqueization(tmp_path, video)
+
+    archive = deliver(
+        tmp_path,
+        "ru",
+        10,
+        REQUEST_ID,
+        profile="dating/profile_1",
+        retention_hours=24,
+    )
+
+    assert archive is not None
+    data = archive.read_bytes()
+    assert _zip_entries(data) == ["001.mp4", "001.json"]
+    assert _zip_sidecar(data) == {
+        "type": "video",
+        "language": "ru",
+        "profile_id": "dating/profile_1",
+        "title": "Название",
+        "uniqueization": {
+            "copy_id": item.copy_id,
+            "engine_version": "0.2.0",
+            "recipe_version": "recipe-1",
+            "seed": 17,
+            "effects": [{"name": "grain", "opacity": 0.1}],
+            "qc": {"passed": True, "checks": {"frames": 12}},
+            "hashes": {
+                "source_sha256": "b" * 64,
+                "copy_sha256": "c" * 64,
+            },
+        },
+    }
+
+
+def test_legacy_profile_video_has_no_uniqueization_key(tmp_path: Path) -> None:
+    add_profile(tmp_path, "dating", "profile_1")
+    add_profile_video(
+        tmp_path,
+        "dating",
+        "profile_1",
+        filename="dating_profile_1_run_001.mp4",
+        data=b"legacy",
+    )
+    add_title(tmp_path / "db" / "db.sqlite3", "dating_profile_1_run_001", "Название")
+
+    archive = deliver(
+        tmp_path,
+        "ru",
+        10,
+        REQUEST_ID,
+        profile="dating/profile_1",
+        retention_hours=24,
+    )
+
+    assert archive is not None
+    sidecar = _zip_sidecar(archive.read_bytes())
+    assert "uniqueization" not in sidecar
+
+
+def test_general_delivery_never_writes_uniqueization(tmp_path: Path) -> None:
+    general = touch_mp4(tmp_path / CONTENT_DIR / "general" / "ru" / ("a" * 64 + ".mp4"), b"general")
+    add_title(tmp_path / "db" / "db.sqlite3", "a" * 64, "Общее название")
+    _add_uniqueization(tmp_path, general)
+
+    archive = deliver(tmp_path, "ru", 10, REQUEST_ID, retention_hours=24)
+
+    assert archive is not None
+    sidecar = _zip_sidecar(archive.read_bytes())
+    assert sidecar["profile_id"] is None
+    assert "uniqueization" not in sidecar
+
+
+def test_photo_with_uniqueization_row_keeps_text_only_sidecar(tmp_path: Path) -> None:
+    add_profile(tmp_path, "dating", "profile_1")
+    photo = touch_photo(
+        tmp_path / CONTENT_DIR / "dating" / "ru" / "dating_profile_1_post_001.jpg",
+        b"photo",
+        text="Текст поста",
+    )
+    _add_uniqueization(tmp_path, photo)
+
+    archive = deliver(
+        tmp_path,
+        "ru",
+        10,
+        REQUEST_ID,
+        profile="dating/profile_1",
+        content_type=ContentType.PHOTO,
+        retention_hours=24,
+    )
+
+    assert archive is not None
+    sidecar = _zip_sidecar(archive.read_bytes())
+    assert sidecar == {
+        "type": "photo",
+        "language": "ru",
+        "profile_id": "dating/profile_1",
+        "text": "Текст поста",
+    }

@@ -3,20 +3,42 @@
 from __future__ import annotations
 
 import filecmp
+import hashlib
 import os
 import shutil
 import tempfile
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from loguru import logger
 
-from content_factory.constants import CONTENT_DIR, LANGUAGE_CODE_RE, NICHE_CODE_RE
+from content_factory.constants import (
+    CONTENT_DIR,
+    DB_DIR,
+    DB_FILENAME,
+    LANGUAGE_CODE_RE,
+    NICHE_CODE_RE,
+)
+from content_factory.db.connection import connect, connect_readonly
+from content_factory.db.errors import DatabaseError
+from content_factory.db.lock import DELIVERY_LOCK, lock_path, locked
+from content_factory.db.stock import upsert_uniqueization
+from content_factory.db.uniq import COMPLETED, read_claim_by_item
+from content_factory.exceptions.errors import LockError
 from content_factory.exceptions.generator import GeneratorError
+from content_factory.schemas.generator.queue import QueueItem
+from content_factory.schemas.generator.uniq import UniqResult
+from content_factory.schemas.stock.uniqueization import (
+    StockUniqueization,
+    Uniqueization,
+    copy_id_for,
+)
 from content_factory.services.generator.profiles import _Profile, profile_niche
 
 _STOCK_FILE_MODE = 0o644
+_UNIQ_PRODUCER = "uniq"
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,7 +49,27 @@ class _Placed:
     created: bool
 
 
-def publish_stock(profile: _Profile, final: Path, data_root: Path) -> Path:
+def publish_copy(profile: _Profile, item: QueueItem, final: Path, data_root: Path) -> Path:
+    """Publish one assembled item and record uniq metadata when it has one.
+
+    A uniq item keeps the validated result of its claim in the operational
+    database. The media link and the metadata row are committed under the
+    delivery lock, so a concurrent delivery either sees both or neither. Items
+    of other producers keep the previous publication path unchanged.
+    """
+    if item.producer != _UNIQ_PRODUCER:
+        return publish_stock(profile, final, data_root)
+    uniqueization = _claim_uniqueization(item, data_root)
+    return publish_stock(profile, final, data_root, uniqueization=uniqueization)
+
+
+def publish_stock(
+    profile: _Profile,
+    final: Path,
+    data_root: Path,
+    *,
+    uniqueization: Uniqueization | None = None,
+) -> Path:
     """Publish one final video into ``content/<niche>/<language>/``.
 
     A hard link keeps the video in ``generated/`` without spending disk space.
@@ -42,11 +84,18 @@ def publish_stock(profile: _Profile, final: Path, data_root: Path) -> Path:
     destination must stay inside the stock root, so a malformed profile cannot
     write anywhere else.
 
+    With *uniqueization* the media link and the metadata row of the stock path
+    are committed while the delivery lock is held. The row keeps the first
+    ``created_at`` and the deterministic ``copy_id`` of the logical copy, so a
+    repeated publication of the same content changes nothing.
+
     Args:
         profile: Profile that produced the video; an empty niche falls back
             to the profile category.
         final: Finished mp4 inside the run ``final`` directory.
         data_root: Root ``app_data`` directory.
+        uniqueization: Engine identity of a uniq copy, or ``None`` for legacy
+            stock that gets no metadata and no sidecar block.
 
     Returns:
         Path of the published stock file.
@@ -54,11 +103,14 @@ def publish_stock(profile: _Profile, final: Path, data_root: Path) -> Path:
     Raises:
         GeneratorError: The niche or language is invalid, the destination
             escapes the stock root, the stock file has different content, the
-            destination cannot be created or neither linking nor copying
-            succeeded.
+            destination cannot be created, neither linking nor copying
+            succeeded, or the uniqueization metadata cannot be stored.
     """
     destination = _stock_path(profile, final.name, data_root)
-    _place(final, destination)
+    if uniqueization is None:
+        _place(final, destination)
+        return destination
+    _publish_with_metadata(final, destination, data_root, uniqueization)
     return destination
 
 
@@ -102,6 +154,115 @@ def publish_photo(profile: _Profile, final: Path, data_root: Path) -> Path:
             _remove_if_same(sidecar_destination, sidecar_placed.stat)
         raise
     return destination
+
+
+def _publish_with_metadata(
+    final: Path,
+    destination: Path,
+    data_root: Path,
+    uniqueization: Uniqueization,
+) -> None:
+    """Place the media and commit its metadata under the delivery lock."""
+    relative = _relative_stock_path(destination, data_root)
+    record = StockUniqueization(
+        path=relative,
+        copy_id=uniqueization.copy_id,
+        source_sha256=uniqueization.source_sha256,
+        copy_index=uniqueization.copy_index,
+        copy_sha256=_sha256_file(final),
+        engine_version=uniqueization.engine_version,
+        recipe_version=uniqueization.recipe_version,
+        seed=uniqueization.seed,
+        effects=uniqueization.effects,
+        qc=uniqueization.qc,
+        created_at=datetime.now(UTC).isoformat(),
+    )
+    try:
+        with locked(lock_path(data_root / DB_DIR, DELIVERY_LOCK)):
+            placed = _place(final, destination)
+            try:
+                connection = connect(data_root / DB_DIR / DB_FILENAME)
+                try:
+                    upsert_uniqueization(connection, record)
+                    connection.commit()
+                finally:
+                    connection.close()
+            except (DatabaseError, OSError) as ex:
+                if placed.created:
+                    _remove_if_same(destination, placed.stat)
+                raise GeneratorError(_metadata_error(destination)) from ex
+    except LockError as ex:
+        raise GeneratorError(_metadata_error(destination)) from ex
+
+
+def _claim_uniqueization(item: QueueItem, data_root: Path) -> Uniqueization:
+    """Read the validated result of the claim that produced *item*.
+
+    Raises:
+        GeneratorError: The claim or its result is missing, or the stored
+            result no longer matches the engine contract.
+    """
+    db_path = data_root / DB_DIR / DB_FILENAME
+    try:
+        connection = connect_readonly(db_path)
+    except (OSError, DatabaseError) as ex:
+        raise GeneratorError(_metadata_error(Path(item.file))) from ex
+    try:
+        claim = read_claim_by_item(connection, item.profile, item.run_id, item.file)
+    finally:
+        connection.close()
+    if claim is None or claim.status != COMPLETED or claim.result_json is None:
+        raise GeneratorError(f"нет результата uniq для {item.file}")
+    try:
+        result = UniqResult.model_validate_json(claim.result_json)
+    except ValueError as ex:
+        raise GeneratorError(f"результат uniq не соответствует контракту: {item.file}") from ex
+    engine_version = str(result.engine_version or "").strip()
+    recipe_version = str(result.recipe_version or "").strip()
+    if not engine_version or not recipe_version or result.seed is None:
+        raise GeneratorError(f"результат uniq без обязательных полей: {item.file}")
+    return Uniqueization(
+        copy_id=copy_id_for(
+            claim.profile_id,
+            claim.source_sha256,
+            claim.copy_index,
+            engine_version,
+            recipe_version,
+        ),
+        source_sha256=claim.source_sha256,
+        copy_index=claim.copy_index,
+        engine_version=engine_version,
+        recipe_version=recipe_version,
+        seed=result.seed,
+        effects=result.effects,
+        qc=result.qc,
+    )
+
+
+def _relative_stock_path(destination: Path, data_root: Path) -> str:
+    """Return the relative POSIX stock path stored in the metadata table.
+
+    Raises:
+        GeneratorError: The destination is outside the data root.
+    """
+    try:
+        return destination.relative_to(data_root.resolve()).as_posix()
+    except ValueError as ex:
+        raise GeneratorError(_metadata_error(destination)) from ex
+
+
+def _sha256_file(path: Path) -> str:
+    """Return the lowercase SHA-256 of a file."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _metadata_error(destination: Path) -> str:
+    """Return the user-facing text of a failed metadata write."""
+    return f"не удалось записать metadata uniq в сток: {destination}"
 
 
 def _stock_path(profile: _Profile, name: str, data_root: Path) -> Path:

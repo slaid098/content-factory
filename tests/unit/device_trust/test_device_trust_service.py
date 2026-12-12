@@ -248,4 +248,5 @@ def test_migration_creates_the_trusted_devices_table(connection: Connection) -> 
         "0015",
         "0016",
         "0017",
+        "0018",
     ]

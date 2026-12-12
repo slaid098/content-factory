@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import zipfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
@@ -16,11 +16,9 @@ from content_factory.db.delivery import load_language_queries as load_language_q
 from content_factory.db.errors import DatabaseError
 from content_factory.db.lock import DELIVERY_LOCK, lock_path, locked
 from content_factory.db.stock import list_available, mark_delivered
-from content_factory.db.titles import load_titles
 from content_factory.db.video_meta import load_video_meta as load_video_meta
 from content_factory.exceptions.errors import DeliveryError, LockError
 from content_factory.schemas.content.delivery import GENERAL_PROFILE, ContentType
-from content_factory.schemas.content.video import VideoMeta
 from content_factory.schemas.profiles.delivery import TitleConfig, TitlePolicy
 from content_factory.services.delivery.archives import is_archive_expired
 from content_factory.services.delivery.packing import (
@@ -31,6 +29,7 @@ from content_factory.services.delivery.packing import (
 )
 from content_factory.services.delivery.packing import discard_tmp as _discard_tmp
 from content_factory.services.delivery.packing import remove_sources as _remove_sources
+from content_factory.services.delivery.selection import select_sources
 from content_factory.services.delivery.sidecars import read_job_file
 from content_factory.services.profiles import get_profile, title_policy
 from content_factory.services.stock import sync_stock
@@ -135,8 +134,7 @@ def _deliver_locked(
     hashtags: tuple[str, ...],
 ) -> Path | None:
     """Build or reuse one archive while holding the delivery lock."""
-    archive_dir = data_dir / ARCHIVE_DIR / language
-    archive_path = archive_dir / f"{request_id}{_ZIP_SUFFIX}"
+    archive_path = data_dir / ARCHIVE_DIR / language / f"{request_id}{_ZIP_SUFFIX}"
 
     if _is_fresh(archive_path, now, retention_hours):
         logger.bind(request_id=str(request_id), path=str(archive_path)).info(
@@ -146,31 +144,19 @@ def _deliver_locked(
     if content_type is ContentType.PHOTO and profile_id is None:
         return None
 
-    try:
-        _remove_stale(archive_path)
-        sources, titles = _select_sources(
-            _available_sources(data_dir, language, profile_id, content_type),
-            count,
-            db_path=data_dir / DB_DIR / DB_FILENAME,
-            content_type=content_type,
-            query=query,
-            policy=policy,
-        )
-        if not sources:
-            return None
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        _build_archive(
-            archive_path,
-            sources,
-            titles,
-            content_type=content_type,
-            language=language,
-            profile_id=profile_id,
-            hashtags=hashtags,
-        )
-    except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile) as ex:
-        _discard_tmp(archive_path)
-        raise DeliveryError(f"не удалось собрать архив {request_id}") from ex
+    sources = _write_archive(
+        data_dir,
+        archive_path,
+        count,
+        query,
+        language=language,
+        profile_id=profile_id,
+        content_type=content_type,
+        policy=policy,
+        hashtags=hashtags,
+    )
+    if sources is None:
+        return None
 
     try:
         _mark_delivered(data_dir, sources, request_id, now)
@@ -184,6 +170,50 @@ def _deliver_locked(
         path=str(archive_path),
     ).info("Собрана выдача {}: {} файлов", request_id, len(sources))
     return archive_path
+
+
+def _write_archive(
+    data_dir: Path,
+    archive_path: Path,
+    count: int,
+    query: str | None,
+    *,
+    language: str,
+    profile_id: str | None,
+    content_type: ContentType,
+    policy: TitlePolicy,
+    hashtags: tuple[str, ...],
+) -> list[Path] | None:
+    """Select ready stock and write its archive; ``None`` when nothing matched."""
+    try:
+        _remove_stale(archive_path)
+        sources, titles, uniqueization = select_sources(
+            _available_sources(data_dir, language, profile_id, content_type),
+            count,
+            db_path=data_dir / DB_DIR / DB_FILENAME,
+            data_dir=data_dir,
+            profile_id=profile_id,
+            content_type=content_type,
+            query=query,
+            policy=policy,
+        )
+        if not sources:
+            return None
+        archive_path.parent.mkdir(parents=True, exist_ok=True)
+        _build_archive(
+            archive_path,
+            sources,
+            titles,
+            content_type=content_type,
+            language=language,
+            profile_id=profile_id,
+            hashtags=hashtags,
+            uniqueization=uniqueization,
+        )
+    except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile) as ex:
+        _discard_tmp(archive_path)
+        raise DeliveryError(f"не удалось собрать архив {archive_path.stem}") from ex
+    return sources
 
 
 def cleanup_expired_archives(
@@ -415,49 +445,6 @@ def _available_sources(
     return sources
 
 
-def _select_sources(
-    candidates: Sequence[Path],
-    count: int,
-    *,
-    db_path: Path,
-    policy: TitlePolicy,
-    content_type: ContentType = ContentType.VIDEO,
-    query: str | None = None,
-) -> tuple[list[Path], dict[str, str]]:
-    """Pick up to ``count`` candidates and the titles of selected videos.
-
-    The title policy decides which videos are ready: ``generated`` needs a
-    non-empty stored title, while ``fixed`` selects every candidate and takes
-    the profile title instead of the stored one. A stored title is returned
-    unchanged. A photo needs no title, because its text comes from the sidecar.
-    """
-    if content_type is ContentType.PHOTO:
-        return list(candidates[:count]), {}
-    stored = load_titles(db_path, [path.stem for path in candidates])
-    selected = _policy_pairs(candidates, policy, stored)
-    if query is not None:
-        meta = load_video_meta(db_path, [path.stem for path, _title in selected])
-        selected = [
-            (path, title) for path, title in selected if _matches_query(meta, path.stem, query)
-        ]
-    picked = selected[:count]
-    return [path for path, _title in picked], {path.stem: title for path, title in picked}
-
-
-def _policy_pairs(
-    candidates: Sequence[Path],
-    policy: TitlePolicy,
-    stored: Mapping[str, str],
-) -> list[tuple[Path, str]]:
-    """Return candidates with a title under the policy, in candidate order."""
-    pairs: list[tuple[Path, str]] = []
-    for path in candidates:
-        title = policy.title_for(path.stem, stored)
-        if title is not None:
-            pairs.append((path, title))
-    return pairs
-
-
 def _mark_delivered(
     data_dir: Path,
     sources: Sequence[Path],
@@ -472,9 +459,3 @@ def _mark_delivered(
         connection.commit()
     finally:
         connection.close()
-
-
-def _matches_query(meta: Mapping[str, VideoMeta], sha256: str, query: str) -> bool:
-    """Return whether a stock file belongs to the requested topic."""
-    item = meta.get(sha256)
-    return item is not None and item.query == query

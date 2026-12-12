@@ -38,6 +38,7 @@ _TABLES = (
     "supplier_cycles",
     "flow_runs",
     "flow_state",
+    "stock_uniqueization",
 )
 
 
@@ -78,6 +79,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0015",
             "0016",
             "0017",
+            "0018",
         )
     finally:
         first.close()
@@ -103,6 +105,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0015",
             "0016",
             "0017",
+            "0018",
         )
     finally:
         second.close()

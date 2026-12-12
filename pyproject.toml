@@ -248,6 +248,21 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/delivery/queries.py"
 reason = "атомарная запись файла запросов под db.lock (fcntl), не ORM"
 
+# selection.py — адаптер выбора выдачи: читает titles, video_meta и metadata
+# уникализации через db-порт, ORM-моделей в капсуле нет.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/delivery/selection.py"
+reason = "выбор стока читает titles/video_meta/stock metadata через db-порт, ORM-моделей нет"
+
+# publish.py — адаптер публикации: под DELIVERY_LOCK связывает появление
+# файла стока с записью его metadata уникализации через db-порт. ORM-моделей
+# и обхода слоя здесь нет; ядро капсулы (postprocess) базы не импортирует.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/generator/publish.py"
+reason = "адаптер публикации: файл стока и metadata uniq под одним db.lock, ORM-моделей нет"
+
 [[tool.audit.ignore]]
 check_id = "orm_in_core"
 path = "src/content_factory/services/supplier/downloader.py"
@@ -561,4 +576,11 @@ reason = "адаптер шага uniq: db.uniq и db.sources — порт ба�
 [[tool.audit.ignore]]
 check_id = "dead_module"
 path = "src/content_factory/db/migrations/0017_uniq_claims.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
+# Миграция 0018 подключается по строке из MIGRATION_MODULES, как остальные
+# миграции: прямой импорт модуля не требуется.
+[[tool.audit.ignore]]
+check_id = "dead_module"
+path = "src/content_factory/db/migrations/0018_stock_uniqueization.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
