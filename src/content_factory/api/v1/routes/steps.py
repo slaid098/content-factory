@@ -108,7 +108,7 @@ def post_step_reset(
     step: StepName,
     settings: Annotated[Settings, Depends(require_delivery_token)],
 ) -> StepView:
-    """Clear the guard counters of one profile and step and return it to auto."""
+    """Clear the guard counters and restore the default mode of the step."""
     profile_id = _profile_id(category, name)
     global_config = _context(settings)
     try:

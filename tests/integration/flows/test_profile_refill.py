@@ -724,3 +724,33 @@ def test_repeated_uniq_start_failures_trip_the_step(tmp_path: Path) -> None:
     assert state.error_streak == 3
     assert state.trip_reason is not None
     assert _uniq_mode(tmp_path) is StepMode.MANUAL
+
+
+def test_reset_after_uniq_trip_keeps_manual_and_does_not_restart_the_canary(
+    tmp_path: Path,
+) -> None:
+    _make_profile(tmp_path)
+    _set_step(tmp_path, "dating/profile_2", mode=StepMode.MANUAL)
+    _set_step(tmp_path, "dating/profile_2", step=StepName.UNIQ, target=2, refill_at=0)
+    _seed_source(tmp_path)
+
+    def failing(profile_id: str, count: int) -> None:
+        raise RuntimeError("prefect down")
+
+    for _ in range(3):
+        profile_refill.fn(uniq_starter=failing)
+    assert _uniq_mode(tmp_path) is StepMode.MANUAL
+
+    reset_step(
+        tmp_path,
+        "dating/profile_2",
+        StepName.UNIQ,
+        config=_config(),
+    )
+    calls: list[tuple[str, int]] = []
+    outcome = profile_refill.fn(uniq_starter=_uniq_recorder(calls))
+
+    assert outcome == "disabled"
+    assert calls == []
+    assert _uniq_mode(tmp_path) is StepMode.MANUAL
+    assert _uniq_state(tmp_path).trip_reason is None
