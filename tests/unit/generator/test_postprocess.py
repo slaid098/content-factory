@@ -6,6 +6,7 @@ import hashlib
 import json
 import random
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,10 +14,17 @@ import pytest
 from PIL import Image, ImageFont
 from tests.unit.generator.helpers import fixture_profile, make_profile
 
+from content_factory.constants import DB_DIR, DB_FILENAME, SOURCES_DIR
+from content_factory.db import uniq
+from content_factory.db.connection import connect
 from content_factory.db.generator_runs import DOWNLOADED, GeneratorItemRow
+from content_factory.db.sources import upsert_source
+from content_factory.db.stock import load_uniqueization
 from content_factory.exceptions.generator import GeneratorError, QaError
 from content_factory.schemas.generator.jade import CRITERIA, JadeSettings, JadeVerdict
 from content_factory.schemas.generator.text import DEFAULT_USER_MESSAGE, TextProvenance
+from content_factory.schemas.generator.uniqueizer import SourceCandidate
+from content_factory.schemas.stock.uniqueization import copy_id_for
 from content_factory.services.generator import load_profile, media, postprocess
 from content_factory.services.generator.jade import rubric_text
 from content_factory.services.generator.profiles import text_prompt
@@ -964,3 +972,90 @@ def test_assemble_video_uses_the_video_layer_of_a_script_profile(
 
     assert final == run_dir / "final" / _FILE
     assert final.read_bytes() == b"final"
+
+
+def test_assemble_video_publishes_uniq_metadata_of_its_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    source = tmp_path / SOURCES_DIR / "ru" / "dating_profile_2" / "clip.mp4"
+    source.parent.mkdir(parents=True)
+    content = b"uniq-source"
+    source.write_bytes(content)
+    source_sha256 = hashlib.sha256(content).hexdigest()
+    result = {
+        "schema_version": 1,
+        "status": "completed",
+        "engine_version": "fake-1",
+        "output_sha256": source_sha256,
+        "qc": {"passed": True, "checks": {"frames": 12}},
+        "seed": 42,
+        "recipe_version": "recipe-1",
+        "effects": [{"name": "grain", "opacity": 0.1}],
+        "params": {"crf": 18},
+        "timings_ms": {"render": 5},
+    }
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        upsert_source(
+            connection,
+            SourceCandidate(
+                path=source.relative_to(tmp_path).as_posix(),
+                language="ru",
+                profile_id=_PROFILE,
+                sha256=source_sha256,
+                size=len(content),
+                duration=5.0,
+            ),
+            _NOW,
+        )
+        connection.commit()
+        claim = uniq.claim_next(
+            connection,
+            language="ru",
+            profile_id=_PROFILE,
+            owner="test",
+            now=datetime(2026, 1, 1, tzinfo=UTC),
+            lease_seconds=3600,
+            item=_FILE,
+            run_id=_RUN_ID,
+            attempt_root=tmp_path / "uniq" / _FILE,
+        )
+        assert claim is not None
+        assert uniq.complete_claim(
+            connection,
+            claim,
+            output_sha256=source_sha256,
+            result_json=json.dumps(result),
+            published_path=source,
+            published_result_path=source.with_name(f"{source.name}.uniq.json"),
+            now=datetime(2026, 1, 1, tzinfo=UTC),
+            lease_seconds=3600,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    item = replace(_item(source), producer="uniq")
+    run_dir = _run_dir(tmp_path)
+    postprocess.write_text(profile, item, run_dir, _Writer(), None, random.Random(1))
+    _patch_media(monkeypatch, [])
+
+    final = postprocess.assemble_video(profile, item, run_dir, random.Random(1), tmp_path)
+
+    stored = load_uniqueization(
+        tmp_path / DB_DIR / DB_FILENAME,
+        [f"content/dating/ru/{_FILE}"],
+    )
+    assert final.read_bytes() == b"final"
+    assert stored[f"content/dating/ru/{_FILE}"].copy_id == copy_id_for(
+        _PROFILE,
+        source_sha256,
+        1,
+        "fake-1",
+        "recipe-1",
+    )
+    assert stored[f"content/dating/ru/{_FILE}"].copy_sha256 == hashlib.sha256(b"final").hexdigest()
+    assert stored[f"content/dating/ru/{_FILE}"].seed == 42
+    assert stored[f"content/dating/ru/{_FILE}"].effects == [{"name": "grain", "opacity": 0.1}]
+    assert stored[f"content/dating/ru/{_FILE}"].qc == {"passed": True, "checks": {"frames": 12}}

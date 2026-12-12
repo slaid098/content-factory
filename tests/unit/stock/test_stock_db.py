@@ -12,16 +12,21 @@ import pytest
 from content_factory.db.connection import connect
 from content_factory.db.stock import (
     count_ready,
+    delete_uniqueization,
+    get_uniqueization,
     list_available,
+    load_uniqueization,
     mark_delivered,
     prune_missing,
     upsert_item,
     upsert_items,
+    upsert_uniqueization,
 )
 from content_factory.db.titles import save_title
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.stock.layout import StockFile
+from content_factory.schemas.stock.uniqueization import StockUniqueization
 
 _NOW = "2026-05-01T12:00:00+00:00"
 _DELIVERED_AT = "2026-05-02T12:00:00+00:00"
@@ -493,3 +498,163 @@ def test_initial_migration_indexes_language_and_content_type(connection: Connect
     assert "idx_stock_items_language_delivered" not in names
     assert sql_row is not None
     assert "content_type" in str(sql_row[0])
+
+
+def _uniqueization(
+    path: str = "content/dating/ru/a.mp4",
+    *,
+    copy_id: str = "a" * 64,
+    created_at: str = _NOW,
+) -> StockUniqueization:
+    return StockUniqueization(
+        path=path,
+        copy_id=copy_id,
+        source_sha256="b" * 64,
+        copy_index=1,
+        copy_sha256="c" * 64,
+        engine_version="0.2.0",
+        recipe_version="recipe-1",
+        seed=17,
+        effects=[{"name": "grain", "opacity": 0.1}],
+        qc={"passed": True, "checks": {"frames": 12}},
+        created_at=created_at,
+    )
+
+
+def test_uniqueization_round_trips_opaque_engine_documents(
+    connection: Connection,
+    db_path: Path,
+) -> None:
+    try:
+        upsert_uniqueization(connection, _uniqueization())
+        connection.commit()
+
+        stored = get_uniqueization(connection, "content/dating/ru/a.mp4")
+        loaded = load_uniqueization(db_path, ["content/dating/ru/a.mp4"])
+    finally:
+        connection.close()
+
+    assert stored is not None
+    assert stored.effects == [{"name": "grain", "opacity": 0.1}]
+    assert stored.qc == {"passed": True, "checks": {"frames": 12}}
+    assert loaded == {"content/dating/ru/a.mp4": stored}
+
+
+def test_repeated_uniqueization_keeps_one_row_and_its_created_at(
+    connection: Connection,
+) -> None:
+    try:
+        upsert_uniqueization(connection, _uniqueization())
+        upsert_uniqueization(
+            connection,
+            _uniqueization(created_at="2026-06-01T00:00:00+00:00"),
+        )
+        connection.commit()
+
+        count = connection.execute("SELECT COUNT(*) FROM stock_uniqueization").fetchone()
+        stored = get_uniqueization(connection, "content/dating/ru/a.mp4")
+    finally:
+        connection.close()
+
+    assert count is not None and count[0] == 1
+    assert stored is not None
+    assert stored.created_at == _NOW
+
+
+def test_same_copy_id_follows_a_republished_stock_path(connection: Connection) -> None:
+    try:
+        upsert_uniqueization(connection, _uniqueization())
+        upsert_uniqueization(
+            connection,
+            _uniqueization("content/dating/ru/b.mp4"),
+        )
+        connection.commit()
+
+        rows = connection.execute("SELECT path, copy_id FROM stock_uniqueization").fetchall()
+    finally:
+        connection.close()
+
+    assert [(str(row[0]), str(row[1])) for row in rows] == [("content/dating/ru/b.mp4", "a" * 64)]
+
+
+def test_prune_missing_removes_orphan_metadata_and_keeps_delivered(
+    connection: Connection,
+) -> None:
+    try:
+        rows = [
+            (_item("content/dating/ru/keep.mp4"), 1, _NOW),
+            (_item("content/dating/ru/delivered.mp4"), 1, _NOW),
+            (_item("content/dating/ru/gone.mp4"), 1, _NOW),
+        ]
+        upsert_items(connection, rows)
+        mark_delivered(
+            connection,
+            ["content/dating/ru/delivered.mp4"],
+            "request-1",
+            _DELIVERED_AT,
+        )
+        upsert_uniqueization(connection, _uniqueization("content/dating/ru/keep.mp4"))
+        upsert_uniqueization(
+            connection,
+            _uniqueization("content/dating/ru/delivered.mp4", copy_id="d" * 64),
+        )
+        upsert_uniqueization(
+            connection,
+            _uniqueization("content/dating/ru/gone.mp4", copy_id="e" * 64),
+        )
+        connection.commit()
+
+        removed = prune_missing(connection, {"content/dating/ru/keep.mp4"})
+        connection.commit()
+        paths = [
+            str(row[0])
+            for row in connection.execute(
+                "SELECT path FROM stock_uniqueization ORDER BY path"
+            ).fetchall()
+        ]
+    finally:
+        connection.close()
+
+    assert removed == 1
+    assert paths == [
+        "content/dating/ru/delivered.mp4",
+        "content/dating/ru/keep.mp4",
+    ]
+
+
+def test_delete_uniqueization_is_idempotent(connection: Connection) -> None:
+    try:
+        upsert_uniqueization(connection, _uniqueization())
+        delete_uniqueization(connection, "content/dating/ru/a.mp4")
+        delete_uniqueization(connection, "content/dating/ru/a.mp4")
+        connection.commit()
+
+        row = connection.execute("SELECT COUNT(*) FROM stock_uniqueization").fetchone()
+    finally:
+        connection.close()
+
+    assert row is not None and row[0] == 0
+
+
+def test_load_uniqueization_returns_empty_without_database(tmp_path: Path) -> None:
+    assert load_uniqueization(tmp_path / "missing" / "db.sqlite3", ["content/a.mp4"]) == {}
+
+
+def test_prune_keeps_metadata_of_a_file_the_scan_missed(
+    connection: Connection,
+    tmp_path: Path,
+) -> None:
+    path = "content/dating/ru/race.mp4"
+    media = tmp_path / path
+    media.parent.mkdir(parents=True)
+    media.write_bytes(b"race")
+    try:
+        upsert_uniqueization(connection, _uniqueization(path))
+        connection.commit()
+
+        prune_missing(connection, set(), data_dir=tmp_path)
+        connection.commit()
+
+        assert get_uniqueization(connection, path) is not None
+    finally:
+        connection.close()

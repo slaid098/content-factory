@@ -46,6 +46,7 @@ ALL_TABLES = (
     "supplier_cycles",
     "flow_runs",
     "flow_state",
+    "stock_uniqueization",
 )
 
 

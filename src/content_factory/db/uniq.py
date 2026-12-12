@@ -121,6 +121,11 @@ SELECT source_path, copy_index FROM uniq_claims
 WHERE profile_id = ? AND run_id = ? AND item = ?
 """
 
+_ITEM_CLAIM = """
+SELECT {columns} FROM uniq_claims
+WHERE profile_id = ? AND run_id = ? AND item = ?
+"""
+
 _READ = """
 SELECT {columns} FROM uniq_claims
 WHERE profile_id = ? AND source_path = ? AND copy_index = ?
@@ -567,6 +572,25 @@ def read_claim(
     return None if row is None else claim_from_row(row)
 
 
+def read_claim_by_item(
+    connection: Connection,
+    profile_id: str,
+    run_id: str,
+    item: str,
+) -> UniqClaim | None:
+    """Return the claim that owns one journal item, or ``None``.
+
+    The ``(profile_id, run_id, item)`` key is unique by schema, so later local
+    steps such as assembly can find the validated result of the copy without
+    carrying the whole claim through the journal.
+    """
+    row = connection.execute(
+        _ITEM_CLAIM.format(columns=_CLAIM_COLUMNS),
+        (profile_id, run_id, item),
+    ).fetchone()
+    return None if row is None else claim_from_row(row)
+
+
 def list_claims(connection: Connection, profile_id: str) -> list[UniqClaim]:
     """Return every claim of *profile_id* in source and copy order."""
     rows = connection.execute(
@@ -962,5 +986,6 @@ __all__ = [
     "list_claims",
     "mark_journaled",
     "read_claim",
+    "read_claim_by_item",
     "release_claim",
 ]

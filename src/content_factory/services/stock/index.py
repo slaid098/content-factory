@@ -34,7 +34,7 @@ def sync_stock(data_dir: Path) -> int:
     try:
         rows = _scan(data_dir)
         upsert_items(connection, rows)
-        prune_missing(connection, {item.path.as_posix() for item, _, _ in rows})
+        prune_missing(connection, {item.path.as_posix() for item, _, _ in rows}, data_dir=data_dir)
         connection.commit()
         return _row_count(connection)
     finally:

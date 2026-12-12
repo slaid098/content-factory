@@ -33,7 +33,7 @@ from content_factory.schemas.generator.text import TextProvenance, TextWriter
 from content_factory.services import production
 from content_factory.services.generator import jade, media, overlay, qa, texts
 from content_factory.services.generator.profiles import _Profile, text_prompt
-from content_factory.services.generator.publish import publish_photo, publish_stock
+from content_factory.services.generator.publish import publish_copy, publish_photo
 from content_factory.services.generator.texts import _Gate, _Overlay
 
 _TEXT_DIR = "text"
@@ -383,7 +383,7 @@ def assemble_video(
             expected,
             expect_audio=bool(profile.audio_tracks),
         )
-    publish_stock(profile, final, data_root)
+    publish_copy(profile, item, final, data_root)
     logger.bind(file=item.file, duration=round(info.duration, 2)).info("Ролик собран")
     return final
 

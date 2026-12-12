@@ -10,6 +10,7 @@ from pathlib import Path
 from loguru import logger
 
 from content_factory.schemas.content.delivery import ContentType
+from content_factory.schemas.stock.uniqueization import StockUniqueization
 from content_factory.services.stock import photo_sidecar, photo_text
 
 _TMP_SUFFIX = ".tmp"
@@ -42,14 +43,17 @@ def build_archive(
     language: str,
     profile_id: str | None,
     hashtags: Sequence[str] = (),
+    uniqueization: Mapping[Path, StockUniqueization] | None = None,
 ) -> None:
     """Write the archive next to its final name and atomically replace it.
 
     The media entry keeps its source extension; ``NNN.json`` names the one
     type of the archive, the address and the video title or the photo text.
-    Profile hashtags are written for videos only and only when present. Any
-    failure removes the staging file before the exception is re-raised, so a
-    failed build never leaves ``.tmp`` next to the archive.
+    Profile hashtags are written for videos only and only when present. A uniq
+    video with stored metadata gets the top-level ``uniqueization`` block; a
+    legacy, General or photo entry gets no key at all. Any failure removes the
+    staging file before the exception is re-raised, so a failed build never
+    leaves ``.tmp`` next to the archive.
     """
     tmp_path = _tmp_path(archive_path)
     replaced = False
@@ -69,6 +73,7 @@ def build_archive(
                             profile_id,
                             titles,
                             hashtags,
+                            uniqueization,
                         ),
                         ensure_ascii=False,
                     ),
@@ -98,6 +103,7 @@ def _entry_sidecar(
     profile_id: str | None,
     titles: Mapping[str, str],
     hashtags: Sequence[str],
+    uniqueization: Mapping[Path, StockUniqueization] | None = None,
 ) -> dict[str, object]:
     """Build the YouTube Kit sidecar of one archive entry."""
     payload: dict[str, object] = {
@@ -111,6 +117,9 @@ def _entry_sidecar(
         payload["title"] = titles[source.stem]
         if hashtags:
             payload["hashtags"] = list(hashtags)
+        record = None if uniqueization is None else uniqueization.get(source)
+        if record is not None:
+            payload["uniqueization"] = record.sidecar()
     return payload
 
 

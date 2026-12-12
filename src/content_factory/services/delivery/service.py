@@ -15,13 +15,14 @@ from content_factory.db.connection import connect, connect_readonly
 from content_factory.db.delivery import load_language_queries as load_language_queries
 from content_factory.db.errors import DatabaseError
 from content_factory.db.lock import DELIVERY_LOCK, lock_path, locked
-from content_factory.db.stock import list_available, mark_delivered
+from content_factory.db.stock import list_available, load_uniqueization, mark_delivered
 from content_factory.db.titles import load_titles
 from content_factory.db.video_meta import load_video_meta as load_video_meta
 from content_factory.exceptions.errors import DeliveryError, LockError
 from content_factory.schemas.content.delivery import GENERAL_PROFILE, ContentType
 from content_factory.schemas.content.video import VideoMeta
 from content_factory.schemas.profiles.delivery import TitleConfig, TitlePolicy
+from content_factory.schemas.stock.uniqueization import StockUniqueization
 from content_factory.services.delivery.archives import is_archive_expired
 from content_factory.services.delivery.packing import (
     build_archive as _build_archive,
@@ -148,10 +149,12 @@ def _deliver_locked(
 
     try:
         _remove_stale(archive_path)
-        sources, titles = _select_sources(
+        sources, titles, uniqueization = _select_sources(
             _available_sources(data_dir, language, profile_id, content_type),
             count,
             db_path=data_dir / DB_DIR / DB_FILENAME,
+            data_dir=data_dir,
+            profile_id=profile_id,
             content_type=content_type,
             query=query,
             policy=policy,
@@ -167,6 +170,7 @@ def _deliver_locked(
             language=language,
             profile_id=profile_id,
             hashtags=hashtags,
+            uniqueization=uniqueization,
         )
     except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile) as ex:
         _discard_tmp(archive_path)
@@ -420,19 +424,23 @@ def _select_sources(
     count: int,
     *,
     db_path: Path,
+    data_dir: Path,
+    profile_id: str | None,
     policy: TitlePolicy,
     content_type: ContentType = ContentType.VIDEO,
     query: str | None = None,
-) -> tuple[list[Path], dict[str, str]]:
-    """Pick up to ``count`` candidates and the titles of selected videos.
+) -> tuple[list[Path], dict[str, str], dict[Path, StockUniqueization]]:
+    """Pick up to ``count`` candidates, titles and uniq metadata.
 
     The title policy decides which videos are ready: ``generated`` needs a
     non-empty stored title, while ``fixed`` selects every candidate and takes
     the profile title instead of the stored one. A stored title is returned
-    unchanged. A photo needs no title, because its text comes from the sidecar.
+    unchanged. A photo needs no title and gets no uniqueization block, because
+    its text comes from the sidecar. General stock never gets the block, even
+    if a metadata row happens to point at its path.
     """
     if content_type is ContentType.PHOTO:
-        return list(candidates[:count]), {}
+        return list(candidates[:count]), {}, {}
     stored = load_titles(db_path, [path.stem for path in candidates])
     selected = _policy_pairs(candidates, policy, stored)
     if query is not None:
@@ -441,7 +449,30 @@ def _select_sources(
             (path, title) for path, title in selected if _matches_query(meta, path.stem, query)
         ]
     picked = selected[:count]
-    return [path for path, _title in picked], {path.stem: title for path, title in picked}
+    paths = [path for path, _title in picked]
+    uniqueization = {} if profile_id is None else _uniqueization_by_path(data_dir, db_path, paths)
+    return (
+        paths,
+        {path.stem: title for path, title in picked},
+        uniqueization,
+    )
+
+
+def _uniqueization_by_path(
+    data_dir: Path,
+    db_path: Path,
+    paths: Sequence[Path],
+) -> dict[Path, StockUniqueization]:
+    """Load stored uniqueization metadata of the selected stock files."""
+    relative = {
+        path: path.relative_to(data_dir).as_posix()
+        for path in paths
+        if path.is_relative_to(data_dir)
+    }
+    if not relative:
+        return {}
+    records = load_uniqueization(db_path, list(relative.values()))
+    return {path: records[name] for path, name in relative.items() if name in records}
 
 
 def _policy_pairs(
