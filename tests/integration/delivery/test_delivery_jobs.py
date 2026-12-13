@@ -20,7 +20,11 @@ from tests.unit.common.delivery_helpers import (
     touch_mp4,
     touch_photo,
 )
-from tests.unit.common.profile_helpers import add_profile, add_profile_video
+from tests.unit.common.profile_helpers import (
+    add_profile,
+    add_profile_video,
+    make_programmatic_profile,
+)
 
 from content_factory.api.app import create_app
 from content_factory.constants import ARCHIVE_DIR, CONTENT_DIR, DB_DIR
@@ -627,7 +631,7 @@ def test_link_delivers_a_photo_with_its_text(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    add_profile(data_dir, "dating", "profile_1")
+    make_programmatic_profile(data_dir, "dating", "profile_1", profile_type="posts")
     photo = touch_photo(
         data_dir / CONTENT_DIR / "dating" / "ru" / "dating_profile_1_post_001.jpg",
         b"photo",

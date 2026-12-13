@@ -44,6 +44,8 @@ def _profile(tmp_path: Path) -> Any:
         height=320,
         frames_jitter=20,
         hug_text=True,
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
         extra={
             "frames": 100,
             "fps": 20,

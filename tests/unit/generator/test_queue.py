@@ -45,8 +45,6 @@ def _settings(
         mode=mode,
         target=20,
         refill_at=2,
-        photo_target=0,
-        photo_refill_at=0,
         limit=limit,
         max_errors=max_errors,
         max_idle_ticks=6,

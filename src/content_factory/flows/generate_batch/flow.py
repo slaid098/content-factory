@@ -24,6 +24,7 @@ from content_factory.exceptions.generator import GeneratorBusyError, ProfileErro
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.generator.pipeline import Layer, PipelineContext, RecipeProfile
 from content_factory.schemas.generator.run import RunStatus
+from content_factory.schemas.profiles.registry import PipelineBlock
 from content_factory.services import production
 from content_factory.services.generator import (
     VastProvider,
@@ -181,6 +182,12 @@ def generate_batch(
         loaded = [
             load_profile(name, settings.data_dir / PROFILES_DIR) for name in parse_names(profiles)
         ]
+        for profile in loaded:
+            if PipelineBlock.GENERATION not in profile.pipeline:
+                raise ProfileError(
+                    f"профиль {profile.name} не в generation-полосе: "
+                    f"в pipeline нет блока generation"
+                )
         if selected is not None:
             loaded = [
                 replace(

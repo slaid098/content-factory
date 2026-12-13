@@ -10,6 +10,53 @@ from typing import Any
 from content_factory.constants import LANGUAGE_CODE_RE, NICHE_CODE_RE
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.profiles.delivery import DeliveryInfo, TitleConfig, TitleMode
+from content_factory.schemas.profiles.registry import (
+    PipelineBlock,
+    ProductionMethod,
+    ProfileIdentity,
+    ProfileType,
+)
+
+_PIPELINES: Mapping[tuple[ProfileType, ProductionMethod], tuple[tuple[PipelineBlock, ...], ...]] = {
+    (ProfileType.SHORTS, ProductionMethod.GENERATION): (
+        (PipelineBlock.GENERATION, PipelineBlock.ASSEMBLY),
+        (PipelineBlock.GENERATION, PipelineBlock.TEXT, PipelineBlock.ASSEMBLY),
+    ),
+    (ProfileType.SHORTS, ProductionMethod.PROGRAMMATIC): (
+        (PipelineBlock.GENERATION, PipelineBlock.ASSEMBLY),
+        (PipelineBlock.GENERATION, PipelineBlock.TEXT, PipelineBlock.ASSEMBLY),
+    ),
+    (ProfileType.POSTS, ProductionMethod.PROGRAMMATIC): (
+        (PipelineBlock.GENERATION, PipelineBlock.TEXT, PipelineBlock.ASSEMBLY),
+    ),
+    (ProfileType.SHORTS, ProductionMethod.UNIQUEIZATION): (
+        (PipelineBlock.UNIQ, PipelineBlock.QC, PipelineBlock.ASSEMBLY),
+        (PipelineBlock.UNIQ, PipelineBlock.QC, PipelineBlock.TEXT, PipelineBlock.ASSEMBLY),
+    ),
+}
+
+_UNIQ_FORBIDDEN_KEYS = frozenset(
+    {
+        "audio",
+        "disk_space",
+        "fps",
+        "frames",
+        "gpu",
+        "gpu_ram",
+        "height",
+        "image",
+        "inet_down",
+        "inet_down_cost",
+        "inet_up_cost",
+        "looks",
+        "max_cost",
+        "production",
+        "rent",
+        "width",
+        "workflow",
+    }
+)
+"""Keys that belong to a generation profile and never to a uniq one."""
 
 _HASHTAG_RE = re.compile(r"[\w][\w-]*")
 _MAX_TITLE_LENGTH = 100
@@ -47,6 +94,151 @@ def read_profile_positive_int(data: Mapping[str, Any], key: str, label: str) -> 
     if value <= 0:
         raise ProfileError(f"в профиле {label} {key} должен быть больше нуля")
     return value
+
+
+def read_profile_type(data: Mapping[str, Any], label: str) -> ProfileType:
+    """Return the mandatory ``profile_type`` of a profile.
+
+    Raises:
+        ProfileError: The key is missing, not a string or unknown. The
+            retired ``legacy`` value and composite values are unknown.
+    """
+    return _read_enum(data, "profile_type", label, ProfileType)
+
+
+def read_profile_method(data: Mapping[str, Any], label: str) -> ProductionMethod:
+    """Return the mandatory ``method`` of a profile.
+
+    Raises:
+        ProfileError: The key is missing, not a string or unknown.
+    """
+    return _read_enum(data, "method", label, ProductionMethod)
+
+
+def read_profile_pipeline(
+    data: Mapping[str, Any],
+    label: str,
+    profile_type: ProfileType,
+    method: ProductionMethod,
+) -> tuple[PipelineBlock, ...]:
+    """Return the ordered pipeline blocks of a profile.
+
+    Only the exact sequences of the allowlist are accepted: every block is
+    known, no block repeats, no mandatory block is missing, no extra block is
+    present and the order is preserved. ``qc`` without ``uniq``, ``text``
+    without ``assembly`` and a mixed method are rejected.
+
+    Args:
+        data: Parsed ``profile.yaml``.
+        label: Profile id used in error messages.
+        profile_type: Declared profile type.
+        method: Declared production method.
+
+    Returns:
+        Pipeline blocks in declaration order.
+
+    Raises:
+        ProfileError: The key is missing or malformed, or the sequence is not
+            allowed for the type and method pair.
+    """
+    raw = data.get("pipeline")
+    if not isinstance(raw, list) or not raw:
+        raise ProfileError(f"в профиле {label} pipeline должен быть непустым списком")
+    blocks: list[PipelineBlock] = []
+    for value in raw:
+        if not isinstance(value, str):
+            raise ProfileError(f"в профиле {label} блок pipeline должен быть строкой: {value!r}")
+        try:
+            block = PipelineBlock(value.strip())
+        except ValueError as ex:
+            known = ", ".join(item.value for item in PipelineBlock)
+            raise ProfileError(
+                f"неизвестный блок pipeline {value!r} в профиле {label}: допустимы {known}"
+            ) from ex
+        if block in blocks:
+            raise ProfileError(f"повтор блока pipeline {block.value!r} в профиле {label}")
+        blocks.append(block)
+    allowed = _allowed_pipelines(profile_type, method, label)
+    if tuple(blocks) not in allowed:
+        options = "; ".join(" + ".join(block.value for block in item) for item in allowed)
+        raise ProfileError(
+            f"недопустимый pipeline профиля {label}: {', '.join(blocks)}; "
+            f"для {profile_type.value}/{method.value} допустимы {options}"
+        )
+    return tuple(blocks)
+
+
+def read_profile_identity(data: Mapping[str, Any], label: str) -> ProfileIdentity:
+    """Return the mandatory type, method and pipeline of a profile."""
+    profile_type = read_profile_type(data, label)
+    method = read_profile_method(data, label)
+    pipeline = read_profile_pipeline(data, label, profile_type, method)
+    return ProfileIdentity(profile_type=profile_type, method=method, pipeline=pipeline)
+
+
+def read_profile_engine_profile(data: Mapping[str, Any], label: str) -> str:
+    """Return the external engine profile of a uniqueization profile.
+
+    Raises:
+        ProfileError: The key is missing, not a string or blank.
+    """
+    value = data.get("engine_profile")
+    if not isinstance(value, str) or not value.strip():
+        raise ProfileError(f"в профиле {label} engine_profile должен быть непустой строкой")
+    return value.strip()
+
+
+def reject_uniq_generator_keys(data: Mapping[str, Any], label: str) -> None:
+    """Reject generator-only fields of a uniqueization profile.
+
+    Raises:
+        ProfileError: The profile declares geometry, a recipe, rental or audio
+            settings that only generation profiles use.
+    """
+    found = sorted(_UNIQ_FORBIDDEN_KEYS.intersection(data))
+    if found:
+        raise ProfileError(
+            f"в uniq-профиле {label} запрещены генераторные ключи: {', '.join(found)}"
+        )
+
+
+def _read_enum[E: ProfileType | ProductionMethod](
+    data: Mapping[str, Any],
+    key: str,
+    label: str,
+    enum: type[E],
+) -> E:
+    """Read one mandatory enum field with a precise error."""
+    raw = data.get(key)
+    if raw is None:
+        raise ProfileError(f"в профиле {label} нет обязательного ключа {key}")
+    if not isinstance(raw, str):
+        raise ProfileError(f"в профиле {label} {key} должен быть строкой: {raw!r}")
+    try:
+        return enum(raw.strip())
+    except ValueError as ex:
+        allowed = ", ".join(item.value for item in enum)
+        raise ProfileError(
+            f"неизвестный {key} {raw!r} в профиле {label}: допустимы {allowed}"
+        ) from ex
+
+
+def _allowed_pipelines(
+    profile_type: ProfileType,
+    method: ProductionMethod,
+    label: str,
+) -> tuple[tuple[PipelineBlock, ...], ...]:
+    """Return the allowed pipeline sequences of one type and method pair.
+
+    Raises:
+        ProfileError: The pair has no production path at all.
+    """
+    allowed = _PIPELINES.get((profile_type, method))
+    if allowed is None:
+        raise ProfileError(
+            f"в профиле {label} сочетание {profile_type.value}/{method.value} не поддержано"
+        )
+    return allowed
 
 
 def read_profile_title(data: Mapping[str, Any], label: str) -> str | None:
@@ -212,9 +404,15 @@ def _read_hashtag(raw: object, label: str) -> str:
 
 __all__ = [
     "read_profile_delivery",
+    "read_profile_engine_profile",
+    "read_profile_identity",
     "read_profile_language",
+    "read_profile_method",
     "read_profile_niche",
+    "read_profile_pipeline",
     "read_profile_positive_int",
     "read_profile_summary",
     "read_profile_title",
+    "read_profile_type",
+    "reject_uniq_generator_keys",
 ]

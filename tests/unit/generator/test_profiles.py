@@ -8,7 +8,11 @@ from typing import Any
 
 import pytest
 import yaml
-from tests.unit.generator.helpers import fixture_profile, make_profile
+from tests.unit.generator.helpers import (
+    fixture_profile,
+    make_profile,
+    make_programmatic_profile,
+)
 
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.generator.jade import FLOORS, JadeSettings
@@ -365,7 +369,6 @@ def test_missing_required_keys_are_reported(tmp_path: Path) -> None:
         ("image", "  ", "пустой ключ"),
         ("count", "many", "должен быть числом"),
         ("count", 0, "больше нуля"),
-        ("frames_jitter", _DELETE, "нет ключа"),
         ("frames_jitter", -1, "отрицательным"),
         ("max_cost", "free", "должен быть числом"),
         ("max_cost", 0, "больше нуля"),
@@ -721,56 +724,73 @@ def test_recipe_step_defaults_to_video_and_both_checks(tmp_path: Path) -> None:
     assert layer.checks == ("clef", "mp4")
 
 
-def test_recipe_of_two_producers_is_two_independent_chains(tmp_path: Path) -> None:
-    profile = fixture_profile(
-        tmp_path / "profiles",
-        extra={
-            "production": [
-                {"producer": "vast", "type": "video", "qa": ["mp4", "clef"]},
-                {"producer": "card", "type": "photo"},
-            ]
-        },
-    )
+def test_programmatic_recipe_builds_one_layer(tmp_path: Path) -> None:
+    make_programmatic_profile(tmp_path / "profiles", pipeline=["generation", "assembly"])
+    profile = load_profile("script/shorts_ru", tmp_path / "profiles")
 
-    assert profile.production == (
-        Layer("vast", "vast", (), ArtifactKind.VIDEO, ("mp4", "clef")),
-        Layer("card", "card", (), ArtifactKind.PHOTO, ("image",)),
-    )
+    assert profile.production == (Layer("script", "script", (), ArtifactKind.VIDEO, ("mp4",)),)
     assert all(layer.inputs == () for layer in profile.production)
 
 
 def test_photo_recipe_defaults_to_the_image_check(tmp_path: Path) -> None:
-    profile = fixture_profile(
+    make_profile(
         tmp_path / "profiles",
-        extra={"production": [{"producer": "card", "type": "photo"}]},
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo"}],
     )
+
+    profile = load_profile("dating/profile_2", tmp_path / "profiles")
 
     assert profile.production == (Layer("card", "card", (), ArtifactKind.PHOTO, ("image",)),)
 
 
 def test_photo_recipe_accepts_the_image_check_explicitly(tmp_path: Path) -> None:
-    profile = fixture_profile(
+    make_profile(
         tmp_path / "profiles",
-        extra={
-            "production": [
-                {"producer": "card", "type": "photo", "qa": ["image"]},
-            ]
-        },
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
     )
+
+    profile = load_profile("dating/profile_2", tmp_path / "profiles")
 
     assert profile.production[0].checks == ("image",)
 
 
 @pytest.mark.parametrize(
-    "step",
+    ("profile_type", "method", "step"),
     [
-        {"producer": "card", "type": "photo", "qa": ["mp4"]},
-        {"producer": "card", "type": "photo", "qa": ["clef"]},
-        {"producer": "vast", "type": "video", "qa": ["image"]},
+        ("shorts", "generation", {"producer": "vast", "type": "video", "qa": ["image"]}),
+        (
+            "posts",
+            "programmatic",
+            {"producer": "card", "type": "photo", "qa": ["mp4"]},
+        ),
+        (
+            "posts",
+            "programmatic",
+            {"producer": "card", "type": "photo", "qa": ["clef"]},
+        ),
     ],
 )
-def test_recipe_rejects_checks_of_another_type(tmp_path: Path, step: dict[str, Any]) -> None:
-    make_profile(tmp_path / "profiles", extra={"production": [step]})
+def test_recipe_rejects_checks_of_another_type(
+    tmp_path: Path,
+    profile_type: str,
+    method: str,
+    step: dict[str, Any],
+) -> None:
+    make_profile(
+        tmp_path / "profiles",
+        profile_type=profile_type,
+        method=method,
+        pipeline=["generation", "text", "assembly"]
+        if profile_type == "posts"
+        else ["generation", "assembly"],
+        production=[step],
+    )
 
     with pytest.raises(ProfileError, match="не подходит"):
         load_profile("dating/profile_2", tmp_path / "profiles")
@@ -808,7 +828,7 @@ def test_profile_names_are_split_without_blanks_or_repeats() -> None:
         ([{"producer": "vast", "qa": []}], "непустым списком"),
         ([{"producer": "vast", "qa": ["mp4", "mp4"]}], "повтор QA"),
         ([{"producer": "vast", "qa": ["unknown"]}], "неизвестная QA"),
-        ([{"producer": "vast", "type": "photo"}], "не производит"),
+        ([{"producer": "vast", "type": "photo"}], "не совпадает"),
         ([{"producer": "vast", "type": "audio"}], "неизвестный type"),
     ],
 )

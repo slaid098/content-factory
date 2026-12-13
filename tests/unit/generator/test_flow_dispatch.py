@@ -223,9 +223,9 @@ def _reports(tmp_path: Path) -> list[dict[str, Any]]:
 
 
 def test_flow_resolves_the_producer_from_the_recipe(tmp_path: Path) -> None:
-    make_profile(tmp_path / "profiles", extra=_recipe("fake"))
+    make_profile(tmp_path / "profiles", extra=_recipe("vast"))
     producer = _FakeProducer()
-    registry.register("fake", lambda: producer)
+    registry.register("vast", lambda: producer)
     try:
         outcome = generate_batch.fn(profiles="dating/profile_2", count=2)
     finally:
@@ -235,7 +235,7 @@ def test_flow_resolves_the_producer_from_the_recipe(tmp_path: Path) -> None:
     assert producer.calls == [(("dating/profile_2",), 2)]
     report = _reports(tmp_path)[0]
     assert report["status"] == "done"
-    assert report["production"] == [{"producer": "fake", "type": "video", "qa": ["clef"]}]
+    assert report["production"] == [{"producer": "vast", "type": "video", "qa": ["clef"]}]
     assert [item["file"] for item in report["items"]] == [
         f"dating_profile_2_item_{seq:03d}.mp4" for seq in (1, 2)
     ]
@@ -273,7 +273,10 @@ def test_card_group_gives_every_profile_its_own_report_and_source(
             name=name,
             width=544,
             height=960,
-            extra={"production": [{"producer": "card", "type": "photo"}]},
+            profile_type="posts",
+            method="programmatic",
+            pipeline=["generation", "text", "assembly"],
+            production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
         )
     written: list[str] = []
     original_downloaded = journal_type.downloaded
@@ -323,9 +326,9 @@ def test_card_group_gives_every_profile_its_own_report_and_source(
 
 
 def test_slug_collision_is_rejected_before_any_producer(tmp_path: Path) -> None:
-    make_profile(tmp_path / "profiles", name="dating/p1", extra=_recipe("fake"))
-    make_profile(tmp_path / "profiles", name="dating_p1", extra=_recipe("fake"))
-    registry.register("fake", _BrokenProducer)
+    make_profile(tmp_path / "profiles", name="dating/p1", extra=_recipe("vast"))
+    make_profile(tmp_path / "profiles", name="dating_p1", extra=_recipe("vast"))
+    registry.register("vast", _BrokenProducer)
     try:
         with pytest.raises(ProfileError, match="одинаковый каталог"):
             generate_batch.fn(profiles="dating/p1,dating_p1", count=1)
@@ -336,15 +339,21 @@ def test_slug_collision_is_rejected_before_any_producer(tmp_path: Path) -> None:
 
 
 def test_different_recipes_get_their_own_run_and_group(tmp_path: Path) -> None:
-    make_profile(tmp_path / "profiles", name="dating/profile_2", extra=_recipe("fake-a"))
-    make_profile(tmp_path / "profiles", name="dating/profile_1", extra=_recipe("fake-b"))
+    make_profile(tmp_path / "profiles", name="dating/profile_2", extra=_recipe("vast"))
+    make_profile(
+        tmp_path / "profiles",
+        name="script/profile_1",
+        method="programmatic",
+        pipeline=["generation", "assembly"],
+        production=[{"producer": "script", "type": "video", "qa": ["clef"]}],
+    )
     first = _FakeProducer()
     second = _FakeProducer(prefix="other")
-    registry.register("fake-a", lambda: first)
-    registry.register("fake-b", lambda: second)
+    registry.register("vast", lambda: first)
+    registry.register("script", lambda: second)
     try:
         outcome = generate_batch.fn(
-            profiles="dating/profile_2,dating/profile_1",
+            profiles="dating/profile_2,script/profile_1",
             count=1,
         )
     finally:
@@ -355,15 +364,15 @@ def test_different_recipes_get_their_own_run_and_group(tmp_path: Path) -> None:
         outcome,
     )
     assert first.calls == [(("dating/profile_2",), 1)]
-    assert second.calls == [(("dating/profile_1",), 1)]
+    assert second.calls == [(("script/profile_1",), 1)]
     reports = _reports(tmp_path)
     assert len({report["run_id"] for report in reports}) == 2
 
 
 @pytest.mark.parametrize("count", [0, True])
 def test_flow_rejects_an_invalid_count_before_any_producer(tmp_path: Path, count: int) -> None:
-    make_profile(tmp_path / "profiles", extra=_recipe("fake"))
-    registry.register("fake", _BrokenProducer)
+    make_profile(tmp_path / "profiles", extra=_recipe("vast"))
+    registry.register("vast", _BrokenProducer)
     try:
         with pytest.raises(GeneratorError, match="count"):
             generate_batch.fn(profiles="dating/profile_2", count=count)
@@ -372,8 +381,8 @@ def test_flow_rejects_an_invalid_count_before_any_producer(tmp_path: Path, count
 
 
 def test_dry_run_plans_without_calling_the_producer(tmp_path: Path) -> None:
-    make_profile(tmp_path / "profiles", extra=_recipe("fake"))
-    registry.register("fake", _BrokenProducer)
+    make_profile(tmp_path / "profiles", extra=_recipe("vast"))
+    registry.register("vast", _BrokenProducer)
     try:
         outcome = generate_batch.fn(profiles="dating/profile_2", count=2, dry_run=True)
     finally:
@@ -381,9 +390,9 @@ def test_dry_run_plans_without_calling_the_producer(tmp_path: Path) -> None:
 
     assert re.fullmatch(r"run=\S+ status=dry_run generated=0 failed=0", outcome)
     report = _reports(tmp_path)[0]
-    assert report["production"] == [{"producer": "fake", "type": "video", "qa": ["clef"]}]
+    assert report["production"] == [{"producer": "vast", "type": "video", "qa": ["clef"]}]
     assert [item["status"] for item in report["items"]] == ["dry_run", "dry_run"]
-    assert [item["producer"] for item in report["items"]] == ["fake", "fake"]
+    assert [item["producer"] for item in report["items"]] == ["vast", "vast"]
 
 
 def test_dry_run_plans_photo_items_without_calling_the_producer(tmp_path: Path) -> None:
@@ -391,7 +400,10 @@ def test_dry_run_plans_photo_items_without_calling_the_producer(tmp_path: Path) 
         tmp_path / "profiles",
         width=544,
         height=960,
-        extra={"production": [{"producer": "card", "type": "photo"}]},
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo"}],
     )
     outcome = generate_batch.fn(profiles="dating/profile_2", count=2, dry_run=True)
 
@@ -409,38 +421,6 @@ def test_dry_run_plans_photo_items_without_calling_the_producer(tmp_path: Path) 
         assert item["frames"] is None
 
 
-def test_dry_run_plans_every_independent_chain_of_one_profile(tmp_path: Path) -> None:
-    make_profile(
-        tmp_path / "profiles",
-        extra={
-            "production": [
-                {"producer": "vast", "type": "video", "qa": ["mp4", "clef"]},
-                {"producer": "card", "type": "photo"},
-            ]
-        },
-    )
-    outcome = generate_batch.fn(profiles="dating/profile_2", count=2, dry_run=True)
-
-    assert re.fullmatch(r"run=\S+ status=dry_run generated=0 failed=0", outcome)
-    reports = _reports(tmp_path)
-    assert len(reports) == 1
-    report = reports[0]
-    assert report["production"] == [
-        {"producer": "vast", "type": "video", "qa": ["mp4", "clef"]},
-        {"producer": "card", "type": "photo", "qa": ["image"]},
-    ]
-    assert [item["type"] for item in report["items"]] == ["video", "video", "photo", "photo"]
-    assert [Path(item["file"]).suffix for item in report["items"]] == [
-        ".mp4",
-        ".mp4",
-        ".jpg",
-        ".jpg",
-    ]
-    assert [item["status"] for item in report["items"]] == ["dry_run"] * 4
-    assert all(item["look_id"] is not None for item in report["items"][:2])
-    assert all(item["look_id"] is None for item in report["items"][2:])
-
-
 def test_dry_run_starts_videos_after_the_rotation_cursor(tmp_path: Path) -> None:
     make_profile(tmp_path / "profiles")
     cursor = tmp_path / "generated" / "ru" / "dating_profile_2" / "rotation.json"
@@ -451,32 +431,6 @@ def test_dry_run_starts_videos_after_the_rotation_cursor(tmp_path: Path) -> None
 
     report = _reports(tmp_path)[0]
     assert [item["look_id"] for item in report["items"]] == ["c02"]
-
-
-def test_mixed_recipe_runs_both_chains_in_one_pipeline_run(tmp_path: Path) -> None:
-    make_profile(
-        tmp_path / "profiles",
-        extra={
-            "production": [
-                {"producer": "vast", "type": "video", "qa": ["clef"]},
-                {"producer": "card", "type": "photo"},
-            ]
-        },
-    )
-    video = _FakeProducer()
-    photo = _FakeProducer(ArtifactKind.PHOTO, prefix="photo")
-    registry.register("vast", lambda: video)
-    registry.register("card", lambda: photo)
-    try:
-        outcome = generate_batch.fn(profiles="dating/profile_2", count=1)
-    finally:
-        registry.reset()
-
-    assert re.fullmatch(r"run=\S+ status=done generated=2 failed=0", outcome)
-    assert video.calls == [(("dating/profile_2",), 1)]
-    assert photo.calls == [(("dating/profile_2",), 1)]
-    report = _reports(tmp_path)[0]
-    assert [item["type"] for item in report["items"]] == ["video", "photo"]
 
 
 def test_failed_item_does_not_stop_the_next_item_or_profile(tmp_path: Path) -> None:
@@ -504,8 +458,8 @@ def test_failed_item_does_not_stop_the_next_item_or_profile(tmp_path: Path) -> N
 
 
 def test_retry_artifact_stays_queued_for_the_next_tick(tmp_path: Path) -> None:
-    make_profile(tmp_path / "profiles", extra=_recipe("fake"))
-    registry.register("fake", _RetryProducer)
+    make_profile(tmp_path / "profiles", extra=_recipe("vast"))
+    registry.register("vast", _RetryProducer)
     try:
         outcome = generate_batch.fn(profiles="dating/profile_2", count=1)
     finally:
@@ -525,18 +479,15 @@ def test_retry_artifact_stays_queued_for_the_next_tick(tmp_path: Path) -> None:
     assert [(row.status, row.source_path) for row in rows] == [(generator_runs.RETRY, None)]
 
 
-def test_content_type_photo_runs_only_the_photo_chain(tmp_path: Path) -> None:
+def test_content_type_photo_matches_a_posts_profile(tmp_path: Path) -> None:
     make_profile(
         tmp_path / "profiles",
-        extra={
-            "production": [
-                {"producer": "vast", "type": "video", "qa": ["clef"]},
-                {"producer": "card", "type": "photo"},
-            ]
-        },
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo"}],
     )
     photo = _FakeProducer(ArtifactKind.PHOTO, prefix="photo")
-    registry.register("vast", _BrokenProducer)
     registry.register("card", lambda: photo)
     try:
         outcome = generate_batch.fn(
@@ -556,16 +507,8 @@ def test_content_type_photo_runs_only_the_photo_chain(tmp_path: Path) -> None:
     assert not list((tmp_path / "generated").rglob("*.mp4"))
 
 
-def test_content_type_video_runs_only_the_video_chain(tmp_path: Path) -> None:
-    make_profile(
-        tmp_path / "profiles",
-        extra={
-            "production": [
-                {"producer": "vast", "type": "video", "qa": ["clef"]},
-                {"producer": "card", "type": "photo"},
-            ]
-        },
-    )
+def test_content_type_video_matches_a_shorts_profile(tmp_path: Path) -> None:
+    make_profile(tmp_path / "profiles", extra=_recipe("vast"))
     video = _FakeProducer()
     registry.register("vast", lambda: video)
     try:
@@ -588,7 +531,10 @@ def test_content_type_video_runs_only_the_video_chain(tmp_path: Path) -> None:
 def test_content_type_without_the_layer_is_rejected(tmp_path: Path) -> None:
     make_profile(
         tmp_path / "profiles",
-        extra={"production": [{"producer": "card", "type": "photo"}]},
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo"}],
     )
 
     with pytest.raises(ProfileError, match="нет слоя"):

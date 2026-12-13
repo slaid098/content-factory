@@ -8,6 +8,7 @@ from content_factory.services.steps.service import (
     reset,
     reset_step,
     set_mode,
+    update_profile_mode,
     update_step_mode,
 )
 
@@ -19,5 +20,6 @@ __all__ = [
     "reset",
     "reset_step",
     "set_mode",
+    "update_profile_mode",
     "update_step_mode",
 ]

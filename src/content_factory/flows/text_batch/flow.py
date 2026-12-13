@@ -93,6 +93,7 @@ def text_batch(scheduled_tick: bool | None = None) -> str:
             config=runtime.generator,
             now=datetime.now(UTC),
             scheduled=scheduled,
+            uniq_output_dir=generator_settings.uniq_output_dir,
             handler=make_text_handler(generator_settings, record=_recorder(connection)),
         )
     finally:

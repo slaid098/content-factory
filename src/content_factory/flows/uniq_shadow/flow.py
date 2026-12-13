@@ -29,6 +29,7 @@ from content_factory.schemas.generator.pipeline import (
     PipelineContext,
     PipelineResult,
 )
+from content_factory.schemas.profiles.registry import PipelineBlock, ProductionMethod, ProfileType
 from content_factory.services import production
 from content_factory.services.generator import choose_run_id, parse_names, validate_count
 from content_factory.services.production import ProducerRegistry, UniqShadowProducer
@@ -163,7 +164,17 @@ def _load_profiles(data_dir: Path, value: str) -> tuple[_ShadowProfile, ...]:
             raise ProfileError(f"профиль не найден: {name}")
         if len(matches) > 1:
             raise ProfileError(f"имя профиля неоднозначно, укажите категорию: {name}")
-        resolved.append(_ShadowProfile(matches[0].id, matches[0].language))
+        profile = matches[0]
+        if (
+            profile.profile_type is not ProfileType.SHORTS
+            or profile.method is not ProductionMethod.UNIQUEIZATION
+            or PipelineBlock.UNIQ not in profile.pipeline
+        ):
+            raise ProfileError(
+                f"профиль {profile.id} не участвует в уникализации: "
+                f"{profile.profile_type.value}/{profile.method.value}"
+            )
+        resolved.append(_ShadowProfile(profile.id, profile.language))
     return tuple(resolved)
 
 

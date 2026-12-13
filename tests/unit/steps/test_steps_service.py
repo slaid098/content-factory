@@ -38,8 +38,6 @@ _SETTINGS = StepSettings(
     mode=StepMode.AUTO,
     target=20,
     refill_at=2,
-    photo_target=0,
-    photo_refill_at=0,
     limit=1,
     max_errors=3,
     max_idle_ticks=6,
@@ -372,8 +370,8 @@ def test_queue_steps_start_auto_with_their_own_limit(tmp_path: Path) -> None:
     assert views[StepName.TEXT].limit == 5
     assert views[StepName.ASSEMBLY].limit == 5
     assert views[StepName.GENERATION].mode is StepMode.MANUAL
-    assert views[StepName.UNIQ].mode is StepMode.MANUAL
-    assert views[StepName.UNIQ].limit == 1
+    assert StepName.UNIQ not in views
+    assert StepName.UNIQ_QC not in views
 
 
 def test_pause_moves_the_step_to_manual_with_its_reason(

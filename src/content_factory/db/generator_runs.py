@@ -57,7 +57,9 @@ _RUN_COLUMNS = (
 )
 _ITEM_COLUMNS = (
     "run_id, profile, file, producer, type, look_id, seed, frames, status, "
-    "prompt_id, attempt, server_id, source_path, final_path, error, updated_at"
+    "prompt_id, attempt, server_id, source_path, final_path, error, updated_at, "
+    "(SELECT r.run_kind FROM generator_runs r WHERE r.run_id = generator_items.run_id) "
+    "AS run_kind"
 )
 
 _INSERT_RUN = """
@@ -203,6 +205,7 @@ class GeneratorItemRow:
     final_path: str | None
     error: str | None
     updated_at: str
+    run_kind: str = RUN_KIND_GENERATION
 
 
 def insert_run(
@@ -675,6 +678,7 @@ def _item_row(row: Row) -> GeneratorItemRow:
         final_path=None if row["final_path"] is None else str(row["final_path"]),
         error=None if row["error"] is None else str(row["error"]),
         updated_at=str(row["updated_at"]),
+        run_kind=str(row["run_kind"]),
     )
 
 

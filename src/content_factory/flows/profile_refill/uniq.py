@@ -19,14 +19,19 @@ from content_factory.db.lock import UNIQ_LOCK, lock_path, try_acquire
 from content_factory.db.sources import count_available_sources
 from content_factory.flows.profile_refill.outcome import record, success_outcome
 from content_factory.schemas.database.port import Connection
-from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.profiles.registry import (
+    PipelineBlock,
+    ProductionMethod,
+    ProfileInfo,
+    ProfileType,
+)
 from content_factory.schemas.steps.settings import (
     StepMode,
     StepSettings,
     TickOutcome,
 )
 
-_Stock = tuple[dict[str, int], dict[str, int]]
+_Stock = dict[str, int]
 
 
 def uniq_candidates(
@@ -36,7 +41,13 @@ def uniq_candidates(
     """Return the uniq settings of profiles that may run the canary."""
     return tuple(
         settings
-        for settings in (step_settings.get(profile.id) for profile in profiles)
+        for settings in (
+            step_settings.get(profile.id)
+            for profile in profiles
+            if profile.profile_type is ProfileType.SHORTS
+            and profile.method is ProductionMethod.UNIQUEIZATION
+            and PipelineBlock.UNIQ in profile.pipeline
+        )
         if settings is not None and settings.mode is StepMode.AUTO and settings.target > 0
     )
 
@@ -62,7 +73,7 @@ def run_uniq(
         )
     settings = candidates[0]
     profile = _profile_of(profiles, settings.profile_id)
-    stock = after[0].get(settings.profile_id, 0)
+    stock = after.get(settings.profile_id, 0)
     if stock > settings.refill_at or stock >= settings.target:
         return _uniq_idle(connection, settings, stock, now)
     available = count_available_sources(connection, profile.language, settings.profile_id)
@@ -143,12 +154,12 @@ def _start_canary(
 ) -> str:
     """Start the canary deployment and record its tick."""
     start = starter or _start_uniq_deployment
-    count = settings.target - after[0].get(settings.profile_id, 0)
+    count = settings.target - after.get(settings.profile_id, 0)
     try:
         start(settings.profile_id, count)
     except Exception as ex:
         return _canary_start_failed(connection, settings, count, now, ex)
-    grew = after[0].get(settings.profile_id, 0) > before[0].get(settings.profile_id, 0)
+    grew = after.get(settings.profile_id, 0) > before.get(settings.profile_id, 0)
     verdict = record(
         connection,
         settings,

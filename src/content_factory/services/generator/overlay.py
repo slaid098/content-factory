@@ -434,15 +434,19 @@ def mix(
     source: Path,
     output: Path,
     audio: Path | None,
+    *,
+    keep_audio: bool = False,
 ) -> None:
     """_Overlay the text card and replace the model audio with profile music.
 
     Args:
         profile: Loaded profile.
         overlay: Parsed card of the video.
-        source: Silent mp4 downloaded from the server.
+        source: Silent mp4 downloaded from the server, or a uniq copy.
         output: Final mp4 in the ``final/`` directory.
         audio: Music track, or ``None`` for a silent final.
+        keep_audio: Keep the original audio of *source* instead of dropping
+            or replacing it. Used by uniqueization assembly.
 
     Raises:
         OverlayError: The card or ffmpeg cannot be written or ffmpeg fails.
@@ -455,7 +459,7 @@ def mix(
             render_card(profile, overlay).save(card_path)
         except OSError as ex:
             raise OverlayError(f"не удалось подготовить карточку {card_path}: {ex}") from ex
-        media.run(_command(source, card_path, temporary, audio))
+        media.run(_command(source, card_path, temporary, audio, keep_audio=keep_audio))
         if temporary.is_file():
             temporary.replace(output)
     finally:
@@ -524,7 +528,14 @@ def _colors(
     return background, color
 
 
-def _command(source: Path, card: Path, output: Path, audio: Path | None) -> list[str]:
+def _command(
+    source: Path,
+    card: Path,
+    output: Path,
+    audio: Path | None,
+    *,
+    keep_audio: bool = False,
+) -> list[str]:
     """Build the ffmpeg command of the final cut."""
     command = [
         "ffmpeg",
@@ -536,7 +547,20 @@ def _command(source: Path, card: Path, output: Path, audio: Path | None) -> list
         "-i",
         str(card),
     ]
-    if audio is None:
+    if keep_audio:
+        command += [
+            "-filter_complex",
+            "[0:v][1:v]overlay=0:0:format=auto,format=yuv420p[v]",
+            "-map",
+            "[v]",
+            "-map",
+            "0:a?",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+        ]
+    elif audio is None:
         command += [
             "-filter_complex",
             "[0:v][1:v]overlay=0:0:format=auto,format=yuv420p[v]",

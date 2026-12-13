@@ -355,12 +355,12 @@ def test_video_prompt_is_the_legacy_scene_prompt(tmp_path: Path) -> None:
 
 def test_prompt_fragment_is_capped(tmp_path: Path) -> None:
     profile = add_profile(tmp_path, "dating", "profile_1")
-    (profile / "prompt_template.txt").write_text("x" * 25_000, encoding="utf-8")
+    (profile / "prompt_template.txt").write_text("z" * 25_000, encoding="utf-8")
     writer = _Writer(_answer())
 
     _describe(tmp_path, writer)
 
-    assert writer.user_prompts[0].count("x") == 20_000
+    assert writer.user_prompts[0].count("z") == 20_000
 
 
 def test_payload_keeps_all_fragments_and_task_user_message(tmp_path: Path) -> None:

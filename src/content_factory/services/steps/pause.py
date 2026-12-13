@@ -20,10 +20,16 @@ from content_factory.db.errors import DatabaseError
 from content_factory.db.steps import get_settings as read_settings
 from content_factory.db.steps import get_state, upsert_settings, upsert_state
 from content_factory.exceptions.errors import ProfileStorageError
+from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.steps.api import StepView
-from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings
+from content_factory.schemas.steps.settings import (
+    StepMode,
+    StepName,
+    StepSettings,
+    is_applicable,
+)
 from content_factory.services.profiles import get_profile
 from content_factory.utils.storage import log_storage_failure
 
@@ -102,7 +108,9 @@ def pause_step(
     from content_factory.services.steps.service import _view
 
     moment = now or datetime.now(UTC)
-    get_profile(data_dir, profile_id)
+    profile = get_profile(data_dir, profile_id)
+    if not is_applicable(step, profile.pipeline):
+        raise ProfileError(f"шаг {step.value!r} не входит в pipeline профиля {profile_id}")
     try:
         connection = connect(data_dir / DB_DIR / DB_FILENAME)
     except (OSError, DatabaseError) as ex:

@@ -26,19 +26,21 @@ class ContentType(StrEnum):
 class DeliveryRequest(BaseModel):
     """One delivery address: a language or a profile, plus the media type.
 
-    A ``profile`` such as ``dating/profile_1`` already carries the language in
-    the registry, so ``language`` is optional there; the explicit profile
-    ``general`` means no profile and keeps ``language`` required. ``type`` is
-    the media type of the stock and defaults to video; photos exist only in a
-    profile, because General is video by language. A ``query`` topic belongs to
-    supplier videos and is allowed only for videos without a profile.
+    A ``profile`` such as ``dating/profile_1`` already carries the language and
+    the content type in the registry, so ``language`` and ``type`` are optional
+    there; the explicit profile ``general`` means no profile and keeps
+    ``language`` required. Without a profile the type is video; a profile
+    defaults to the type of its ``profile_type``. An explicit type that differs
+    from the profile type is rejected. Photos exist only in a profile, because
+    General is video by language. A ``query`` topic belongs to supplier videos
+    and is allowed only for videos without a profile.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     language: str | None = Field(default=None, pattern=LANGUAGE_CODE_RE.pattern)
     profile: str | None = Field(default=None, min_length=1, max_length=200)
-    type: ContentType = ContentType.VIDEO
+    type: ContentType | None = None
     count: int = Field(ge=1, le=300)
     request_id: UUID
     query: str | None = Field(default=None, min_length=1, max_length=200)
@@ -62,30 +64,39 @@ class DeliveryRequest(BaseModel):
             raise ValueError("query нельзя сочетать с type=photo")
         return self
 
-    def resolve(self, profile_language: str | None) -> ResolvedDeliveryRequest:
-        """Fill the address language from the request or from its profile.
+    def resolve(
+        self,
+        profile_language: str | None,
+        profile_type: ContentType = ContentType.VIDEO,
+    ) -> ResolvedDeliveryRequest:
+        """Fill the address language and type from the request or its profile.
 
         The client language wins over the registry language of the profile, so
         a profile can never be delivered under another language. General has no
-        profile and therefore no fallback.
+        profile and therefore no fallback: its type is video. A profile without
+        an explicit type is delivered as the type of its ``profile_type``.
 
         Args:
             profile_language: Registry language of ``profile``, or ``None``
                 when the request is General.
+            profile_type: Content type of the profile, or video for General.
 
         Returns:
-            The request with a mandatory language, ready for the service layer.
+            The request with a mandatory language and type, ready for delivery.
 
         Raises:
-            ValueError: Neither the request nor the profile provides a language.
+            ValueError: Neither the request nor the profile provides a language,
+                or an explicit type differs from the profile type.
         """
         language = self.language if self.language is not None else profile_language
         if language is None:
             raise ValueError("language обязателен без profile")
+        if self.type is not None and self.profile is not None and self.type is not profile_type:
+            raise ValueError("type не совпадает с типом профиля")
         return ResolvedDeliveryRequest(
             language=language,
             profile=self.profile,
-            type=self.type,
+            type=self.type or profile_type,
             count=self.count,
             request_id=self.request_id,
             query=self.query,

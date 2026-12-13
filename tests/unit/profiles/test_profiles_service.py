@@ -23,6 +23,7 @@ from content_factory.exceptions.errors import (
     ProfileValidationError,
 )
 from content_factory.schemas.config.runtime import GeneratorConfig
+from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.profiles.api import (
     LanguageOption,
@@ -394,7 +395,6 @@ def test_counters_fall_back_when_connect_fails(
     )
 
     assert views[0].stock == 0
-    assert views[0].photo_stock == 0
     assert views[0].target == 20
     assert views[0].mode is StepMode.MANUAL
     assert views[0].trip_reason is None
@@ -423,7 +423,6 @@ def test_counters_fall_back_when_read_fails(
     )
 
     assert views[0].stock == 0
-    assert views[0].photo_stock == 0
 
 
 def test_preview_for_profile_delegates_to_preview_module(
@@ -444,22 +443,14 @@ def test_preview_for_profile_delegates_to_preview_module(
     assert seen == [str(get_profile(tmp_path, "dating/profile_1"))]
 
 
-def test_get_profile_view_counts_video_and_photo_stock(tmp_path: Path) -> None:
+def test_get_profile_view_counts_video_stock(tmp_path: Path) -> None:
     add_profile(tmp_path)
     add_profile_video(tmp_path, filename="dating_profile_1_001.mp4")
     add_profile_video(tmp_path, filename="dating_profile_1_002.mp4")
     db_path = tmp_path / DB_DIR / DB_FILENAME
     add_title(db_path, "dating_profile_1_001", "Первое название")
     add_title(db_path, "dating_profile_1_002", "Второе название")
-    add_profile_photo(tmp_path)
-    set_profile_step(
-        tmp_path,
-        "dating/profile_1",
-        target=7,
-        refill_at=3,
-        photo_target=9,
-        photo_refill_at=4,
-    )
+    set_profile_step(tmp_path, "dating/profile_1", target=7, refill_at=3)
 
     view = profiles_service.get_profile_view(
         tmp_path,
@@ -469,38 +460,41 @@ def test_get_profile_view_counts_video_and_photo_stock(tmp_path: Path) -> None:
     )
 
     assert view.stock == 2
-    assert view.photo_stock == 1
+    assert view.profile_type == "shorts"
+    assert view.outputs == (ContentType.VIDEO,)
     assert view.target == 7
     assert view.refill_at == 3
-    assert view.photo_target == 9
-    assert view.photo_refill_at == 4
     assert view.mode is StepMode.AUTO
 
 
-def test_update_stores_the_photo_pair(tmp_path: Path) -> None:
+def test_get_profile_view_counts_photo_stock_of_a_posts_profile(tmp_path: Path) -> None:
+    add_profile(
+        tmp_path,
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
+    )
+    add_profile_photo(tmp_path)
+    set_profile_step(tmp_path, "dating/profile_1", target=7, refill_at=3)
+
+    view = profiles_service.get_profile_view(
+        tmp_path,
+        "dating/profile_1",
+        output_dir=tmp_path / "generated",
+        global_config=_GLOBAL,
+    )
+
+    assert view.stock == 1
+    assert view.profile_type == "posts"
+    assert view.outputs == (ContentType.PHOTO,)
+    assert view.target == 7
+
+
+def test_update_stores_the_step_pair(tmp_path: Path) -> None:
     add_profile(tmp_path)
 
-    view = _update(tmp_path, ProfileUpdateRequest(photo_target=10, photo_refill_at=4))
+    view = _update(tmp_path, ProfileUpdateRequest(target=10, refill_at=4))
 
-    assert view.photo_target == 10
-    assert view.photo_refill_at == 4
-    assert view.target == 20
-    assert view.refill_at == 2
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        ProfileUpdateRequest(photo_target=0, photo_refill_at=1),
-        ProfileUpdateRequest(photo_target=5, photo_refill_at=5),
-        ProfileUpdateRequest(photo_target=5, photo_refill_at=6),
-    ],
-)
-def test_update_rejects_an_invalid_photo_pair(
-    tmp_path: Path,
-    payload: ProfileUpdateRequest,
-) -> None:
-    add_profile(tmp_path)
-
-    with pytest.raises(ProfileValidationError, match="photo_"):
-        _update(tmp_path, payload)
+    assert view.target == 10
+    assert view.refill_at == 4

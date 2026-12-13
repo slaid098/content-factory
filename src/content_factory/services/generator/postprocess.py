@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import shutil
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
@@ -30,6 +31,7 @@ from content_factory.schemas.generator.jade import JadeVerdict
 from content_factory.schemas.generator.pipeline import ArtifactKind, Layer
 from content_factory.schemas.generator.queue import QueueItem
 from content_factory.schemas.generator.text import TextProvenance, TextWriter
+from content_factory.schemas.profiles.registry import PipelineBlock, ProductionMethod
 from content_factory.services import production
 from content_factory.services.generator import jade, media, overlay, qa, texts
 from content_factory.services.generator.profiles import _Profile, text_prompt
@@ -365,6 +367,8 @@ def assemble_video(
             a declared QA check rejected the final, or publication failed.
     """
     source = _source(item)
+    if profile.method is ProductionMethod.UNIQUEIZATION:
+        return _assemble_uniq(profile, item, run_dir, source, data_root)
     if item.frames is None:
         raise GeneratorError(f"у ролика {item.file} не задано число кадров")
     layer = _video_layer(profile)
@@ -386,6 +390,83 @@ def assemble_video(
     publish_copy(profile, item, final, data_root)
     logger.bind(file=item.file, duration=round(info.duration, 2)).info("Ролик собран")
     return final
+
+
+def _assemble_uniq(
+    profile: _Profile,
+    item: QueueItem,
+    run_dir: Path,
+    source: Path,
+    data_root: Path,
+) -> Path:
+    """Assemble a uniq copy from its probed source and optional text card.
+
+    The source facts come from ffprobe, not from generator geometry. Without
+    a ``text`` block the copy is published as is; with one the accepted card
+    is drawn over it and the original audio track is kept.
+    """
+    info = media.probe(source)
+    if info is None or info.width <= 0 or info.height <= 0 or info.duration <= 0:
+        raise GeneratorError(f"не удалось прочитать исходник uniq {source}")
+    final = run_dir / _FINAL_DIR / item.file
+    expected = info.duration
+    if not _uniq_final_is_reusable(profile, final, expected, info.has_audio):
+        card = texts.load_overlay(_text_path(run_dir, item.file))
+        sized = replace(
+            profile,
+            width=info.width,
+            height=info.height,
+            fps=0,
+            frames=0,
+        )
+        if PipelineBlock.TEXT in profile.pipeline:
+            if card is None:
+                raise GeneratorError(
+                    f"нет проверенного текста ролика {item.file}: {_text_path(run_dir, item.file)}"
+                )
+            overlay.mix(sized, card, source, final, None, keep_audio=True)
+        else:
+            _copy_source(source, final)
+        qa.check_declared(
+            ("mp4",),
+            final,
+            expected,
+            expect_audio=info.has_audio,
+        )
+    publish_copy(profile, item, final, data_root)
+    logger.bind(file=item.file, duration=round(info.duration, 2)).info("Uniq ролик собран")
+    return final
+
+
+def _uniq_final_is_reusable(
+    profile: _Profile,
+    final: Path,
+    expected: float,
+    has_audio: bool,
+) -> bool:
+    """Return whether a finished uniq mp4 already passes the mp4 check."""
+    if not final.is_file():
+        return False
+    try:
+        qa.check_declared(("mp4",), final, expected, expect_audio=has_audio)
+    except QaError as ex:
+        logger.bind(file=final.name, error=str(ex), error_type=type(ex).__name__).warning(
+            "Готовый uniq mp4 не прошёл проверку — будет собран заново"
+        )
+        return False
+    return True
+
+
+def _copy_source(source: Path, final: Path) -> None:
+    """Copy a uniq source to its final path atomically."""
+    final.parent.mkdir(parents=True, exist_ok=True)
+    temporary = final.with_name(f".{final.name}.tmp")
+    try:
+        shutil.copyfile(source, temporary)
+        temporary.replace(final)
+    except OSError as ex:
+        temporary.unlink(missing_ok=True)
+        raise GeneratorError(f"не удалось сохранить uniq-копию {final}: {ex}") from ex
 
 
 def assemble_photo(

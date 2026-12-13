@@ -36,6 +36,7 @@ from content_factory.services.production.uniq import (
     _artifact,
     _attempt_root,
     _discard_attempt,
+    _engine_profile,
     _meta,
     _plan_layer,
     _planned_names,
@@ -156,6 +157,7 @@ def _published_shadow(
         copy_index,
         attempt=1,
         attempt_dir=attempt_dir,
+        engine_profile=_engine_profile(context, profile),
     )
     published, published_result = _publish_copy(copy, source_dir, filename)
     return _artifact(

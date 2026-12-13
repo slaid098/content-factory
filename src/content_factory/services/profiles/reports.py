@@ -8,26 +8,37 @@ from loguru import logger
 
 from content_factory.schemas.generator.run import RunReport, RunStatus
 from content_factory.schemas.profiles.api import ProfileLastRun
-from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.profiles.registry import ProductionMethod, ProfileInfo
 
 _ERROR_LIMIT = 300
 
 
-def latest_run(output_dir: Path, profile: ProfileInfo) -> ProfileLastRun | None:
+def latest_run(
+    output_dir: Path,
+    profile: ProfileInfo,
+    uniq_output_dir: Path | None = None,
+) -> ProfileLastRun | None:
     """Read the newest batch report of *profile*.
 
     Reports live under ``<output_dir>/<language>/<category>_<name>/<run>/``.
-    A unreadable or malformed file is skipped with a warning; a profile
-    without a readable report yields ``None``.
+    A uniqueization profile reads ``uniq_output_dir`` instead. A unreadable
+    or malformed file is skipped with a warning; a profile without a readable
+    report yields ``None``.
 
     Args:
         output_dir: ``generator.output_dir`` of the generator settings.
         profile: Registry fields of the profile.
+        uniq_output_dir: ``generator.uniq_output_dir`` for a uniq profile.
 
     Returns:
         Status, counters and the first failure of the newest finished batch.
     """
-    directory = output_dir / profile.language / f"{profile.category}_{profile.name}"
+    root = (
+        uniq_output_dir
+        if uniq_output_dir is not None and profile.method is ProductionMethod.UNIQUEIZATION
+        else output_dir
+    )
+    directory = root / profile.language / f"{profile.category}_{profile.name}"
     try:
         paths = sorted(directory.glob("*/run.json"))
     except OSError as ex:

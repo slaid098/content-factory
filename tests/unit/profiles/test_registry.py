@@ -11,7 +11,12 @@ import yaml
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.profiles.delivery import DeliveryInfo, TitleConfig, TitleMode
-from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.profiles.registry import (
+    PipelineBlock,
+    ProductionMethod,
+    ProfileInfo,
+    ProfileType,
+)
 from content_factory.services.profiles.registry import get_profile, list_profiles
 
 
@@ -24,6 +29,10 @@ def _make_profile(
     directory = root / "profiles" / category / name
     directory.mkdir(parents=True)
     data: dict[str, Any] = {
+        "profile_type": "shorts",
+        "method": "generation",
+        "pipeline": ["generation", "assembly"],
+        "production": [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}],
         "language": "ru",
         "niche": "dating",
         "width": 512,
@@ -320,6 +329,9 @@ def test_profile_info_without_delivery_uses_generated_default(tmp_path: Path) ->
         height=960,
         audio=True,
         dir=tmp_path / "profiles" / "dating" / "profile_1",
+        profile_type=ProfileType.SHORTS,
+        method=ProductionMethod.GENERATION,
+        pipeline=(PipelineBlock.GENERATION, PipelineBlock.ASSEMBLY),
     )
 
     assert profile.delivery == DeliveryInfo()
@@ -362,37 +374,32 @@ def test_profile_without_description_fields_has_none(tmp_path: Path) -> None:
     assert profile.summary is None
 
 
-def test_profile_without_production_outputs_video(tmp_path: Path) -> None:
+def test_shorts_profile_outputs_video(tmp_path: Path) -> None:
     _make_profile(tmp_path, "dating", "profile_2")
 
-    assert get_profile(tmp_path, "dating/profile_2").outputs == frozenset({ContentType.VIDEO})
+    profile = get_profile(tmp_path, "dating/profile_2")
+
+    assert profile.outputs == frozenset({ContentType.VIDEO})
+    assert profile.profile_type is ProfileType.SHORTS
+    assert profile.method is ProductionMethod.GENERATION
 
 
-def test_profile_outputs_follow_the_production_block(tmp_path: Path) -> None:
+def test_posts_profile_outputs_photo(tmp_path: Path) -> None:
     _make_profile(
         tmp_path,
         "dating",
         "profile_2",
-        production=[
-            {"producer": "vast", "type": "video", "qa": ["mp4", "clef"]},
-            {"producer": "card", "type": "photo", "qa": ["image"]},
-        ],
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
     )
 
-    assert get_profile(tmp_path, "dating/profile_2").outputs == frozenset(
-        {ContentType.VIDEO, ContentType.PHOTO}
-    )
+    profile = get_profile(tmp_path, "dating/profile_2")
 
-
-def test_photo_only_profile_outputs_photo(tmp_path: Path) -> None:
-    _make_profile(
-        tmp_path,
-        "dating",
-        "profile_2",
-        production=[{"producer": "card", "type": "photo"}],
-    )
-
-    assert get_profile(tmp_path, "dating/profile_2").outputs == frozenset({ContentType.PHOTO})
+    assert profile.outputs == frozenset({ContentType.PHOTO})
+    assert profile.profile_type is ProfileType.POSTS
+    assert profile.method is ProductionMethod.PROGRAMMATIC
 
 
 def test_production_step_without_type_outputs_video(tmp_path: Path) -> None:

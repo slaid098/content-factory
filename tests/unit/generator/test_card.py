@@ -43,7 +43,10 @@ def _photo_profile(tmp_path: Path) -> None:
         tmp_path / "profiles",
         width=544,
         height=960,
-        extra={"production": [{"producer": "card", "type": "photo"}]},
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
     )
 
 

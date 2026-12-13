@@ -1,10 +1,32 @@
-# Профили генератора: рецепт производства
+# Профили генератора: тип, метод и рецепт производства
 
-`profile.yaml` описывает не только параметры рендера, но и то, каким
-способом и с какими проверками производится контент. Блок `production`
-необязателен; его отсутствие означает прежний единственный слой Vast.
+`profile.yaml` объявляет `profile_type` (`shorts` или `posts`), `method`
+(`generation`, `programmatic` или `uniqueization`) и явный `pipeline`.
+Неполный, неизвестный или переставленный набор — `ProfileError`; runtime-legacy
+и смешанный видео+фото профиль не поддерживаются. `pipeline` задаёт шаги
+профиля, а режимы и цели хранятся в БД.
+
+Допустимые сочетания:
+
+| profile_type | method | pipeline | production |
+| --- | --- | --- | --- |
+| `shorts` | `generation` | `[generation, assembly]` или `[generation, text, assembly]` | `vast` |
+| `shorts` | `programmatic` | `[generation, assembly]` или `[generation, text, assembly]` | `script` |
+| `posts` | `programmatic` | `[generation, text, assembly]` | `card` |
+| `shorts` | `uniqueization` | `[uniq, qc, assembly]` или `[uniq, qc, text, assembly]` | запрещён |
+
+`posts+generation` и `posts+uniqueization` не поддержаны. `pipeline` без
+блока `text` не требует промта и шрифта; с блоком `text` обязательны
+`text_prompt.txt` и `font`. Для `uniqueization` дополнительно обязателен
+`engine_profile`, а генераторные ключи (`width`, `frames`, `gpu`, `rent`,
+`audio` и другие) запрещены.
+
+Рецепт видео-профиля:
 
 ```yaml
+profile_type: shorts
+method: generation
+pipeline: [generation, text, assembly]
 production:
   - producer: vast
     type: video
@@ -14,33 +36,34 @@ production:
 Рецепт фото-профиля:
 
 ```yaml
+profile_type: posts
+method: programmatic
+pipeline: [generation, text, assembly]
 production:
   - producer: card
     type: photo
     qa: [image]
 ```
 
-Профиль может объявить несколько независимых цепочек: каждый шаг становится
-корневым слоем `Layer(name=producer, producer=producer, inputs=(),
-output=type, checks=qa)`. Например, видео и фото одной карточки:
+Минимальный uniq-профиль:
 
 ```yaml
-production:
-  - producer: vast
-    type: video
-    qa: [clef, mp4]
-  - producer: card
-    type: photo
-    qa: [image]
+profile_type: shorts
+method: uniqueization
+pipeline: [uniq, qc, assembly]
+language: ru
+engine_profile: shorts_ru
 ```
 
-Оба слоя выполняются в одном прогоне конвейера с одним `run_id`; это не
-последовательность «сначала видео, потом фото», а две независимые ветки.
+Каждый шаг `production` становится корневым слоем `Layer(name=producer,
+producer=producer, inputs=(), output=type, checks=qa)`. В одном профиле один
+producer: повтор шага запрещён, а mixed-профиль видео+фото больше не
+существует.
 
 Поля шага:
 
 - `producer` — имя зарегистрированного producer'а, обязательно;
-- `type` — тип контента, по умолчанию `video`; producer должен его
+- `type` — тип контента, по умолчанию тип профиля; producer должен его
   поддерживать (`vast` и `script` производят только видео, `card` — только
   фото);
 - `qa` — упорядоченный список именованных проверок слоя. По умолчанию он
@@ -49,28 +72,22 @@ production:
   другого типа запрещены при загрузке: `mp4`/`clef` в photo-шаге и `image`
   в video-шаге дают `ProfileError`.
 
-Без блока `production` профиль получает ровно текущее поведение:
-
-```yaml
-production:
-  - producer: vast
-    type: video
-    qa: [clef, mp4]
-```
-
-Старые `profile.yaml` без блока не мигрируются.
-
 ## Проверки при загрузке
 
 `load_profile` проверяет рецепт до аренды сервера и бросает `ProfileError`,
 если:
 
-- `production` пуст или задан не списком;
+- `production` пуст, задан не списком или отсутствует у generation или
+  programmatic профиля;
+- у uniqueization-профиля есть `production`, `pipeline` без `uniq` или
+  генераторные ключи;
 - шаг не словарь или в нём нет `producer`;
 - producer или QA не зарегистрированы (в сообщении есть имя профиля и
   список допустимых значений);
 - producer повторяется в рецепте, QA повторяется в шаге;
-- `type` неизвестен или не поддерживается producer'ом;
+- producer не входит в allowlist типа и метода;
+- `type` неизвестен, не поддерживается producer'ом или не совпадает с типом
+  профиля;
 - QA не подходит типу шага (`mp4`/`clef` для `photo`, `image` для
   `video`).
 

@@ -44,8 +44,6 @@ def _settings(
         mode=mode,
         target=30,
         refill_at=5,
-        photo_target=10,
-        photo_refill_at=4,
         limit=2,
         max_errors=7,
         max_idle_ticks=9,
@@ -68,8 +66,6 @@ def test_missing_settings_row_uses_project_defaults(connection: Connection) -> N
         mode=StepMode.MANUAL,
         target=20,
         refill_at=2,
-        photo_target=0,
-        photo_refill_at=0,
         limit=1,
         max_errors=3,
         max_idle_ticks=6,
@@ -211,10 +207,8 @@ def test_migration_moves_legacy_profile_settings(tmp_path: Path) -> None:
         fifth = get_settings(connection, "dating/profile_5", StepName.GENERATION, _CONFIG)
         assert first.mode is StepMode.AUTO
         assert (first.target, first.refill_at) == (5, 1)
-        assert (first.photo_target, first.photo_refill_at) == (10, 4)
         assert second.mode is StepMode.MANUAL
         assert (second.target, second.refill_at) == (7, 2)
-        assert (second.photo_target, second.photo_refill_at) == (0, 0)
         assert third.mode is StepMode.AUTO
         assert (third.target, third.refill_at) == (0, 0)
         assert fourth.mode is StepMode.MANUAL

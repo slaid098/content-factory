@@ -24,13 +24,13 @@ function summary(overrides: Record<string, unknown> = {}): Record<string, unknow
     width: 544,
     height: 960,
     audio: true,
-    outputs: ["video", "photo"],
+    profile_type: "shorts",
+    method: "generation",
+    pipeline: ["generation", "text", "assembly"],
+    outputs: ["video"],
     stock: 8,
-    photo_stock: 14,
     target: 20,
     refill_at: 5,
-    photo_target: 30,
-    photo_refill_at: 5,
     mode: "manual",
     trip_reason: null,
     preview_url: "/api/v1/content/profiles/dating/profile_1/preview",
@@ -50,11 +50,6 @@ function detail(overrides: Record<string, unknown> = {}): Record<string, unknown
           { name: "clef", stage: "source" },
           { name: "mp4", stage: "final" },
         ],
-      },
-      {
-        producer: "card",
-        type: "photo",
-        checks: [{ name: "image", stage: "final" }],
       },
     ],
     settings: {
@@ -155,8 +150,16 @@ function handler(overrides: HandlerOverrides = {}): FetchHandler {
     if (url.endsWith("/prompts/text") && method === "PUT") {
       return jsonResponse({ filename: "text_prompt.txt", text: bodyOf(init).text });
     }
-    if (url === "/api/v1/content/profiles/dating/profile_1" && method === "PATCH") {
-      return jsonResponse(summary({ ...bodyOf(init) }));
+    if (path === "/api/v1/production/profiles/dating/profile_1/mode" && method === "PUT") {
+      return jsonResponse({
+        steps: [
+          {
+            profile_id: "dating/profile_1",
+            step: "generation",
+            mode: String(bodyOf(init).mode ?? "manual"),
+          },
+        ],
+      });
     }
     throw new Error(`unexpected ${method} ${url}`);
   };
@@ -251,13 +254,18 @@ describe("createProfilesView", () => {
     expect(row).not.toBeNull();
     expect(row?.textContent).toContain("dating/profile_1");
     const badges = row?.querySelectorAll(".profile-row-badges .badge") ?? [];
-    expect(Array.from(badges, (badge) => badge.textContent)).toEqual(["Русский", "dating"]);
+    expect(Array.from(badges, (badge) => badge.textContent)).toEqual([
+      "шортсы",
+      "генерация",
+      "Русский",
+      "dating",
+    ]);
     expect(row?.querySelector(".profile-title")?.textContent).toBe("Знакомства");
     expect(row?.querySelector(".profile-summary")?.textContent).toBe("Профиль для знакомств");
     expect(row?.textContent).toContain("музыка");
     expect(row?.textContent).toContain("544×960");
-    expect(row?.textContent).toContain("видео");
-    expect(row?.textContent).toContain("фото");
+    expect(row?.querySelector<HTMLElement>(".profile-counts")?.title).toBe("Видео");
+    expect(row?.textContent).not.toContain("фото");
     expect(row?.textContent).toContain("8 / 20");
     expect(row?.querySelector(".profile-preview")).toBeNull();
     expect(refillButton().getAttribute("aria-label")).toBe("Включить авто dating/profile_1");
@@ -389,10 +397,10 @@ describe("createProfilesView", () => {
     expect(row?.querySelector(".profile-summary")).toBeNull();
   });
 
-  it("patches refill from the list, disables the button while saving and reports the result", async () => {
+  it("switches the profile mode from the list, disables the button while saving and reports the result", async () => {
     const pending = deferred<Response>();
     const fetched = mockFetch((input, init) => {
-      if (init?.method === "PATCH") {
+      if (init?.method === "PUT") {
         return pending.promise;
       }
       return handler()(input, init);
@@ -402,12 +410,12 @@ describe("createProfilesView", () => {
     refillButton().click();
     await flush();
 
-    const patch = fetched.calls().find((call) => call.init?.method === "PATCH");
-    expect(patch?.url).toBe("/api/v1/content/profiles/dating/profile_1");
-    expect(bodyOf(patch?.init)).toEqual({ mode: "auto" });
+    const put = fetched.calls().find((call) => call.init?.method === "PUT");
+    expect(put?.url).toBe("/api/v1/production/profiles/dating/profile_1/mode");
+    expect(bodyOf(put?.init)).toEqual({ mode: "auto" });
     expect(refillButton().disabled).toBe(true);
 
-    pending.resolve(jsonResponse(summary({ mode: "auto" })));
+    pending.resolve(jsonResponse({ steps: [{ mode: "auto" }] }));
     await flush();
 
     expect(refillButton().disabled).toBe(false);
@@ -416,7 +424,7 @@ describe("createProfilesView", () => {
 
   it("keeps a refill error visible inline", async () => {
     mockFetch((input, init) =>
-      init?.method === "PATCH"
+      init?.method === "PUT"
         ? jsonResponse({ detail: "настройки недоступны" }, 500)
         : handler()(input, init),
     );
@@ -443,9 +451,11 @@ describe("createProfilesView", () => {
     expect(node<HTMLElement>("profile-view-name").hidden).toBe(false);
     expect(node("profile-view-summary").textContent).toBe("Профиль для знакомств");
     expect(node<HTMLElement>("profile-view-summary").hidden).toBe(false);
-    expect(node("profile-view-meta").textContent).toBe("Русский · dating · 544×960 · видео/фото");
+    expect(node("profile-view-meta").textContent).toBe(
+      "шортсы · генерация · Русский · dating · 544×960 · видео",
+    );
     expect(node("profile-tab-video").textContent).toBe("Видео · 8");
-    expect(node("profile-tab-photo").textContent).toBe("Фото · 14");
+    expect(node<HTMLElement>("profile-tab-photo").hidden).toBe(true);
     expect(node("profile-tab-settings").textContent).toBe("Настройки");
     expect(node("profile-panel-video").hidden).toBe(false);
     expect(chipTexts(node("profile-video"))).toEqual([
@@ -453,10 +463,6 @@ describe("createProfilesView", () => {
       "проверка кадров",
       "текст + музыка",
       "проверка mp4",
-      "сток",
-      "card",
-      "рендер",
-      "проверка фото",
       "сток",
     ]);
     expect(cardBlock().querySelector(".prompt-card-values")?.textContent).toBe(
@@ -485,7 +491,7 @@ describe("createProfilesView", () => {
     expect(chipTexts(node("profile-video"))).toEqual(["custom", "custom-check", "сток"]);
   });
 
-  it("toggles refill from the profile header and syncs the list row", async () => {
+  it("switches the profile mode from the header and syncs the list row", async () => {
     const fetched = mockFetch(handler());
     await openProfile();
     const button = node<HTMLButtonElement>("profile-view-refill");
@@ -494,8 +500,9 @@ describe("createProfilesView", () => {
     button.click();
     await flush();
 
-    const patch = fetched.calls().find((call) => call.init?.method === "PATCH");
-    expect(bodyOf(patch?.init)).toEqual({ mode: "auto" });
+    const put = fetched.calls().find((call) => call.init?.method === "PUT");
+    expect(put?.url).toBe("/api/v1/production/profiles/dating/profile_1/mode");
+    expect(bodyOf(put?.init)).toEqual({ mode: "auto" });
     expect(node<HTMLButtonElement>("profile-view-refill").getAttribute("aria-label")).toBe(
       "Поставить на паузу dating/profile_1",
     );
@@ -537,8 +544,7 @@ describe("createProfilesView", () => {
     const reset = fetched.calls().find((call) => call.init?.method === "POST");
     expect(reset?.url).toBe("/api/v1/production/steps/dating/profile_1/generation/reset");
     expect(node<HTMLElement>("profile-trip").hidden).toBe(true);
-    expect(node<HTMLInputElement>("profile-step-mode").checked).toBe(true);
-    expect(node("profile-step-mode-label").textContent).toBe("Авто");
+    expect(node("profile-settings-composition").textContent).toContain("Авто");
   });
 
   it("autosaves the template after 500 ms", async () => {
@@ -590,17 +596,18 @@ describe("createProfilesView", () => {
     expect(cardBlock().textContent).toContain("Из шаблона");
   });
 
-  it("saves the photo prompt from the photo tab", async () => {
+  it("saves the text prompt from the video tab", async () => {
     vi.useFakeTimers();
     const fetched = mockFetch(handler());
     await openProfile();
 
-    node<HTMLButtonElement>("profile-tab-photo").click();
-    const textarea = node("profile-photo").querySelector<HTMLTextAreaElement>(".prompt-text");
+    const textarea = node("profile-video").querySelector<HTMLTextAreaElement>(
+      ".prompt-photo .prompt-text",
+    );
     expect(textarea?.value).toBe("Голос: спокойный");
 
     if (!textarea) {
-      throw new Error("photo textarea missing");
+      throw new Error("text textarea missing");
     }
     textarea.value = "Новый голос";
     textarea.dispatchEvent(new Event("input", { bubbles: true }));
@@ -611,63 +618,57 @@ describe("createProfilesView", () => {
     expect(bodyOf(put?.init)).toEqual({ text: "Новый голос" });
   });
 
-  it("shows that a photo profile has no text prompt", async () => {
+  it("shows that a profile without a text prompt has no editor", async () => {
     mockFetch(handler({ prompts: prompts({ photo: null }) }));
 
     await openProfile();
-    node<HTMLButtonElement>("profile-tab-photo").click();
 
-    expect(node("profile-photo").textContent).toContain("Промтов нет.");
-    expect(node("profile-photo").querySelector("textarea")).toBeNull();
+    expect(node("profile-video").textContent).toContain("Промтов нет.");
+    expect(node("profile-video").querySelector(".prompt-photo textarea")).toBeNull();
   });
 
-  it("renders read-only settings and patches the editable refill fields", async () => {
+  it("renders the composition and settings read-only", async () => {
     const fetched = mockFetch(handler());
     await openProfile();
     node<HTMLButtonElement>("profile-tab-settings").click();
 
+    expect(node("profile-settings-composition").textContent).toContain("шортсы");
+    expect(node("profile-settings-composition").textContent).toContain("генерация");
+    expect(node("profile-settings-composition").textContent).toContain(
+      "генерация → текст → сборка",
+    );
+    expect(node("profile-settings-composition").textContent).toContain("8");
+    expect(node("profile-settings-composition").textContent).toContain("20");
+    expect(node("profile-settings-composition").textContent).toContain("Пауза");
     expect(node("profile-settings-video").textContent).toContain("Ширина");
     expect(node("profile-settings-video").textContent).toContain("544");
     expect(node("profile-settings-rent").textContent).toContain("RTX 4090");
     expect(node("profile-settings-text").textContent).toContain("arialbd.ttf");
     expect(node("profile-settings-delivery").textContent).toContain("generated");
-    expect(node<HTMLInputElement>("profile-target").value).toBe("20");
-    expect(node<HTMLInputElement>("profile-step-mode").checked).toBe(false);
-    expect(node("profile-step-mode-label").textContent).toBe("Пауза");
-    expect(node<HTMLInputElement>("profile-photo-target").value).toBe("30");
-
-    const target = node<HTMLInputElement>("profile-target");
-    target.value = "25";
-    target.dispatchEvent(new Event("change", { bubbles: true }));
-    await flush();
-
-    const patch = fetched.calls().find((call) => call.init?.method === "PATCH");
-    expect(bodyOf(patch?.init)).toMatchObject({ target: 25 });
-    expect(node("profile-settings-status").textContent).toBe("Сохранено.");
+    expect(node("profile-panel-settings").querySelectorAll("input, select, textarea")).toHaveLength(
+      0,
+    );
+    expect(fetched.calls().some((call) => call.init?.method === "PATCH")).toBe(false);
   });
 
-  it("turns video refill off with a zero target", async () => {
-    const fetched = mockFetch(handler());
-    await openProfile();
-    node<HTMLButtonElement>("profile-tab-settings").click();
-
-    const target = node<HTMLInputElement>("profile-target");
-    target.value = "0";
-    target.dispatchEvent(new Event("change", { bubbles: true }));
-    await flush();
-
-    const patch = fetched.calls().find((call) => call.init?.method === "PATCH");
-    expect(bodyOf(patch?.init)).toEqual({
-      target: 0,
-      refill_at: 0,
-      photo_target: 30,
-      photo_refill_at: 5,
-      mode: "manual",
-    });
-  });
-
-  it("shows cards in the photo tab when the profile has no video output", async () => {
-    mockFetch(handler({ detail: detail({ outputs: ["photo"] }) }));
+  it("shows cards in the photo tab of a posts profile", async () => {
+    mockFetch(
+      handler({
+        detail: detail({
+          profile_type: "posts",
+          method: "programmatic",
+          pipeline: ["generation", "text", "assembly"],
+          outputs: ["photo"],
+          production: [
+            {
+              producer: "card",
+              type: "photo",
+              checks: [{ name: "image", stage: "final" }],
+            },
+          ],
+        }),
+      }),
+    );
 
     await openProfile();
 

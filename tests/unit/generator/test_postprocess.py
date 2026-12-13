@@ -118,7 +118,10 @@ def _photo_profile(tmp_path: Path) -> object:
         tmp_path / "profiles",
         width=544,
         height=960,
-        extra={"production": [{"producer": "card", "type": "photo"}]},
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
     )
     return load_profile("dating/profile_2", tmp_path / "profiles")
 
@@ -591,7 +594,9 @@ def test_script_title_collision_sums_writer_calls_and_keeps_the_last_verdict(
 ) -> None:
     make_profile(
         tmp_path / "profiles",
-        extra={"production": [{"producer": "script", "type": "video"}]},
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "script", "type": "video", "qa": ["clef"]}],
     )
     profile = load_profile("dating/profile_2", tmp_path / "profiles")
     run_dir = _run_dir(tmp_path)
@@ -634,7 +639,9 @@ def test_script_title_collision_sums_writer_calls_and_keeps_the_last_verdict(
 def test_write_text_asks_again_when_a_script_title_repeats(tmp_path: Path) -> None:
     make_profile(
         tmp_path / "profiles",
-        extra={"production": [{"producer": "script", "type": "video"}]},
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "script", "type": "video", "qa": ["clef"]}],
     )
     profile = load_profile("dating/profile_2", tmp_path / "profiles")
     run_dir = _run_dir(tmp_path)
@@ -960,7 +967,9 @@ def test_assemble_video_uses_the_video_layer_of_a_script_profile(
 ) -> None:
     make_profile(
         tmp_path / "profiles",
-        extra={"production": [{"producer": "script", "type": "video", "qa": ["mp4"]}]},
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "script", "type": "video", "qa": ["mp4"]}],
     )
     profile = load_profile("dating/profile_2", tmp_path / "profiles")
     run_dir = _run_dir(tmp_path)

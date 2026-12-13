@@ -30,6 +30,10 @@ def add_profile(
     directory = data_dir / PROFILES_DIR / category / name
     directory.mkdir(parents=True, exist_ok=True)
     data: dict[str, Any] = {
+        "profile_type": "shorts",
+        "method": "generation",
+        "pipeline": ["generation", "text", "assembly"],
+        "production": [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}],
         "language": "ru",
         "niche": category,
         "width": 544,
@@ -42,6 +46,89 @@ def add_profile(
         encoding="utf-8",
     )
     return directory
+
+
+def make_typed_profile(
+    data_dir: Path,
+    category: str = "dating",
+    name: str = "profile_1",
+    *,
+    profile_type: str = "shorts",
+    method: str = "generation",
+    pipeline: list[str] | None = None,
+    production: list[dict[str, Any]] | None = None,
+    **values: Any,
+) -> Path:
+    """Create a profile with an explicit type, method, pipeline and recipe."""
+    return add_profile(
+        data_dir,
+        category,
+        name,
+        profile_type=profile_type,
+        method=method,
+        pipeline=pipeline or ["generation", "text", "assembly"],
+        production=production
+        if production is not None
+        else [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}],
+        **values,
+    )
+
+
+def make_uniq_profile(
+    data_dir: Path,
+    category: str = "uniq",
+    name: str = "shorts_ru",
+    *,
+    pipeline: list[str] | None = None,
+    engine_profile: str = "shorts_ru",
+    **values: Any,
+) -> Path:
+    """Create a minimal uniqueization profile without generator fields."""
+    directory = data_dir / PROFILES_DIR / category / name
+    directory.mkdir(parents=True, exist_ok=True)
+    data: dict[str, Any] = {
+        "profile_type": "shorts",
+        "method": "uniqueization",
+        "pipeline": pipeline or ["uniq", "qc", "assembly"],
+        "language": "ru",
+        "niche": category,
+        "engine_profile": engine_profile,
+    }
+    data.update(values)
+    (directory / "profile.yaml").write_text(
+        yaml.safe_dump(data, allow_unicode=True),
+        encoding="utf-8",
+    )
+    return directory
+
+
+def make_programmatic_profile(
+    data_dir: Path,
+    category: str = "script",
+    name: str = "shorts_ru",
+    *,
+    profile_type: str = "shorts",
+    pipeline: list[str] | None = None,
+    production: list[dict[str, Any]] | None = None,
+    **values: Any,
+) -> Path:
+    """Create a programmatic profile with its producer recipe."""
+    if profile_type == "posts":
+        default_pipeline = ["generation", "text", "assembly"]
+        default_production = [{"producer": "card", "type": "photo", "qa": ["image"]}]
+    else:
+        default_pipeline = ["generation", "assembly"]
+        default_production = [{"producer": "script", "type": "video", "qa": ["mp4"]}]
+    return add_profile(
+        data_dir,
+        category,
+        name,
+        profile_type=profile_type,
+        method="programmatic",
+        pipeline=pipeline or default_pipeline,
+        production=production or default_production,
+        **values,
+    )
 
 
 def add_profile_video(
@@ -132,8 +219,6 @@ def set_profile_step(
     mode: StepMode = StepMode.AUTO,
     target: int = 20,
     refill_at: int = 2,
-    photo_target: int = 0,
-    photo_refill_at: int = 0,
 ) -> None:
     """Persist one generation step settings row in the operational database."""
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
@@ -146,8 +231,6 @@ def set_profile_step(
                 mode=mode,
                 target=target,
                 refill_at=refill_at,
-                photo_target=photo_target,
-                photo_refill_at=photo_refill_at,
                 limit=1,
                 max_errors=3,
                 max_idle_ticks=6,

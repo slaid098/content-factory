@@ -37,6 +37,7 @@ from content_factory.schemas.generator.pipeline import (
     PipelineContext,
 )
 from content_factory.schemas.generator.uniq import RenderedCopy, UniqStatus
+from content_factory.schemas.profiles.registry import PipelineBlock, ProductionMethod, ProfileType
 from content_factory.services.generator import probe as probe_media
 from content_factory.services.production.paths import context_run_dir
 from content_factory.services.production.uniq_engine import (
@@ -364,7 +365,7 @@ class UniqProducer:
             input_path=source,
             output_path=output,
             result_path=result,
-            profile=profile,
+            profile=_engine_profile(context, profile),
             copy_index=claim.copy_index,
             attempt=claim.attempt,
             timeout=settings.uniq_timeout,
@@ -482,6 +483,7 @@ def _render_copy(
     *,
     attempt: int,
     attempt_dir: Path,
+    engine_profile: str | None = None,
 ) -> RenderedCopy:
     """Run the engine on *source* and validate the rendered output.
 
@@ -497,7 +499,7 @@ def _render_copy(
         input_path=source,
         output_path=output,
         result_path=result,
-        profile=profile,
+        profile=engine_profile or profile,
         copy_index=copy_index,
         attempt=attempt,
         timeout=settings.uniq_timeout,
@@ -596,9 +598,33 @@ def _profile_info(profile: Any, context: PipelineContext) -> Any:
     if not name or "/" not in name:
         raise UniqPermanentError(f"неизвестный profile uniq: {name!r}")
     try:
-        return get_profile(context.data_dir, name)
+        info = get_profile(context.data_dir, name)
     except ProfileError as ex:
         raise UniqPermanentError(str(ex)) from ex
+    if (
+        info.profile_type is not ProfileType.SHORTS
+        or info.method is not ProductionMethod.UNIQUEIZATION
+        or PipelineBlock.UNIQ not in info.pipeline
+    ):
+        raise UniqPermanentError(
+            f"профиль {name} не участвует в уникализации: "
+            f"{info.profile_type.value}/{info.method.value}"
+        )
+    return info
+
+
+def _engine_profile(context: PipelineContext, name: str) -> str:
+    """Return the external engine profile of a uniq profile."""
+    from content_factory.services.profiles import get_profile
+
+    try:
+        info = get_profile(context.data_dir, name)
+    except ProfileError as ex:
+        raise UniqPermanentError(str(ex)) from ex
+    engine_profile = getattr(info, "engine_profile", None)
+    if not engine_profile:
+        raise UniqPermanentError(f"у uniq-профиля {name} нет engine_profile")
+    return str(engine_profile)
 
 
 def _planned_names(

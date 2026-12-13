@@ -9,7 +9,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from tests.unit.common.profile_helpers import add_profile, set_profile_step
+from tests.unit.common.profile_helpers import add_profile, make_uniq_profile, set_profile_step
 
 from content_factory.api.app import create_app
 from content_factory.constants import DB_DIR, DB_FILENAME, SOURCES_DIR
@@ -125,8 +125,6 @@ def _set_uniq_step(
                 mode=mode,
                 target=target,
                 refill_at=refill_at,
-                photo_target=0,
-                photo_refill_at=0,
                 limit=1,
                 max_errors=3,
                 max_idle_ticks=6,
@@ -176,7 +174,6 @@ def test_list_returns_every_profile_with_defaults(data_dir: Path) -> None:
             _view("auto/profile_2"),
             _queue_view("auto/profile_2", "text"),
             _queue_view("auto/profile_2", "assembly"),
-            _uniq_view("auto/profile_2"),
             {
                 **_view("dating/profile_1"),
                 "mode": "auto",
@@ -185,7 +182,6 @@ def test_list_returns_every_profile_with_defaults(data_dir: Path) -> None:
             },
             _queue_view("dating/profile_1", "text"),
             _queue_view("dating/profile_1", "assembly"),
-            _uniq_view("dating/profile_1"),
         ]
     }
 
@@ -208,12 +204,12 @@ def test_put_switches_the_mode_and_keeps_the_settings(data_dir: Path) -> None:
 
 
 def test_put_switches_only_the_selected_uniq_profile(data_dir: Path) -> None:
-    add_profile(data_dir, "dating", "profile_1")
-    add_profile(data_dir, "dating", "profile_2")
+    make_uniq_profile(data_dir, "uniq", "shorts_ru")
+    make_uniq_profile(data_dir, "uniq", "shorts_en")
 
     response = _put(
         _client(),
-        f"{_PREFIX}/dating/profile_1/uniq",
+        f"{_PREFIX}/uniq/shorts_ru/uniq",
         {"mode": "auto"},
     )
 
@@ -223,8 +219,8 @@ def test_put_switches_only_the_selected_uniq_profile(data_dir: Path) -> None:
     modes = {
         (item["profile_id"], item["step"]): item["mode"] for item in _get(_client()).json()["steps"]
     }
-    assert modes["dating/profile_1", "uniq"] == "auto"
-    assert modes["dating/profile_2", "uniq"] == "manual"
+    assert modes["uniq/shorts_ru", "uniq"] == "auto"
+    assert modes["uniq/shorts_en", "uniq"] == "manual"
 
 
 def test_put_unknown_step_returns_422(data_dir: Path) -> None:
@@ -309,15 +305,14 @@ def test_reset_returns_the_step_to_auto_and_clears_the_guard(data_dir: Path) -> 
 
 
 def test_reset_uniq_returns_manual_and_clears_the_guard(data_dir: Path) -> None:
-    add_profile(data_dir, "dating", "profile_1")
-    set_profile_step(data_dir, "dating/profile_1", mode=StepMode.MANUAL)
-    _set_uniq_step(data_dir, mode=StepMode.MANUAL)
-    _seed_uniq_source(data_dir)
+    make_uniq_profile(data_dir, "uniq", "shorts_ru")
+    _set_uniq_step(data_dir, "uniq/shorts_ru", mode=StepMode.MANUAL)
+    _seed_uniq_source(data_dir, "uniq/shorts_ru")
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
         upsert_state(
             connection,
-            "dating/profile_1",
+            "uniq/shorts_ru",
             StepName.UNIQ,
             StepState(3, 6, _NOW, None, None, _NOW, "стоп"),
             _NOW,
@@ -326,7 +321,7 @@ def test_reset_uniq_returns_manual_and_clears_the_guard(data_dir: Path) -> None:
     finally:
         connection.close()
 
-    response = _post(_client(), f"{_PREFIX}/dating/profile_1/uniq/reset")
+    response = _post(_client(), f"{_PREFIX}/uniq/shorts_ru/uniq/reset")
 
     assert response.status_code == 200
     body = response.json()
@@ -338,7 +333,7 @@ def test_reset_uniq_returns_manual_and_clears_the_guard(data_dir: Path) -> None:
     assert body["trip_reason"] is None
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
-        assert get_state(connection, "dating/profile_1", StepName.UNIQ) == EMPTY_STATE
+        assert get_state(connection, "uniq/shorts_ru", StepName.UNIQ) == EMPTY_STATE
     finally:
         connection.close()
 

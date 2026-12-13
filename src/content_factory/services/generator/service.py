@@ -288,6 +288,7 @@ def tick(
     now: datetime,
     scheduled: bool,
     handler: ItemHandler,
+    uniq_output_dir: Path | None = None,
 ) -> TickReport:
     """Process one pass of a local queue and record the guard outcomes.
 
@@ -300,6 +301,7 @@ def tick(
         now: Moment of the tick.
         scheduled: True for an automatic schedule tick, False for a manual run.
         handler: Local work of one claimed item.
+        uniq_output_dir: Root of uniq runs; falls back to *output_dir*.
 
     Returns:
         Counters of the tick and the profiles whose guard tripped.
@@ -317,6 +319,7 @@ def tick(
         scheduled=scheduled,
         handler=handler,
         ops=_queue_ops(step),
+        uniq_output_dir=uniq_output_dir,
     )
 
 

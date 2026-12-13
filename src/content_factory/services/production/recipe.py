@@ -1,36 +1,43 @@
 """Reading and validation of the ``production`` block of a profile recipe.
 
 The registry and the generator share this module: the registry only needs the
-step types to know what a profile can produce, while the generator builds the
-layers themselves. Both must reject the same broken recipe, so the check lives
-next to the producer and QA registries it consults.
+producer and content type to know what a profile can produce, while the
+generator builds the layers themselves. Both must reject the same broken
+recipe, so the check lives next to the producer and QA registries it consults.
+
+A recipe never has an implicit default: ``generation`` and ``programmatic``
+profiles require an explicit ``production`` block, and ``uniqueization``
+profiles must not have one. The producer allowlist is fixed by the profile
+type and method pair.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.content.delivery import ContentType
-from content_factory.schemas.generator.pipeline import ArtifactKind, Layer, artifact_kind
-from content_factory.services.production import qa, registry
-
-DEFAULT_RECIPE = (
-    Layer(
-        name=registry.VAST_PRODUCER,
-        producer=registry.VAST_PRODUCER,
-        inputs=(),
-        output=ArtifactKind.VIDEO,
-        checks=("clef", "mp4"),
-    ),
+from content_factory.schemas.generator.pipeline import Layer, artifact_kind
+from content_factory.schemas.profiles.registry import (
+    ProductionMethod,
+    ProfileType,
+    content_type_of,
 )
-"""Recipe of a profile without a ``production`` block."""
+from content_factory.services.production import qa, registry
+from content_factory.utils.profiles import read_profile_identity
 
 _DEFAULT_QA = ("clef", "mp4")
 _PHOTO_QA = ("image",)
 _VIDEO_ONLY_QA = frozenset({"clef", "mp4"})
 _PHOTO_ONLY_QA = frozenset({"image"})
+
+_PRODUCERS: Mapping[tuple[ProfileType, ProductionMethod], frozenset[str]] = {
+    (ProfileType.SHORTS, ProductionMethod.GENERATION): frozenset({registry.VAST_PRODUCER}),
+    (ProfileType.SHORTS, ProductionMethod.PROGRAMMATIC): frozenset({registry.SCRIPT_PRODUCER}),
+    (ProfileType.POSTS, ProductionMethod.PROGRAMMATIC): frozenset({registry.CARD_PRODUCER}),
+}
 
 # Keys that belong to the uniq engine recipe, not to the CF profile. Keeping
 # them out of CF config prevents two sources of truth for effects and seeds.
@@ -39,34 +46,59 @@ _ENGINE_KEYS = frozenset(
 )
 
 
-def read_recipe(data: Mapping[str, Any], name: str) -> tuple[Layer, ...]:
-    """Validate the ``production`` block and build its layers.
+@dataclass(frozen=True, slots=True)
+class ProfileRecipe:
+    """Validated production recipe together with the profile identity."""
 
-    A missing block keeps the legacy video recipe. Every step is checked
+    layers: tuple[Layer, ...]
+    profile_type: ProfileType
+    method: ProductionMethod
+
+
+def read_recipe(data: Mapping[str, Any], name: str) -> ProfileRecipe:
+    """Validate the identity and the ``production`` block of a profile.
+
+    A ``uniqueization`` profile has no ``production`` block: its copy is made
+    by the external engine and the pipeline declares the ``uniq`` block.
+    Every other method requires a non-empty list. Every step is checked
     against the process registries before a batch is planned: the producer is
-    registered, it supports the step type, and every QA check exists and fits
-    that type. The registry relies on the same call, so a broken recipe never
-    reaches either the refill decision or the generator.
+    allowed for the type and method pair, it supports the step type, and every
+    QA check exists and fits that type. The registry relies on the same call,
+    so a broken recipe never reaches either the refill decision or the
+    generator.
 
     Args:
         data: Parsed ``profile.yaml``.
         name: Profile id used in error messages.
 
     Returns:
-        One layer per step, in declaration order.
+        The layers in declaration order and the validated identity.
 
     Raises:
-        ProfileError: The block is empty or not a list, a step is not a
-            mapping, repeats a producer, names an unknown producer or type,
-            or a QA check is unknown, repeated or unfit for the step type.
+        ProfileError: The identity is invalid, the block is forbidden,
+            missing, empty or not a list, a step is not a mapping, repeats a
+            producer, names a producer outside the allowlist, mismatches the
+            profile content type, or a QA check is unknown, repeated or unfit
+            for the step type.
     """
-    raw = data.get("production")
+    identity = read_profile_identity(data, name)
     _reject_engine_keys(data, name, "профиля")
-    if raw is None:
-        return DEFAULT_RECIPE
+    if identity.method is ProductionMethod.UNIQUEIZATION:
+        if "production" in data:
+            raise ProfileError(
+                f"в uniq-профиле {name} production запрещён: уникализация — отдельный method"
+            )
+        return ProfileRecipe(layers=(), profile_type=identity.profile_type, method=identity.method)
+    raw = data.get("production")
     if not isinstance(raw, list) or not raw:
         raise ProfileError(f"в профиле {name} production должен быть непустым списком")
-    allowed_producers = registry.available()
+    allowed_producers = _PRODUCERS.get((identity.profile_type, identity.method))
+    if allowed_producers is None:
+        raise ProfileError(
+            f"в профиле {name} сочетание {identity.profile_type.value}/"
+            f"{identity.method.value} не поддержано"
+        )
+    expected_type = content_type_of(identity.profile_type)
     allowed_qa = qa.available_checks()
     layers: list[Layer] = []
     seen: set[str] = set()
@@ -85,12 +117,13 @@ def read_recipe(data: Mapping[str, Any], name: str) -> tuple[Layer, ...]:
         if producer in seen:
             raise ProfileError(f"повтор producer {producer!r} в production профиля {name}")
         if producer not in allowed_producers:
-            allowed = ", ".join(allowed_producers)
+            allowed = ", ".join(sorted(allowed_producers))
             raise ProfileError(
-                f"неизвестный producer {producer!r} в профиле {name}: допустимы {allowed}"
+                f"неизвестный producer {producer!r} в профиле {name} для "
+                f"{identity.profile_type.value}/{identity.method.value}: допустимы {allowed}"
             )
         engine = registry.resolve(producer)
-        content_type = _content_type(item.get("type"), name)
+        content_type = _content_type(item.get("type"), name, expected_type)
         output = artifact_kind(content_type)
         if output not in engine.supported_outputs:
             supported = ", ".join(sorted(kind.value for kind in engine.supported_outputs))
@@ -108,7 +141,9 @@ def read_recipe(data: Mapping[str, Any], name: str) -> tuple[Layer, ...]:
                 checks=_qa_names(item.get("qa"), name, index, allowed_qa, content_type),
             )
         )
-    return tuple(layers)
+    return ProfileRecipe(
+        layers=tuple(layers), profile_type=identity.profile_type, method=identity.method
+    )
 
 
 def _reject_engine_keys(data: Mapping[str, Any], name: str, place: str) -> None:
@@ -123,17 +158,31 @@ def _reject_engine_keys(data: Mapping[str, Any], name: str, place: str) -> None:
         raise ProfileError(f"в {place} профиля {name} есть ключи движка uniq: {', '.join(found)}")
 
 
-def _content_type(raw: object, name: str) -> ContentType:
-    """Parse a step type; an absent value keeps the old video default."""
+def _content_type(
+    raw: object,
+    name: str,
+    expected: ContentType,
+) -> ContentType:
+    """Parse a step type and require it to match the profile type.
+
+    Raises:
+        ProfileError: The value is unknown or differs from the profile type.
+    """
     if raw is None:
-        return ContentType.VIDEO
+        return expected
     try:
-        return ContentType(str(raw).strip().lower())
+        content_type = ContentType(str(raw).strip().lower())
     except ValueError as ex:
         allowed = ", ".join(item.value for item in ContentType)
         raise ProfileError(
             f"неизвестный type {raw!r} в профиле {name}: допустимы {allowed}"
         ) from ex
+    if content_type is not expected:
+        raise ProfileError(
+            f"type {content_type.value!r} в профиле {name} не совпадает с типом профиля "
+            f"{expected.value!r}"
+        )
+    return content_type
 
 
 def _qa_names(
@@ -204,4 +253,4 @@ def filter_recipe(
     return kept
 
 
-__all__ = ["DEFAULT_RECIPE", "filter_recipe", "read_recipe"]
+__all__ = ["ProfileRecipe", "filter_recipe", "read_recipe"]

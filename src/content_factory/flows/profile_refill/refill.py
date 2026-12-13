@@ -25,7 +25,11 @@ from content_factory.flows.profile_refill.uniq import run_uniq, uniq_candidates
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.database.port import Connection
-from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.profiles.registry import (
+    PipelineBlock,
+    ProductionMethod,
+    ProfileInfo,
+)
 from content_factory.schemas.steps.settings import StepName, TickOutcome
 from content_factory.services.profiles import decide_refill
 from content_factory.services.stock import sync_stock
@@ -53,18 +57,29 @@ def run_tick(
         StepName.UNIQ,
         config,
     )
-    gen_participants = participants(profiles, step_settings)
+    generation = tuple(
+        profile
+        for profile in profiles
+        if profile.method in (ProductionMethod.GENERATION, ProductionMethod.PROGRAMMATIC)
+        and PipelineBlock.GENERATION in profile.pipeline
+    )
+    gen_participants = participants(generation, step_settings)
     canaries = uniq_candidates(profiles, uniq_settings)
     now = datetime.now(UTC)
     if not gen_participants and not canaries:
-        record_all(connection, step_settings.values(), TickOutcome.SKIPPED, now)
+        record_all(
+            connection,
+            (step_settings[profile.id] for profile in generation),
+            TickOutcome.SKIPPED,
+            now,
+        )
         logger.bind().info("Добор профилей выключен: нет профилей в режиме auto; исход disabled")
         return "disabled"
     db_path = settings.data_dir / DB_DIR / DB_FILENAME
     before = counts(connection, profiles, db_path)
     sync_stock(settings.data_dir)
     after = counts(connection, profiles, db_path)
-    decision = decide_refill(profiles, step_settings, after[0], after[1])
+    decision = decide_refill(profiles, step_settings, after)
     gen_code = _generation_code(
         connection,
         settings.data_dir,

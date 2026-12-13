@@ -22,18 +22,19 @@ from loguru import logger
 
 from content_factory.constants import PROFILES_DIR
 from content_factory.exceptions.generator import ProfileError
-from content_factory.schemas.content.delivery import ContentType
-from content_factory.schemas.generator.pipeline import content_type
-from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.profiles.registry import ProductionMethod, ProfileInfo
 from content_factory.services import production
 from content_factory.utils.filesystem import child_directories
 from content_factory.utils.profiles import (
     read_profile_delivery,
+    read_profile_engine_profile,
+    read_profile_identity,
     read_profile_language,
     read_profile_niche,
     read_profile_positive_int,
     read_profile_summary,
     read_profile_title,
+    reject_uniq_generator_keys,
 )
 
 _PROFILE_FILENAME = "profile.yaml"
@@ -134,27 +135,38 @@ def _read_info(directory: Path, category: str, name: str) -> ProfileInfo:
     """Build registry fields from one ``profile.yaml``."""
     data = _read_yaml(directory / _PROFILE_FILENAME)
     label = f"{category}/{name}"
+    identity = read_profile_identity(data, label)
+    uniq = identity.method is ProductionMethod.UNIQUEIZATION
+    if uniq:
+        reject_uniq_generator_keys(data, label)
+    production.read_recipe(data, label)
     return ProfileInfo(
         id=label,
         category=category,
         name=name,
         language=read_profile_language(data, label),
         niche=read_profile_niche(data, label, category),
-        width=read_profile_positive_int(data, "width", label),
-        height=read_profile_positive_int(data, "height", label),
-        audio=bool(data.get("audio", True)),
         dir=directory,
+        profile_type=identity.profile_type,
+        method=identity.method,
+        pipeline=identity.pipeline,
         delivery=read_profile_delivery(data, label),
         title=read_profile_title(data, label),
         summary=read_profile_summary(data, label),
-        outputs=_read_outputs(data, label),
+        width=None if uniq else read_profile_positive_int(data, "width", label),
+        height=None if uniq else read_profile_positive_int(data, "height", label),
+        audio=(
+            False
+            if uniq
+            else bool(
+                data.get(
+                    "audio",
+                    identity.method is ProductionMethod.GENERATION,
+                )
+            )
+        ),
+        engine_profile=read_profile_engine_profile(data, label) if uniq else None,
     )
-
-
-def _read_outputs(data: Mapping[str, Any], label: str) -> frozenset[ContentType]:
-    """Return the content types of the validated production recipe."""
-    layers = production.read_recipe(data, label)
-    return frozenset(content_type(layer.output) for layer in layers)
 
 
 def _read_yaml(path: Path) -> Mapping[str, Any]:

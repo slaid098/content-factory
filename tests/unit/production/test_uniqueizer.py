@@ -86,7 +86,9 @@ def _make_profile(data_dir: Path, profile_id: str) -> None:
     directory = data_dir / "profiles" / category / name
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "profile.yaml").write_text(
-        f"language: {_LANGUAGE}\nniche: {category}\nwidth: 1080\nheight: 1920\n",
+        f"profile_type: shorts\nmethod: uniqueization\n"
+        f"pipeline: [uniq, qc, assembly]\nengine_profile: {_LANGUAGE}\n"
+        f"language: {_LANGUAGE}\nniche: {category}\n",
         encoding="utf-8",
     )
 

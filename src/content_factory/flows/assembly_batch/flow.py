@@ -52,6 +52,7 @@ def assembly_batch(scheduled_tick: bool | None = None) -> str:
             config=runtime.generator,
             now=datetime.now(UTC),
             scheduled=scheduled,
+            uniq_output_dir=generator_settings.uniq_output_dir,
             handler=make_assembly_handler(settings.data_dir),
         )
     finally:
