@@ -7,7 +7,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from content_factory.constants import LANGUAGE_LABELS, language_label
+from content_factory.constants import language_label
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.profiles.api import (
@@ -137,10 +137,20 @@ def _views(
 def _language_options(
     profiles: tuple[ProfileInfo, ...],
 ) -> tuple[LanguageOption, ...]:
-    """Return the curated catalog plus profile codes outside it, by label."""
-    labels = dict(LANGUAGE_LABELS)
+    """Return the languages used by deliverable profiles, by label.
+
+    Service profiles with ``deliverable=0`` never reach the filter: their
+    languages would offer a choice that returns no user-facing profile. The
+    label comes from the language catalog, not from the static list.
+    """
+    labels: dict[str, str] = {}
     for profile in profiles:
-        labels.setdefault(profile.language, language_label(profile.language))
+        if not profile.deliverable:
+            continue
+        labels.setdefault(
+            profile.language,
+            profile.language_title or language_label(profile.language),
+        )
     return tuple(
         LanguageOption(code=code, label=label)
         for code, label in sorted(labels.items(), key=lambda item: item[1])
@@ -162,7 +172,7 @@ def _view(
         category=profile.category,
         name=profile.name,
         language=profile.language,
-        language_label=language_label(profile.language),
+        language_label=profile.language_title or language_label(profile.language),
         niche=profile.niche,
         theme=profile.niche,
         title=profile.title,

@@ -33,6 +33,7 @@ from content_factory.schemas.content.delivery import (
 )
 from content_factory.schemas.content.topics import TopicsResponse
 from content_factory.schemas.profiles.registry import content_type_of
+from content_factory.services.catalog import language_titles
 from content_factory.services.delivery import (
     collect_topics,
     deliver,
@@ -337,8 +338,12 @@ def get_topics(
 def get_archives(
     settings: Annotated[Settings, Depends(require_delivery_token)],
 ) -> tuple[ArchiveInfo, ...]:
-    """Return live delivery archives, newest first."""
-    return list_archives(settings.data_dir, settings.delivery_retention_hours)
+    """Return live delivery archives, newest first, with catalog language labels."""
+    titles = language_titles(settings.data_dir)
+    return tuple(
+        item.model_copy(update={"language_label": titles.get(item.language, item.language.upper())})
+        for item in list_archives(settings.data_dir, settings.delivery_retention_hours)
+    )
 
 
 @content_router.get(

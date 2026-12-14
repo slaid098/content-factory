@@ -139,7 +139,7 @@ def _changed(
 
 def _render(state: _State, payload: RuntimeSettings) -> str:
     """Apply the payload to the snapshot and serialize the new document."""
-    apply_payload(state.document, payload, state.runtime)
+    apply_payload(state.document, payload)
     try:
         validate_runtime_config(state.document)
     except ConfigError as ex:

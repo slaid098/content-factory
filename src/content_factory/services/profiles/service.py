@@ -162,7 +162,7 @@ def list_profiles_response(
             global_config=global_config,
         ),
         languages=_language_options(profiles),
-        niches=tuple(sorted({profile.niche for profile in profiles})),
+        niches=tuple(sorted({profile.niche for profile in profiles if profile.deliverable})),
         total=len(profiles),
     )
 

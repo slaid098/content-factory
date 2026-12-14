@@ -185,5 +185,6 @@ def _new_uniq_data(mapping: UniqMapping) -> dict[str, Any]:
         "method": mapping.method.value,
         "pipeline": [block.value for block in mapping.pipeline],
         "language": mapping.language,
+        "theme": mapping.theme,
         "engine_profile": mapping.engine_profile,
     }

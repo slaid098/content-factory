@@ -9,13 +9,11 @@ from ruamel.yaml.comments import CommentedMap
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString, SingleQuotedScalarString
 
 from content_factory.config.defaults import DEFAULT_CONFIG
-from content_factory.exceptions.errors import SettingsValidationError
 from content_factory.schemas.config.runtime import RuntimeConfig
 from content_factory.schemas.settings.api import (
     DeliverySettings,
     DownloadSettings,
     FilterSettings,
-    LanguageSettings,
     RunSettings,
     RuntimeSettings,
     SearchSettings,
@@ -40,14 +38,6 @@ def settings_from_runtime(
     run = _section(document, "run")
     session = _section(document, "session")
     return RuntimeSettings(
-        languages=tuple(
-            LanguageSettings(
-                code=code,
-                enabled=language.enabled,
-                stock_target=language.stock_target,
-            )
-            for code, language in runtime.languages.items()
-        ),
         run=RunSettings(
             batch=runtime.run.batch,
             interval=_duration_text(run, "interval", "run.interval"),
@@ -70,15 +60,13 @@ def settings_from_runtime(
 def apply_payload(
     document: CommentedMap,
     payload: RuntimeSettings,
-    current: RuntimeConfig,
 ) -> None:
     """Write editable values into the document, preserving everything else.
 
-    Raises:
-        SettingsValidationError: The payload adds, removes or repeats a
-            language. Languages are only switched and retargeted.
+    The legacy ``languages`` block of the file is left untouched: it is no
+    longer an editable source of the language catalog and is only read by the
+    one-shot database backfill.
     """
-    _check_languages(payload, current)
     run = _ensure_map(document, "run")
     _set(run, "batch", payload.run.batch)
     _set(run, "interval", payload.run.interval)
@@ -100,12 +88,6 @@ def apply_payload(
 
     delivery = _ensure_map(document, "delivery")
     _set(delivery, "max_count", payload.delivery.max_count)
-
-    languages = _ensure_map(document, "languages")
-    for language in payload.languages:
-        section = _ensure_map(languages, language.code)
-        _set(section, "enabled", language.enabled)
-        _set(section, "stock_target", language.stock_target)
 
 
 def _set(section: CommentedMap, key: str, value: object) -> None:
@@ -135,30 +117,7 @@ def editable_keys_missing(
         section = _section(document, name)
         if section is None or any(key not in section for key in keys):
             return True
-    languages = _section(document, "languages")
-    if languages is None:
-        return True
-    for language in payload.languages:
-        section = languages.get(language.code)
-        if not isinstance(section, Mapping):
-            return True
-        if "enabled" not in section or "stock_target" not in section:
-            return True
     return False
-
-
-def _check_languages(payload: RuntimeSettings, current: RuntimeConfig) -> None:
-    """Reject language additions, removals and duplicates."""
-    requested = [language.code for language in payload.languages]
-    if len(set(requested)) != len(requested):
-        raise SettingsValidationError("языки не должны повторяться")
-    existing = set(current.languages)
-    unknown = sorted(set(requested) - existing)
-    if unknown:
-        raise SettingsValidationError(f"неизвестный язык: {', '.join(unknown)}")
-    removed = sorted(existing - set(requested))
-    if removed:
-        raise SettingsValidationError(f"язык нельзя удалить: {', '.join(removed)}")
 
 
 def _section(document: Mapping[str, Any], name: str) -> Mapping[str, Any] | None:

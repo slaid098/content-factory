@@ -120,9 +120,18 @@ def _read_uniq(raw: object) -> tuple[UniqMapping, ...]:
                 language=_language(item, profile_id),
                 engine_profile=_engine_profile(item, profile_id),
                 pipeline=pipeline,
+                theme=_theme(item, profile_id),
             )
         )
     return tuple(uniq)
+
+
+def _theme(item: dict[str, Any], profile_id: str) -> str:
+    """Read the explicit theme of a uniq profile, defaulting to service."""
+    raw = item.get("theme", item.get("niche", "uniq"))
+    if not isinstance(raw, str) or not raw.strip():
+        raise ProfileSplitError(f"у uniq-профиля {profile_id} пустая theme")
+    return raw.strip()
 
 
 def _read_split(raw: object, source_profile_id: str) -> SplitMapping:

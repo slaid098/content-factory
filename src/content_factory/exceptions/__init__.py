@@ -2,6 +2,10 @@
 
 from content_factory.exceptions.errors import (
     ArchiveTooLargeError,
+    CatalogConflictError,
+    CatalogError,
+    CatalogNotFoundError,
+    CatalogValidationError,
     ConfigError,
     ContentFactoryError,
     DeliveryBusyError,
@@ -38,6 +42,10 @@ from content_factory.exceptions.titles import (
 
 __all__ = [
     "ArchiveTooLargeError",
+    "CatalogConflictError",
+    "CatalogError",
+    "CatalogNotFoundError",
+    "CatalogValidationError",
     "ComfyError",
     "ConfigError",
     "ContentFactoryError",

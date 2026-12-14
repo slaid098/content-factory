@@ -8,11 +8,16 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class LanguageStockResponse(BaseModel):
-    """Stock position of one language in the API response."""
+    """Stock position of one language in the API response.
+
+    ``label`` is the display title from the language catalog, so the UI never
+    keeps a second list of language names.
+    """
 
     model_config = ConfigDict(frozen=True)
 
     language: str
+    label: str
     stock: int
     target: int
     deficit: int
@@ -27,6 +32,7 @@ class GeneralStockResponse(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     language: str
+    label: str
     stock: int = Field(ge=0)
     target: int
 

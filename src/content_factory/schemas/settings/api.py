@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from content_factory.constants import LANGUAGE_CODE_RE
 from content_factory.exceptions.errors import ConfigError
 from content_factory.utils.duration import parse_duration
 
@@ -21,16 +20,6 @@ def _duration_text(value: str) -> str:
     if seconds <= 0:
         raise ValueError("длительность должна быть больше нуля")
     return normalized
-
-
-class LanguageSettings(BaseModel):
-    """Editable fields of one configured language."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
-
-    code: str = Field(pattern=LANGUAGE_CODE_RE.pattern)
-    enabled: bool
-    stock_target: int = Field(ge=0, le=100_000)
 
 
 class RunSettings(BaseModel):
@@ -110,12 +99,13 @@ class RuntimeSettings(BaseModel):
 
     Only fields exposed by the API live here. Captcha, alerts, stage pauses,
     ``run.pause_between_languages`` and supplier environment settings stay out
-    of the request and response.
+    of the request and response. Languages are no longer a part of this slice:
+    the theme and language catalogs live in the database and are edited
+    through their own endpoints.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    languages: tuple[LanguageSettings, ...]
     run: RunSettings
     session: SessionSettings
     search: SearchSettings

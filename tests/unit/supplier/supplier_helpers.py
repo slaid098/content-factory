@@ -8,7 +8,9 @@ from datetime import datetime
 from pathlib import Path
 
 from content_factory.config.settings import SupplierSettings
+from content_factory.constants import DB_DIR, DB_FILENAME, language_label
 from content_factory.db.connection import connect
+from content_factory.db.profiles import insert_language, update_language_target
 from content_factory.schemas.config.runtime import (
     AlertsConfig,
     CaptchaConfig,
@@ -22,6 +24,7 @@ from content_factory.schemas.config.runtime import (
     SearchConfig,
     SessionConfig,
 )
+from content_factory.schemas.profiles.registry import LanguageEntry
 from content_factory.schemas.supplier.settings import SupplierConfig
 from content_factory.schemas.supplier.video import Video, VideoMetadata
 
@@ -154,6 +157,24 @@ def seed_cycle(
                 for index, query in enumerate(queries, start=1)
             ],
         )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def seed_general_languages(
+    data_dir: Path,
+    targets: dict[str, int] | None = None,
+) -> None:
+    """Add General languages to the catalog for supplier tick tests."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        for code, target in (targets or {"ru": 100}).items():
+            insert_language(
+                connection,
+                LanguageEntry(code=code, title=language_label(code), stock_target=target),
+            )
+            update_language_target(connection, code, target)
         connection.commit()
     finally:
         connection.close()

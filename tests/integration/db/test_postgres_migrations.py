@@ -91,6 +91,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0023",
             "0024",
             "0025",
+            "0026",
         )
     finally:
         first.close()
@@ -124,6 +125,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0023",
             "0024",
             "0025",
+            "0026",
         )
     finally:
         second.close()

@@ -24,7 +24,9 @@ import yaml
 from loguru import logger
 
 from content_factory.constants import PROFILES_DIR
+from content_factory.db.errors import DatabaseError
 from content_factory.exceptions.errors import (
+    CatalogValidationError,
     ProfileExistsError,
     ProfileStorageError,
     ProfileValidationError,
@@ -38,12 +40,17 @@ from content_factory.schemas.profiles.registry import (
     ProfileType,
 )
 from content_factory.services import production
+from content_factory.services.catalog import validate_values
 from content_factory.services.generator import (
     load_profile,
     load_uniq_profile,
     validate_background,
 )
-from content_factory.services.profiles.registry import get_profile, is_safe_profile_id
+from content_factory.services.profiles.registry import (
+    get_profile,
+    index_profile,
+    is_safe_profile_id,
+)
 from content_factory.utils.profiles import (
     read_profile_delivery,
     read_profile_identity,
@@ -142,6 +149,7 @@ def create_profile(data_dir: Path, request: ProfileCreateRequest) -> ProfileInfo
     final_dir = profiles_root / category / name
     if final_dir.exists():
         raise ProfileExistsError(f"профиль уже существует: {profile_id}")
+    _require_catalog(data_dir, request)
 
     data = _profile_data(request, profile_id)
     _validate_font_names(request, profile_id)
@@ -168,9 +176,31 @@ def create_profile(data_dir: Path, request: ProfileCreateRequest) -> ProfileInfo
 
     logger.bind(profile_id=profile_id).info("Создан профиль {}", profile_id)
     try:
+        index_profile(data_dir, profile_id)
+    except (OSError, DatabaseError, ProfileError) as ex:
+        shutil.rmtree(final_dir, ignore_errors=True)
+        raise ProfileStorageError(
+            f"не удалось записать профиль {profile_id} в реестр: {ex}"
+        ) from ex
+    try:
         return get_profile(data_dir, profile_id)
     except ProfileError as ex:
         raise ProfileStorageError(f"созданный профиль не читается: {profile_id}") from ex
+
+
+def _require_catalog(data_dir: Path, request: ProfileCreateRequest) -> None:
+    """Reject a theme or a language that is not in the catalogs.
+
+    Raises:
+        ProfileValidationError: The theme or the language is not added.
+        ProfileStorageError: The catalogs cannot be read.
+    """
+    try:
+        validate_values(data_dir, theme=request.theme, language=request.language)
+    except CatalogValidationError as ex:
+        raise ProfileValidationError(str(ex)) from ex
+    except (OSError, DatabaseError) as ex:
+        raise ProfileStorageError(f"не удалось проверить справочники профиля: {ex}") from ex
 
 
 def _profile_data(request: ProfileCreateRequest, profile_id: str) -> dict[str, Any]:

@@ -24,6 +24,7 @@ from tests.unit.common.profile_helpers import (
     add_profile,
     add_profile_video,
     make_programmatic_profile,
+    seed_catalog,
 )
 
 from content_factory.api.app import create_app
@@ -51,6 +52,17 @@ def data_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setenv("CONTENT_FACTORY_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("CONTENT_FACTORY_DELIVERY_TOKEN", _TOKEN)
     return tmp_path
+
+
+@pytest.fixture(autouse=True)
+def _general_languages(data_dir: Path) -> None:
+    """Stock and topics read the language catalog from the database."""
+    seed_catalog(
+        data_dir,
+        themes=(),
+        languages=("ru", "en"),
+        targets={"ru": 150, "en": 100},
+    )
 
 
 def _client() -> TestClient:
@@ -294,18 +306,35 @@ def test_delivery_returns_zip_with_stored_title_and_removes_stock(data_dir: Path
     stock = _client().get("/api/v1/stock").json()
     assert stock["languages"] == [
         {
+            "language": "en",
+            "label": "Английский",
+            "stock": 0,
+            "target": 100,
+            "deficit": 100,
+            "titled": 0,
+            "untitled": 0,
+            "video_bytes": 0,
+        },
+        {
             "language": "ru",
+            "label": "Русский",
             "stock": 1,
             "target": 150,
             "deficit": 149,
             "titled": 0,
             "untitled": 1,
             "video_bytes": 6,
-        }
+        },
     ]
 
 
 def test_stock_reports_general_videos_separately(data_dir: Path) -> None:
+    seed_catalog(
+        data_dir,
+        themes=(),
+        languages=("ru", "en"),
+        targets={"ru": 10, "en": 5},
+    )
     _write_config(
         data_dir,
         """
@@ -327,8 +356,8 @@ languages:
     body = _client().get("/api/v1/stock").json()
 
     assert body["general"] == [
-        {"language": "en", "stock": 0, "target": 5},
-        {"language": "ru", "stock": 2, "target": 10},
+        {"language": "en", "label": "Английский", "stock": 0, "target": 5},
+        {"language": "ru", "label": "Русский", "stock": 2, "target": 10},
     ]
     assert [row["language"] for row in body["general"]] == [
         row["language"] for row in body["languages"]
@@ -660,7 +689,7 @@ def test_delivery_with_query_without_matches_returns_204(data_dir: Path) -> None
 def test_delivery_with_query_and_broken_database_returns_204(data_dir: Path) -> None:
     source = touch_mp4(data_dir / CONTENT_DIR / "ru" / ("a" * 64 + ".mp4"))
     db_path = data_dir / "db" / "db.sqlite3"
-    db_path.parent.mkdir(parents=True)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
     db_path.write_bytes(b"not a database")
 
     response = _post(_client(), query="курятник")

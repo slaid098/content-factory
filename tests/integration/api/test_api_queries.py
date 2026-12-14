@@ -6,7 +6,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from tests.unit.common.delivery_helpers import add_downloaded_video, touch_mp4, touch_photo
-from tests.unit.common.profile_helpers import add_profile, add_profile_video
+from tests.unit.common.profile_helpers import add_profile, add_profile_video, seed_catalog
 
 from content_factory.api.app import create_app
 from content_factory.constants import CONTENT_DIR, QUERIES_DIR
@@ -24,6 +24,17 @@ def data_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setenv("CONTENT_FACTORY_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("CONTENT_FACTORY_DELIVERY_TOKEN", _TOKEN)
     return tmp_path
+
+
+@pytest.fixture(autouse=True)
+def _general_languages(data_dir: Path) -> None:
+    """Queries are allowed only for languages added to the catalog."""
+    seed_catalog(
+        data_dir,
+        themes=(),
+        languages=("ru", "en"),
+        targets={"ru": 150, "en": 100},
+    )
 
 
 def _client() -> TestClient:
@@ -168,24 +179,16 @@ def test_queries_without_file_returns_database_queries(data_dir: Path) -> None:
     }
 
 
-def test_queries_without_database_returns_zero_counts(data_dir: Path) -> None:
+def test_queries_with_unreadable_database_reject_unknown_language(data_dir: Path) -> None:
     _write_queries(data_dir, "первый\nвторой\n")
     db_path = data_dir / "db" / "db.sqlite3"
-    db_path.parent.mkdir(parents=True)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
     db_path.write_bytes(b"not a database")
 
     response = _get(_client(), "/api/v1/content/queries?language=ru")
 
-    assert response.status_code == 200
-    assert response.json() == {
-        "language": "ru",
-        "queries": [
-            {"query": "первый", "count": 0, "in_file": True},
-            {"query": "второй", "count": 0, "in_file": True},
-        ],
-        "unclassified": 0,
-        "total": 0,
-    }
+    assert response.status_code == 422
+    assert response.json() == {"detail": "unknown language"}
 
 
 def test_queries_allows_configured_disabled_language(data_dir: Path) -> None:

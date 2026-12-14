@@ -113,10 +113,8 @@ languages:
     body = response.json()
     assert body["run"]["interval"] == "90m"
     assert body["run"]["max_duration"] == "45m"
-    assert body["languages"] == [
-        {"code": "ru", "enabled": False, "stock_target": 7},
-        {"code": "en", "enabled": True, "stock_target": 8},
-    ]
+    assert "languages" not in body
+    assert "stock_target: 7" in config_path(data_dir).read_text(encoding="utf-8")
 
 
 def test_get_broken_config_returns_500(data_dir: Path) -> None:
@@ -256,24 +254,6 @@ languages:
         settings_body(download={"workers": 9}),
         settings_body(delivery={"max_count": 0}),
         settings_body(delivery={"max_count": 301}),
-        settings_body(
-            languages=[
-                {"code": "ru", "enabled": True, "stock_target": -1},
-                {"code": "en", "enabled": False, "stock_target": 100},
-            ]
-        ),
-        settings_body(
-            languages=[
-                {"code": "ru", "enabled": 1, "stock_target": 150},
-                {"code": "en", "enabled": False, "stock_target": 100},
-            ]
-        ),
-        settings_body(
-            languages=[
-                {"code": "ru", "enabled": True, "stock_target": 100001},
-                {"code": "en", "enabled": False, "stock_target": 100},
-            ]
-        ),
     ],
 )
 def test_apply_rejects_invalid_values(data_dir: Path, body: dict[str, object]) -> None:
@@ -288,32 +268,32 @@ def test_apply_rejects_invalid_values(data_dir: Path, body: dict[str, object]) -
     assert list(path.parent.glob("config.yaml.bak-*")) == []
 
 
-@pytest.mark.parametrize(
-    "languages",
-    [
-        [
-            {"code": "ru", "enabled": True, "stock_target": 150},
-            {"code": "de", "enabled": True, "stock_target": 100},
-        ],
-        [{"code": "ru", "enabled": True, "stock_target": 150}],
-        [
-            {"code": "ru", "enabled": True, "stock_target": 150},
-            {"code": "ru", "enabled": False, "stock_target": 100},
-        ],
-    ],
-)
-def test_apply_rejects_language_changes(
-    data_dir: Path,
-    languages: list[dict[str, object]],
-) -> None:
-    _get(_client(), "/api/v1/content/settings")
-    path = config_path(data_dir)
+def test_apply_leaves_the_legacy_languages_block_untouched(data_dir: Path) -> None:
+    path = write_config(
+        data_dir,
+        """
+run:
+  batch: 20
+  interval: "15m"
+  max_duration: "45m"
+languages:
+  ru:
+    enabled: true
+    stock_target: 150
+  en:
+    enabled: false
+    stock_target: 100
+""",
+    )
     original = path.read_text(encoding="utf-8")
 
-    response = _put(_client(), settings_body(languages=languages))
+    response = _put(_client(), settings_body(run={"batch": 25}))
 
-    assert response.status_code == 422
-    assert path.read_text(encoding="utf-8") == original
+    assert response.status_code == 200
+    updated = path.read_text(encoding="utf-8")
+    assert "  batch: 25" in updated
+    assert "  en:\n    enabled: false\n    stock_target: 100\n" in updated
+    assert updated.count("languages:") == original.count("languages:") == 1
 
 
 def test_apply_rejects_max_duration_below_pause(data_dir: Path) -> None:

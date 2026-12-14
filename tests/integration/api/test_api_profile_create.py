@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from tests.unit.common.profile_helpers import seed_catalog
 from tests.unit.generator.helpers import SHARED_WORKFLOW
 
 from content_factory.api.app import create_app
@@ -32,6 +33,16 @@ def data_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setenv("CONTENT_FACTORY_DELIVERY_TOKEN", _TOKEN)
     monkeypatch.setenv("GENERATOR_OUTPUT_DIR", str(tmp_path / "generated"))
     return tmp_path
+
+
+@pytest.fixture(autouse=True)
+def _catalog(data_dir: Path) -> None:
+    """Profile creation accepts only themes and languages from the catalog."""
+    seed_catalog(
+        data_dir,
+        themes=("auto", "dating", "posts", "psychology", "script", "uniq"),
+        languages=("ru",),
+    )
 
 
 def _client() -> TestClient:

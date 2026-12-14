@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 from tests.unit.common.settings_helpers import config_path, settings_payload, write_config
 
 from content_factory.config.runtime import load_runtime_config
@@ -281,15 +282,15 @@ def test_apply_keeps_unedited_sections_and_comments(tmp_path: Path) -> None:
         ],
     ],
 )
-def test_apply_rejects_language_changes(
+def test_apply_leaves_language_changes_to_the_catalog(
     tmp_path: Path,
     languages: list[dict[str, object]],
 ) -> None:
     path = _seed(tmp_path)
     original = path.read_text(encoding="utf-8")
 
-    with pytest.raises(SettingsValidationError):
-        apply_settings(tmp_path, settings_payload(languages=languages))
+    with pytest.raises(ValidationError):
+        settings_payload(languages=languages)
 
     assert path.read_text(encoding="utf-8") == original
 
@@ -408,7 +409,7 @@ def test_apply_empty_file_writes_every_editable_key(tmp_path: Path) -> None:
 
     assert result.changed is True
     text = path.read_text(encoding="utf-8")
-    for key in ("batch", "max_queries", "scrolls", "max_count", "stock_target", "workers"):
+    for key in ("batch", "max_queries", "scrolls", "max_count", "workers"):
         assert key in text
 
 

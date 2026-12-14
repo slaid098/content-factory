@@ -588,7 +588,7 @@ def test_step_routes_without_a_configured_token_return_503(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    add_profile(data_dir, "dating", "profile_1")
     monkeypatch.delenv("CONTENT_FACTORY_DELIVERY_TOKEN")
+    add_profile(data_dir, "dating", "profile_1")
 
     assert _get(_client()).status_code == 503

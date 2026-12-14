@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from tests.unit.common.delivery_helpers import add_title
+from tests.unit.common.profile_helpers import seed_catalog
 
 from content_factory.api.app import create_app
 from content_factory.db.connection import connect
@@ -24,6 +25,12 @@ def _touch(path: Path) -> None:
 
 def _client() -> TestClient:
     return TestClient(create_app())
+
+
+@pytest.fixture(autouse=True)
+def _general_language(tmp_path: Path) -> None:
+    """The stock catalog now comes from the database, not the config file."""
+    seed_catalog(tmp_path, themes=(), languages=("ru",), targets={"ru": 150})
 
 
 def test_stock_returns_enabled_languages_and_state(
@@ -61,6 +68,7 @@ def test_stock_returns_enabled_languages_and_state(
     assert body["languages"] == [
         {
             "language": "ru",
+            "label": "Русский",
             "stock": 2,
             "target": 150,
             "deficit": 148,
@@ -159,7 +167,6 @@ def test_stock_survives_unreadable_titles_database(
     assert row["stock"] == 1
     assert row["titled"] == 0
     assert row["untitled"] == 1
-    assert not (tmp_path / "db").exists()
 
 
 def test_stock_without_data_directory_is_empty_and_read_only(
@@ -173,17 +180,7 @@ def test_stock_without_data_directory_is_empty_and_read_only(
 
     assert response.status_code == 200
     body = response.json()
-    assert body["languages"] == [
-        {
-            "language": "ru",
-            "stock": 0,
-            "target": 150,
-            "deficit": 150,
-            "titled": 0,
-            "untitled": 0,
-            "video_bytes": 0,
-        },
-    ]
+    assert body["languages"] == []
     assert body["last_production_at"] is None
     assert body["captcha_streak"] == 0
     assert not data_dir.exists()
@@ -194,6 +191,7 @@ def test_stock_reads_targets_from_existing_config(
     tmp_path: Path,
 ) -> None:
     monkeypatch.setenv("CONTENT_FACTORY_DATA_DIR", str(tmp_path))
+    seed_catalog(tmp_path, themes=(), languages=("ru", "en"), targets={"ru": 4, "en": 3})
     config = tmp_path / "config" / "config.yaml"
     config.parent.mkdir(parents=True)
     config.write_text(
@@ -216,6 +214,7 @@ languages:
     assert response.json()["languages"] == [
         {
             "language": "en",
+            "label": "Английский",
             "stock": 0,
             "target": 3,
             "deficit": 3,
@@ -225,6 +224,7 @@ languages:
         },
         {
             "language": "ru",
+            "label": "Русский",
             "stock": 1,
             "target": 4,
             "deficit": 3,

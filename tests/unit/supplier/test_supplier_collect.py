@@ -10,6 +10,7 @@ from tests.unit.supplier.supplier_helpers import (
     make_runtime,
     make_supplier_settings,
     seed_cycle,
+    seed_general_languages,
 )
 
 from content_factory.config.settings import Settings
@@ -37,6 +38,12 @@ from content_factory.services.supplier.repository import Repository
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 _DB = Path("db") / "db.sqlite3"
+
+
+@pytest.fixture(autouse=True)
+def _catalog(tmp_path: Path) -> None:
+    """General production needs at least one language in the catalog."""
+    seed_general_languages(tmp_path)
 
 
 class FakePage:
@@ -268,6 +275,7 @@ def test_oldest_executed_cycle_does_not_hide_the_next_one(
             "en": LanguageConfig(enabled=True, stock_target=50),
         }
     )
+    seed_general_languages(tmp_path, {"en": 50})
 
     result = _collect(tmp_path, monkeypatch, FakeMcp(), runtime=runtime)
 

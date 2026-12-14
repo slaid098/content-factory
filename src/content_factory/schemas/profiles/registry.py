@@ -45,13 +45,51 @@ class ProfileIdentity:
 
 
 @dataclass(frozen=True, slots=True)
+class ThemeEntry:
+    """One theme of the catalog."""
+
+    code: str
+    title: str
+
+
+@dataclass(frozen=True, slots=True)
+class LanguageEntry:
+    """One language added to the system with its General stock target."""
+
+    code: str
+    title: str
+    stock_target: int
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryProfile:
+    """One row of the profile registry, without YAML-backed fields."""
+
+    profile_id: str
+    name: str
+    language: str
+    theme: str
+    profile_type: ProfileType
+    method: ProductionMethod
+    pipeline: tuple[PipelineBlock, ...]
+    deliverable: bool
+
+    @property
+    def category(self) -> str:
+        """Return the first segment of the profile id."""
+        return self.profile_id.split("/", 1)[0]
+
+
+@dataclass(frozen=True, slots=True)
 class ProfileInfo:
     """Profile fields needed to plan production and count its stock.
 
-    The registry reads only ``profile.yaml``; prompts, fonts and appearance
-    cards are validated later by the method-specific loader. A profile has
-    exactly one ``profile_type`` and one ``method``; its ``pipeline`` lists
-    the flow blocks that may create work for it.
+    Identity, theme and language come from the database registry; the
+    directory of ``profile.yaml`` supplies recipes, prompts and assets, and
+    is always built as ``profiles/<profile_id>``. A profile has exactly one
+    ``profile_type`` and one ``method``; its ``pipeline`` lists the flow
+    blocks that may create work for it. ``niche`` keeps the public name of
+    the theme field for the API contract.
     """
 
     id: str
@@ -70,6 +108,8 @@ class ProfileInfo:
     height: int | None = None
     audio: bool = True
     engine_profile: str | None = None
+    deliverable: bool = True
+    language_title: str = ""
 
     @property
     def outputs(self) -> frozenset[ContentType]:
@@ -83,10 +123,13 @@ def content_type_of(profile_type: ProfileType) -> ContentType:
 
 
 __all__ = [
+    "LanguageEntry",
     "PipelineBlock",
     "ProfileIdentity",
     "ProfileInfo",
     "ProfileType",
     "ProductionMethod",
+    "RegistryProfile",
+    "ThemeEntry",
     "content_type_of",
 ]

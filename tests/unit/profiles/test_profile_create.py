@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 import yaml
 from pydantic import ValidationError
+from tests.unit.common.profile_helpers import seed_catalog
 from tests.unit.generator.helpers import SHARED_WORKFLOW
 
 from content_factory.exceptions.errors import (
@@ -23,6 +24,16 @@ from content_factory.services.profiles.create import create_profile
 
 _PROFILES = "profiles"
 _GENERATION_ID = "psychology/profile_new"
+
+
+@pytest.fixture(autouse=True)
+def catalogs(tmp_path: Path) -> None:
+    """Seed the themes and languages the creation matrix refers to."""
+    seed_catalog(
+        tmp_path,
+        themes=("posts", "psychology", "script", "uniq"),
+        languages=("ru",),
+    )
 
 
 def _shared_assets(data_dir: Path) -> None:

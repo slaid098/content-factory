@@ -6,14 +6,13 @@ from datetime import UTC, datetime
 
 from fastapi import APIRouter
 
-from content_factory.config.runtime import load_runtime_config
 from content_factory.config.settings import get_settings
-from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME
 from content_factory.schemas.stock.api import (
     GeneralStockResponse,
     LanguageStockResponse,
     StockResponse,
 )
+from content_factory.services.catalog import general_languages, language_titles
 from content_factory.services.stock.service import collect_stock
 
 stock_router = APIRouter()
@@ -21,15 +20,13 @@ stock_router = APIRouter()
 
 @stock_router.get("/stock", response_model=StockResponse)
 def get_stock() -> StockResponse:
-    """Return stock per enabled language and the production loop state."""
+    """Return stock per added language and the production loop state."""
     settings = get_settings()
-    runtime = load_runtime_config(
-        settings.data_dir / CONFIG_DIR / CONFIG_FILENAME,
-        seed=False,
-    )
+    languages = general_languages(settings.data_dir)
+    titles = language_titles(settings.data_dir)
     snapshot, state = collect_stock(
         settings.data_dir,
-        runtime.languages,
+        languages,
         now=datetime.now(UTC),
     )
     return StockResponse(
@@ -41,6 +38,7 @@ def get_stock() -> StockResponse:
         languages=tuple(
             LanguageStockResponse(
                 language=row.language,
+                label=titles.get(row.language, row.language.upper()),
                 stock=row.stock,
                 target=row.target,
                 deficit=row.deficit,
@@ -53,6 +51,7 @@ def get_stock() -> StockResponse:
         general=tuple(
             GeneralStockResponse(
                 language=row.language,
+                label=titles.get(row.language, row.language.upper()),
                 stock=row.stock,
                 target=row.target,
             )

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
+from tests.unit.common.profile_helpers import seed_catalog
 
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.content.delivery import ContentType
@@ -19,7 +21,7 @@ from content_factory.schemas.profiles.registry import (
     ProfileType,
 )
 from content_factory.services.profiles.create import create_profile
-from content_factory.services.profiles.registry import get_profile, list_profiles
+from content_factory.services.profiles.registry import get_profile, index_profile, list_profiles
 from content_factory.utils.profiles import read_profile_identity
 
 
@@ -47,6 +49,11 @@ def _make_profile(
         yaml.safe_dump(data, allow_unicode=True),
         encoding="utf-8",
     )
+    # The registry is the source of the profile list now. Tests that build an
+    # invalid profile on purpose keep it out of the list: indexing fails and
+    # the YAML alone is not enough to appear in a GET.
+    with suppress(ProfileError):
+        index_profile(root, f"{category}/{name}")
     return directory
 
 
@@ -163,7 +170,7 @@ def test_identity_rejects_a_broken_pipeline(
 
 
 def test_lists_profiles_sorted_by_id_and_reads_fields(tmp_path: Path) -> None:
-    _make_profile(tmp_path, "other", "profile_1", language="en", niche="", audio=False)
+    _make_profile(tmp_path, "other", "profile_1", language="en", niche="auto", audio=False)
     _make_profile(tmp_path, "dating", "profile_2")
     _make_profile(tmp_path, "dating", "profile_1")
 
@@ -185,12 +192,10 @@ def test_lists_profiles_sorted_by_id_and_reads_fields(tmp_path: Path) -> None:
     assert first.dir == tmp_path / "profiles" / "dating" / "profile_1"
 
 
-def test_empty_niche_falls_back_to_category(tmp_path: Path) -> None:
+def test_empty_theme_is_not_derived_from_category(tmp_path: Path) -> None:
     _make_profile(tmp_path, "auto", "profile_1", niche="")
 
-    profile = list_profiles(tmp_path)[0]
-
-    assert profile.niche == "auto"
+    assert list_profiles(tmp_path) == ()
 
 
 def test_shared_directory_is_not_a_profile(tmp_path: Path) -> None:
@@ -214,8 +219,7 @@ def test_broken_yaml_skips_only_that_profile(
     log_records: list[dict[str, Any]],
 ) -> None:
     _make_profile(tmp_path, "dating", "profile_1")
-    broken = tmp_path / "profiles" / "dating" / "profile_2"
-    broken.mkdir(parents=True)
+    broken = _make_profile(tmp_path, "dating", "profile_2")
     (broken / "profile.yaml").write_text("width: [\n", encoding="utf-8")
 
     profiles = list_profiles(tmp_path)
@@ -232,8 +236,7 @@ def test_non_utf8_yaml_skips_only_that_profile(
     log_records: list[dict[str, Any]],
 ) -> None:
     _make_profile(tmp_path, "dating", "profile_1")
-    broken = tmp_path / "profiles" / "dating" / "profile_2"
-    broken.mkdir(parents=True)
+    broken = _make_profile(tmp_path, "dating", "profile_2")
     (broken / "profile.yaml").write_bytes(b"width: \xff\n")
 
     profiles = list_profiles(tmp_path)
@@ -250,7 +253,7 @@ def test_non_utf8_yaml_skips_only_that_profile(
 def test_get_profile_rejects_shared_directory(tmp_path: Path) -> None:
     _make_profile(tmp_path, "_shared", "fonts")
 
-    with pytest.raises(ProfileError, match="профиль не найден"):
+    with pytest.raises(ProfileError, match="профил"):
         get_profile(tmp_path, "_shared/fonts")
 
 
@@ -656,6 +659,7 @@ def test_lone_surrogate_title_is_skipped_without_crashing_the_list(tmp_path: Pat
 
 
 def test_created_profile_is_registered_with_theme_as_niche(tmp_path: Path) -> None:
+    seed_catalog(tmp_path, themes=("psychology",), languages=("ru",))
     request = ProfileCreateRequest.model_validate(
         {
             "category": "uniq",

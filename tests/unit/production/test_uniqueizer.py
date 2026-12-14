@@ -33,6 +33,7 @@ from content_factory.db.sources import (
 )
 from content_factory.schemas.generator.uniqueizer import SourceCandidate
 from content_factory.services.profiles import list_profiles
+from content_factory.services.profiles.registry import index_profile
 from content_factory.services.uniqueizer import importer, intake, main
 from content_factory.services.uniqueizer.importer import import_profile, import_sources
 from content_factory.services.uniqueizer.intake import intake_sources
@@ -103,6 +104,7 @@ def _make_profile(data_dir: Path, profile_id: str) -> None:
         f"language: {_LANGUAGE}\nniche: {category}\n",
         encoding="utf-8",
     )
+    index_profile(data_dir, profile_id)
 
 
 def _db_path(data_dir: Path) -> Path:
@@ -609,7 +611,11 @@ def test_intake_returns_source_busy_without_touching_the_database(
         lock.release()
 
     assert (result.status, result.outcome, result.results) == ("source_busy", "source_busy", ())
-    assert not _db_path(tmp_path).exists()
+    connection = connect(_db_path(tmp_path))
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM source_items").fetchone()[0] == 0
+    finally:
+        connection.close()
 
 
 def test_intake_preflight_failure_keeps_source_rows(
@@ -643,7 +649,11 @@ def test_intake_without_uniq_profiles_is_a_successful_noop(tmp_path: Path) -> No
 
     assert (result.status, result.results) == ("done", ())
     assert result.outcome.startswith("done profiles=0")
-    assert not (data_dir / DB_DIR).exists()
+    connection = connect(_db_path(data_dir))
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM source_items").fetchone()[0] == 0
+    finally:
+        connection.close()
 
 
 def test_import_sources_skips_an_ambiguous_selected_profile(

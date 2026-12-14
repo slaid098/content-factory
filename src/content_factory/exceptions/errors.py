@@ -79,6 +79,22 @@ class ProfileStorageError(ContentFactoryError):
     """Raised when per-profile settings cannot be read or written."""
 
 
+class CatalogError(ContentFactoryError):
+    """A theme or language catalog operation cannot be performed."""
+
+
+class CatalogValidationError(CatalogError):
+    """A catalog value has an invalid code, title or target."""
+
+
+class CatalogNotFoundError(CatalogError):
+    """The requested theme or language is not in the catalog."""
+
+
+class CatalogConflictError(CatalogError):
+    """The value already exists or is still used by a profile."""
+
+
 class ProfilePreviewError(ContentFactoryError):
     """Raised when a profile preview frame cannot be extracted."""
 

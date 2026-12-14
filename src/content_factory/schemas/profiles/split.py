@@ -64,6 +64,7 @@ class UniqMapping:
     language: str
     engine_profile: str
     pipeline: tuple[PipelineBlock, ...]
+    theme: str = "uniq"
 
 
 @dataclass(frozen=True, slots=True)
