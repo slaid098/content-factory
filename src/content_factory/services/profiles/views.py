@@ -164,6 +164,7 @@ def _view(
         language=profile.language,
         language_label=language_label(profile.language),
         niche=profile.niche,
+        theme=profile.niche,
         title=profile.title,
         summary=profile.summary,
         cards=cards,

@@ -1,0 +1,311 @@
+"""Profile creation API: 201, conflict, validation and uniq multiplicity."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from tests.unit.generator.helpers import SHARED_WORKFLOW
+
+from content_factory.api.app import create_app
+from content_factory.services.generator.profiles import load_profile
+
+_TOKEN = "delivery-secret"
+_PREFIX = "/api/v1/content/profiles"
+_GENERATION_ID = "psychology/profile_new"
+
+
+@pytest.fixture
+def data_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Point the app at a temporary data directory and configure a token."""
+    for name in (
+        "CONTENT_FACTORY_DATA_DIR",
+        "CONTENT_FACTORY_DELIVERY_TOKEN",
+        "GENERATOR_OUTPUT_DIR",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CONTENT_FACTORY_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("CONTENT_FACTORY_DELIVERY_TOKEN", _TOKEN)
+    monkeypatch.setenv("GENERATOR_OUTPUT_DIR", str(tmp_path / "generated"))
+    return tmp_path
+
+
+def _client() -> TestClient:
+    return TestClient(create_app())
+
+
+def _headers(token: str | None = _TOKEN) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"} if token is not None else {}
+
+
+def _post(
+    client: TestClient,
+    payload: dict[str, Any],
+    *,
+    token: str | None = _TOKEN,
+) -> httpx.Response:
+    return client.post(_PREFIX, json=payload, headers=_headers(token))
+
+
+def _shared_assets(data_dir: Path) -> None:
+    """Create the shared font and workflow the loaders resolve."""
+    fonts = data_dir / "profiles" / "_shared" / "fonts"
+    fonts.mkdir(parents=True, exist_ok=True)
+    (fonts / "arialbd.ttf").write_bytes(b"font")
+    workflows = data_dir / "profiles" / "_shared" / "workflows"
+    workflows.mkdir(parents=True, exist_ok=True)
+    (workflows / "video_gen_workflow.json").write_text(
+        json.dumps(SHARED_WORKFLOW),
+        encoding="utf-8",
+    )
+
+
+def _generation_payload(**overrides: Any) -> dict[str, Any]:
+    """Return a valid shorts/generation request."""
+    payload: dict[str, Any] = {
+        "profile_id": _GENERATION_ID,
+        "profile_type": "shorts",
+        "method": "generation",
+        "pipeline": ["generation", "text", "assembly"],
+        "language": "ru",
+        "theme": "psychology",
+        "count": 5,
+        "width": 512,
+        "height": 896,
+        "frames": 119,
+        "fps": 24,
+        "image": "ghcr.io/slaid099/video-gen-2:ltx-2.5",
+        "gpu": "L40S",
+        "max_cost": 1.0,
+        "looks": [
+            {
+                "id": "c01",
+                "age": 30,
+                "hair_color_text": "dark brown",
+                "pose_text": "standing still",
+            }
+        ],
+        "prompt_template": "A {age}-year-old woman, {hair_color_text}, {pose_text}.",
+        "font": "arialbd.ttf",
+        "text_prompt": "Сгенерируй текст карточки.",
+        "audio": False,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _uniq_payload(name: str) -> dict[str, Any]:
+    """Return a valid shorts/uniqueization request."""
+    return {
+        "category": "uniq",
+        "name": name,
+        "profile_type": "shorts",
+        "method": "uniqueization",
+        "pipeline": ["uniq", "qc", "assembly"],
+        "language": "ru",
+        "theme": "uniq",
+        "engine_profile": "uniq/segment-speed-v1",
+    }
+
+
+def _profile_dir(data_dir: Path, profile_id: str) -> Path:
+    category, name = profile_id.split("/", 1)
+    return data_dir / "profiles" / category / name
+
+
+def test_create_generation_profile_returns_201_and_derived_recipe(data_dir: Path) -> None:
+    _shared_assets(data_dir)
+
+    response = _post(_client(), _generation_payload())
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["id"] == _GENERATION_ID
+    assert body["category"] == "psychology"
+    assert body["name"] == "profile_new"
+    assert body["theme"] == "psychology"
+    assert body["niche"] == "psychology"
+    assert body["profile_type"] == "shorts"
+    assert body["method"] == "generation"
+    assert body["pipeline"] == ["generation", "text", "assembly"]
+    assert body["width"] == 512
+    assert body["height"] == 896
+    assert body["audio"] is False
+    assert body["stock"] == 0
+    assert str(data_dir) not in response.text
+    assert _TOKEN not in response.text
+
+    detail = _client().get(f"{_PREFIX}/{_GENERATION_ID}", headers=_headers())
+    assert detail.status_code == 200
+    assert detail.json()["production"] == [
+        {
+            "producer": "vast",
+            "type": "video",
+            "checks": [
+                {"name": "clef", "stage": "source"},
+                {"name": "mp4", "stage": "final"},
+            ],
+        }
+    ]
+    assert detail.json()["settings"]["text"]["font"] == "arialbd.ttf"
+    profile = load_profile(_GENERATION_ID, data_dir / "profiles")
+    assert profile.niche == "psychology"
+    assert [layer.producer for layer in profile.production] == ["vast"]
+
+
+def test_create_defaults_to_none_title_policy(data_dir: Path) -> None:
+    _shared_assets(data_dir)
+
+    created = _post(_client(), _generation_payload())
+    detail = _client().get(f"{_PREFIX}/{_GENERATION_ID}", headers=_headers())
+
+    assert created.status_code == 201
+    assert detail.status_code == 200
+    assert detail.json()["settings"]["delivery"] == {
+        "title_mode": "none",
+        "title": None,
+        "hashtags": [],
+    }
+
+
+def test_create_occupied_id_returns_409(data_dir: Path) -> None:
+    _shared_assets(data_dir)
+    client = _client()
+    first = _post(client, _generation_payload())
+
+    second = _post(client, _generation_payload())
+
+    assert first.status_code == 201
+    assert second.status_code == 409
+    assert second.json()["detail"] == "profile already exists"
+    assert client.get(f"{_PREFIX}/{_GENERATION_ID}", headers=_headers()).status_code == 200
+
+
+def test_create_requires_the_delivery_token(data_dir: Path) -> None:
+    response = _post(_client(), _generation_payload(), token=None)
+
+    assert response.status_code == 401
+    assert not _profile_dir(data_dir, _GENERATION_ID).exists()
+
+
+def test_create_returns_503_when_delivery_is_disabled(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CONTENT_FACTORY_DELIVERY_TOKEN")
+
+    response = _post(_client(), _generation_payload())
+
+    assert response.status_code == 503
+
+
+def test_create_several_uniqueization_profiles(data_dir: Path) -> None:
+    client = _client()
+
+    first = _post(client, _uniq_payload("first"))
+    second = _post(client, _uniq_payload("second"))
+
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert first.json()["theme"] == second.json()["theme"] == "uniq"
+    assert first.json()["pipeline"] == ["uniq", "qc", "assembly"]
+    listing = client.get(_PREFIX, headers=_headers())
+    assert [item["id"] for item in listing.json()["profiles"]] == [
+        "uniq/first",
+        "uniq/second",
+    ]
+    for name in ("first", "second"):
+        assert client.get(f"{_PREFIX}/uniq/{name}", headers=_headers()).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (
+            _generation_payload(profile_id="../escape/profile_new"),
+            "небезопасный",
+        ),
+        (
+            _generation_payload(profile_id="_shared/new_profile"),
+            "зарезервирован",
+        ),
+        (
+            _generation_payload(production=[{"producer": "vast"}]),
+            "production",
+        ),
+        (
+            _generation_payload(effects={"speed": 2}),
+            "effects",
+        ),
+        (
+            _generation_payload(font="../arialbd.ttf"),
+            "именем файла",
+        ),
+        (
+            _generation_payload(audio=True),
+            "audio",
+        ),
+        (
+            {
+                **_generation_payload(),
+                "profile_type": "posts",
+                "method": "generation",
+            },
+            "не поддержано",
+        ),
+    ],
+)
+def test_create_rejects_invalid_contract_without_a_directory(
+    data_dir: Path,
+    payload: dict[str, Any],
+    message: str,
+) -> None:
+    _shared_assets(data_dir)
+
+    response = _post(_client(), payload)
+
+    assert response.status_code == 422
+    assert message in response.text
+    assert not _profile_dir(data_dir, payload["profile_id"]).exists()
+    assert not [
+        path for path in (data_dir / "profiles").iterdir() if path.name.startswith(".staging-")
+    ]
+
+
+def test_create_rejects_a_broken_script_background(data_dir: Path) -> None:
+    _shared_assets(data_dir)
+    payload = {
+        "profile_id": "script/profile_new",
+        "profile_type": "shorts",
+        "method": "programmatic",
+        "pipeline": ["generation", "assembly"],
+        "language": "ru",
+        "theme": "script",
+        "width": 512,
+        "height": 896,
+        "frames": 60,
+        "fps": 24,
+        "looks": [{"id": "look-1", "age": 30}],
+        "audio": False,
+    }
+
+    response = _post(_client(), payload)
+
+    assert response.status_code == 422
+    assert "style" in response.text
+    assert not _profile_dir(data_dir, "script/profile_new").exists()
+
+
+def test_create_rejects_an_invalid_title_policy(data_dir: Path) -> None:
+    _shared_assets(data_dir)
+    payload = _generation_payload(delivery={"title": {"mode": "fixed"}})
+
+    response = _post(_client(), payload)
+
+    assert response.status_code == 422
+    assert "назван" in response.text
+    assert not _profile_dir(data_dir, _GENERATION_ID).exists()

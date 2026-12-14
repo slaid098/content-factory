@@ -3,13 +3,28 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from content_factory.constants import LANGUAGE_CODE_RE, NICHE_CODE_RE
 from content_factory.schemas.generator.run import RunStatus
+from content_factory.schemas.profiles.delivery import TitleMode
 from content_factory.schemas.profiles.registry import PipelineBlock, ProductionMethod, ProfileType
 from content_factory.schemas.steps.settings import StepMode
+
+_LANGUAGE_CODE = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, pattern=LANGUAGE_CODE_RE.pattern),
+]
+_NICHE_CODE = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, pattern=NICHE_CODE_RE.pattern),
+]
+_ID_PART = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+_PROFILE_ID = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=201)]
+_NON_EMPTY = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+_ENGINE_PROFILE = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class ProfileLastRun(BaseModel):
@@ -44,6 +59,7 @@ class ProfileResponse(BaseModel):
     language: str
     language_label: str
     niche: str
+    theme: str
     title: str | None = None
     summary: str | None = None
     cards: int | None = Field(default=None, ge=0)
@@ -242,6 +258,97 @@ class PromptCardResponse(BaseModel):
     overridden: bool
 
 
+class ProfileCreateTitle(BaseModel):
+    """Title policy of a profile sent by the creation client.
+
+    ``mode`` is mandatory inside an explicit block. The fields of another
+    mode are rejected by the shared delivery validator, not by this model.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mode: TitleMode
+    value: str | None = None
+    model: str | None = None
+    rules: str | None = None
+
+
+class ProfileCreateDelivery(BaseModel):
+    """Delivery policy of a profile sent by the creation client."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    title: ProfileCreateTitle | None = None
+    hashtags: tuple[str, ...] | None = None
+
+
+class ProfileCreateRequest(BaseModel):
+    """Body of ``POST /content/profiles``.
+
+    The client names the profile either by ``profile_id`` (``category/name``)
+    or by a separate ``category`` and ``name``. ``theme`` is the product topic
+    and is stored in the existing ``niche`` field of ``profile.yaml``; it is
+    never derived from the identifier.
+
+    The method parameters stay flat on purpose: a nested ``params`` block is
+    the recipe language of the external uniq engine and is rejected together
+    with ``production``, ``producer`` and every other unknown field.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    profile_id: _PROFILE_ID | None = None
+    category: _ID_PART | None = None
+    name: _ID_PART | None = None
+    profile_type: ProfileType
+    method: ProductionMethod
+    pipeline: tuple[PipelineBlock, ...]
+    language: _LANGUAGE_CODE
+    theme: _NICHE_CODE
+    engine_profile: _ENGINE_PROFILE | None = None
+    title: str | None = None
+    summary: str | None = None
+    delivery: ProfileCreateDelivery | None = None
+    count: int | None = Field(default=None, ge=1)
+    width: int | None = Field(default=None, ge=1)
+    height: int | None = Field(default=None, ge=1)
+    frames: int | None = Field(default=None, ge=1)
+    frames_jitter: int | None = Field(default=None, ge=0)
+    fps: int | None = Field(default=None, ge=1)
+    image: _NON_EMPTY | None = None
+    gpu: _NON_EMPTY | None = None
+    max_cost: float | None = Field(default=None, gt=0)
+    audio: bool | None = None
+    font: _NON_EMPTY | None = None
+    footer_font: _NON_EMPTY | None = None
+    prompt_template: str | None = None
+    text_prompt: str | None = None
+    negative_prompt: str | None = None
+    looks: tuple[dict[str, Any], ...] | None = None
+    look_overrides: dict[str, str] | None = None
+    workflow: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _check_identifier(self) -> ProfileCreateRequest:
+        """Require exactly one form of the profile identifier."""
+        if self.profile_id is not None:
+            if self.category is not None or self.name is not None:
+                raise ValueError("profile_id и category/name взаимоисключающие")
+            return self
+        if self.category is None or self.name is None:
+            raise ValueError("нужен profile_id или пара category и name")
+        return self
+
+    @property
+    def target_id(self) -> str:
+        """Return the requested ``category/name`` identifier."""
+        if self.profile_id is not None:
+            return self.profile_id
+        if self.category is None or self.name is None:  # pragma: no cover - validator guards it
+            raise ValueError("нужен profile_id или пара category и name")
+        return f"{self.category}/{self.name}"
+
+
 class ProfileUpdateRequest(BaseModel):
     """Partial update of the per-profile generation step settings.
 
@@ -270,6 +377,9 @@ __all__ = [
     "LanguageOption",
     "ProductionCheck",
     "ProductionStep",
+    "ProfileCreateDelivery",
+    "ProfileCreateRequest",
+    "ProfileCreateTitle",
     "ProfileDeliverySettings",
     "ProfileDetailResponse",
     "ProfileLastRun",

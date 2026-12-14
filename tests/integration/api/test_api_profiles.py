@@ -151,6 +151,7 @@ def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path)
         "language": "en",
         "language_label": "Английский",
         "niche": "auto",
+        "theme": "auto",
         "title": None,
         "summary": None,
         "cards": None,

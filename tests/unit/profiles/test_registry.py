@@ -10,6 +10,7 @@ import yaml
 
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.content.delivery import ContentType
+from content_factory.schemas.profiles.api import ProfileCreateRequest
 from content_factory.schemas.profiles.delivery import DeliveryInfo, TitleConfig, TitleMode
 from content_factory.schemas.profiles.registry import (
     PipelineBlock,
@@ -17,6 +18,7 @@ from content_factory.schemas.profiles.registry import (
     ProfileInfo,
     ProfileType,
 )
+from content_factory.services.profiles.create import create_profile
 from content_factory.services.profiles.registry import get_profile, list_profiles
 from content_factory.utils.profiles import read_profile_identity
 
@@ -651,3 +653,26 @@ def test_lone_surrogate_title_is_skipped_without_crashing_the_list(tmp_path: Pat
     profiles = list_profiles(tmp_path)
 
     assert [profile.id for profile in profiles] == ["dating/profile_1"]
+
+
+def test_created_profile_is_registered_with_theme_as_niche(tmp_path: Path) -> None:
+    request = ProfileCreateRequest.model_validate(
+        {
+            "category": "uniq",
+            "name": "shorts_ru",
+            "profile_type": "shorts",
+            "method": "uniqueization",
+            "pipeline": ["uniq", "qc", "assembly"],
+            "language": "ru",
+            "theme": "psychology",
+            "engine_profile": "uniq/segment-speed-v1",
+        }
+    )
+
+    created = create_profile(tmp_path, request)
+    listed = list_profiles(tmp_path)
+
+    assert created.niche == "psychology"
+    assert [profile.id for profile in listed] == ["uniq/shorts_ru"]
+    assert listed[0].niche == "psychology"
+    assert get_profile(tmp_path, "uniq/shorts_ru").engine_profile == "uniq/segment-speed-v1"

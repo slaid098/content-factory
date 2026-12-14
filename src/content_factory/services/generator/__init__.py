@@ -1,6 +1,6 @@
-"""Dating and overlay batch generator service capsule."""
+"""Dating and overlay batch generator service capsule."""  # isort: skip_file
 
-# isort: skip_file
+from content_factory.services.generator.background import validate_background
 from content_factory.services.generator.media import probe as probe
 from content_factory.services.generator.overlay_batch import generate_overlays
 from content_factory.services.generator.overlay_cli import main as overlay_main
@@ -25,6 +25,6 @@ __all__ = (
     "choose_run_id", "destroy_verified", "generate_batch", "generate_overlay",
     "generate_overlays", "load_generation_profiles", "load_profile", "load_uniq_profile",
     "make_assembly_handler", "make_text_handler", "overlay_main", "parse_names", "plan_batch",
-    "profile_identity", "profile_slug", "publish_photo", "read_profile_cursor", "tick",
-    "validate_count", "write_report",
+    "profile_identity", "profile_slug", "publish_photo", "tick", "validate_background",
+    "read_profile_cursor", "validate_count", "write_report",
 )  # fmt: skip
