@@ -15,7 +15,7 @@ import pytest
 from loguru import logger
 from tests.unit.common.delivery_helpers import add_title
 from tests.unit.common.profile_helpers import add_profile
-from tests.unit.generator.helpers import make_uniq_profile
+from tests.unit.generator.helpers import make_programmatic_profile, make_uniq_profile
 from tests.unit.production import uniq_fake
 
 from content_factory.config.settings import get_settings
@@ -30,7 +30,9 @@ from content_factory.constants import (
     UNIQUE_DIR,
 )
 from content_factory.db import generator_runs, uniq
+from content_factory.db import uniq_qc as uniq_qc_store
 from content_factory.db.connection import connect
+from content_factory.db.errors import DatabaseError
 from content_factory.db.lock import (
     GENERATOR_LOCK,
     SOURCE_IMPORT_LOCK,
@@ -49,6 +51,7 @@ from content_factory.flows.text_batch import flow as text_module
 from content_factory.flows.text_batch.flow import text_batch
 from content_factory.flows.uniq_batch import batch as batch_module
 from content_factory.flows.uniq_batch.flow import uniq_batch
+from content_factory.flows.uniq_qc.flow import uniq_qc
 from content_factory.flows.uniq_shadow.flow import uniq_shadow
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.generator.journal import RUN_KIND_UNIQ
@@ -56,6 +59,7 @@ from content_factory.schemas.generator.uniqueizer import SourceCandidate
 from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings
 from content_factory.services.generator import postprocess
 from content_factory.services.production import uniq as uniq_production
+from content_factory.services.production import uniq_qc as uniq_qc_service
 from content_factory.services.steps import service
 from content_factory.services.stock import sync_stock
 
@@ -84,6 +88,27 @@ def _measured_frames(monkeypatch: pytest.MonkeyPatch) -> None:
         "probe_media",
         lambda path, **kwargs: SimpleNamespace(frames=119),
     )
+
+
+@pytest.fixture(autouse=True)
+def _measured_media(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give the QC probe consistent facts for the fake sources and copies."""
+
+    def probe(path: Path, **kwargs: Any) -> SimpleNamespace:
+        del kwargs
+        return SimpleNamespace(
+            path=path,
+            frames=119,
+            duration=5.0,
+            width=1080,
+            height=1920,
+            has_video=True,
+            has_audio=False,
+            size=path.stat().st_size,
+        )
+
+    monkeypatch.setattr(uniq_qc_service, "probe_media", probe)
+    monkeypatch.setattr(uniq_qc_service, "_ffprobe_available", lambda: True)
 
 
 @pytest.fixture(autouse=True)
@@ -237,6 +262,11 @@ def _outcome(result: str) -> dict[str, str]:
     return dict(part.split("=", 1) for part in result.split() if "=" in part)
 
 
+def _run_qc(profile: str = _PROFILE) -> str:
+    """Run one manual QC tick for *profile*."""
+    return uniq_qc.fn(profile)
+
+
 def _failed_item(data_dir: Path, *, profile_id: str = _PROFILE) -> None:
     """Insert one closed uniq run with a terminal failed item."""
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
@@ -324,7 +354,7 @@ def test_batch_renders_only_auto_profiles_into_its_own_root(
     result = uniq_batch.fn(_PROFILE, 1)
 
     run = _outcome(result)
-    assert run["status"] == "done"
+    assert run["status"] == "retry"
     assert run["generated"] == "1"
     root = tmp_path / "uniq"
     run_dir = root / "ru" / _SLUG / run["run"]
@@ -339,12 +369,14 @@ def test_batch_renders_only_auto_profiles_into_its_own_root(
         cursor = uniq.get_uniq_cursor(connection, "ru", _PROFILE)
         source_row = get_source(connection, source.relative_to(tmp_path).as_posix())
         claims = uniq.list_claims(connection, _PROFILE)
+        items = generator_runs.list_items(connection, run["run"])
     finally:
         connection.close()
     assert row is not None
     assert cursor == source.relative_to(tmp_path).as_posix()
     assert source_row is not None and source_row.use_count == 1
     assert [claim.status for claim in claims] == [uniq.COMPLETED]
+    assert [item.status for item in items] == [generator_runs.QC_PENDING]
 
 
 def test_canary_copy_gets_frames_and_reaches_stock_after_text_and_assembly(
@@ -359,8 +391,9 @@ def test_canary_copy_gets_frames_and_reaches_stock_after_text_and_assembly(
 
     result = uniq_batch.fn(_PROFILE, 1)
     outcome = _outcome(result)
-    assert outcome["status"] == "done"
+    assert outcome["status"] == "retry"
     run_id = outcome["run"]
+    assert _run_qc().startswith("qc:passed=1")
 
     connection = connect(tmp_path / DB_DIR / DB_FILENAME)
     try:
@@ -437,8 +470,9 @@ def test_canary_copy_without_text_reaches_stock_after_assembly(
 
     result = uniq_batch.fn(_PROFILE, 1)
     outcome = _outcome(result)
-    assert outcome["status"] == "done"
+    assert outcome["status"] == "retry"
     run_id = outcome["run"]
+    assert _run_qc().startswith("qc:passed=1")
 
     connection = connect(tmp_path / DB_DIR / DB_FILENAME)
     try:
@@ -482,6 +516,157 @@ def test_canary_copy_without_text_reaches_stock_after_assembly(
     assert done.final_path == str(tmp_path / "uniq" / "ru" / _SLUG / run_id / "final" / item.file)
 
 
+def test_qc_selects_only_uniq_profiles_with_a_qc_block(
+    tmp_path: Path,
+) -> None:
+    """Generation, programmatic and a uniq profile without ``qc`` stay out."""
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    make_uniq_profile(
+        tmp_path / PROFILES_DIR,
+        "uniq/shorts_en",
+        pipeline=["uniq", "assembly"],
+    )
+    add_profile(tmp_path, name="profile_2")
+    make_programmatic_profile(tmp_path / PROFILES_DIR, "script/shorts_ru")
+
+    profiles = uniq_qc_service.qc_profiles(tmp_path)
+
+    assert [profile.id for profile in profiles] == ["uniq/shorts_ru"]
+
+
+def test_qc_quality_failure_returns_the_claim_and_item_to_the_producer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replaced MP4 never reaches the text queue and starts a new render."""
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    source = _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    outcome = _outcome(uniq_batch.fn(_PROFILE, 1))
+    published = (
+        tmp_path
+        / "uniq"
+        / "ru"
+        / _SLUG
+        / outcome["run"]
+        / "source"
+        / f"{_SLUG}_{outcome['run']}_001_uniq.mp4"
+    )
+    published.write_bytes(b"replaced after commit")
+
+    assert "retried=1" in _run_qc()
+
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        qc = uniq_qc_store.read_qc(
+            connection,
+            _PROFILE,
+            source.relative_to(tmp_path).as_posix(),
+            1,
+        )
+        claim = uniq.read_claim(
+            connection,
+            _PROFILE,
+            source.relative_to(tmp_path).as_posix(),
+            1,
+        )
+        item = generator_runs.list_items(connection, outcome["run"])[0]
+        in_flight = generator_runs.count_in_flight_items(connection, _PROFILE)
+    finally:
+        connection.close()
+    assert qc is not None and qc.status == uniq_qc_store.RETRY
+    assert claim is not None and claim.status == uniq.RETRY
+    assert claim.published_path is None
+    assert item.status == generator_runs.RETRY
+    assert in_flight == 0
+
+
+def test_qc_transient_probe_failure_keeps_the_item_pending(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing probe is retried on the same artifact, not re-rendered."""
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    source = _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    outcome = _outcome(uniq_batch.fn(_PROFILE, 1))
+    monkeypatch.setattr(uniq_qc_service, "_ffprobe_available", lambda: False)
+
+    assert "retried=1" in _run_qc()
+
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        qc = uniq_qc_store.read_qc(
+            connection,
+            _PROFILE,
+            source.relative_to(tmp_path).as_posix(),
+            1,
+        )
+        claim = uniq.read_claim(
+            connection,
+            _PROFILE,
+            source.relative_to(tmp_path).as_posix(),
+            1,
+        )
+        item = generator_runs.list_items(connection, outcome["run"])[0]
+    finally:
+        connection.close()
+    assert qc is not None and qc.status == uniq_qc_store.RETRY
+    assert claim is not None and claim.status == uniq.COMPLETED
+    assert item.status == generator_runs.QC_PENDING
+
+
+def test_scheduled_qc_failure_stops_only_the_qc_step(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A broken QC check pauses its own step and leaves the render auto."""
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _configure(monkeypatch, tmp_path, None)
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        for step, target in ((StepName.UNIQ, 2), (StepName.UNIQ_QC, 0)):
+            upsert_settings(
+                connection,
+                StepSettings(
+                    profile_id=_PROFILE,
+                    step=step,
+                    mode=StepMode.AUTO,
+                    target=target,
+                    refill_at=0,
+                    limit=1,
+                    max_errors=1,
+                    max_idle_ticks=6,
+                ),
+                _NOW,
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    def broken(*_args: Any, **_kwargs: Any) -> Any:
+        raise DatabaseError("database is down")
+
+    monkeypatch.setattr(uniq_qc_store, "claim_due", broken)
+
+    with pytest.raises(DatabaseError, match="database is down"):
+        uniq_qc.fn(scheduled_tick=True)
+
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        qc = read_step_settings(connection, _PROFILE, StepName.UNIQ_QC, _CONFIG)
+        uniq_step = read_step_settings(connection, _PROFILE, StepName.UNIQ, _CONFIG)
+        state = get_state(connection, _PROFILE, StepName.UNIQ_QC)
+    finally:
+        connection.close()
+    assert qc.mode is StepMode.MANUAL
+    assert state.trip_reason is not None
+    assert uniq_step.mode is StepMode.AUTO
+    assert state.error_streak == 1
+
+
 def test_scheduled_tick_does_not_start_a_manual_profile(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -513,7 +698,7 @@ def test_manual_run_ignores_the_mode_and_target(
     result = uniq_batch.fn(_PROFILE, 1)
 
     outcome = _outcome(result)
-    assert outcome["status"] == "done"
+    assert outcome["status"] == "retry"
     assert outcome["generated"] == "1"
     assert (tmp_path / "uniq" / "ru" / _SLUG / outcome["run"]).is_dir()
 
@@ -531,7 +716,7 @@ def test_scheduled_tick_renders_the_target_deficit(
     result = uniq_batch.fn(scheduled_tick=True)
 
     outcome = _outcome(result)
-    assert outcome["status"] == "done"
+    assert outcome["status"] == "retry"
     assert outcome["generated"] == "2"
     connection = connect(tmp_path / DB_DIR / DB_FILENAME)
     try:
@@ -617,7 +802,7 @@ def test_scheduled_tick_counts_a_journaled_item_instead_of_its_claim(
     finally:
         connection.close()
     assert run is not None
-    # The crash window claim and its DOWNLOADED item hold one slot together.
+    # The crash window claim and its QC-pending item hold one slot together.
     assert run.count == 2
 
 
@@ -823,8 +1008,10 @@ def test_scheduled_success_records_the_successful_tick(
 
     result = uniq_batch.fn(scheduled_tick=True)
 
-    assert "status=done" in result
+    assert "status=retry" in result
+    assert "generated=1" in result
     state = _state(tmp_path)
+    assert state.last_tick_at is not None
     assert state.last_success_at is not None
     assert state.error_streak == 0
     assert state.idle_ticks == 0
@@ -1121,7 +1308,7 @@ def test_batch_does_not_share_the_generation_lock(
     finally:
         lock.release()
 
-    assert "status=done" in result
+    assert "status=retry" in result
     assert "generated=1" in result
 
 
@@ -1143,7 +1330,7 @@ def test_manual_switch_keeps_created_files_and_stops_new_runs(
     assert uniq_batch.fn(scheduled_tick=True) == "uniq_idle"
     assert all(path.is_file() for path in created)
     second = _outcome(uniq_batch.fn(_PROFILE, 1))
-    assert second["status"] == "done"
+    assert second["status"] == "retry"
 
 
 def test_batch_returns_source_busy_without_a_claim(
@@ -1258,7 +1445,7 @@ def test_batch_holds_the_source_lock_before_reading_sources(
     result = uniq_batch.fn(_PROFILE, 1)
 
     assert seen == [True]
-    assert "status=done" in result
+    assert "status=retry" in result
 
 
 class _RecoveryProvider:
@@ -1354,5 +1541,5 @@ def test_recovery_does_not_resume_an_active_uniq_run(
     finally:
         connection.close()
     assert finished is not None
-    assert finished.status == "done"
+    assert finished.status == "retry"
     assert (tmp_path / "uniq" / "ru" / _SLUG / run_id / "run.json").is_file()

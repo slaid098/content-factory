@@ -23,6 +23,7 @@ MIGRATION_MODULES = (
     "content_factory.db.migrations.0018_stock_uniqueization",
     "content_factory.db.migrations.0019_generator_run_kind",
     "content_factory.db.migrations.0020_uniq_target",
+    "content_factory.db.migrations.0021_uniq_qc",
 )
 
 __all__ = ["MIGRATION_MODULES"]

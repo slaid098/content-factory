@@ -124,6 +124,22 @@ deployments:
         active: true
     concurrency_limit: 1
 
+  - name: uniq_qc
+    description: "Независимый QC копий uniq перед текстовой очередью"
+    entrypoint: src/content_factory/flows/uniq_qc/flow.py:uniq_qc
+    work_pool:
+      name: content-factory
+    # Тик каждые 10 минут. Проверяет только auto-профили
+    # shorts+uniqueization с блоком qc; ручной запуск передаёт profiles явно.
+    # Проверка локальная и не берёт UNIQ_LOCK: строки очереди защищены
+    # собственной арендой. concurrency_limit держит один QC на всю систему.
+    schedules:
+      - slug: every-10-minutes
+        cron: "*/10 * * * *"
+        timezone: UTC
+        active: true
+    concurrency_limit: 1
+
   - name: uniq_shadow
     description: "Ручной shadow uniq: изолированный прогон движка без публикации"
     entrypoint: src/content_factory/flows/uniq_shadow/flow.py:uniq_shadow

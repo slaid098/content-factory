@@ -89,3 +89,20 @@ def test_uniq_batch_is_scheduled_and_shadow_stays_manual() -> None:
         }
     ]
     assert "schedules" not in _deployment("uniq_shadow")
+
+
+def test_uniq_qc_is_scheduled_and_runs_alone() -> None:
+    deployment = _deployment("uniq_qc")
+
+    assert deployment["entrypoint"] == ("src/content_factory/flows/uniq_qc/flow.py:uniq_qc")
+    assert deployment["work_pool"]["name"] == "content-factory"
+    assert deployment["concurrency_limit"] == 1
+    assert deployment["schedules"] == [
+        {
+            "slug": "every-10-minutes",
+            "cron": "*/10 * * * *",
+            "timezone": "UTC",
+            "active": True,
+        }
+    ]
+    assert "schedules" not in _deployment("uniq_shadow")

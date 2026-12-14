@@ -220,8 +220,14 @@ def reset(
 
 
 def reset_mode(step: StepName) -> StepMode:
-    """Return the mode a reset restores for one step."""
-    return StepMode.MANUAL if step is StepName.UNIQ else StepMode.AUTO
+    """Return the mode a reset restores for one step.
+
+    The paid uniq render and its independent QC gate stay ``manual``: a reset
+    is a rollback after a trip and must not restart external work by itself.
+    """
+    if step in (StepName.UNIQ, StepName.UNIQ_QC):
+        return StepMode.MANUAL
+    return StepMode.AUTO
 
 
 def update_step_mode(

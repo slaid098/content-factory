@@ -140,11 +140,13 @@ def default_settings(
 ) -> StepSettings:
     """Return the settings of a profile without a stored row.
 
-    Generation and uniq start paused. Text and assembly are local queue ticks:
-    they start automatically and take a small batch. Generation follows the
-    global generator goal and threshold. The uniq step starts with its own
-    zero goal and threshold: a paid render never inherits the generation goal
-    and must be enabled for a profile with an explicit positive target. The
+    Generation, uniq and uniq QC start paused. Text and assembly are local
+    queue ticks: they start automatically and take a small batch. Generation
+    follows the global generator goal and threshold. The uniq step starts with
+    its own zero goal and threshold: a paid render never inherits the
+    generation goal and must be enabled for a profile with an explicit
+    positive target. The QC gate is local to a profile and has no goal of its
+    own; its mode only decides whether a scheduled tick checks the queue. The
     guard limits are the project defaults.
 
     Args:
@@ -153,13 +155,13 @@ def default_settings(
         config: Global generator goal and refill threshold.
     """
     queued = step in _QUEUE_STEPS
-    uniq = step is StepName.UNIQ
+    gated = step in (StepName.UNIQ, StepName.UNIQ_QC)
     return StepSettings(
         profile_id=profile_id,
         step=step,
         mode=StepMode.AUTO if queued else StepMode.MANUAL,
-        target=0 if uniq else config.target,
-        refill_at=0 if uniq else config.refill_at,
+        target=0 if gated else config.target,
+        refill_at=0 if gated else config.refill_at,
         limit=DEFAULT_QUEUE_LIMIT if queued else DEFAULT_LIMIT,
         max_errors=DEFAULT_MAX_ERRORS,
         max_idle_ticks=DEFAULT_MAX_IDLE_TICKS,

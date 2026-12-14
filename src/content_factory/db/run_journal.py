@@ -99,6 +99,31 @@ class RunJournalWriter(JournalWriter):
                 text_ready=text_ready,
             )
 
+    def qc_pending(
+        self,
+        run_id: str,
+        profile: str,
+        file: str,
+        source: str,
+        frames: int | None = None,
+        *,
+        seed: int | None = None,
+        attempt: int | None = None,
+    ) -> None:
+        """Journal a rendered uniq source that waits for the QC gate."""
+        with self._write() as connection:
+            generator_runs.mark_qc_pending(
+                connection,
+                run_id=run_id,
+                profile=profile,
+                file=file,
+                source_path=source,
+                frames=frames,
+                seed=seed,
+                attempt=attempt,
+                now=self._now(),
+            )
+
     def postprocessing(
         self,
         run_id: str,

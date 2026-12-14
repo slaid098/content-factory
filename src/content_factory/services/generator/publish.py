@@ -11,6 +11,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from loguru import logger
 
@@ -26,6 +27,8 @@ from content_factory.db.errors import DatabaseError
 from content_factory.db.lock import DELIVERY_LOCK, lock_path, locked
 from content_factory.db.stock import upsert_uniqueization
 from content_factory.db.uniq import COMPLETED, read_claim_by_item
+from content_factory.db.uniq_qc import PASSED as QC_PASSED
+from content_factory.db.uniq_qc import invalidate_passed, read_qc
 from content_factory.exceptions.errors import LockError
 from content_factory.exceptions.generator import GeneratorError
 from content_factory.schemas.generator.queue import QueueItem
@@ -36,6 +39,10 @@ from content_factory.schemas.stock.uniqueization import (
     copy_id_for,
 )
 from content_factory.services.generator.profiles import _Profile, profile_niche
+
+if TYPE_CHECKING:
+    from content_factory.db.uniq import UniqClaim
+    from content_factory.db.uniq_qc import UniqQc
 
 _STOCK_FILE_MODE = 0o644
 _UNIQ_PRODUCER = "uniq"
@@ -195,34 +202,101 @@ def _publish_with_metadata(
         raise GeneratorError(_metadata_error(destination)) from ex
 
 
-def _claim_uniqueization(item: QueueItem, data_root: Path) -> Uniqueization:
-    """Read the validated result of the claim that produced *item*.
+def _withdraw_qc_pass(db_path: Path, claim: UniqClaim, reason: str) -> GeneratorError:
+    """Withdraw a stale QC pass and return the publication error.
+
+    A passed row is terminal for the QC worker, but the stock gate hashes the
+    artifact again. When the bytes changed after the pass, the artifact must go
+    back to the queue instead of waiting forever on an assembly that can never
+    publish it. A failed withdrawal is logged and the publication still stops.
+    """
+    try:
+        connection = connect(db_path)
+        try:
+            invalidate_passed(
+                connection,
+                profile_id=claim.profile_id,
+                source_path=claim.source_path,
+                copy_index=claim.copy_index,
+                reason=reason,
+                now=datetime.now(UTC),
+            )
+        finally:
+            connection.close()
+    except (OSError, DatabaseError) as ex:
+        logger.bind(
+            profile_id=claim.profile_id,
+            file=claim.item,
+            error=ex,
+            error_type=type(ex).__name__,
+        ).warning("QC uniq не удалось вернуть на повторную проверку")
+    return GeneratorError(reason)
+
+
+def _verify_checked_bytes(
+    db_path: Path,
+    item: str,
+    claim: UniqClaim,
+    qc: UniqQc,
+    result_json: str,
+) -> None:
+    """Block publication unless the checked bytes are still in place.
 
     Raises:
-        GeneratorError: The claim or its result is missing, or the stored
-            result no longer matches the engine contract.
+        GeneratorError: The published MP4 or the result sidecar changed after
+            the independent QC pass.
     """
-    db_path = data_root / DB_DIR / DB_FILENAME
+    if claim.output_sha256 is None or qc.output_sha256 != claim.output_sha256:
+        raise _withdraw_qc_pass(
+            db_path,
+            claim,
+            f"output_sha256 QC не совпадает с claim: {item}",
+        )
+    if claim.published_path is None:
+        raise _withdraw_qc_pass(
+            db_path,
+            claim,
+            f"нет опубликованного MP4 uniq для {item}",
+        )
     try:
-        connection = connect_readonly(db_path)
-    except (OSError, DatabaseError) as ex:
-        raise GeneratorError(_metadata_error(Path(item.file))) from ex
+        digest = _sha256_file(Path(claim.published_path))
+    except OSError as ex:
+        raise _withdraw_qc_pass(
+            db_path,
+            claim,
+            f"опубликованный MP4 uniq не читается: {item}",
+        ) from ex
+    if digest != claim.output_sha256:
+        raise _withdraw_qc_pass(
+            db_path,
+            claim,
+            f"output_sha256 не совпадает с MP4: {item}",
+        )
+    result_digest = hashlib.sha256(result_json.encode("utf-8")).hexdigest()
+    if qc.result_sha256 != result_digest:
+        raise _withdraw_qc_pass(
+            db_path,
+            claim,
+            f"result uniq заменён после QC: {item}",
+        )
+
+
+def _uniqueization(claim: UniqClaim, item: str, result_json: str) -> Uniqueization:
+    """Build the stock metadata of the checked engine result.
+
+    Raises:
+        GeneratorError: The stored result does not match the engine contract.
+    """
     try:
-        claim = read_claim_by_item(connection, item.profile, item.run_id, item.file)
-    finally:
-        connection.close()
-    if claim is None or claim.status != COMPLETED or claim.result_json is None:
-        raise GeneratorError(f"нет результата uniq для {item.file}")
-    try:
-        result = UniqResult.model_validate_json(claim.result_json)
+        result = UniqResult.model_validate_json(result_json)
     except ValueError as ex:
-        raise GeneratorError(f"результат uniq не соответствует контракту: {item.file}") from ex
+        raise GeneratorError(f"результат uniq не соответствует контракту: {item}") from ex
     if not supports_schema_version(result.schema_version):
-        raise GeneratorError(f"результат uniq с несовместимой schema_version: {item.file}")
+        raise GeneratorError(f"результат uniq с несовместимой schema_version: {item}")
     engine_version = str(result.engine_version or "").strip()
     recipe_version = str(result.recipe_version or "").strip()
     if not engine_version or not recipe_version or result.seed is None:
-        raise GeneratorError(f"результат uniq без обязательных полей: {item.file}")
+        raise GeneratorError(f"результат uniq без обязательных полей: {item}")
     return Uniqueization(
         copy_id=copy_id_for(
             claim.profile_id,
@@ -239,6 +313,44 @@ def _claim_uniqueization(item: QueueItem, data_root: Path) -> Uniqueization:
         effects=result.effects,
         qc=result.qc,
     )
+
+
+def _claim_uniqueization(item: QueueItem, data_root: Path) -> Uniqueization:
+    """Read the validated result of the claim that produced *item*.
+
+    The stock row is the last gate: a copy may leave the workflow only when its
+    independent QC row passed and the published MP4 still has the exact hash
+    that row checked. A stale or replaced artifact blocks publication.
+
+    Raises:
+        GeneratorError: The claim or its result is missing, the QC gate has not
+            passed, or the stored result no longer matches the engine contract
+            or the checked bytes.
+    """
+    db_path = data_root / DB_DIR / DB_FILENAME
+    try:
+        connection = connect_readonly(db_path)
+    except (OSError, DatabaseError) as ex:
+        raise GeneratorError(_metadata_error(Path(item.file))) from ex
+    try:
+        claim = read_claim_by_item(connection, item.profile, item.run_id, item.file)
+        if claim is None:
+            qc = None
+        else:
+            qc = read_qc(
+                connection,
+                claim.profile_id,
+                claim.source_path,
+                claim.copy_index,
+            )
+    finally:
+        connection.close()
+    if claim is None or claim.status != COMPLETED or claim.result_json is None:
+        raise GeneratorError(f"нет результата uniq для {item.file}")
+    if qc is None or qc.status != QC_PASSED:
+        raise GeneratorError(f"QC uniq не пройден для {item.file}")
+    _verify_checked_bytes(db_path, item.file, claim, qc, claim.result_json)
+    return _uniqueization(claim, item.file, claim.result_json)
 
 
 def _relative_stock_path(destination: Path, data_root: Path) -> str:

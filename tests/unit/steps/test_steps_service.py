@@ -519,7 +519,7 @@ def test_reset_profile_clears_uniq_qc_and_assembly(tmp_path: Path) -> None:
     ]
     modes = {view.step: view.mode for view in views}
     assert modes[StepName.UNIQ] is StepMode.MANUAL
-    assert modes[StepName.UNIQ_QC] is StepMode.AUTO
+    assert modes[StepName.UNIQ_QC] is StepMode.MANUAL
     assert modes[StepName.ASSEMBLY] is StepMode.AUTO
     connection = connect(tmp_path / "db" / "db.sqlite3")
     try:

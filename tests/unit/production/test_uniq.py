@@ -24,10 +24,11 @@ from content_factory.constants import (
     SOURCES_DIR,
     UNIQUE_DIR,
 )
-from content_factory.db import uniq
+from content_factory.db import uniq, uniq_qc
 from content_factory.db.connection import connect
 from content_factory.db.sources import get_cursor, get_source, mark_missing, upsert_source
 from content_factory.exceptions.generator import (
+    GeneratorError,
     ProfileError,
     UniqPermanentError,
     UniqRetryableError,
@@ -85,6 +86,22 @@ class _Journal:
         text_ready: bool = False,
     ) -> None:
         """Record one valid source and its measured frame count."""
+        self.sources.append((profile, file, source))
+        self.frames.append(frames)
+
+    def qc_pending(
+        self,
+        run_id: str,
+        profile: str,
+        file: str,
+        source: str,
+        frames: int | None = None,
+        *,
+        seed: int | None = None,
+        attempt: int | None = None,
+    ) -> None:
+        """Record one rendered source that waits for the QC gate."""
+        del run_id, seed, attempt
         self.sources.append((profile, file, source))
         self.frames.append(frames)
 
@@ -290,7 +307,7 @@ def test_success_publishes_only_after_validation_and_journal(
 
     produced, _ = _produce(data_dir, _engine(tmp_path, "success"), journal=journal)
 
-    assert produced[0].meta["status"] == "downloaded"
+    assert produced[0].meta["status"] == "qc_pending"
     assert produced[0].meta["frames"] == 119
     output = produced[0].path
     assert output.is_file() and output.stat().st_size > 0
@@ -370,7 +387,7 @@ def test_qc_failure_is_retryable_and_next_attempt_uses_a_new_seed(
 
     monkeypatch.setenv("FAKE_UNIQ_SCENARIO", "success")
     second, _ = _produce(data_dir, engine, journal=journal)
-    assert second[0].meta["status"] == "downloaded"
+    assert second[0].meta["status"] == "qc_pending"
     assert second[0].meta["seed"] == 102
     assert len(journal.sources) == 1
     _, claims = _db_rows(data_dir)
@@ -434,7 +451,7 @@ def test_v2_completed_result_is_accepted_and_kept_raw(
 
     produced, _ = _produce(data_dir, _engine(tmp_path, "v2_success"))
 
-    assert produced[0].meta["status"] == "downloaded"
+    assert produced[0].meta["status"] == "qc_pending"
     assert produced[0].meta["engine_version"] == "fake-1"
     assert produced[0].meta["output_sha256"] == sha256_file(produced[0].path)
     sidecar = produced[0].path.with_name(f"{produced[0].path.name}.uniq.json")
@@ -504,12 +521,99 @@ def test_v2_result_is_revalidated_for_stock_publication(
     produced, _ = _produce(data_dir, _engine(tmp_path, "v2_success"))
     item = SimpleNamespace(profile=_PROFILE, run_id=_RUN_ID, file=produced[0].item)
 
+    with pytest.raises(GeneratorError, match="QC uniq"):
+        generator_publish._claim_uniqueization(item, data_dir)
+
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        claim = uniq.read_claim(connection, _PROFILE, produced[0].meta["source"], 1)
+        assert claim is not None and claim.result_json is not None
+        due = uniq_qc.claim_due(
+            connection,
+            owner="test",
+            now=_RUN_START,
+            lease_seconds=60,
+            profiles=(_PROFILE,),
+        )
+        assert len(due) == 1
+        assert uniq_qc.pass_qc(
+            connection,
+            due[0],
+            owner="test",
+            output_sha256=claim.output_sha256 or "",
+            result_sha256=hashlib.sha256(claim.result_json.encode()).hexdigest(),
+            run_id=claim.run_id,
+            profile=claim.profile_id,
+            file=claim.item,
+            source_path=claim.published_path or "",
+            release_status="downloaded",
+            frames=119,
+            now=_RUN_START,
+        )
+    finally:
+        connection.close()
+
     uniqueization = generator_publish._claim_uniqueization(item, data_dir)
 
     assert uniqueization.engine_version == "fake-1"
     assert uniqueization.recipe_version == "recipe-1"
     assert uniqueization.seed == 101
     assert uniqueization.qc == {"passed": True, "checks": {"frames": 12}}
+
+
+def test_replaced_mp4_withdraws_a_passed_qc_row(
+    tmp_path: Path,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stock gate sends changed bytes back to the QC queue."""
+    monkeypatch.setenv("FAKE_UNIQ_SCENARIO", "v2_success")
+    _seed_sources(data_dir, 1)
+    produced, _ = _produce(data_dir, _engine(tmp_path, "v2_success"))
+    item = SimpleNamespace(profile=_PROFILE, run_id=_RUN_ID, file=produced[0].item)
+
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        claim = uniq.read_claim(connection, _PROFILE, produced[0].meta["source"], 1)
+        assert claim is not None and claim.result_json is not None
+        due = uniq_qc.claim_due(
+            connection,
+            owner="test",
+            now=_RUN_START,
+            lease_seconds=60,
+            profiles=(_PROFILE,),
+        )
+        assert len(due) == 1
+        assert uniq_qc.pass_qc(
+            connection,
+            due[0],
+            owner="test",
+            output_sha256=claim.output_sha256 or "",
+            result_sha256=hashlib.sha256(claim.result_json.encode()).hexdigest(),
+            run_id=claim.run_id,
+            profile=claim.profile_id,
+            file=claim.item,
+            source_path=claim.published_path or "",
+            release_status="downloaded",
+            frames=119,
+            now=_RUN_START,
+        )
+        published = Path(claim.published_path or "")
+    finally:
+        connection.close()
+
+    published.write_bytes(b"replaced after QC")
+
+    with pytest.raises(GeneratorError, match="MP4"):
+        generator_publish._claim_uniqueization(item, data_dir)
+
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        qc = uniq_qc.read_qc(connection, _PROFILE, produced[0].meta["source"], 1)
+    finally:
+        connection.close()
+    assert qc is not None and qc.status == uniq_qc.RETRY
+    assert "MP4" in (qc.reason or "")
 
 
 @pytest.mark.parametrize("engine_kind", ["missing", "not-executable"])
@@ -596,7 +700,7 @@ def test_crash_after_output_adopts_the_valid_attempt_on_the_next_pass(
 
     monkeypatch.setenv("FAKE_UNIQ_SCENARIO", "success")
     second, _ = _produce(data_dir, engine)
-    assert second[0].meta["status"] == "downloaded"
+    assert second[0].meta["status"] == "qc_pending"
     _, claims = _db_rows(data_dir)
     assert (claims[0].attempt, claims[0].status) == (2, uniq.COMPLETED)
     assert claims[0].journaled is True
@@ -676,7 +780,7 @@ def test_returned_source_is_claimed_again_with_the_same_content(
         run_id="20260101T000001Z",
     )
 
-    assert second[0].meta["status"] == "downloaded"
+    assert second[0].meta["status"] == "qc_pending"
     _, claims = _db_rows(data_dir)
     assert claims[0].status == uniq.COMPLETED
     assert claims[0].source_sha256 == hashlib.sha256(content).hexdigest()
@@ -721,7 +825,7 @@ def test_reimported_source_version_is_claimed_again(
         run_id="20260101T000001Z",
     )
 
-    assert second[0].meta["status"] == "downloaded"
+    assert second[0].meta["status"] == "qc_pending"
     assert second[0].path.is_file()
     _, claims = _db_rows(data_dir)
     assert claims[0].copy_index == 1
@@ -740,7 +844,7 @@ def test_new_source_version_reuses_a_completed_copy_index(
     source = _seed_sources(data_dir, 1)[0]
     engine = _engine(tmp_path, "success")
     first, _ = _produce(data_dir, engine)
-    assert first[0].meta["status"] == "downloaded"
+    assert first[0].meta["status"] == "qc_pending"
     assert _source_row(data_dir, source).use_count == 1
 
     content = b"second-version"
@@ -769,7 +873,7 @@ def test_new_source_version_reuses_a_completed_copy_index(
         run_id="20260101T000001Z",
     )
 
-    assert second[0].meta["status"] == "downloaded"
+    assert second[0].meta["status"] == "qc_pending"
     _, claims = _db_rows(data_dir)
     assert claims[0].copy_index == 1
     assert claims[0].status == uniq.COMPLETED
@@ -847,7 +951,7 @@ def test_concurrent_producers_never_share_one_logical_copy(
         artifact
         for artifacts in results
         for artifact in artifacts
-        if artifact.meta["status"] == "downloaded"
+        if artifact.meta["status"] == "qc_pending"
     ]
     assert len(completed) == len(downloaded)
     assert len({artifact.path for artifact in downloaded}) == len(downloaded)
@@ -929,7 +1033,7 @@ def test_live_claim_is_not_stolen_when_the_run_start_is_old(
         thread.join(10)
     assert not thread.is_alive()
     assert errors == []
-    assert results[0][0].meta["status"] == "downloaded"
+    assert results[0][0].meta["status"] == "qc_pending"
     _, claims = _db_rows(data_dir)
     assert claims[0].status == uniq.COMPLETED
     assert datetime.fromisoformat(claims[0].lease_until) == claimed_at + timedelta(seconds=lease)
@@ -1000,7 +1104,7 @@ def test_second_copy_uses_the_next_copy_index(
     engine = _engine(tmp_path, "success")
     _produce(data_dir, engine)
     second, _ = _produce(data_dir, engine, run_id="20260101T000001Z")
-    assert second[0].meta["status"] == "downloaded"
+    assert second[0].meta["status"] == "qc_pending"
     argv = _argv(log)
     assert argv[argv.index("--copy-index") + 1] == "2"
     assert argv[argv.index("--attempt") + 1] == "1"
@@ -1022,7 +1126,7 @@ def test_existing_destination_is_quarantined_not_overwritten(
 
     produced, _ = _produce(data_dir, _engine(tmp_path, "success"), journal=journal)
 
-    assert produced[0].meta["status"] == "downloaded"
+    assert produced[0].meta["status"] == "qc_pending"
     assert destination.read_bytes() != b"foreign"
     quarantine = destination.parent / ".quarantine"
     assert [path.read_bytes() for path in quarantine.iterdir()] == [b"foreign"]

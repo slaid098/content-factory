@@ -10,13 +10,15 @@ over by the next pass.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from content_factory.db import generator_runs
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from content_factory.schemas.database.port import Connection, Row
 
 RUNNING = "running"
@@ -238,6 +240,75 @@ def count_resumable_claims(connection: Connection, profile_id: str, now: datetim
         ),
     ).fetchone()
     return 0 if row is None else int(row[0])
+
+
+def _reuse_args(
+    claim: UniqClaim,
+    *,
+    language: str,
+    source_sha256: str,
+    attempt: int,
+    item: str,
+    run_id: str,
+    attempt_dir: Path,
+    owner: str,
+    lease_until: str,
+    stamp: str,
+) -> tuple[object, ...]:
+    """Return the SQL arguments of reusing one claim for a new source version."""
+    return (
+        language,
+        source_sha256,
+        attempt,
+        RUNNING,
+        item,
+        run_id,
+        str(attempt_dir),
+        owner,
+        lease_until,
+        stamp,
+        claim.profile_id,
+        claim.source_path,
+        claim.copy_index,
+        claim.status,
+        claim.source_sha256,
+    )
+
+
+def _reused_claim(
+    claim: UniqClaim,
+    *,
+    language: str,
+    source_sha256: str,
+    attempt: int,
+    item: str,
+    run_id: str,
+    attempt_dir: Path,
+    owner: str,
+    lease_until: str,
+    stamp: str,
+) -> UniqClaim:
+    """Return the in-memory state of a claim reused for a new source version."""
+    return replace(
+        claim,
+        language=language,
+        source_sha256=source_sha256,
+        attempt=attempt,
+        status=RUNNING,
+        item=item,
+        run_id=run_id,
+        attempt_dir=str(attempt_dir),
+        previous_attempt_dir=None,
+        published_path=None,
+        published_result_path=None,
+        output_sha256=None,
+        result_json=None,
+        error=None,
+        owner=owner,
+        lease_until=lease_until,
+        journaled=False,
+        updated_at=stamp,
+    )
 
 
 def _stamp(value: datetime) -> str:
