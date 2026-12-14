@@ -732,6 +732,23 @@ def test_programmatic_recipe_builds_one_layer(tmp_path: Path) -> None:
     assert all(layer.inputs == () for layer in profile.production)
 
 
+def test_programmatic_script_profile_needs_no_prompt_template(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    directory = make_programmatic_profile(
+        root,
+        pipeline=["generation", "assembly"],
+        audio=False,
+    )
+    (directory / "prompt_template.txt").unlink()
+    (directory / "text_prompt.txt").unlink()
+
+    profile = load_profile("script/shorts_ru", root)
+
+    assert profile.production[0].producer == "script"
+    assert profile.font is None
+    assert profile.looks
+
+
 def test_photo_recipe_defaults_to_the_image_check(tmp_path: Path) -> None:
     make_profile(
         tmp_path / "profiles",

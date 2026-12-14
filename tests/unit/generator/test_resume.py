@@ -881,8 +881,11 @@ def test_planned_photo_row_gets_its_background_on_resume(tmp_path: Path) -> None
 
 
 @pytest.mark.parametrize(
-    ("producer", "file", "type", "content_type"),
-    [("script", _FILE, "video", "video"), ("card", _PHOTO, "photo", "photo")],
+    ("producer", "file", "type", "content_type", "expected_status"),
+    [
+        ("script", _FILE, "video", "video", "failed"),
+        ("card", _PHOTO, "photo", "photo", "downloaded"),
+    ],
 )
 def test_recorded_local_source_is_not_regenerated_when_the_file_is_gone(
     tmp_path: Path,
@@ -890,6 +893,7 @@ def test_recorded_local_source_is_not_regenerated_when_the_file_is_gone(
     file: str,
     type: str,
     content_type: str,
+    expected_status: str,
 ) -> None:
     make_profile(
         tmp_path / "profiles",
@@ -932,12 +936,19 @@ def test_recorded_local_source_is_not_regenerated_when_the_file_is_gone(
         client_factory=lambda connection: (_ for _ in ()).throw(AssertionError("no network")),
     )
 
-    assert outcomes[0].status == "done"
+    assert outcomes[0].status == ("failed" if expected_status == "failed" else "done")
     row = _item_rows(tmp_path)[0]
-    assert row.status == "downloaded"
+    assert row.status == expected_status
     assert row.source_path == str(source)
     assert not source.is_file()
     assert provider.queries == 0
+    if expected_status == "failed":
+        assert row.error is not None
+        assert str(source) in row.error
+        assert outcomes[0].failed == 1
+    else:
+        assert row.error is None
+        assert outcomes[0].failed == 0
 
 
 def test_published_legacy_photo_pair_is_completed_without_duplicates(tmp_path: Path) -> None:

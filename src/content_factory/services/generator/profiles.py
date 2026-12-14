@@ -261,7 +261,7 @@ def load_profile(name: str, root: Path) -> _Profile:
         rent=_method_rent(data, generation, name),
         style=_overlay_style(data),
     )
-    if video_source:
+    if production.VAST_PRODUCER in producers:
         prompt_template(profile)
     if wants_text:
         text_prompt(profile)

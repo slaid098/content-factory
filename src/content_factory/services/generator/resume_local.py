@@ -18,7 +18,7 @@ from content_factory.schemas.generator.pipeline import PipelineContext
 from content_factory.schemas.generator.queue import QueueItem
 from content_factory.schemas.profiles.registry import PipelineBlock
 from content_factory.services import production
-from content_factory.services.generator.postprocess import assemble_photo
+from content_factory.services.generator.postprocess import MissingSource, assemble_photo
 from content_factory.services.generator.profiles import _Profile, profile_slug
 from content_factory.services.generator.script import ScriptProducer
 from content_factory.utils.clock import start_moment
@@ -113,6 +113,15 @@ def resume_local(
             continue
         if row.source_path:
             source_present = Path(row.source_path).is_file()
+            if not source_present and PipelineBlock.TEXT not in profile.pipeline:
+                error = MissingSource(f"исходник не найден: {row.source_path}")
+                logger.bind(
+                    file=row.file,
+                    error=str(error),
+                    error_type=type(error).__name__,
+                ).warning("Исходник без text-блока потерян — item помечен failed")
+                journal.failed(run.run_id, row.profile, row.file, str(error))
+                continue
             text_ready = PipelineBlock.TEXT not in profile.pipeline and source_present
             if row.status not in done_statuses:
                 journal.downloaded(
