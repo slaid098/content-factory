@@ -309,6 +309,10 @@ GENERATOR_SAFETY_THRESHOLD=0.5
 GENERATOR_SAFETY_NUDE_THRESHOLD=0.3
 GENERATOR_SAFETY_FRAME_ATTEMPTS=2
 GENERATOR_CLEF_MODEL=clef
+# Host source движка уникализации; монтируется в /opt/video-uniq-engine:ro.
+# Пусто — /opt/video-uniq-engine. На linux1 /opt недоступен Docker как bind
+# source, поэтому движок лежит в /root.
+GENERATOR_UNIQ_ENGINE_HOST_DIR=/root/dockers/video-uniq-engine
 EOF
 ```
 
@@ -347,6 +351,7 @@ EOF
 | `GENERATOR_CLEF_MODEL` | нет | `clef` | имя модели Clef в `/systemone` |
 | `GENERATOR_UNIQ_EXECUTABLE` | нет | `/opt/video-uniq-engine/current/venv/bin/video-uniq-engine` | абсолютный путь к внешнему движку уникализации в воркере |
 | `GENERATOR_UNIQ_WORK_DIR` | нет | `/app/app_data/uniq/work` | рабочий каталог движка; `GENERATOR_UNIQ_CWD` не задаётся, чтобы движок работал в каталоге попытки |
+| `GENERATOR_UNIQ_ENGINE_HOST_DIR` | нет | `/opt/video-uniq-engine` | абсолютный host path движка для read-only монтирования в `/opt/video-uniq-engine`; пусто — дефолт; приложение переменную не читает |
 | `CONTENT_FACTORY_LOG_LEVEL` | нет | `INFO` | уровень loguru в API и воркере |
 
 Пул аренды держит до `GENERATOR_RENT_POOL_SIZE` оплачиваемых инстансов, пока
@@ -450,34 +455,60 @@ sudo env IMAGE_TAG="$(sudo cat .deploy-image-tag)" docker compose up -d worker
 
 Движок разрабатывается отдельно: он не коммитится в content-factory, не
 копируется в Docker image и не собирается `deploy.sh`. Воркер монтирует
-`/opt/video-uniq-engine` только для чтения, поэтому обновление и откат
-движка не меняют код CF или БД.
+каталог движка с хоста в `/opt/video-uniq-engine` только для чтения, поэтому
+обновление и откат движка не меняют код CF или БД. Host source задаёт
+`GENERATOR_UNIQ_ENGINE_HOST_DIR` (по умолчанию `/opt/video-uniq-engine`),
+container target и `:ro` не настраиваются:
 
-Релиз ставится в `/opt/video-uniq-engine/releases/<version>/venv`, а
-`current` — единственная ссылка, которую читает CF:
+```text
+${GENERATOR_UNIQ_ENGINE_HOST_DIR:-/opt/video-uniq-engine}:/opt/video-uniq-engine:ro
+```
+
+На linux1 демон Docker видит `/opt` как read-only namespace и не может
+использовать его как bind source, поэтому в production `.env` задаётся
+`GENERATOR_UNIQ_ENGINE_HOST_DIR=/root/dockers/video-uniq-engine`. Путь должен
+быть абсолютным, без `:` и пробелов; относительные пути не поддерживаются.
+Пустое значение означает дефолт `/opt/video-uniq-engine`.
+
+Релиз ставится в `$GENERATOR_UNIQ_ENGINE_HOST_DIR/releases/<version>/venv`, а
+`current` — единственная ссылка, которую читает CF. Ссылка относительная,
+поэтому перенос host path не меняет путь внутри контейнера:
 
 ```bash
-sudo install -d -o root -g root -m 0755 \
-  /opt/video-uniq-engine /opt/video-uniq-engine/releases
+ENGINE_HOST=/root/dockers/video-uniq-engine
+sudo install -d -o root -g root -m 0755 "$ENGINE_HOST" "$ENGINE_HOST/releases"
 # Распакуйте готовый артефакт релиза в releases/0.2.0 (venv уже внутри).
-sudo chown -R root:root /opt/video-uniq-engine/releases/0.2.0
+sudo chown -R root:root "$ENGINE_HOST/releases/0.2.0"
 # Каталоги 0755, файлы 0644; исполняемые файлы venv восстанавливаются ниже.
-sudo find /opt/video-uniq-engine/releases/0.2.0 -type d -exec chmod 0755 {} +
-sudo find /opt/video-uniq-engine/releases/0.2.0 -type f -exec chmod 0644 {} +
-sudo chmod 0755 /opt/video-uniq-engine/releases/0.2.0/venv/bin/video-uniq-engine
-sudo find /opt/video-uniq-engine/releases/0.2.0/venv/bin \
+sudo find "$ENGINE_HOST/releases/0.2.0" -type d -exec chmod 0755 {} +
+sudo find "$ENGINE_HOST/releases/0.2.0" -type f -exec chmod 0644 {} +
+sudo chmod 0755 "$ENGINE_HOST/releases/0.2.0/venv/bin/video-uniq-engine"
+sudo find "$ENGINE_HOST/releases/0.2.0/venv/bin" \
   -maxdepth 1 -name 'python*' -exec chmod 0755 {} +
-sudo ln -sfn releases/0.2.0 /opt/video-uniq-engine/current
-namei -l /opt/video-uniq-engine/current/venv/bin/video-uniq-engine
+sudo ln -sfn releases/0.2.0 "$ENGINE_HOST/current"
+namei -l "$ENGINE_HOST/current/venv/bin/video-uniq-engine"
 ```
 
 `namei` должен показать `root root` на всех компонентах. UID `10001`
 (пользователь `app` в воркере) читает и исполняет движок, но не пишет в
-`/opt/video-uniq-engine`; кэш и временные файлы движок обязан держать в
-`GENERATOR_UNIQ_WORK_DIR` (`app_data/uniq/work`), а не рядом с бинарником.
+`/opt/video-uniq-engine` внутри контейнера; кэш и временные файлы движок
+обязан держать в `GENERATOR_UNIQ_WORK_DIR` (`app_data/uniq/work`), а не рядом
+с бинарником. Venv собран под container path `/opt/video-uniq-engine`:
+shebang в `venv/bin` и относительный `current` от host path не зависят,
+поэтому каталог хоста можно переносить без пересборки venv.
 
-После установки или переустановки `.env` пересоздайте воркер: `env_file`
-читается при создании контейнера, а не при рестарте процесса.
+Задайте host path в `.env` (для linux1) — настройка хранится только на хосте
+и в репозиторий не коммитится:
+
+```bash
+grep -q '^GENERATOR_UNIQ_ENGINE_HOST_DIR=' /root/dockers/content-factory/.env \
+  || echo 'GENERATOR_UNIQ_ENGINE_HOST_DIR=/root/dockers/video-uniq-engine' \
+    | sudo tee -a /root/dockers/content-factory/.env >/dev/null
+```
+
+Порядок: установить релиз, задать переменную, пересоздать воркер. Compose
+подставляет host path при создании контейнера, а `env_file` читается при
+старте, поэтому рестарта процесса недостаточно:
 
 ```bash
 cd /root/dockers/content-factory
@@ -506,16 +537,24 @@ sudo docker compose exec -T worker ffprobe -version
 `uniq/segment-speed-v1`). Если артефакт собран на другом дистрибутиве,
 проверьте импорты и `ldd` внутри воркера и добавьте недостающие системные
 библиотеки в `docker/prod/Dockerfile`; сам движок в образ не добавляется.
+Если каталога движка нет, uniq падает runtime-ошибкой: compose не ослабляет
+`:ro` и не подставляет другой container path.
 
-Обновление и откат — переключение `current` на другой релиз:
+Обновление и откат — переключение `current` на другой релиз в host каталоге:
 
 ```bash
-sudo ln -sfn releases/0.2.1 /opt/video-uniq-engine/current
+ENGINE_HOST=/root/dockers/video-uniq-engine
+sudo ln -sfn releases/0.2.1 "$ENGINE_HOST/current"
 sudo docker compose up -d --force-recreate worker
 # откат
-sudo ln -sfn releases/0.2.0 /opt/video-uniq-engine/current
+sudo ln -sfn releases/0.2.0 "$ENGINE_HOST/current"
 sudo docker compose up -d --force-recreate worker
 ```
+
+Откат образа на коммит до этой правки возвращает жёсткий host path
+`/opt/video-uniq-engine`: на linux1 uniq в таком образе не запустится, пока
+движок не появится в `/opt` или пока не вернёте образ с поддержкой
+`GENERATOR_UNIQ_ENGINE_HOST_DIR`.
 
 ## 6. sshd
 
