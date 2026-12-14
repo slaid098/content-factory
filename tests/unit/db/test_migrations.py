@@ -202,6 +202,20 @@ def test_seed_column_is_widened_on_postgres_only() -> None:
     migration.apply(_StrictSqlite())
 
 
+def test_uniq_seed_columns_are_numeric_on_postgres_only() -> None:
+    migration = importlib.import_module("content_factory.db.migrations.0022_seed_uint64")
+
+    postgres = _RecordingPostgres()
+    migration.apply(postgres)
+
+    assert len(postgres.sql) == 2
+    assert "ALTER TABLE generator_items" in postgres.sql[0]
+    assert "ALTER TABLE stock_uniqueization" in postgres.sql[1]
+    assert all("TYPE NUMERIC(20,0)" in sql for sql in postgres.sql)
+
+    migration.apply(_StrictSqlite())
+
+
 def test_supplier_runtime_migration_keeps_legacy_videos(tmp_path: Path) -> None:
     db_path = tmp_path / "db" / "db.sqlite3"
     connection = connect(db_path)
