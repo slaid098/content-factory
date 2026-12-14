@@ -70,6 +70,16 @@ SET expires_at = ?
 WHERE path = ?
 """
 
+_DELIVERY_SIGNATURE = """
+SELECT content_id, entry, path, asset_sha256, language, content_type,
+       profile_id, title, hashtags, text, uniqueization
+FROM delivery_manifest
+WHERE request_id = ?
+ORDER BY entry
+"""
+
+_DELETE_DELIVERY = "DELETE FROM delivery_manifest WHERE request_id = ?"
+
 _PURGE = "DELETE FROM content_manifest WHERE expires_at < ?"
 
 _PURGE_DELIVERY = "DELETE FROM delivery_manifest WHERE expires_at < ?"
@@ -230,10 +240,13 @@ def save_delivery(
 ) -> int:
     """Snapshot the delivered values and extend their production manifests.
 
-    The snapshot is written with ON CONFLICT DO NOTHING, so a repeated
-    ``request_id`` and content id keep the first snapshot and never create a
-    duplicate. The manifest deadline of every asset is set to the delivery
-    snapshot deadline, so both survive the same retention window.
+    A repeated identical snapshot is left in place, so the same request never
+    creates duplicates. When the delivered values of a request change, its
+    snapshot rows are replaced in the same transaction: an expired archive
+    rebuilt under the same ``request_id`` then keeps the values actually
+    handed out instead of the stale first delivery. The manifest deadline of
+    every asset is set to the delivery snapshot deadline, so both survive the
+    same retention window.
 
     Args:
         connection: Open connection to the operational database.
@@ -242,7 +255,8 @@ def save_delivery(
         assets: Delivered assets in archive entry order.
 
     Returns:
-        Number of inserted snapshot rows; zero for a repeated request.
+        Number of rows written to the snapshot; zero when the same request
+        already holds the identical snapshot.
     """
     deadline = expires_at(delivered_at)
     rows = [
@@ -266,6 +280,30 @@ def save_delivery(
     ]
     if not rows:
         return 0
+    existing = [
+        (
+            row["content_id"],
+            row["entry"],
+            row["path"],
+            row["asset_sha256"],
+            row["language"],
+            row["content_type"],
+            row["profile_id"],
+            row["title"],
+            row["hashtags"],
+            row["text"],
+            row["uniqueization"],
+        )
+        for row in connection.execute(_DELIVERY_SIGNATURE, (request_id,)).fetchall()
+    ]
+    if existing and existing == [row[1:12] for row in rows]:
+        connection.executemany(
+            _EXTEND_DELIVERY,
+            [(deadline, asset.relative) for asset in assets],
+        )
+        return 0
+    if existing:
+        connection.execute(_DELETE_DELIVERY, (request_id,))
     inserted = connection.executemany(_INSERT_DELIVERY, rows).rowcount
     connection.executemany(
         _EXTEND_DELIVERY,

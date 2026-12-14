@@ -587,6 +587,49 @@ def test_deliver_rebuilds_expired_archive(tmp_path: Path) -> None:
     assert not (directory / "new.mp4").exists()
 
 
+def test_rebuild_expired_archive_replaces_the_delivery_snapshot(tmp_path: Path) -> None:
+    directory = tmp_path / CONTENT_DIR / "ru"
+    touch_mp4(directory / "a.mp4", b"old")
+    add_title(tmp_path / "db" / "db.sqlite3", "a", "Старое название")
+    archive = deliver(tmp_path, "ru", 1, REQUEST_ID, retention_hours=24, now=_MOMENT)
+    assert archive is not None
+    old_path = f"{CONTENT_DIR}/ru/a.mp4"
+    old_content_id = _content_id(tmp_path, old_path)
+    assert _zip_sidecar(archive.read_bytes())["content_id"] == old_content_id
+
+    old = _MOMENT - timedelta(hours=25)
+    os.utime(archive, (old.timestamp(), old.timestamp()))
+    touch_mp4(directory / "new.mp4", b"new")
+    add_title(tmp_path / "db" / "db.sqlite3", "new", "Новое название")
+
+    rebuilt = deliver(tmp_path, "ru", 1, REQUEST_ID, retention_hours=24, now=_MOMENT)
+
+    assert rebuilt == archive
+    new_path = f"{CONTENT_DIR}/ru/new.mp4"
+    new_content_id = _content_id(tmp_path, new_path)
+    assert new_content_id != old_content_id
+    assert _zip_sidecar(rebuilt.read_bytes()) == {
+        "content_id": new_content_id,
+        "title": "Новое название",
+        "hashtags": [],
+    }
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        rows = connection.execute(
+            """
+            SELECT content_id, entry, path, title
+            FROM delivery_manifest
+            WHERE request_id = ?
+            """,
+            (str(REQUEST_ID),),
+        ).fetchall()
+    finally:
+        connection.close()
+    assert [(row["content_id"], row["entry"], row["path"], row["title"]) for row in rows] == [
+        (new_content_id, 1, new_path, "Новое название")
+    ]
+
+
 def test_deliver_discards_tmp_and_keeps_sources_on_build_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
