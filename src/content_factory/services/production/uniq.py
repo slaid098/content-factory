@@ -372,7 +372,7 @@ class UniqProducer:
             input_path=source,
             output_path=output,
             result_path=result,
-            profile=_engine_profile(context, profile),
+            engine_profile=_engine_profile(context, profile),
             copy_index=claim.copy_index,
             attempt=claim.attempt,
             timeout=settings.uniq_timeout,
@@ -490,14 +490,21 @@ def _render_copy(
     *,
     attempt: int,
     attempt_dir: Path,
-    engine_profile: str | None = None,
+    engine_profile: str,
 ) -> RenderedCopy:
     """Run the engine on *source* and validate the rendered output.
+
+    ``profile`` is the CF profile that owns the source; ``engine_profile`` is
+    its external uniq profile and the only value passed as ``--profile``.
+    There is no fallback: a caller without an ``engine_profile`` must fail
+    before the render.
 
     The engine runs with ``cwd`` set to the attempt directory, so every path
     passed on its command line is resolved first: a relative shadow root must
     not turn ``--output`` and ``--result`` into paths relative to that cwd.
     """
+    if not engine_profile.strip():
+        raise UniqPermanentError(f"у uniq-профиля {profile} нет engine_profile")
     source = source.resolve()
     output = output.resolve()
     result = result.resolve()
@@ -506,7 +513,7 @@ def _render_copy(
         input_path=source,
         output_path=output,
         result_path=result,
-        profile=engine_profile or profile,
+        engine_profile=engine_profile,
         copy_index=copy_index,
         attempt=attempt,
         timeout=settings.uniq_timeout,

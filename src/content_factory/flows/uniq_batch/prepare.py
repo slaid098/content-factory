@@ -20,6 +20,7 @@ from content_factory.db.connection import connect
 from content_factory.db.steps import list_settings
 from content_factory.exceptions.errors import ProfileStorageError
 from content_factory.exceptions.generator import ProfileError
+from content_factory.flows.shared.uniq import require_engine_profile
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.generator.pipeline import Layer
 from content_factory.schemas.profiles.registry import (
@@ -44,6 +45,7 @@ class _UniqProfile:
 
     name: str
     language: str
+    engine_profile: str
 
     @property
     def production(self) -> tuple[Layer, ...]:
@@ -58,7 +60,7 @@ def load_profiles(data_dir: Path, value: str) -> tuple[_UniqProfile, ...]:
     resolved: list[_UniqProfile] = []
     for name in names:
         info = _resolve_profile(profiles, name)
-        resolved.append(_UniqProfile(info.id, info.language))
+        resolved.append(_UniqProfile(info.id, info.language, require_engine_profile(info)))
     return tuple(resolved)
 
 

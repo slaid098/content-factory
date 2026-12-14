@@ -40,13 +40,22 @@ from content_factory.schemas.generator.pipeline import (
     PipelineContext,
     PipelineResult,
 )
-from content_factory.schemas.generator.uniq import UniqResult, UniqStatus
+from content_factory.schemas.generator.uniq import (
+    UniqError,
+    UniqResult,
+    UniqStatus,
+    error_code,
+    error_text,
+    supports_schema_version,
+)
 from content_factory.schemas.generator.uniqueizer import SourceCandidate
+from content_factory.services.generator import publish as generator_publish
 from content_factory.services.production import uniq as uniq_production
 from content_factory.services.production.recipe import read_recipe
 from content_factory.services.production.reports import build_report
 from content_factory.services.production.uniq import UniqProducer
-from content_factory.services.production.uniq_engine import sha256_file
+from content_factory.services.production.uniq_engine import classify_status, sha256_file
+from content_factory.services.profiles import get_profile
 
 _PROFILE = "uniq/shorts_ru"
 _SLUG = "uniq_shorts_ru"
@@ -302,7 +311,7 @@ def test_success_publishes_only_after_validation_and_journal(
     argv = _argv(log)
     assert argv[:2] == ["render", "--input"]
     assert str(source) in argv
-    assert argv[argv.index("--profile") + 1] == "shorts_ru"
+    assert argv[argv.index("--profile") + 1] == "uniq/segment-speed-v1"
     assert argv[argv.index("--copy-index") + 1] == "1"
     assert argv[argv.index("--attempt") + 1] == "1"
     assert argv[argv.index("--output") + 1].endswith("attempt-1/output.mp4")
@@ -413,6 +422,94 @@ def test_engine_failed_result_is_retryable(
     assert (claims[0].copy_index, claims[0].attempt, claims[0].status) == (1, 1, uniq.RETRY)
     assert _source_row(data_dir, source).use_count == 0
     assert _outputs(data_dir) == []
+
+
+def test_v2_completed_result_is_accepted_and_kept_raw(
+    tmp_path: Path,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_UNIQ_SCENARIO", "v2_success")
+    _seed_sources(data_dir, 1)
+
+    produced, _ = _produce(data_dir, _engine(tmp_path, "v2_success"))
+
+    assert produced[0].meta["status"] == "downloaded"
+    assert produced[0].meta["engine_version"] == "fake-1"
+    assert produced[0].meta["output_sha256"] == sha256_file(produced[0].path)
+    sidecar = produced[0].path.with_name(f"{produced[0].path.name}.uniq.json")
+    raw = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert raw["schema_version"] == 2
+    assert raw["vendor"] == {"engine": "fake"}
+    _, claims = _db_rows(data_dir)
+    assert claims[0].status == uniq.COMPLETED
+    assert json.loads(claims[0].result_json) == raw
+
+
+def test_v2_failed_error_object_is_retryable(
+    tmp_path: Path,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_UNIQ_SCENARIO", "v2_failed")
+    _seed_sources(data_dir, 1)
+
+    produced, _ = _produce(data_dir, _engine(tmp_path, "v2_failed"))
+
+    assert produced[0].meta["status"] == "retry"
+    assert "временный сбой ffmpeg" in str(produced[0].meta["error"])
+    assert _db_rows(data_dir)[1][0].status == uniq.RETRY
+
+
+def test_v2_permanent_error_code_is_not_retried(
+    tmp_path: Path,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A neutral message keeps its permanent classification through the code."""
+    monkeypatch.setenv("FAKE_UNIQ_SCENARIO", "v2_permanent")
+    _seed_sources(data_dir, 1)
+
+    produced, _ = _produce(data_dir, _engine(tmp_path, "v2_permanent"))
+
+    assert produced[0].meta["status"] == "failed"
+    error = str(produced[0].meta["error"])
+    assert "unknown_profile" in error
+    assert "движок не знает выбранный профиль" in error
+    assert _db_rows(data_dir)[1][0].status == uniq.FAILED
+
+
+def test_v2_qc_failure_is_retryable(
+    tmp_path: Path,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_UNIQ_SCENARIO", "v2_qc_failed")
+    _seed_sources(data_dir, 1)
+
+    produced, _ = _produce(data_dir, _engine(tmp_path, "v2_qc_failed"))
+
+    assert produced[0].meta["status"] == "retry"
+    assert "QC" in str(produced[0].meta["error"])
+    assert _db_rows(data_dir)[1][0].status == uniq.RETRY
+
+
+def test_v2_result_is_revalidated_for_stock_publication(
+    tmp_path: Path,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_UNIQ_SCENARIO", "v2_success")
+    _seed_sources(data_dir, 1)
+    produced, _ = _produce(data_dir, _engine(tmp_path, "v2_success"))
+    item = SimpleNamespace(profile=_PROFILE, run_id=_RUN_ID, file=produced[0].item)
+
+    uniqueization = generator_publish._claim_uniqueization(item, data_dir)
+
+    assert uniqueization.engine_version == "fake-1"
+    assert uniqueization.recipe_version == "recipe-1"
+    assert uniqueization.seed == 101
+    assert uniqueization.qc == {"passed": True, "checks": {"frames": 12}}
 
 
 @pytest.mark.parametrize("engine_kind", ["missing", "not-executable"])
@@ -941,6 +1038,24 @@ def test_unknown_profile_is_a_permanent_error(tmp_path: Path, data_dir: Path) ->
         UniqProducer().plan_layer(_LAYER, context)
 
 
+def test_profile_without_engine_profile_is_a_permanent_error(tmp_path: Path) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR, _PROFILE, engine_profile="")
+    with pytest.raises(ProfileError):
+        get_profile(tmp_path, _PROFILE)
+    with pytest.raises(UniqPermanentError, match="engine_profile"):
+        uniq_production._render_copy(
+            _settings(tmp_path, _engine(tmp_path, "success")),
+            tmp_path / "source.mp4",
+            tmp_path / "output.mp4",
+            tmp_path / "result.json",
+            _PROFILE,
+            1,
+            attempt=1,
+            attempt_dir=tmp_path / "attempt",
+            engine_profile="",
+        )
+
+
 def test_contract_keeps_unknown_fields_and_rejects_incomplete_results() -> None:
     base = {
         "schema_version": 1,
@@ -965,6 +1080,43 @@ def test_contract_keeps_unknown_fields_and_rejects_incomplete_results() -> None:
     assert UniqResult.model_validate({"schema_version": 1, "status": "qc_failed"}).status is (
         UniqStatus.QC_FAILED
     )
+    v2 = UniqResult.model_validate({**base, "schema_version": 2})
+    assert v2.schema_version == 2
+    assert supports_schema_version(2) is True
+    assert supports_schema_version("2") is True
+    assert supports_schema_version(3) is False
+
+
+def test_v2_error_object_normalizes_text_and_code() -> None:
+    model = UniqResult.model_validate(
+        {
+            "schema_version": 2,
+            "status": "failed",
+            "error": {
+                "code": "unknown_profile",
+                "message": "профиль не найден",
+                "retryable": False,
+            },
+        }
+    )
+    assert isinstance(model.error, UniqError)
+    assert model.error.model_extra == {"retryable": False}
+    assert error_text(model) == "unknown_profile: профиль не найден"
+    assert error_code(model) == "unknown_profile"
+    assert isinstance(classify_status(model), UniqPermanentError)
+
+    retry = UniqResult.model_validate(
+        {
+            "schema_version": 2,
+            "status": "failed",
+            "error": {"code": "ffmpeg_transient", "message": "сбой ffmpeg"},
+        }
+    )
+    assert isinstance(classify_status(retry), UniqRetryableError)
+    with pytest.raises(ValueError, match="error"):
+        UniqResult.model_validate(
+            {"schema_version": 2, "status": "failed", "error": {"code": "", "message": ""}}
+        )
 
 
 def test_recipe_rejects_uniq_and_engine_owned_keys(tmp_path: Path) -> None:

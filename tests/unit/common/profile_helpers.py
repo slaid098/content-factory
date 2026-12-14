@@ -80,7 +80,7 @@ def make_uniq_profile(
     name: str = "shorts_ru",
     *,
     pipeline: list[str] | None = None,
-    engine_profile: str = "shorts_ru",
+    engine_profile: str = "uniq/segment-speed-v1",
     **values: Any,
 ) -> Path:
     """Create a minimal uniqueization profile without generator fields."""

@@ -22,6 +22,7 @@ from content_factory.flows.shared.uniq import (
     ensure_output_root,
     missing_sources,
     preflight_reason,
+    require_engine_profile,
 )
 from content_factory.schemas.generator.pipeline import (
     ArtifactKind,
@@ -44,6 +45,7 @@ class _ShadowProfile:
 
     name: str
     language: str
+    engine_profile: str
 
     @property
     def production(self) -> tuple[Layer, ...]:
@@ -89,7 +91,7 @@ def _run_locked(
     count: int,
 ) -> str:
     """Render the shadow batch while the shadow lock is held."""
-    reason = preflight_reason(settings, [profile.name for profile in loaded])
+    reason = preflight_reason(settings, [profile.engine_profile for profile in loaded])
     if reason is not None:
         logger.bind(flow="uniq_shadow", reason=reason).warning(
             "Shadow uniq не запущен: preflight движка не пройден: {}", reason
@@ -174,7 +176,9 @@ def _load_profiles(data_dir: Path, value: str) -> tuple[_ShadowProfile, ...]:
                 f"профиль {profile.id} не участвует в уникализации: "
                 f"{profile.profile_type.value}/{profile.method.value}"
             )
-        resolved.append(_ShadowProfile(profile.id, profile.language))
+        resolved.append(
+            _ShadowProfile(profile.id, profile.language, require_engine_profile(profile))
+        )
     return tuple(resolved)
 
 

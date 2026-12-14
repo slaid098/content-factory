@@ -17,11 +17,11 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-UNIQ_SCHEMA_VERSION = "1"
-"""Schema version written and accepted by this CF release."""
+UNIQ_SCHEMA_VERSION = "2"
+"""Latest result schema version accepted by this CF release."""
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
-_SUPPORTED_SCHEMA_VERSIONS = frozenset({"1", 1})
+_SUPPORTED_SCHEMA_VERSIONS = frozenset({"1", 1, "2", 2})
 
 
 class UniqStatus(StrEnum):
@@ -30,6 +30,24 @@ class UniqStatus(StrEnum):
     COMPLETED = "completed"
     FAILED = "failed"
     QC_FAILED = "qc_failed"
+
+
+class UniqError(BaseModel):
+    """Reason of a failed attempt in the v2 result schema.
+
+    Schema 1 stored a plain string. Schema 2 stores ``code`` and ``message``;
+    ``retryable`` and any future field are opaque and preserved. CF reads only
+    the code and the text, so a new engine field cannot break the reader.
+
+    Attributes:
+        code: Stable machine-readable reason, such as ``unknown_profile``.
+        message: Human-readable reason safe for logs.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    code: str | None = None
+    message: str | None = None
 
 
 class UniqResult(BaseModel):
@@ -45,7 +63,8 @@ class UniqResult(BaseModel):
         engine_version: Version of the engine that rendered the copy.
         output_sha256: Lowercase SHA-256 of the rendered MP4.
         qc: Opaque QC document; ``passed`` is the only field CF reads.
-        error: Human-readable reason of a failed or rejected attempt.
+        error: Reason of a failed or rejected attempt: a v1 string or a v2
+            ``{code, message}`` object.
         seed: Engine seed of the attempt.
         recipe_version: Version of the engine recipe used for the render.
         effects: Opaque list or mapping of applied effects.
@@ -60,7 +79,7 @@ class UniqResult(BaseModel):
     engine_version: str | None = None
     output_sha256: str | None = None
     qc: dict[str, Any] | None = None
-    error: str | None = None
+    error: UniqError | str | None = None
     seed: int | None = None
     recipe_version: str | None = None
     effects: Any = None
@@ -80,7 +99,7 @@ class UniqResult(BaseModel):
         """
         if self.status is UniqStatus.COMPLETED:
             _require_completed(self)
-        elif self.status is UniqStatus.FAILED and not _text(self.error):
+        elif self.status is UniqStatus.FAILED and not error_text(self):
             raise ValueError("failed result без error")
         return self
 
@@ -137,6 +156,38 @@ def qc_passed(result: UniqResult) -> bool:
     return result.qc is not None and result.qc.get("passed") is True
 
 
+def error_text(result: UniqResult) -> str:
+    """Return the normalized reason of a result for logs and errors.
+
+    A v1 result carries a plain string. A v2 result carries an object; the
+    code stays in the text when it differs from the message, so a permanent
+    engine code is never lost on the way to the claim and the alert.
+    """
+    error = result.error
+    if isinstance(error, str):
+        return error.strip()
+    if not isinstance(error, UniqError):
+        return ""
+    code = (error.code or "").strip()
+    message = (error.message or "").strip()
+    if code and message and code not in message:
+        return f"{code}: {message}"
+    return message or code
+
+
+def error_code(result: UniqResult) -> str:
+    """Return the lowercase engine error code, or an empty string.
+
+    Schema 2 keeps the code inside the error object; schema 1 carried the
+    optional code next to the message as the ``error_code`` field.
+    """
+    error = result.error
+    if isinstance(error, UniqError) and error.code:
+        return error.code.strip().lower()
+    raw = (result.model_extra or {}).get("error_code")
+    return str(raw).strip().lower() if raw is not None else ""
+
+
 def _require_completed(result: UniqResult) -> None:
     """Reject a completed result that misses required metadata."""
     missing = [
@@ -165,8 +216,11 @@ def _text(value: object) -> str:
 __all__ = [
     "UNIQ_SCHEMA_VERSION",
     "RenderedCopy",
+    "UniqError",
     "UniqResult",
     "UniqStatus",
+    "error_code",
+    "error_text",
     "qc_passed",
     "sha256_text",
     "supports_schema_version",

@@ -52,7 +52,7 @@ profile_type: shorts
 method: uniqueization
 pipeline: [uniq, qc, assembly]
 language: ru
-engine_profile: shorts_ru
+engine_profile: uniq/segment-speed-v1
 ```
 
 Каждый шаг `production` становится корневым слоем `Layer(name=producer,

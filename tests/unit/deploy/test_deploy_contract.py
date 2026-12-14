@@ -132,6 +132,19 @@ def test_compose_uniq_directories_contract() -> None:
         assert directory in chmod
 
 
+def test_worker_mounts_the_external_uniq_engine_read_only() -> None:
+    worker = _load("compose.yaml")["services"]["worker"]
+
+    assert "/opt/video-uniq-engine:/opt/video-uniq-engine:ro" in worker["volumes"]
+    assert worker["environment"]["GENERATOR_UNIQ_EXECUTABLE"] == (
+        "${GENERATOR_UNIQ_EXECUTABLE:-/opt/video-uniq-engine/current/venv/bin/video-uniq-engine}"
+    )
+    assert worker["environment"]["GENERATOR_UNIQ_WORK_DIR"] == (
+        "${GENERATOR_UNIQ_WORK_DIR:-/app/app_data/uniq/work}"
+    )
+    assert "GENERATOR_UNIQ_CWD" not in worker["environment"]
+
+
 def test_compose_omits_security_opt_for_snap_docker() -> None:
     services = _load("compose.yaml")["services"]
 
