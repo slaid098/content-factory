@@ -170,6 +170,13 @@ async function mockProfileDetail(page: Page): Promise<void> {
   );
 }
 
+async function mockProfileMode(page: Page): Promise<void> {
+  await page.route(/\/api\/v1\/production\/profiles\/.+\/mode$/, (route) => {
+    const body = route.request().postDataJSON() as { mode?: string };
+    route.fulfill({ json: { steps: [{ mode: body.mode === "auto" ? "auto" : "manual" }] } });
+  });
+}
+
 async function mockSettings(page: Page): Promise<void> {
   await page.route(/\/api\/v1\/content\/settings$/, (route) => {
     if (route.request().method() === "PUT") {
@@ -541,6 +548,7 @@ test.describe("profiles", () => {
     await mockStock(page);
     await mockProfiles(page);
     await mockProfileDetail(page);
+    await mockProfileMode(page);
     await page.goto("/");
 
     await page.getByRole("tab", { name: "Профили" }).click();
