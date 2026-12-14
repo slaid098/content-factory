@@ -18,6 +18,7 @@ _UNIQ_KEYS = (
 _SPLIT_COPY_KEYS = (
     "language",
     "niche",
+    "theme",
     "width",
     "height",
     "font",

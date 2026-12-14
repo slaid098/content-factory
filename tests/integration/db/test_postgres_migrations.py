@@ -14,7 +14,7 @@ from tests.integration.db.postgres_guard import (
 
 from content_factory.db import connection as connection_module
 from content_factory.db.connection import connect
-from content_factory.db.migrations.runner import applied_versions
+from content_factory.db.migrations.runner import applied_versions, apply_migrations
 from content_factory.schemas.database.port import Connection
 
 _TABLES = (
@@ -338,3 +338,52 @@ def test_clear_environment_drops_libpq_overrides(
 
     for name in ("PGHOST", "PGHOSTADDR", "PGPORT", "PGSERVICE", "PGSERVICEFILE", "PGDATABASE"):
         assert name not in os.environ
+
+
+def test_profile_registry_migration_upgrades_a_populated_database(
+    pg: Path,
+    postgres_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A populated pre-0026 database keeps its rows and records the upgrade."""
+    monkeypatch.setenv("CONTENT_FACTORY_DATABASE_URL", postgres_url)
+    connection = connect(pg)
+    try:
+        connection.execute("DROP TABLE IF EXISTS profiles CASCADE")
+        connection.execute("DROP TABLE IF EXISTS themes CASCADE")
+        connection.execute("DROP TABLE IF EXISTS languages CASCADE")
+        connection.execute("DELETE FROM schema_migrations WHERE version = ?", ("0026",))
+        now = "2026-05-01T12:00:00+00:00"
+        connection.execute(
+            """
+            INSERT INTO stock_items (
+                path, language, niche, profile_id, size, created_at, content_type
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("content/general/ru/kept.mp4", "ru", "general", None, 5, now, "video"),
+        )
+        connection.commit()
+
+        applied = apply_migrations(connection, db_path=pg)
+
+        assert applied == ("0026",)
+        assert applied_versions(connection)[-1] == "0026"
+        assert connection.has_table("themes")
+        assert connection.has_table("languages")
+        assert connection.has_table("profiles")
+        row = connection.execute(
+            "SELECT path, language, niche FROM stock_items WHERE path = ?",
+            ("content/general/ru/kept.mp4",),
+        ).fetchone()
+        assert row is not None
+        assert (row["path"], row["language"], row["niche"]) == (
+            "content/general/ru/kept.mp4",
+            "ru",
+            "general",
+        )
+        total = connection.execute("SELECT COUNT(*) AS total FROM profiles").fetchone()
+        assert total is not None
+        assert total["total"] == 0
+    finally:
+        connection.close()

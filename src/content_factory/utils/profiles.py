@@ -91,6 +91,26 @@ def read_profile_niche(data: Mapping[str, Any], label: str, default: str) -> str
     return value
 
 
+def read_profile_theme(data: Mapping[str, Any], label: str) -> str:
+    """Return the explicit theme of a profile.
+
+    ``theme`` wins over the legacy ``niche`` key. The category or the
+    directory of the profile is never used as a fallback.
+
+    Raises:
+        ProfileError: Both keys are missing, blank or malformed.
+    """
+    raw = data.get("theme")
+    if raw is None:
+        raw = data.get("niche")
+    if not isinstance(raw, str) or not raw.strip():
+        raise ProfileError(f"в профиле {label} нет явной темы: укажите theme или niche")
+    value = raw.strip()
+    if NICHE_CODE_RE.fullmatch(value) is None:
+        raise ProfileError(f"в профиле {label} недопустимая тема: {value!r}")
+    return value
+
+
 def read_profile_positive_int(data: Mapping[str, Any], key: str, label: str) -> int:
     """Return a required positive integer field."""
     try:
@@ -486,6 +506,7 @@ __all__ = [
     "read_profile_pipeline",
     "read_profile_positive_int",
     "read_profile_summary",
+    "read_profile_theme",
     "read_profile_title",
     "read_profile_type",
     "reject_uniq_generator_keys",

@@ -66,18 +66,32 @@ def apply_plan(
 
 
 def _apply_yaml(action: YamlAction, data_dir: Path, result: ApplyResult) -> None:
-    """Write one planned YAML file, index it and count the change."""
+    """Write one planned YAML file, index it and count the change.
+
+    A failed registry write must not leave a profile file without its row:
+    a new profile directory is removed, an updated file is restored from its
+    previous bytes, and the registry error is re-raised.
+    """
     if action.status == "create":
         if action.data is None:
             raise ProfileSplitError(f"нет данных для создания профиля {action.profile_id}")
         _write_yaml(action.path, action.data)
-        index_profile(data_dir, action.profile_id)
+        try:
+            index_profile(data_dir, action.profile_id)
+        except BaseException:
+            shutil.rmtree(action.path.parent, ignore_errors=True)
+            raise
         result.created.append(action.profile_id)
     elif action.status == "update":
         if action.data is None:
             raise ProfileSplitError(f"нет данных для обновления профиля {action.profile_id}")
+        previous = action.path.read_bytes()
         _write_yaml(action.path, action.data)
-        index_profile(data_dir, action.profile_id)
+        try:
+            index_profile(data_dir, action.profile_id)
+        except BaseException:
+            action.path.write_bytes(previous)
+            raise
         result.updated.append(action.profile_id)
 
 

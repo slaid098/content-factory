@@ -27,7 +27,6 @@ from loguru import logger
 from content_factory.constants import (
     DB_DIR,
     DB_FILENAME,
-    NICHE_CODE_RE,
     PROFILES_DIR,
     language_label,
 )
@@ -59,6 +58,7 @@ from content_factory.utils.profiles import (
     read_profile_language,
     read_profile_positive_int,
     read_profile_summary,
+    read_profile_theme,
     read_profile_title,
     reject_uniq_generator_keys,
 )
@@ -146,7 +146,7 @@ def index_profile(data_dir: Path, profile_id: str) -> ProfileInfo:
     data = _read_yaml(directory / _PROFILE_FILENAME)
     identity = read_profile_identity(data, profile_id)
     language = read_profile_language(data, profile_id)
-    theme = _read_theme(data, profile_id)
+    theme = read_profile_theme(data, profile_id)
     if identity.method is ProductionMethod.UNIQUEIZATION:
         reject_uniq_generator_keys(data, profile_id)
     row = RegistryProfile(
@@ -328,26 +328,6 @@ def _read_info(data_dir: Path, row: RegistryProfile, language_title: str) -> Pro
         deliverable=row.deliverable,
         language_title=language_title,
     )
-
-
-def _read_theme(data: Mapping[str, Any], label: str) -> str:
-    """Return the explicit theme of a profile.
-
-    ``theme`` wins over the legacy ``niche`` key. The category or the
-    directory of the profile is never used as a fallback.
-
-    Raises:
-        ProfileError: Both keys are missing, blank or malformed.
-    """
-    raw = data.get("theme")
-    if raw is None:
-        raw = data.get("niche")
-    if not isinstance(raw, str) or not raw.strip():
-        raise ProfileError(f"в профиле {label} нет явной темы: укажите theme или niche")
-    value = raw.strip()
-    if NICHE_CODE_RE.fullmatch(value) is None:
-        raise ProfileError(f"в профиле {label} недопустимая тема: {value!r}")
-    return value
 
 
 def _read_yaml(path: Path) -> Mapping[str, Any]:

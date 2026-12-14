@@ -950,3 +950,56 @@ def test_profile_registry_migration_creates_catalogs_and_indexes(tmp_path: Path)
             )
     finally:
         connection.close()
+
+
+def test_profile_registry_migration_upgrades_a_populated_database(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A populated 0025 database keeps its rows and records 0026."""
+    db_path = tmp_path / "db" / "db.sqlite3"
+    before_0026 = tuple(
+        name for name in runner.MIGRATION_MODULES if not name.endswith("0026_profile_registry")
+    )
+    monkeypatch.setattr(runner, "MIGRATION_MODULES", before_0026)
+    connection_module._ready.clear()
+    connection = connect(db_path)
+    try:
+        assert applied_versions(connection)[-1] == "0025"
+        assert not connection.has_table("profiles")
+        now = "2026-05-01T12:00:00+00:00"
+        connection.execute(
+            """
+            INSERT INTO stock_items (
+                path, language, niche, profile_id, size, created_at, content_type
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("content/general/ru/kept.mp4", "ru", "general", None, 5, now, "video"),
+        )
+        connection.commit()
+
+        monkeypatch.undo()
+        applied = runner.apply_migrations(connection, db_path=db_path)
+
+        assert applied == ("0026",)
+        assert applied_versions(connection)[-1] == "0026"
+        assert connection.has_table("themes")
+        assert connection.has_table("languages")
+        assert connection.has_table("profiles")
+        row = connection.execute(
+            "SELECT path, language, niche FROM stock_items WHERE path = ?",
+            ("content/general/ru/kept.mp4",),
+        ).fetchone()
+        assert row is not None
+        assert (row["path"], row["language"], row["niche"]) == (
+            "content/general/ru/kept.mp4",
+            "ru",
+            "general",
+        )
+        total = connection.execute("SELECT COUNT(*) AS total FROM profiles").fetchone()
+        assert total is not None
+        assert total["total"] == 0
+    finally:
+        connection_module._ready.clear()
+        connection.close()

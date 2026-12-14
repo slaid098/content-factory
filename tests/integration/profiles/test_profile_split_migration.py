@@ -15,12 +15,14 @@ import pytest
 import yaml
 
 from content_factory.db.connection import connect
+from content_factory.db.errors import DatabaseError
 from content_factory.db.steps import get_settings
 from content_factory.exceptions import ProfileSplitError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.profiles.registry import PipelineBlock, ProductionMethod, ProfileType
 from content_factory.schemas.profiles.split import DEFAULT_PRODUCTION, POSTS_PRODUCTION
 from content_factory.schemas.steps.settings import StepMode, StepName
+from content_factory.services.profile_split import apply as apply_module
 from content_factory.services.profile_split import apply_plan, build_plan, load_mapping
 from content_factory.services.profiles import list_profiles
 from content_factory.services.stock import photo_text, stock_files
@@ -70,6 +72,28 @@ def _active_data(niche: str, production: list[dict[str, Any]] | None = None) -> 
     if production is not None:
         data["production"] = production
     return data
+
+
+def _set_theme(
+    root: Path,
+    profile_id: str,
+    *,
+    theme: str | None = None,
+    niche: str | None = None,
+) -> None:
+    """Replace the theme keys of one fixture profile."""
+    path = root / "profiles" / profile_id / "profile.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data.pop("theme", None)
+    data.pop("niche", None)
+    if theme is not None:
+        data["theme"] = theme
+    if niche is not None:
+        data["niche"] = niche
+    path.write_text(
+        yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
 
 
 def _fixture(tmp_path: Path) -> Path:
@@ -807,3 +831,154 @@ def test_missing_active_profile_blocks_apply(tmp_path: Path) -> None:
 
     assert any("psychology/profile_9 не найден" in blocker for blocker in plan.blockers)
     assert plan.has_changes is True
+
+
+def test_split_copies_a_theme_without_niche(tmp_path: Path) -> None:
+    data_dir = _fixture(tmp_path)
+    _set_theme(data_dir, "dating/profile_1", theme="dating")
+    mapping = load_mapping(_mapping(tmp_path, split_target="dating/profile_1_posts"))
+    connection = connect(data_dir / "db" / "db.sqlite3")
+    try:
+        plan = build_plan(mapping, data_dir, connection, force=False, now=_NOW)
+
+        assert plan.blockers == []
+        posts = plan.splits[0].yaml.data
+        assert posts is not None
+        assert posts["theme"] == "dating"
+        assert "niche" not in posts
+
+        apply_plan(plan, connection, _NOW)
+
+        row = connection.execute(
+            "SELECT theme FROM profiles WHERE profile_id = ?",
+            ("dating/profile_1_posts",),
+        ).fetchone()
+        assert row is not None
+        assert row["theme"] == "dating"
+        written = yaml.safe_load(
+            (data_dir / "profiles" / "dating/profile_1_posts/profile.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert written["theme"] == "dating"
+        assert "niche" not in written
+    finally:
+        connection.close()
+
+
+def test_split_prefers_theme_over_a_different_niche(tmp_path: Path) -> None:
+    data_dir = _fixture(tmp_path)
+    _set_theme(data_dir, "dating/profile_1", theme="psychology", niche="dating")
+    mapping = load_mapping(_mapping(tmp_path, split_target="dating/profile_1_posts"))
+    connection = connect(data_dir / "db" / "db.sqlite3")
+    try:
+        plan = build_plan(mapping, data_dir, connection, force=False, now=_NOW)
+
+        assert plan.blockers == []
+        posts = plan.splits[0].yaml.data
+        assert posts is not None
+        assert posts["theme"] == "psychology"
+        assert "niche" not in posts
+
+        apply_plan(plan, connection, _NOW)
+
+        row = connection.execute(
+            "SELECT theme FROM profiles WHERE profile_id = ?",
+            ("dating/profile_1_posts",),
+        ).fetchone()
+        assert row is not None
+        assert row["theme"] == "psychology"
+    finally:
+        connection.close()
+
+
+def test_split_blocks_a_profile_without_a_theme_in_dry_run(tmp_path: Path) -> None:
+    data_dir = _fixture(tmp_path)
+    _set_theme(data_dir, "dating/profile_1")
+    mapping = load_mapping(_mapping(tmp_path, split_target="dating/profile_1_posts"))
+
+    plan = build_plan(mapping, data_dir, None, force=False, now=_NOW)
+
+    assert any("нет явной темы" in blocker for blocker in plan.blockers)
+    assert plan.splits == []
+    assert not (data_dir / "profiles" / "dating" / "profile_1_posts").exists()
+    with pytest.raises(ProfileSplitError):
+        apply_plan(plan, None, _NOW)
+
+
+def test_split_removes_the_yaml_when_registry_write_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = _fixture(tmp_path)
+    mapping = load_mapping(_mapping(tmp_path, split_target="dating/profile_1_posts"))
+    target = data_dir / "profiles" / "dating" / "profile_1_posts"
+    connection = connect(data_dir / "db" / "db.sqlite3")
+    try:
+        plan = build_plan(mapping, data_dir, connection, force=False, now=_NOW)
+        assert plan.blockers == []
+        real_index = apply_module.index_profile
+
+        def _fail(target_data_dir: Path, profile_id: str) -> object:
+            if profile_id == "dating/profile_1_posts":
+                raise DatabaseError("registry is unavailable")
+            return real_index(target_data_dir, profile_id)
+
+        monkeypatch.setattr(apply_module, "index_profile", _fail)
+        with pytest.raises(DatabaseError):
+            apply_plan(plan, connection, _NOW)
+
+        assert not target.exists()
+        assert (
+            connection.execute(
+                "SELECT 1 FROM profiles WHERE profile_id = ?",
+                ("dating/profile_1_posts",),
+            ).fetchone()
+            is None
+        )
+
+        monkeypatch.undo()
+        retry = build_plan(mapping, data_dir, connection, force=False, now=_NOW)
+        assert retry.blockers == []
+        apply_plan(retry, connection, _NOW)
+        assert (target / "profile.yaml").is_file()
+        row = connection.execute(
+            "SELECT theme FROM profiles WHERE profile_id = ?",
+            ("dating/profile_1_posts",),
+        ).fetchone()
+        assert row is not None
+        assert row["theme"] == "dating"
+    finally:
+        connection.close()
+
+
+def test_active_update_restores_the_yaml_when_registry_write_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = _fixture(tmp_path)
+    mapping = load_mapping(_mapping(tmp_path))
+    source = data_dir / "profiles" / "dating" / "profile_1" / "profile.yaml"
+    before = source.read_bytes()
+    connection = connect(data_dir / "db" / "db.sqlite3")
+    try:
+        plan = build_plan(mapping, data_dir, connection, force=False, now=_NOW)
+        assert plan.blockers == []
+
+        def _fail(_data_dir: Path, _profile_id: str) -> object:
+            raise DatabaseError("registry is unavailable")
+
+        monkeypatch.setattr(apply_module, "index_profile", _fail)
+        with pytest.raises(DatabaseError):
+            apply_plan(plan, connection, _NOW)
+
+        assert source.read_bytes() == before
+        assert (
+            connection.execute(
+                "SELECT 1 FROM profiles WHERE profile_id = ?",
+                ("dating/profile_1",),
+            ).fetchone()
+            is None
+        )
+    finally:
+        connection.close()
