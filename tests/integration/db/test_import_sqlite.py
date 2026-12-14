@@ -296,6 +296,43 @@ def test_import_between_sqlite_files_is_idempotent(
     _assert_target_rows(target)
 
 
+def test_reimport_keeps_a_configured_uniq_step(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A repeated import does not reset the uniq mode or target of the receiver."""
+    monkeypatch.setenv("CONTENT_FACTORY_DATA_DIR", str(tmp_path / "target"))
+    source = tmp_path / "source.sqlite3"
+    _make_source(source)
+    import_sqlite(source)
+    target = tmp_path / "target" / "db" / "db.sqlite3"
+    connection = connect(target)
+    try:
+        connection.execute(
+            """
+            UPDATE step_settings
+            SET mode = 'auto', target = 3, refill_at = 1
+            WHERE profile_id = ? AND step = 'uniq'
+            """,
+            ("uniq/shorts_ru",),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    assert import_sqlite(source)["step_settings"] == 0
+
+    connection = connect(target)
+    try:
+        uniq = connection.execute(
+            "SELECT mode, target, refill_at FROM step_settings WHERE step = 'uniq'"
+        ).fetchone()
+    finally:
+        connection.close()
+    assert uniq is not None
+    assert (uniq["mode"], uniq["target"], uniq["refill_at"]) == ("auto", 3, 1)
+
+
 def test_import_preserves_delivered_at_into_postgres(pg: Path, tmp_path: Path) -> None:
     source = tmp_path / "source.sqlite3"
     _make_source(source)
