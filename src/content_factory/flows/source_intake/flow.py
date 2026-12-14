@@ -6,7 +6,7 @@ from loguru import logger
 from prefect import flow
 
 from content_factory.config.settings import get_settings, prepare_data_dirs
-from content_factory.services.uniqueizer.intake import intake_sources
+from content_factory.services.uniqueizer import intake_sources
 
 
 @flow(name="source_intake")

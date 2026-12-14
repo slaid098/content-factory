@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +69,65 @@ class ImportResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ImportTotals:
+    """Sum of the counters of every profile scanned by one intake pass."""
+
+    added: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    returned: int = 0
+    duplicates: int = 0
+    conflicts: int = 0
+    missing: int = 0
+    skipped: int = 0
+
+    @classmethod
+    def of(cls, results: Sequence[ImportResult]) -> ImportTotals:
+        """Add the counters of every profile result."""
+        return cls(
+            added=sum(result.added for result in results),
+            updated=sum(result.updated for result in results),
+            unchanged=sum(result.unchanged for result in results),
+            returned=sum(result.returned for result in results),
+            duplicates=sum(result.duplicates for result in results),
+            conflicts=sum(result.conflicts for result in results),
+            missing=sum(result.missing for result in results),
+            skipped=sum(result.skipped for result in results),
+        )
+
+    def summary(self) -> str:
+        """Return the counters as one ``name=value`` line."""
+        return (
+            f"added={self.added} updated={self.updated} unchanged={self.unchanged} "
+            f"returned={self.returned} duplicates={self.duplicates} "
+            f"conflicts={self.conflicts} missing={self.missing} skipped={self.skipped}"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SourceIntakeResult:
+    """Outcome of one manual source intake pass."""
+
+    status: Literal["done", "source_busy", "preflight"] = "done"
+    results: tuple[ImportResult, ...] = ()
+    reason: str | None = None
+
+    @property
+    def totals(self) -> ImportTotals:
+        """Return the aggregated counters of the scanned profiles."""
+        return ImportTotals.of(self.results)
+
+    @property
+    def outcome(self) -> str:
+        """Return the short code used by the flow and by the command line."""
+        if self.status == "source_busy":
+            return "source_busy"
+        if self.status == "preflight":
+            return f"preflight:{self.reason}"
+        return f"done profiles={len(self.results)} {self.totals.summary()}"
+
+
+@dataclass(frozen=True, slots=True)
 class RefillFailure:
     """One source the queue could not turn into a ready copy."""
 
@@ -109,10 +169,12 @@ class UniqueizerEngine(Protocol):
 
 __all__ = [
     "ImportResult",
+    "ImportTotals",
     "RefillFailure",
     "RefillResult",
     "SourceCandidate",
     "SourceImportAction",
+    "SourceIntakeResult",
     "SourceItem",
     "UniqueizerEngine",
 ]

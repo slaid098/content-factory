@@ -11,88 +11,23 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 from loguru import logger
 
 from content_factory.constants import DB_DIR
 from content_factory.db.lock import SOURCE_IMPORT_LOCK, lock_path, try_acquire
-from content_factory.schemas.generator.uniqueizer import ImportResult
+from content_factory.schemas.generator.uniqueizer import SourceIntakeResult
 from content_factory.schemas.profiles.registry import (
     ProductionMethod,
     ProfileInfo,
     ProfileType,
 )
-from content_factory.services.profiles import list_profiles
-from content_factory.services.profiles.views import select_profiles
+from content_factory.services.profiles import list_profiles, select_profiles
 from content_factory.services.uniqueizer.importer import import_sources
-
-SourceIntakeStatus = Literal["done", "source_busy", "preflight"]
 
 _FFPROBE = "ffprobe"
 _FFPROBE_TIMEOUT = 5.0
-
-
-@dataclass(frozen=True, slots=True)
-class ImportTotals:
-    """Sum of the counters of every profile scanned by one intake pass."""
-
-    added: int = 0
-    updated: int = 0
-    unchanged: int = 0
-    returned: int = 0
-    duplicates: int = 0
-    conflicts: int = 0
-    missing: int = 0
-    skipped: int = 0
-
-    @classmethod
-    def of(cls, results: Sequence[ImportResult]) -> ImportTotals:
-        """Add the counters of every profile result."""
-        return cls(
-            added=sum(result.added for result in results),
-            updated=sum(result.updated for result in results),
-            unchanged=sum(result.unchanged for result in results),
-            returned=sum(result.returned for result in results),
-            duplicates=sum(result.duplicates for result in results),
-            conflicts=sum(result.conflicts for result in results),
-            missing=sum(result.missing for result in results),
-            skipped=sum(result.skipped for result in results),
-        )
-
-    def summary(self) -> str:
-        """Return the counters as one ``name=value`` line."""
-        return (
-            f"added={self.added} updated={self.updated} unchanged={self.unchanged} "
-            f"returned={self.returned} duplicates={self.duplicates} "
-            f"conflicts={self.conflicts} missing={self.missing} skipped={self.skipped}"
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class SourceIntakeResult:
-    """Outcome of one manual source intake pass."""
-
-    status: SourceIntakeStatus = "done"
-    results: tuple[ImportResult, ...] = ()
-    reason: str | None = None
-
-    @property
-    def totals(self) -> ImportTotals:
-        """Return the aggregated counters of the scanned profiles."""
-        return ImportTotals.of(self.results)
-
-    @property
-    def outcome(self) -> str:
-        """Return the short code used by the flow and by the command line."""
-        if self.status == "source_busy":
-            return "source_busy"
-        if self.status == "preflight":
-            return f"preflight:{self.reason}"
-        return f"done profiles={len(self.results)} {self.totals.summary()}"
 
 
 def select_uniq_profiles(data_dir: Path) -> tuple[ProfileInfo, ...]:
@@ -178,9 +113,6 @@ def intake_sources(data_dir: Path) -> SourceIntakeResult:
 
 
 __all__ = [
-    "ImportTotals",
-    "SourceIntakeResult",
-    "SourceIntakeStatus",
     "ffprobe_reason",
     "intake_sources",
     "select_uniq_profiles",
