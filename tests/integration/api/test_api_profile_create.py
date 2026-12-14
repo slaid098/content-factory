@@ -189,6 +189,47 @@ def test_create_generation_profile_returns_201_and_derived_recipe(data_dir: Path
     assert [layer.producer for layer in profile.production] == ["vast"]
 
 
+def test_created_profile_appears_in_filters_without_stock(data_dir: Path) -> None:
+    """A new theme and its profile reach the list filters before any stock."""
+    _shared_assets(data_dir)
+    client = _client()
+    added = client.post(
+        "/api/v1/content/settings/themes",
+        json={"code": "fashion", "title": "Мода"},
+        headers=_headers(),
+    )
+    assert added.status_code == 201
+
+    empty = client.get(_PREFIX, headers=_headers())
+    assert empty.status_code == 200
+    assert empty.json()["profiles"] == []
+    assert empty.json()["niches"] == []
+    assert empty.json()["languages"] == []
+
+    created = _post(
+        client,
+        _generation_payload(profile_id="fashion/profile_new", theme="fashion"),
+    )
+    listing = client.get(_PREFIX, headers=_headers())
+    filtered = client.get(
+        _PREFIX,
+        params={"niche": "fashion", "language": "ru"},
+        headers=_headers(),
+    )
+
+    assert created.status_code == 201
+    assert created.json()["stock"] == 0
+    assert listing.status_code == 200
+    body = listing.json()
+    assert [item["id"] for item in body["profiles"]] == ["fashion/profile_new"]
+    assert body["profiles"][0]["theme"] == "fashion"
+    assert body["profiles"][0]["stock"] == 0
+    assert body["niches"] == ["fashion"]
+    assert [language["code"] for language in body["languages"]] == ["ru"]
+    assert filtered.status_code == 200
+    assert [item["id"] for item in filtered.json()["profiles"]] == ["fashion/profile_new"]
+
+
 def test_create_defaults_to_none_title_policy(data_dir: Path) -> None:
     _shared_assets(data_dir)
 
