@@ -74,3 +74,18 @@ def test_source_intake_is_manual_and_runs_alone() -> None:
     assert deployment["work_pool"]["name"] == "content-factory"
     assert deployment["concurrency_limit"] == 1
     assert "schedules" not in deployment
+
+
+def test_uniq_batch_is_scheduled_and_shadow_stays_manual() -> None:
+    uniq = _deployment("uniq_batch")
+    assert uniq["work_pool"]["name"] == "content-factory"
+    assert uniq["concurrency_limit"] == 1
+    assert uniq["schedules"] == [
+        {
+            "slug": "every-15-minutes",
+            "cron": "*/15 * * * *",
+            "timezone": "UTC",
+            "active": True,
+        }
+    ]
+    assert "schedules" not in _deployment("uniq_shadow")

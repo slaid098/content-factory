@@ -18,26 +18,27 @@ from typing import TYPE_CHECKING
 from content_factory.db import generator_runs
 from content_factory.db.errors import IntegrityError
 from content_factory.db.sources import get_source, list_next_sources, mark_used_if
-from content_factory.db.uniq_claims import UniqClaim, claim_from_row
+from content_factory.db.uniq_claims import (
+    _CLAIM_COLUMNS,
+    COMPLETED,
+    FAILED,
+    RETRY,
+    RUNNING,
+    SOURCE_FAILED,
+    UniqClaim,
+    claim_from_row,
+    count_active_claims,
+    count_resumable_claims,
+    list_claims,
+    read_claim,
+    read_claim_by_item,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from content_factory.db.connection import Connection
     from content_factory.schemas.generator.uniqueizer import SourceItem
-
-RUNNING = "running"
-RETRY = "retry"
-COMPLETED = "completed"
-FAILED = "failed"
-SOURCE_FAILED = "source_failed"
-
-_CLAIM_COLUMNS = (
-    "language, profile_id, source_path, copy_index, source_sha256, attempt, status, "
-    "item, run_id, attempt_dir, previous_attempt_dir, published_path, "
-    "published_result_path, output_sha256, result_json, error, owner, lease_until, "
-    "journaled, created_at, updated_at"
-)
 
 _INSERT = """
 INSERT INTO uniq_claims (
@@ -119,16 +120,6 @@ LIMIT ?
 _ITEM_OWNED = """
 SELECT source_path, copy_index FROM uniq_claims
 WHERE profile_id = ? AND run_id = ? AND item = ?
-"""
-
-_ITEM_CLAIM = """
-SELECT {columns} FROM uniq_claims
-WHERE profile_id = ? AND run_id = ? AND item = ?
-"""
-
-_READ = """
-SELECT {columns} FROM uniq_claims
-WHERE profile_id = ? AND source_path = ? AND copy_index = ?
 """
 
 _INSERT_CURSOR = """
@@ -558,49 +549,6 @@ def _close_claim(
     connection.commit()
 
 
-def read_claim(
-    connection: Connection,
-    profile_id: str,
-    source_path: str,
-    copy_index: int,
-) -> UniqClaim | None:
-    """Return one claim by its logical key, or ``None``."""
-    row = connection.execute(
-        _READ.format(columns=_CLAIM_COLUMNS),
-        (profile_id, source_path, copy_index),
-    ).fetchone()
-    return None if row is None else claim_from_row(row)
-
-
-def read_claim_by_item(
-    connection: Connection,
-    profile_id: str,
-    run_id: str,
-    item: str,
-) -> UniqClaim | None:
-    """Return the claim that owns one journal item, or ``None``.
-
-    The ``(profile_id, run_id, item)`` key is unique by schema, so later local
-    steps such as assembly can find the validated result of the copy without
-    carrying the whole claim through the journal.
-    """
-    row = connection.execute(
-        _ITEM_CLAIM.format(columns=_CLAIM_COLUMNS),
-        (profile_id, run_id, item),
-    ).fetchone()
-    return None if row is None else claim_from_row(row)
-
-
-def list_claims(connection: Connection, profile_id: str) -> list[UniqClaim]:
-    """Return every claim of *profile_id* in source and copy order."""
-    rows = connection.execute(
-        f"SELECT {_CLAIM_COLUMNS} FROM uniq_claims "
-        "WHERE profile_id = ? ORDER BY source_path, copy_index",
-        (profile_id,),
-    ).fetchall()
-    return [claim_from_row(row) for row in rows]
-
-
 def get_uniq_cursor(connection: Connection, language: str, profile_id: str) -> str | None:
     """Return the last committed source path of the uniq namespace."""
     row = connection.execute(
@@ -980,6 +928,8 @@ __all__ = [
     "UniqClaim",
     "claim_next",
     "complete_claim",
+    "count_active_claims",
+    "count_resumable_claims",
     "fail_claim",
     "get_uniq_cursor",
     "invalidate_claim",

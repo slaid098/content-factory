@@ -506,7 +506,14 @@ def test_prefect_uniq_batch_deployment_contract() -> None:
     assert deployment["entrypoint"] == ("src/content_factory/flows/uniq_batch/flow.py:uniq_batch")
     assert deployment["work_pool"]["name"] == "content-factory"
     assert deployment["concurrency_limit"] == 1
-    assert "schedules" not in deployment
+    assert deployment["schedules"] == [
+        {
+            "slug": "every-15-minutes",
+            "cron": "*/15 * * * *",
+            "timezone": "UTC",
+            "active": True,
+        }
+    ]
 
     module = importlib.import_module("content_factory.flows.uniq_batch.flow")
     assert callable(module.uniq_batch)

@@ -151,6 +151,16 @@ def _make_source(path: Path) -> None:
         )
         connection.execute(
             """
+            INSERT INTO step_settings (
+                profile_id, step, mode, target, refill_at, photo_target, photo_refill_at,
+                "limit", max_errors, max_idle_ticks, updated_at
+            )
+            VALUES (?, 'uniq', 'auto', 3, 1, 0, 0, 1, 3, 6, ?)
+            """,
+            ("uniq/shorts_ru", "2026-05-01"),
+        )
+        connection.execute(
+            """
             INSERT INTO step_state (
                 profile_id, step, error_streak, idle_ticks, last_tick_at, last_success_at,
                 last_progress_at, tripped_at, trip_reason, updated_at
@@ -245,7 +255,12 @@ def _assert_target_rows(db_path: Path) -> None:
         assert (video["language"], video["status"]) == ("", "downloaded")
         assert connection.execute("SELECT COUNT(*) FROM downloads").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM titles").fetchone()[0] == 1
-        assert connection.execute("SELECT COUNT(*) FROM step_settings").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM step_settings").fetchone()[0] == 2
+        uniq = connection.execute(
+            "SELECT mode, target, refill_at FROM step_settings WHERE step = 'uniq'"
+        ).fetchone()
+        assert uniq is not None
+        assert (uniq["mode"], uniq["target"], uniq["refill_at"]) == ("manual", 0, 0)
         assert connection.execute("SELECT COUNT(*) FROM step_state").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM runtime_state").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM alert_cooldowns").fetchone()[0] == 1
@@ -267,7 +282,7 @@ def test_import_between_sqlite_files_is_idempotent(
         "stock_items": 1,
         "stock_uniqueization": 1,
         "titles": 1,
-        "step_settings": 1,
+        "step_settings": 2,
         "step_state": 1,
         "runtime_state": 1,
         "alert_cooldowns": 1,
@@ -281,6 +296,43 @@ def test_import_between_sqlite_files_is_idempotent(
     _assert_target_rows(target)
 
 
+def test_reimport_keeps_a_configured_uniq_step(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A repeated import does not reset the uniq mode or target of the receiver."""
+    monkeypatch.setenv("CONTENT_FACTORY_DATA_DIR", str(tmp_path / "target"))
+    source = tmp_path / "source.sqlite3"
+    _make_source(source)
+    import_sqlite(source)
+    target = tmp_path / "target" / "db" / "db.sqlite3"
+    connection = connect(target)
+    try:
+        connection.execute(
+            """
+            UPDATE step_settings
+            SET mode = 'auto', target = 3, refill_at = 1
+            WHERE profile_id = ? AND step = 'uniq'
+            """,
+            ("uniq/shorts_ru",),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    assert import_sqlite(source)["step_settings"] == 0
+
+    connection = connect(target)
+    try:
+        uniq = connection.execute(
+            "SELECT mode, target, refill_at FROM step_settings WHERE step = 'uniq'"
+        ).fetchone()
+    finally:
+        connection.close()
+    assert uniq is not None
+    assert (uniq["mode"], uniq["target"], uniq["refill_at"]) == ("auto", 3, 1)
+
+
 def test_import_preserves_delivered_at_into_postgres(pg: Path, tmp_path: Path) -> None:
     source = tmp_path / "source.sqlite3"
     _make_source(source)
@@ -291,7 +343,7 @@ def test_import_preserves_delivered_at_into_postgres(pg: Path, tmp_path: Path) -
         "stock_items": 1,
         "stock_uniqueization": 1,
         "titles": 1,
-        "step_settings": 1,
+        "step_settings": 2,
         "step_state": 1,
         "runtime_state": 1,
         "alert_cooldowns": 1,

@@ -95,7 +95,8 @@ def _copy(source: sqlite3.Connection, destination: Connection) -> dict[str, int]
             counts[table] = 0
             continue
         names = ", ".join(_quote(column) for column in sorted(columns))
-        placeholders = ", ".join("?" for _ in columns)
+        ordered = tuple(sorted(columns))
+        placeholders = ", ".join("?" for _ in ordered)
         statement = f"INSERT INTO {table} ({names}) VALUES ({placeholders}) ON CONFLICT DO NOTHING"
         cursor = source.execute(f"SELECT {names} FROM {table}")
         inserted = 0
@@ -104,6 +105,8 @@ def _copy(source: sqlite3.Connection, destination: Connection) -> dict[str, int]
             if not rows:
                 break
             batch = [tuple(row) for row in rows]
+            if table == "step_settings":
+                batch = [_normalize_settings_row(ordered, row) for row in batch]
             inserted += destination.executemany(statement, batch).rowcount
         counts[table] = inserted
     return counts
@@ -112,6 +115,28 @@ def _copy(source: sqlite3.Connection, destination: Connection) -> dict[str, int]
 def _quote(identifier: str) -> str:
     """Quote a column name that may be an SQL keyword, such as ``limit``."""
     return f'"{identifier}"'
+
+
+def _normalize_settings_row(
+    columns: tuple[str, ...],
+    row: tuple[object, ...],
+) -> tuple[object, ...]:
+    """Pause an imported uniq row before it reaches the destination.
+
+    Only a row copied by this import is rewritten. ``ON CONFLICT DO NOTHING``
+    keeps the destination row of an earlier import, so a repeated import does
+    not reset an already configured uniq mode or target. The destination runs
+    the current migrations, so migration ``0020`` has already passed; a legacy
+    source still holds ``auto`` with the old inherited target, and that row
+    must not start a paid render without an explicit goal.
+    """
+    values = dict(zip(columns, row, strict=True))
+    if values.get("step") != "uniq":
+        return row
+    values["mode"] = "manual"
+    values["target"] = 0
+    values["refill_at"] = 0
+    return tuple(values[column] for column in columns)
 
 
 def _has_source_table(source: sqlite3.Connection, table: str) -> bool:

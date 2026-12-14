@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
+from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -29,6 +30,8 @@ from content_factory.schemas.steps.settings import (
     TickOutcome,
 )
 from content_factory.services.steps import service
+
+steps_pause = import_module("content_factory.services.steps.pause")
 
 _NOW = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
 _CONFIG = GeneratorConfig(target=20, refill_at=2)
@@ -406,7 +409,7 @@ def test_update_profile_mode_rolls_back_a_failed_later_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     add_profile(tmp_path)
-    original = service.upsert_settings
+    original = steps_pause.upsert_settings
     written: list[StepName] = []
 
     def failing(connection: Connection, settings: StepSettings, moment: str) -> None:
@@ -415,7 +418,7 @@ def test_update_profile_mode_rolls_back_a_failed_later_write(
             raise OperationalError("disk is full")
         original(connection, settings, moment)
 
-    monkeypatch.setattr(service, "upsert_settings", failing)
+    monkeypatch.setattr(steps_pause, "upsert_settings", failing)
 
     with pytest.raises(ProfileStorageError):
         service.update_profile_mode(

@@ -1,4 +1,4 @@
-"""Execution of one automatic uniq batch under the uniq lock."""
+"""Execution of one uniq batch under the uniq lock."""
 
 from __future__ import annotations
 
@@ -21,9 +21,7 @@ from content_factory.flows.shared.uniq import (
 )
 from content_factory.flows.uniq_batch.prepare import (
     _UniqProfile,
-    auto_only,
     choose_run_id,
-    load_profiles,
     pause_all,
 )
 from content_factory.schemas.config.runtime import GeneratorConfig
@@ -35,6 +33,7 @@ from content_factory.schemas.generator.pipeline import (
     PipelineResult,
 )
 from content_factory.schemas.generator.run import RunReport, RunStatus
+from content_factory.schemas.generator.uniq_batch import BatchKind, UniqBatchOutcome
 from content_factory.services import production
 from content_factory.services.generator import profile_slug, write_report
 from content_factory.utils.run_id import profile_run_dir
@@ -54,23 +53,23 @@ def run_batch(
     settings: GeneratorSettings,
     loaded: tuple[_UniqProfile, ...],
     count: int,
-) -> str:
-    """Run one uniq batch while the uniq lock is held."""
+) -> UniqBatchOutcome:
+    """Run one uniq batch while the uniq lock is held.
+
+    The caller has already chosen the profiles: a manual run names them
+    explicitly and ignores the step mode and target, while the scheduled run
+    passes the single candidate of its target gate. The batch itself checks
+    the engine, the source queue and writes ``run_kind = uniq`` rows.
+    """
     runtime = load_runtime_config(data_dir / CONFIG_DIR / CONFIG_FILENAME)
-    now = datetime.now(UTC)
-    loaded = auto_only(data_dir, loaded, runtime.generator)
-    if not loaded:
-        logger.bind(flow="uniq_batch").info(
-            "Uniq не запущен: ни у одного профиля шаг не в auto; исход not_auto"
-        )
-        return "not_auto"
     reason = preflight_reason(settings, [profile.engine_profile for profile in loaded])
+    now = datetime.now(UTC)
     if reason is not None:
         pause_all(data_dir, loaded, reason, runtime.generator, now)
         logger.bind(flow="uniq_batch", reason=reason).warning(
             "Uniq не запущен: preflight движка не пройден: {}", reason
         )
-        return f"preflight:{reason}"
+        return UniqBatchOutcome(BatchKind.PAUSED, f"preflight:{reason}")
     missing = missing_sources(
         data_dir,
         [(profile.name, profile.language) for profile in loaded],
@@ -80,7 +79,7 @@ def run_batch(
             "Uniq не запущен: нет доступных источников у {}; исход no_sources",
             ", ".join(missing),
         )
-        return f"no_sources:{','.join(missing)}"
+        return UniqBatchOutcome(BatchKind.NO_SOURCES, f"no_sources:{','.join(missing)}")
     return _execute_batch(data_dir, settings, loaded, count, now, runtime.generator)
 
 
@@ -91,7 +90,7 @@ def _execute_batch(
     count: int,
     now: datetime,
     config: GeneratorConfig,
-) -> str:
+) -> UniqBatchOutcome:
     """Write the run and render every planned uniq item."""
     run_settings = settings.model_copy(update={"output_dir": settings.uniq_output_dir})
     root = run_settings.output_dir
@@ -133,8 +132,14 @@ def _execute_batch(
         profiles=[profile.name for profile in loaded],
     ).info("Партия uniq завершена")
     if incompatibility is not None:
-        return f"paused:{incompatibility}"
-    return f"run={run_id} status={status} generated={generated} failed={failed}"
+        return UniqBatchOutcome(BatchKind.PAUSED, f"paused:{incompatibility}")
+    return UniqBatchOutcome(
+        BatchKind.RUN,
+        f"run={run_id} status={status} generated={generated} failed={failed}",
+        status=status,
+        generated=generated,
+        failed=failed,
+    )
 
 
 def _run_pipeline(
@@ -220,4 +225,4 @@ def _failed_artifact(artifact: Artifact) -> bool:
     return artifact.meta.get("status") == "failed"
 
 
-__all__ = ["load_profiles", "run_batch"]
+__all__ = ["run_batch"]

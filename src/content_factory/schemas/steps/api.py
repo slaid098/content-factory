@@ -34,11 +34,12 @@ class StepsResponse(BaseModel):
 
 
 class StepModeRequest(BaseModel):
-    """New mode of one profile and step."""
+    """New mode and optional target of one profile and step."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     mode: StepMode
+    target: int | None = Field(default=None, ge=0)
 
 
 __all__ = ["StepModeRequest", "StepView", "StepsResponse"]

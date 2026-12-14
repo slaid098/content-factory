@@ -15,7 +15,11 @@ from content_factory.api.v1.routes.content import (
 from content_factory.config.runtime import load_runtime_config
 from content_factory.config.settings import Settings
 from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME
-from content_factory.exceptions.errors import ConfigError, ProfileStorageError
+from content_factory.exceptions.errors import (
+    ConfigError,
+    ProfileStorageError,
+    ProfileValidationError,
+)
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.steps.api import StepModeRequest, StepsResponse, StepView
@@ -66,7 +70,7 @@ def list_steps(
     responses={
         **_AUTH_RESPONSES,
         status.HTTP_422_UNPROCESSABLE_ENTITY: {
-            "description": "Unsafe id, missing profile or invalid mode"
+            "description": ("Unsafe id, missing profile, invalid mode or uniq target")
         },
         status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The modes cannot be written"},
     },
@@ -77,7 +81,11 @@ def put_profile_mode(
     payload: StepModeRequest,
     settings: Annotated[Settings, Depends(require_delivery_token)],
 ) -> StepsResponse:
-    """Switch every pipeline step of one profile between ``manual`` and ``auto``."""
+    """Switch every pipeline step of one profile between ``manual`` and ``auto``.
+
+    An explicit target is written to the uniq step. The uniq step may enter
+    ``auto`` only when its effective target is positive.
+    """
     profile_id = _profile_id(category, name)
     global_config = _context(settings)
     try:
@@ -87,8 +95,14 @@ def put_profile_mode(
                 profile_id,
                 payload.mode,
                 config=global_config,
+                target=payload.target,
             )
         )
+    except ProfileValidationError as ex:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(ex),
+        ) from ex
     except ProfileError as ex:
         raise _missing_profile(ex, profile_id) from ex
     except ProfileStorageError as ex:
@@ -140,7 +154,7 @@ def post_profile_reset(
     responses={
         **_AUTH_RESPONSES,
         status.HTTP_422_UNPROCESSABLE_ENTITY: {
-            "description": "Unsafe id, missing profile, unknown step or invalid mode"
+            "description": ("Unsafe id, missing profile, unknown step, invalid mode or uniq target")
         },
         status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The mode cannot be written"},
     },
@@ -152,7 +166,11 @@ def put_step_mode(
     payload: StepModeRequest,
     settings: Annotated[Settings, Depends(require_delivery_token)],
 ) -> StepView:
-    """Switch one profile and step between ``manual`` and ``auto``."""
+    """Switch one profile and step between ``manual`` and ``auto``.
+
+    An optional target is written together with the mode. The uniq step may
+    enter ``auto`` only when its effective target is positive.
+    """
     profile_id = _profile_id(category, name)
     global_config = _context(settings)
     try:
@@ -162,7 +180,13 @@ def put_step_mode(
             step,
             payload.mode,
             config=global_config,
+            target=payload.target,
         )
+    except ProfileValidationError as ex:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(ex),
+        ) from ex
     except ProfileError as ex:
         raise _missing_profile(ex, profile_id) from ex
     except ProfileStorageError as ex:

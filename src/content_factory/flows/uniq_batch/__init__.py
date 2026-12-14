@@ -1,1 +1,1 @@
-"""Automatic canary batch of independent uniq copies."""
+"""Scheduled independent uniq step with its own target and lock."""

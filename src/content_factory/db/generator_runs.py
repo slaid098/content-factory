@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from content_factory.schemas.generator.journal import (
     RUN_KIND_GENERATION,
+    RUN_KIND_UNIQ,
     JournalPlanItem,
 )
 
@@ -50,6 +51,7 @@ GENERATION_DONE_STATUSES = (
     ASSEMBLING,
     ITEM_DONE,
 )
+IN_FLIGHT_ITEM_STATUSES = (DOWNLOADED, TEXT_RUNNING, TEXT_READY, ASSEMBLING)
 
 _RUN_COLUMNS = (
     "run_id, status, profiles, count, content_type, started_at, updated_at, finished_at, error, "
@@ -564,6 +566,34 @@ def list_profiles_by_status(connection: Connection, status: str) -> list[str]:
     return [str(row["profile"]) for row in rows]
 
 
+def count_in_flight_items(connection: Connection, profile_id: str) -> int:
+    """Return uniq run items that still hold a slot of the profile target.
+
+    Only items of ``run_kind = uniq`` count: a generation item of the same
+    profile is not a copy that will reach the uniq stock. Failed and terminal
+    items are outside :data:`IN_FLIGHT_ITEM_STATUSES` and never hold quota, so
+    a terminal failure returns its slot to the next tick.
+
+    Args:
+        connection: Open connection to the operational database.
+        profile_id: Profile identifier such as ``uniq/shorts_ru``.
+
+    Returns:
+        Number of unfinished non-terminal uniq items of the profile.
+    """
+    placeholders = ", ".join("?" for _ in IN_FLIGHT_ITEM_STATUSES)
+    row = connection.execute(
+        f"""
+        SELECT COUNT(*) FROM generator_items
+        JOIN generator_runs ON generator_runs.run_id = generator_items.run_id
+        WHERE generator_items.profile = ? AND generator_runs.run_kind = ?
+          AND generator_items.status IN ({placeholders})
+        """,
+        (profile_id, RUN_KIND_UNIQ, *IN_FLIGHT_ITEM_STATUSES),
+    ).fetchone()
+    return 0 if row is None else int(row[0])
+
+
 def finish_run(
     connection: Connection,
     run_id: str,
@@ -695,6 +725,7 @@ __all__ = [
     "DOWNLOADED",
     "FAILED",
     "GENERATION_DONE_STATUSES",
+    "IN_FLIGHT_ITEM_STATUSES",
     "ITEM_DONE",
     "ITEM_FAILED",
     "PENDING_ITEM_STATUSES",
@@ -710,6 +741,7 @@ __all__ = [
     "GeneratorRunRow",
     "claim_assembly",
     "claim_text",
+    "count_in_flight_items",
     "finish_run",
     "get_run",
     "insert_plan",
