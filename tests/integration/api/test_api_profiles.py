@@ -20,6 +20,8 @@ from tests.unit.common.profile_helpers import (
     add_profile,
     add_profile_photo,
     add_profile_video,
+    make_programmatic_profile,
+    make_uniq_profile,
     set_profile_step,
     write_run_report,
 )
@@ -240,6 +242,38 @@ def test_list_combines_language_and_niche_filters(data_dir: Path) -> None:
     body = response.json()
     assert [profile["id"] for profile in body["profiles"]] == ["dating/profile_1"]
     assert body["total"] == 3
+
+
+def test_list_filters_by_profile_type_and_method(data_dir: Path) -> None:
+    add_profile(data_dir, "dating", "profile_1")
+    make_programmatic_profile(data_dir, "script", "posts_ru", profile_type="posts")
+    make_uniq_profile(data_dir, "uniq", "shorts_ru")
+
+    catalog = _get(_client(), _PREFIX).json()
+    assert [profile["id"] for profile in catalog["profiles"]] == [
+        "dating/profile_1",
+        "script/posts_ru",
+        "uniq/shorts_ru",
+    ]
+    assert catalog["total"] == 3
+    assert catalog["niches"] == ["dating", "script", "uniq"]
+
+    for query, expected in (
+        ("profile_type=posts", ["script/posts_ru"]),
+        ("method=uniqueization", ["uniq/shorts_ru"]),
+        ("profile_type=shorts&method=uniqueization", ["uniq/shorts_ru"]),
+        ("profile_type=shorts", ["dating/profile_1", "uniq/shorts_ru"]),
+    ):
+        response = _get(_client(), f"{_PREFIX}?{query}")
+
+        assert response.status_code == 200
+        body = response.json()
+        assert [profile["id"] for profile in body["profiles"]] == expected
+        assert body["total"] == catalog["total"]
+        assert body["niches"] == catalog["niches"]
+        assert body["languages"] == catalog["languages"]
+
+    assert _get(_client(), _PREFIX).json() == catalog
 
 
 def test_list_without_matching_profiles_keeps_total_and_catalog(data_dir: Path) -> None:

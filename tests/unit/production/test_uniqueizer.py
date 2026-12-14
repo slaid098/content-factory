@@ -28,9 +28,9 @@ from content_factory.services.uniqueizer.layout import buffer_directory, copy_na
 from content_factory.services.uniqueizer.queue import UniqueizerQueue
 
 _LANGUAGE = "ru"
-_PROFILE = "dating/profile_1"
-_OTHER_PROFILE = "dating/profile_2"
-_COLLIDING_PROFILE = "dating_profile/1"
+_PROFILE = "uniq/shorts_ru"
+_OTHER_PROFILE = "uniq/shorts_de"
+_COLLIDING_PROFILE = "uniq_shorts/ru"
 _NOW = "2026-05-01T12:00:00+00:00"
 
 
@@ -387,7 +387,7 @@ def test_import_sources_without_the_root_returns_nothing(tmp_path: Path) -> None
 
 
 def test_import_sources_skips_an_invalid_language_folder(tmp_path: Path) -> None:
-    (tmp_path / SOURCES_DIR / "russian" / "dating_profile_1").mkdir(parents=True)
+    (tmp_path / SOURCES_DIR / "russian" / "uniq_shorts_ru").mkdir(parents=True)
 
     assert import_sources(tmp_path) == ()
 
@@ -487,7 +487,7 @@ def test_importer_cli_prints_counters(
     assert main.main(["--data-dir", str(tmp_path)]) == 0
 
     output = capsys.readouterr().out
-    assert "ru dating/profile_1" in output
+    assert "ru uniq/shorts_ru" in output
     assert "добавлено 1" in output
 
 
@@ -510,7 +510,7 @@ def test_refill_creates_five_copies_at_a_time(tmp_path: Path) -> None:
 
     assert (second.created, second.ready, second.exhausted) == (5, 5, False)
     assert _ready(tmp_path) == [f"clip_{index:02d}_001.mp4" for index in range(6, 11)]
-    assert _stored_cursor(tmp_path) == "sources/ru/dating_profile_1/clip_10.mp4"
+    assert _stored_cursor(tmp_path) == "sources/ru/uniq_shorts_ru/clip_10.mp4"
     assert all(
         _stored(tmp_path, _source_path(tmp_path, f"clip_{index:02d}.mp4")).use_count == 1
         for index in range(1, 11)
@@ -560,7 +560,7 @@ def test_refill_skips_a_missing_source(tmp_path: Path) -> None:
     try:
         mark_missing(
             connection,
-            ["sources/ru/dating_profile_1/clip_02.mp4"],
+            ["sources/ru/uniq_shorts_ru/clip_02.mp4"],
             _NOW,
         )
         connection.commit()
@@ -572,7 +572,7 @@ def test_refill_skips_a_missing_source(tmp_path: Path) -> None:
 
     assert result.created == 2
     assert [source.name for source, _ in engine.calls] == ["clip_01.mp4", "clip_03.mp4"]
-    assert _stored_cursor(tmp_path) == "sources/ru/dating_profile_1/clip_03.mp4"
+    assert _stored_cursor(tmp_path) == "sources/ru/uniq_shorts_ru/clip_03.mp4"
 
 
 def test_engine_failure_removes_the_partial_copy_and_keeps_the_cursor(tmp_path: Path) -> None:
@@ -585,7 +585,7 @@ def test_engine_failure_removes_the_partial_copy_and_keeps_the_cursor(tmp_path: 
     assert result.created == 0
     assert result.ready == 0
     assert len(result.failures) == 1
-    assert result.failures[0].source == "sources/ru/dating_profile_1/clip_01.mp4"
+    assert result.failures[0].source == "sources/ru/uniq_shorts_ru/clip_01.mp4"
     assert _ready(tmp_path) == []
     assert _stored_cursor(tmp_path) is None
     assert _stored(tmp_path, _source_path(tmp_path, "clip_01.mp4")).use_count == 0
@@ -638,15 +638,15 @@ def test_mid_pass_failure_keeps_previous_copies_and_cursor(tmp_path: Path) -> No
 
     assert (result.created, result.ready) == (1, 1)
     assert len(result.failures) == 1
-    assert result.failures[0].source == "sources/ru/dating_profile_1/clip_02.mp4"
+    assert result.failures[0].source == "sources/ru/uniq_shorts_ru/clip_02.mp4"
     assert _ready(tmp_path) == ["clip_01_001.mp4"]
-    assert _stored_cursor(tmp_path) == "sources/ru/dating_profile_1/clip_01.mp4"
+    assert _stored_cursor(tmp_path) == "sources/ru/uniq_shorts_ru/clip_01.mp4"
     assert _stored(tmp_path, _source_path(tmp_path, "clip_01.mp4")).use_count == 1
     assert _stored(tmp_path, _source_path(tmp_path, "clip_02.mp4")).use_count == 0
 
     retry = queue.refill(_LANGUAGE, _PROFILE, 3, tmp_path, _FakeEngine())
     assert (retry.created, retry.ready) == (2, 3)
-    assert _stored_cursor(tmp_path) == "sources/ru/dating_profile_1/clip_03.mp4"
+    assert _stored_cursor(tmp_path) == "sources/ru/uniq_shorts_ru/clip_03.mp4"
 
 
 def test_refill_marks_a_source_that_vanished_after_seeding(tmp_path: Path) -> None:
@@ -659,7 +659,7 @@ def test_refill_marks_a_source_that_vanished_after_seeding(tmp_path: Path) -> No
     assert (result.created, result.ready, result.exhausted) == (1, 1, True)
     assert [source.name for source, _ in engine.calls] == ["clip_02.mp4"]
     assert _stored(tmp_path, _source_path(tmp_path, "clip_01.mp4")).missing_at is not None
-    assert _stored_cursor(tmp_path) == "sources/ru/dating_profile_1/clip_02.mp4"
+    assert _stored_cursor(tmp_path) == "sources/ru/uniq_shorts_ru/clip_02.mp4"
 
 
 def test_refill_rejects_unsafe_scope(tmp_path: Path) -> None:
@@ -746,8 +746,8 @@ def test_copy_index_follows_the_use_count(tmp_path: Path) -> None:
     _seed_sources(tmp_path, 1)
     connection = connect(_db_path(tmp_path))
     try:
-        mark_used(connection, "sources/ru/dating_profile_1/clip_01.mp4", _NOW)
-        mark_used(connection, "sources/ru/dating_profile_1/clip_01.mp4", _NOW)
+        mark_used(connection, "sources/ru/uniq_shorts_ru/clip_01.mp4", _NOW)
+        mark_used(connection, "sources/ru/uniq_shorts_ru/clip_01.mp4", _NOW)
         connection.commit()
     finally:
         connection.close()
