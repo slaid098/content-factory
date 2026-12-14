@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -27,6 +28,7 @@ from content_factory.schemas.generator.uniqueizer import (
     SourceCandidate,
     SourceImportAction,
 )
+from content_factory.schemas.profiles.registry import ProfileInfo
 from content_factory.services.generator import probe
 from content_factory.services.uniqueizer.layout import profile_slugs, source_directory
 from content_factory.utils.filesystem import child_directories
@@ -58,13 +60,16 @@ def import_profile(data_dir: Path, language: str, profile_id: str) -> ImportResu
     directory = source_directory(data_dir, language, profile_id)
     if not directory.is_dir():
         return ImportResult(language=language, profile_id=profile_id)
+    files = _files(directory)
+    if files is None:
+        return ImportResult(language=language, profile_id=profile_id)
     counters: Counter[SourceImportAction] = Counter()
     skipped = 0
     seen: set[str] = set()
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
         now = _now()
-        for path in _files(directory):
+        for path in files:
             candidate = _candidate(data_dir, language, profile_id, path)
             if candidate is None:
                 skipped += 1
@@ -94,23 +99,33 @@ def import_profile(data_dir: Path, language: str, profile_id: str) -> ImportResu
     )
 
 
-def import_sources(data_dir: Path) -> tuple[ImportResult, ...]:
-    """Import every source folder that belongs to a registered profile.
+def import_sources(
+    data_dir: Path,
+    profiles: Sequence[ProfileInfo] | None = None,
+) -> tuple[ImportResult, ...]:
+    """Import source folders of selected profiles or of the registry slug map.
 
-    Folder names are profile slugs such as ``dating_profile_1``. The registry
-    maps a slug back to its profile id; an unknown or ambiguous slug is
-    skipped with a warning, because the queue needs the real id.
+    Without *profiles* folder names are mapped back to unambiguous registry
+    profiles, so a slug shared by two ids is skipped with a warning. With
+    *profiles* only those exact profiles are scanned; the manual source intake
+    passes the result of ``select_profiles`` here, which keeps generation
+    profiles out of the uniq queue. A selected profile without a folder is a
+    no-op, and an invalid or ambiguous folder is skipped without stopping the
+    remaining profiles.
 
     Args:
         data_dir: Root of the runtime data directory, usually ``app_data``.
+        profiles: Exact profiles to import, or ``None`` to discover them.
 
     Returns:
-        One result per imported profile in language and slug order.
+        One result per scanned profile in profile or folder order.
     """
     root = data_dir / SOURCES_DIR
     if not root.is_dir():
         return ()
-    profiles = profile_slugs(data_dir)
+    if profiles is not None:
+        return _selected(data_dir, profiles)
+    slugs = profile_slugs(data_dir)
     results: list[ImportResult] = []
     for language_dir in child_directories(root):
         if LANGUAGE_CODE_RE.fullmatch(language_dir.name) is None:
@@ -119,7 +134,7 @@ def import_sources(data_dir: Path) -> tuple[ImportResult, ...]:
             )
             continue
         for slug_dir in child_directories(language_dir):
-            profile_id = profiles.get(slug_dir.name)
+            profile_id = slugs.get(slug_dir.name)
             if profile_id is None:
                 logger.bind(path=str(slug_dir)).warning(
                     "Каталог источников {} не соответствует одному профилю и пропущен",
@@ -130,15 +145,37 @@ def import_sources(data_dir: Path) -> tuple[ImportResult, ...]:
     return tuple(results)
 
 
-def _files(directory: Path) -> list[Path]:
-    """Return regular files of the folder in name order."""
+def _selected(
+    data_dir: Path,
+    profiles: Sequence[ProfileInfo],
+) -> tuple[ImportResult, ...]:
+    """Import only the selected profiles whose source folder exists."""
+    results: list[ImportResult] = []
+    for profile in profiles:
+        try:
+            directory = source_directory(data_dir, profile.language, profile.id)
+        except ValueError as ex:
+            logger.bind(profile_id=profile.id).warning("Профиль {} пропущен: {}", profile.id, ex)
+            continue
+        if not directory.is_dir():
+            continue
+        results.append(import_profile(data_dir, profile.language, profile.id))
+    return tuple(results)
+
+
+def _files(directory: Path) -> list[Path] | None:
+    """Return regular files of the folder in name order.
+
+    ``None`` means the folder could not be listed: the pass must not treat
+    every known row of the profile as missing then.
+    """
     try:
         entries = sorted(directory.iterdir(), key=lambda entry: entry.name)
     except OSError as ex:
         logger.bind(path=str(directory), error=ex, error_type=type(ex).__name__).warning(
             "Не удалось прочитать каталог источников {}: {}", directory, ex
         )
-        return []
+        return None
     return [entry for entry in entries if entry.is_file()]
 
 

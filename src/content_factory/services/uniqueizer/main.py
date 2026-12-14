@@ -1,12 +1,14 @@
-"""Import sources of every registered profile into the uniqueizer queue.
+"""Import sources of every uniqueization profile into the uniqueizer queue.
 
 Usage::
 
     python -m content_factory.services.uniqueizer.main --data-dir app_data
 
-The command scans ``<data_dir>/sources/<language>/<profile_slug>`` folders of
-profiles known to the registry, imports every source and prints counters of
-the pass per profile. A repeated run is idempotent.
+The command shares the orchestration path with the ``source_intake`` flow: it
+takes the source lock, checks ``ffprobe`` and scans only
+``<data_dir>/sources/<language>/<uniq_slug>`` folders of ``shorts +
+uniqueization`` profiles. A repeated run is idempotent; a busy lock is a normal
+skip.
 """
 
 from __future__ import annotations
@@ -18,9 +20,9 @@ from pathlib import Path
 
 from content_factory.config.settings import get_settings
 from content_factory.db.errors import DatabaseError
-from content_factory.exceptions.errors import ConfigError
+from content_factory.exceptions.errors import ConfigError, LockError
 from content_factory.schemas.generator.uniqueizer import ImportResult
-from content_factory.services.uniqueizer.importer import import_sources
+from content_factory.services.uniqueizer.intake import intake_sources
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -33,14 +35,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         data_dir = args.data_dir or get_settings().data_dir
-        results = import_sources(data_dir)
-    except (ConfigError, DatabaseError, OSError) as ex:
+        result = intake_sources(data_dir)
+    except (ConfigError, LockError, DatabaseError, OSError) as ex:
         sys.stderr.write(f"не удалось импортировать источники: {ex}\n")
         return 1
-    if not results:
+    if result.status == "source_busy":
+        sys.stdout.write("импорт источников уже идёт\n")
+        return 0
+    if result.status == "preflight":
+        sys.stderr.write(f"не удалось импортировать источники: {result.reason}\n")
+        return 1
+    if not result.results:
         sys.stdout.write("источники не найдены\n")
-    for result in results:
-        sys.stdout.write(f"{_line(result)}\n")
+    for item in result.results:
+        sys.stdout.write(f"{_line(item)}\n")
     return 0
 
 

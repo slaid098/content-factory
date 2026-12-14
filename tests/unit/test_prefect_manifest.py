@@ -63,3 +63,14 @@ def test_legacy_stock_topup_is_not_registered() -> None:
 
     assert "stock_topup" not in names
     assert not any("stock_topup" in str(item.get("entrypoint", "")) for item in _deployments())
+
+
+def test_source_intake_is_manual_and_runs_alone() -> None:
+    deployment = _deployment("source_intake")
+
+    assert deployment["entrypoint"] == (
+        "src/content_factory/flows/source_intake/flow.py:source_intake"
+    )
+    assert deployment["work_pool"]["name"] == "content-factory"
+    assert deployment["concurrency_limit"] == 1
+    assert "schedules" not in deployment

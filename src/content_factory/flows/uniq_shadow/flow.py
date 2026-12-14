@@ -16,7 +16,12 @@ from content_factory.config.settings import (
     prepare_data_dirs,
 )
 from content_factory.constants import DB_DIR
-from content_factory.db.lock import UNIQ_SHADOW_LOCK, lock_path, try_acquire
+from content_factory.db.lock import (
+    SOURCE_IMPORT_LOCK,
+    UNIQ_SHADOW_LOCK,
+    lock_path,
+    try_acquire,
+)
 from content_factory.exceptions.generator import ProfileError
 from content_factory.flows.shared.uniq import (
     ensure_output_root,
@@ -59,8 +64,11 @@ def uniq_shadow(profiles: str = "", count: int = 1) -> str:
 
     The flow never writes to the run journal, ``run.json``, stock, the text or
     assembly queues, or the legacy ``unique`` buffer. Its files stay under the
-    configured shadow root. An incompatible engine ends the manual run with an
-    explicit reason instead of touching the automatic canary settings.
+    configured shadow root. The source lock is taken after the shadow lock and
+    is held for the whole render, so the source set cannot change while it is
+    read; a busy source lock ends the run with ``source_busy``. An
+    incompatible engine ends the manual run with an explicit reason instead of
+    touching the automatic canary settings.
 
     Args:
         profiles: Comma-separated profile ids to render.
@@ -79,7 +87,14 @@ def uniq_shadow(profiles: str = "", count: int = 1) -> str:
         logger.bind(flow="uniq_shadow").info("Shadow uniq уже запущен; исход shadow_busy")
         return "shadow_busy"
     try:
-        return _run_locked(settings.data_dir, generator_settings, loaded, count)
+        source_lock = try_acquire(lock_path(settings.data_dir / DB_DIR, SOURCE_IMPORT_LOCK))
+        if source_lock is None:
+            logger.bind(flow="uniq_shadow").info("Приём источников уже идёт; исход source_busy")
+            return "source_busy"
+        try:
+            return _run_locked(settings.data_dir, generator_settings, loaded, count)
+        finally:
+            source_lock.release()
     finally:
         lock.release()
 

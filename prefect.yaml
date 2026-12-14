@@ -125,6 +125,16 @@ deployments:
     # трогаются, результат остаётся в shadow root.
     concurrency_limit: 1
 
+  - name: source_intake
+    description: "Ручной приём исходников uniq: только shorts + uniqueization"
+    entrypoint: src/content_factory/flows/source_intake/flow.py:source_intake
+    work_pool:
+      name: content-factory
+    # Ручной шаг без расписания: сканирует sources/<lang>/<uniq_slug> только
+    # uniq-профилей под source-lock и preflight ffprobe. concurrency_limit
+    # держит один приём на всю систему.
+    concurrency_limit: 1
+
   - name: text_batch
     description: "Текстовый шаг: карточка для каждого скачанного исходника"
     entrypoint: src/content_factory/flows/text_batch/flow.py:text_batch

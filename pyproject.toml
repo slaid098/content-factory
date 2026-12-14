@@ -486,6 +486,14 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/uniqueizer/main.py"
 reason = "CLI импортёра: db.errors для обработки отказа базы, ORM-моделей нет"
 
+# intake.py — оркестрация ручного приёма исходников: source-lock берётся через
+# db.lock (fcntl), как в importer.py, queue.py и main.py этой капсулы. ORM-
+# моделей и доступа к таблицам здесь нет, блокировка файловая.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/uniqueizer/intake.py"
+reason = "приём источников: source-lock через db.lock (fcntl), ORM-моделей нет"
+
 
 # Фильтр access-log uvicorn обязан быть stdlib logging.Filter: он правит
 # args записи uvicorn.access до форматирования. Loguru перехватывает записи

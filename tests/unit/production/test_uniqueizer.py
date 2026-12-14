@@ -9,21 +9,33 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.unit.generator.helpers import make_profile, make_programmatic_profile
 
 from content_factory.config.settings import get_settings
-from content_factory.constants import BUFFER_DIR, DB_DIR, DB_FILENAME, SOURCES_DIR, UNIQUE_DIR
+from content_factory.constants import (
+    BUFFER_DIR,
+    DB_DIR,
+    DB_FILENAME,
+    PROFILES_DIR,
+    SOURCES_DIR,
+    UNIQUE_DIR,
+)
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
+from content_factory.db.lock import SOURCE_IMPORT_LOCK, lock_path, try_acquire
 from content_factory.db.sources import (
     get_cursor,
     get_source,
+    list_sources,
     mark_missing,
     mark_used,
     upsert_source,
 )
 from content_factory.schemas.generator.uniqueizer import SourceCandidate
-from content_factory.services.uniqueizer import importer, main
+from content_factory.services.profiles import list_profiles
+from content_factory.services.uniqueizer import importer, intake, main
 from content_factory.services.uniqueizer.importer import import_profile, import_sources
+from content_factory.services.uniqueizer.intake import intake_sources
 from content_factory.services.uniqueizer.layout import buffer_directory, copy_name
 from content_factory.services.uniqueizer.queue import UniqueizerQueue
 
@@ -258,6 +270,7 @@ def test_import_deduplicates_by_hash(
     result = import_profile(tmp_path, _LANGUAGE, _PROFILE)
 
     assert (result.added, result.duplicates) == (1, 1)
+    assert _stored(tmp_path, _source_path(tmp_path, "a.mp4")) is not None
     assert _stored(tmp_path, _source_path(tmp_path, "b.mp4")) is None
 
 
@@ -316,6 +329,39 @@ def test_import_marks_missing_and_clears_it_on_return(
     assert returned.returned == 1
     assert item is not None
     assert item.missing_at is None
+
+
+def test_import_does_not_mark_rows_when_the_folder_cannot_be_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = _source_path(tmp_path, "clip.mp4")
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"clip")
+    _insert_source_row(tmp_path, path.relative_to(tmp_path).as_posix())
+    monkeypatch.setattr(importer, "_files", lambda _directory: None)
+
+    result = import_profile(tmp_path, _LANGUAGE, _PROFILE)
+
+    assert result.missing == 0
+    assert _missing_at(tmp_path, path.relative_to(tmp_path).as_posix()) is None
+
+
+def test_import_marks_the_old_row_of_a_broken_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(importer, "probe", _probe())
+    path = _source_path(tmp_path, "clip.mp4")
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"clip")
+    import_profile(tmp_path, _LANGUAGE, _PROFILE)
+
+    monkeypatch.setattr(importer, "probe", _probe(skip=frozenset({"clip.mp4"})))
+    result = import_profile(tmp_path, _LANGUAGE, _PROFILE)
+
+    assert (result.skipped, result.missing) == (1, 1)
+    assert _missing_at(tmp_path, path.relative_to(tmp_path).as_posix()) is not None
 
 
 def test_import_isolates_languages_and_profiles(
@@ -438,7 +484,10 @@ def test_importer_cli_reports_an_empty_data_dir(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert main.main(["--data-dir", str(tmp_path)]) == 0
+    data_dir = tmp_path / "empty"
+    data_dir.mkdir()
+
+    assert main.main(["--data-dir", str(data_dir)]) == 0
 
     assert "источники не найдены" in capsys.readouterr().out
 
@@ -448,10 +497,10 @@ def test_importer_cli_returns_one_on_a_database_error(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    def broken_import(data_dir: Path) -> tuple[object, ...]:
+    def broken_import(data_dir: Path) -> object:
         raise DatabaseError("database is down")
 
-    monkeypatch.setattr(main, "import_sources", broken_import)
+    monkeypatch.setattr(main, "intake_sources", broken_import)
 
     assert main.main(["--data-dir", str(tmp_path)]) == 1
 
@@ -480,6 +529,7 @@ def test_importer_cli_prints_counters(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(importer, "probe", _probe())
+    monkeypatch.setattr(intake, "ffprobe_reason", lambda: None)
     path = _source_path(tmp_path, "clip.mp4")
     path.parent.mkdir(parents=True)
     path.write_bytes(b"clip")
@@ -489,6 +539,185 @@ def test_importer_cli_prints_counters(
     output = capsys.readouterr().out
     assert "ru uniq/shorts_ru" in output
     assert "добавлено 1" in output
+
+
+# Intake
+
+
+def test_intake_is_idempotent_and_aggregates_counters(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(importer, "probe", _probe())
+    monkeypatch.setattr(intake, "ffprobe_reason", lambda: None)
+    for profile_id in (_PROFILE, _OTHER_PROFILE):
+        path = _source_path(tmp_path, "clip.mp4", profile_id=profile_id)
+        path.parent.mkdir(parents=True)
+        path.write_bytes(profile_id.encode())
+
+    first = intake_sources(tmp_path)
+    second = intake_sources(tmp_path)
+
+    assert (first.status, len(first.results), first.totals.added) == ("done", 2, 2)
+    assert (second.totals.added, second.totals.unchanged) == (0, 2)
+    assert "profiles=2" in second.outcome
+    assert "added=0" in second.outcome
+
+
+def test_intake_imports_only_uniq_profiles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profiles = tmp_path / PROFILES_DIR
+    make_profile(profiles, "dating/profile_2")
+    make_programmatic_profile(profiles, "script/posts_1", profile_type="posts")
+    monkeypatch.setattr(importer, "probe", _probe())
+    monkeypatch.setattr(intake, "ffprobe_reason", lambda: None)
+    for relative in (
+        Path(SOURCES_DIR) / "ru" / "uniq_shorts_ru" / "uniq.mp4",
+        Path(SOURCES_DIR) / "ru" / "dating_profile_2" / "gen.mp4",
+        Path(SOURCES_DIR) / "ru" / "script_posts_1" / "post.jpg",
+    ):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"source")
+
+    result = intake_sources(tmp_path)
+
+    assert [item.profile_id for item in result.results] == [_PROFILE]
+    assert result.totals.added == 1
+    connection = connect(_db_path(tmp_path))
+    try:
+        assert list_sources(connection, "ru", _PROFILE) != []
+        assert list_sources(connection, "ru", "dating/profile_2") == []
+        assert list_sources(connection, "ru", "script/posts_1") == []
+    finally:
+        connection.close()
+
+
+def test_intake_returns_source_busy_without_touching_the_database(
+    tmp_path: Path,
+) -> None:
+    path = _source_path(tmp_path, "clip.mp4")
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"clip")
+    lock = try_acquire(lock_path(tmp_path / DB_DIR, SOURCE_IMPORT_LOCK))
+    assert lock is not None
+    try:
+        result = intake_sources(tmp_path)
+    finally:
+        lock.release()
+
+    assert (result.status, result.outcome, result.results) == ("source_busy", "source_busy", ())
+    assert not _db_path(tmp_path).exists()
+
+
+def test_intake_preflight_failure_keeps_source_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(importer, "probe", _probe())
+    path = _source_path(tmp_path, "clip.mp4")
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"clip")
+    import_profile(tmp_path, _LANGUAGE, _PROFILE)
+    path.unlink()
+    monkeypatch.setattr(intake, "ffprobe_reason", lambda: "ffprobe не найден в PATH")
+
+    result = intake_sources(tmp_path)
+
+    assert (result.status, result.results) == ("preflight", ())
+    assert result.outcome.startswith("preflight:")
+    assert _missing_at(tmp_path, path.relative_to(tmp_path).as_posix()) is None
+
+
+def test_intake_without_uniq_profiles_is_a_successful_noop(tmp_path: Path) -> None:
+    data_dir = tmp_path / "other"
+    data_dir.mkdir()
+    make_profile(data_dir / PROFILES_DIR, "dating/profile_2")
+    path = data_dir / SOURCES_DIR / "ru" / "dating_profile_2" / "clip.mp4"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"clip")
+
+    result = intake_sources(data_dir)
+
+    assert (result.status, result.results) == ("done", ())
+    assert result.outcome.startswith("done profiles=0")
+    assert not (data_dir / DB_DIR).exists()
+
+
+def test_import_sources_skips_an_ambiguous_selected_profile(
+    tmp_path: Path,
+    log_records: list[dict[str, Any]],
+) -> None:
+    _make_profile(tmp_path, _COLLIDING_PROFILE)
+    path = _source_path(tmp_path, "clip.mp4")
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"clip")
+    selected = [profile for profile in list_profiles(tmp_path) if profile.id == _PROFILE]
+
+    assert import_sources(tmp_path, selected) == ()
+    assert any("неоднозначен" in record["message"] for record in log_records)
+
+
+def test_ffprobe_reason_requires_the_binary(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(intake.shutil, "which", lambda _name: None)
+
+    reason = intake.ffprobe_reason()
+
+    assert reason is not None
+    assert "не найден" in reason
+
+
+def test_ffprobe_reason_rejects_a_broken_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(intake.shutil, "which", lambda _name: "/usr/bin/ffprobe")
+    monkeypatch.setattr(
+        intake.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=1),
+    )
+
+    reason = intake.ffprobe_reason()
+
+    assert reason is not None
+    assert "кодом 1" in reason
+
+
+def test_ffprobe_reason_accepts_a_working_binary(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(intake.shutil, "which", lambda _name: "/usr/bin/ffprobe")
+    monkeypatch.setattr(
+        intake.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0),
+    )
+
+    assert intake.ffprobe_reason() is None
+
+
+def test_importer_cli_reports_a_busy_source_lock(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    lock = try_acquire(lock_path(tmp_path / DB_DIR, SOURCE_IMPORT_LOCK))
+    assert lock is not None
+    try:
+        assert main.main(["--data-dir", str(tmp_path)]) == 0
+    finally:
+        lock.release()
+
+    assert "импорт источников уже идёт" in capsys.readouterr().out
+
+
+def test_importer_cli_returns_one_on_a_preflight_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(intake, "ffprobe_reason", lambda: "ffprobe не найден в PATH")
+
+    assert main.main(["--data-dir", str(tmp_path)]) == 1
+
+    assert "ffprobe не найден" in capsys.readouterr().err
 
 
 # Queue
