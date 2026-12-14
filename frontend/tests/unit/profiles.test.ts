@@ -470,6 +470,27 @@ describe("createProfilesView", () => {
     );
   });
 
+  it("shows only the internal steps present in the pipeline", async () => {
+    mockFetch(
+      handler({
+        detail: {
+          ...detail(),
+          pipeline: ["generation", "assembly"],
+        },
+      }),
+    );
+
+    await openProfile();
+
+    expect(chipTexts(node("profile-video"))).toEqual([
+      "vast",
+      "проверка кадров",
+      "музыка",
+      "проверка mp4",
+      "сток",
+    ]);
+  });
+
   it("shows unknown checks and producers without inventing internal steps", async () => {
     mockFetch(
       handler({

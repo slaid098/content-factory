@@ -19,6 +19,8 @@ from content_factory.schemas.steps.settings import StepName
 from content_factory.services.generator.queue import TickReport
 
 _RUNTIME = SimpleNamespace(generator=GeneratorConfig(target=20, refill_at=2))
+_RUN_KIND = "generation"
+_PRODUCERS = "vast,script,card"
 
 
 class _Settings:
@@ -55,9 +57,15 @@ def _patch_common(monkeypatch: pytest.MonkeyPatch, *, scheduled: bool) -> dict[s
         ),
     )
 
-    def make_handler(settings: Any, *, record: Any = None) -> str:
+    def make_handler(
+        settings: Any,
+        *,
+        record: Any = None,
+        require_gate: bool = False,
+    ) -> str:
         del settings
         seen["record"] = record
+        seen["require_gate"] = require_gate
         return "text-handler"
 
     monkeypatch.setattr(text_module, "make_text_handler", make_handler)
@@ -84,10 +92,13 @@ def test_text_flow_runs_one_tick_and_returns_its_code(
 ) -> None:
     seen = _patch_common(monkeypatch, scheduled=True)
 
-    result = text_module.text_batch.fn()
+    result = text_module.text_batch.fn(_RUN_KIND, _PRODUCERS)
 
     assert result == "done:1"
     assert seen["kwargs"]["step"] is StepName.TEXT
+    assert seen["kwargs"]["run_kind"] == _RUN_KIND
+    assert seen["kwargs"]["producers"] == _PRODUCERS
+    assert seen["require_gate"] is True
     assert seen["kwargs"]["data_dir"] == _Settings.data_dir
     assert seen["kwargs"]["output_dir"] == Path("/tmp/generated")
     assert seen["kwargs"]["scheduled"] is True
@@ -100,7 +111,7 @@ def test_text_flow_honours_an_explicit_manual_tick(
 ) -> None:
     seen = _patch_common(monkeypatch, scheduled=True)
 
-    result = text_module.text_batch.fn(scheduled_tick=False)
+    result = text_module.text_batch.fn(_RUN_KIND, _PRODUCERS, scheduled_tick=False)
 
     assert result == "done:1"
     assert seen["kwargs"]["scheduled"] is False
@@ -136,7 +147,7 @@ def test_text_flow_recorder_saves_the_provenance(
         "save_text",
         lambda connection, provenance: saved.append(provenance),
     )
-    text_module.text_batch.fn()
+    text_module.text_batch.fn(_RUN_KIND, _PRODUCERS)
     provenance = _provenance()
 
     seen["record"](provenance)
@@ -154,7 +165,7 @@ def test_text_flow_recorder_rolls_back_and_keeps_the_item_on_a_database_error(
         raise DatabaseError("boom")
 
     monkeypatch.setattr(text_module, "save_text", fail)
-    text_module.text_batch.fn()
+    text_module.text_batch.fn(_RUN_KIND, _PRODUCERS)
     extras: list[dict[str, Any]] = []
     sink = logger.add(
         lambda message: extras.append(dict(message.record["extra"])),
@@ -200,10 +211,12 @@ def test_assembly_flow_runs_one_assembly_tick(
 
     monkeypatch.setattr(assembly_module, "tick", fake_tick)
 
-    result = assembly_module.assembly_batch.fn()
+    result = assembly_module.assembly_batch.fn(_RUN_KIND, _PRODUCERS)
 
     assert result == "done:1"
     assert seen["kwargs"]["step"] is StepName.ASSEMBLY
+    assert seen["kwargs"]["run_kind"] == _RUN_KIND
+    assert seen["kwargs"]["producers"] == _PRODUCERS
     assert seen["kwargs"]["scheduled"] is False
     assert seen["kwargs"]["handler"] == "assembly-handler"
 

@@ -32,7 +32,6 @@ const BLOCK_LABELS: Record<PipelineBlock, string> = {
 };
 const INTERNAL_CHIPS: Record<string, string> = {
   card: "рендер",
-  vast: "текст + музыка",
 };
 const CHECK_LABELS: Record<string, string> = {
   clef: "проверка кадров",
@@ -644,7 +643,7 @@ export function createProfilesView(): ProfilesView {
       el("span", "prompt-card-values", describeValues(card.values)),
     );
     const chips = el("div", "pipeline-chips");
-    chips.append(...pipelineChips(profile.production));
+    chips.append(...pipelineChips(profile.production, profile.pipeline));
     const marker = el("p", "hint prompt-override", card.overridden ? "Свой промт" : "Из шаблона");
     const textarea = el("textarea", "prompt-text");
     textarea.value = card.prompt;
@@ -956,7 +955,7 @@ function describeValues(values: Record<string, unknown>): string {
     .join(" · ");
 }
 
-function pipelineChips(steps: ProductionStep[]): HTMLElement[] {
+function pipelineChips(steps: ProductionStep[], pipeline: readonly PipelineBlock[]): HTMLElement[] {
   const chips: HTMLElement[] = [];
   for (const step of steps) {
     chips.push(chip(step.producer, "producer"));
@@ -965,8 +964,8 @@ function pipelineChips(steps: ProductionStep[]): HTMLElement[] {
         chips.push(chip(checkLabel(check.name), "source"));
       }
     }
-    const internal = INTERNAL_CHIPS[step.producer];
-    if (internal) {
+    const internal = internalChips(step.producer, pipeline);
+    if (internal !== "") {
       chips.push(chip(internal, "internal"));
     }
     for (const check of step.checks) {
@@ -977,6 +976,15 @@ function pipelineChips(steps: ProductionStep[]): HTMLElement[] {
     chips.push(chip("сток", "stock"));
   }
   return chips;
+}
+
+function internalChips(producer: string, pipeline: readonly PipelineBlock[]): string {
+  if (producer !== "vast") {
+    return INTERNAL_CHIPS[producer] ?? "";
+  }
+  return [pipeline.includes("text") ? "текст" : "", pipeline.includes("assembly") ? "музыка" : ""]
+    .filter((part) => part !== "")
+    .join(" + ");
 }
 
 function chip(text: string, kind: string): HTMLElement {

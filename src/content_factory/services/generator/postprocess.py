@@ -71,6 +71,7 @@ def make_text_handler(
     settings: GeneratorSettings,
     *,
     record: Callable[[TextProvenance], None] | None = None,
+    require_gate: bool = False,
 ) -> Callable[[_Profile, QueueItem, Path], Path | None]:
     """Build the per-item text work with a writer, judge and random source.
 
@@ -80,6 +81,14 @@ def make_text_handler(
     the whole handler. The optional *record* receives the provenance of a
     freshly accepted card exactly once; a reused card calls neither the model
     nor the recorder.
+
+    Args:
+        settings: Generator settings with the writer and judge models.
+        record: Optional sink for the provenance of an accepted card.
+        require_gate: Keep the judge gate for every profile, even when its
+            ``jade`` key is absent or ``false``. The text step of a pipeline
+            that declares the ``text`` block always passes ``True``: a text
+            card without a passed verdict never reaches the stock.
     """
     default_writer = texts.TextClient(settings)
     default_judge = texts.TextClient(settings, model=settings.judge_model, temperature=0.0)
@@ -109,7 +118,11 @@ def make_text_handler(
         return judge
 
     def write(profile: _Profile, item: QueueItem, run_dir: Path) -> None:
-        gate = jade.card_gate(profile, judge_for(profile)) if profile.jade else None
+        gate = (
+            jade.card_gate(profile, judge_for(profile))
+            if require_gate or profile.jade is not None
+            else None
+        )
         write_text_result(
             profile,
             item,

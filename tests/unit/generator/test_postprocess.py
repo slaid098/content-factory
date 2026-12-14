@@ -247,6 +247,36 @@ def test_make_text_handler_skips_the_gate_without_the_flag(
     assert gates == [None]
 
 
+def test_make_text_handler_requires_the_gate_without_a_jade_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A text pipeline always judges its card, even with ``jade: false``."""
+    writer = object()
+    judge = object()
+    clients = iter([writer, judge])
+    monkeypatch.setattr(postprocess.texts, "TextClient", lambda *args, **kwargs: next(clients))
+    monkeypatch.setattr(
+        postprocess.jade,
+        "card_gate",
+        lambda profile, judge: ("gate", profile, judge),
+    )
+    gates: list[object] = []
+    monkeypatch.setattr(
+        postprocess,
+        "write_text_result",
+        lambda profile, item, run_dir, writer, gate, rng, **kwargs: gates.append(gate),
+    )
+    handler = postprocess.make_text_handler(
+        SimpleNamespace(model="writer", judge_model="judge"),
+        require_gate=True,
+    )
+    profile = SimpleNamespace(jade=None, text_model=None)
+
+    handler(profile, object(), Path("/tmp/run"))
+
+    assert gates == [("gate", profile, judge)]
+
+
 def test_make_text_handler_uses_the_profile_writer_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

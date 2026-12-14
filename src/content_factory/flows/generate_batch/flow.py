@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -21,8 +22,13 @@ from content_factory.db.lock import GENERATOR_LOCK, lock_path, try_acquire
 from content_factory.db.run_journal import RunJournalWriter
 from content_factory.exceptions.generator import GeneratorBusyError, ProfileError
 from content_factory.schemas.content.delivery import ContentType
-from content_factory.schemas.generator.pipeline import PipelineContext, RecipeProfile
-from content_factory.schemas.generator.run import RunStatus
+from content_factory.schemas.generator.pipeline import (
+    Layer,
+    PipelineContext,
+    PipelineResult,
+    RecipeProfile,
+)
+from content_factory.schemas.generator.run import RunStatus, final_status
 from content_factory.services import production
 from content_factory.services.generator import (
     VastProvider,
@@ -72,7 +78,7 @@ def _run_group(
     taken: set[str],
     content_type: str | None = None,
     journal: RunJournalWriter | None = None,
-) -> tuple[str, int, int]:
+) -> tuple[str, int, int, int]:
     """Run one recipe group and write the report of every profile in it."""
     profiles = tuple(group)
     started = datetime.now(UTC)
@@ -106,7 +112,32 @@ def _run_group(
         if journal is not None:
             journal.finish_run(run_id, "failed", str(ex))
         raise
-    generated = failed = 0
+    generated, failed, retry = _write_group_reports(
+        profiles,
+        layers,
+        context,
+        result,
+        settings,
+        run_id,
+    )
+    if journal is not None:
+        journal.finish_run(
+            run_id,
+            final_status(failed=bool(failed), retry=bool(retry)).value,
+        )
+    return run_id, generated, failed, retry
+
+
+def _write_group_reports(
+    profiles: tuple[RecipeProfile, ...],
+    layers: Sequence[Layer],
+    context: PipelineContext,
+    result: PipelineResult,
+    settings: GeneratorSettings,
+    run_id: str,
+) -> tuple[int, int, int]:
+    """Write one report per profile and count its item outcomes."""
+    generated = failed = retry = 0
     for profile in profiles:
         report = production.build_report(profile, layers, context, result)
         run_dir = profile_run_dir(
@@ -118,9 +149,8 @@ def _run_group(
         write_report(run_dir, report)
         generated += report.totals.generated
         failed += report.totals.failed
-    if journal is not None:
-        journal.finish_run(run_id, "failed" if failed else "done")
-    return run_id, generated, failed
+        retry += sum(1 for item in report.items if item.status is RunStatus.RETRY)
+    return generated, failed, retry
 
 
 @flow(name="generate_batch")
@@ -178,11 +208,11 @@ def generate_batch(
             _resume_unfinished(settings.data_dir, generator_settings)
         loaded = load_generation_profiles(profiles, settings.data_dir / PROFILES_DIR, selected)
         run_ids: list[str] = []
-        generated = failed = 0
+        generated = failed = retry = 0
         taken: set[str] = set()
         journal = None if dry_run else RunJournalWriter(settings.data_dir / DB_DIR / DB_FILENAME)
         for group in production.group_profiles(loaded):
-            run_id, batch_generated, batch_failed = _run_group(
+            run_id, batch_generated, batch_failed, batch_retry = _run_group(
                 group,
                 count,
                 settings.data_dir,
@@ -196,15 +226,24 @@ def generate_batch(
             taken.add(run_id)
             generated += batch_generated
             failed += batch_failed
+            retry += batch_retry
     finally:
         lock.release()
-    status = RunStatus.DRY_RUN.value if dry_run else ("failed" if failed else "done")
+    if dry_run:
+        status = RunStatus.DRY_RUN.value
+    elif failed:
+        status = RunStatus.FAILED.value
+    elif retry:
+        status = RunStatus.RETRY.value
+    else:
+        status = RunStatus.DONE.value
     logger.bind(
         flow="generate_batch",
         run_id=run_ids[0] if len(run_ids) == 1 else run_ids,
         status=status,
         generated=generated,
         failed=failed,
+        retry=retry,
     ).info("Партия генератора завершена")
     runs = " ".join(f"run={run_id}" for run_id in run_ids)
     return f"{runs} status={status} generated={generated} failed={failed}"

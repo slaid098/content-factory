@@ -197,6 +197,8 @@ def _local_tick(tmp_path: Path, step: StepName) -> TickReport:
         return service.tick(
             connection,
             step=step,
+            run_kind="generation",
+            producers="vast,script,card",
             data_dir=tmp_path,
             output_dir=tmp_path / "generated",
             config=GeneratorConfig(target=20, refill_at=2),
@@ -466,9 +468,14 @@ def test_retry_artifact_stays_queued_for_the_next_tick(tmp_path: Path) -> None:
     finally:
         registry.reset()
 
-    assert re.fullmatch(r"run=\S+ status=done generated=0 failed=0", outcome)
+    assert re.fullmatch(r"run=\S+ status=retry generated=0 failed=0", outcome)
     report = _reports(tmp_path)[0]
     assert [item["status"] for item in report["items"]] == ["retry"]
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        assert generator_runs.get_run(connection, report["run_id"]).status == generator_runs.RETRY  # type: ignore[union-attr]
+    finally:
+        connection.close()
     rows = _db_items(tmp_path, report["run_id"])
     assert [(row.status, row.source_path, row.error) for row in rows] == [
         (generator_runs.RETRY, None, "временный сбой ffmpeg")

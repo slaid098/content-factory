@@ -64,20 +64,32 @@ def _rollback(connection: Connection, provenance: TextProvenance) -> None:
 
 
 @flow(name="text_batch")
-def text_batch(scheduled_tick: bool | None = None) -> str:
+def text_batch(
+    run_kind: str,
+    producers: str,
+    step: str = StepName.TEXT.value,
+    scheduled_tick: bool | None = None,
+) -> str:
     """Выполнить один тик текстового шага и вернуть код исхода.
 
-    Тик освобождает захваты старше 30 минут, берёт до ``limit`` партию
-    очереди ``downloaded`` у каждого профиля и пишет их текст. Ошибка одного
-    item'а возвращает его в очередь и не останавливает остальные. Профиль в
-    режиме ``manual`` пропускается расписанием, но обрабатывается ручным
-    запуском. Потерянный исходник и сломанный профиль сразу переводят item в
-    ``failed``: повтор их не восстановит.
+    Тик обслуживает одну явную линию: ``generation`` или ``uniq``. Он
+    освобождает захваты старше 30 минут, берёт до ``limit`` партию очереди
+    ``downloaded`` у каждого применимого профиля и пишет их текст. Ошибка
+    одного item'а возвращает его в очередь и не останавливает остальные.
+    Профиль в режиме ``manual`` пропускается расписанием, но обрабатывается
+    ручным запуском. Потерянный исходник и сломанный профиль сразу переводят
+    item в ``failed``: повтор их не восстановит. Текст проходит судью Jade
+    всегда: карточка без принятого вердикта в сток не попадает.
 
     Args:
+        run_kind: Линия очереди: ``generation`` или ``uniq``.
+        producers: Продюсеры линии строкой через запятую, как в deployment.
+        step: Имя шага deployment; у этого flow только ``text``.
         scheduled_tick: Явный признак расписания для тестов; ``None`` —
             определить по текущему flow run Prefect.
     """
+    if step != StepName.TEXT.value:
+        raise ValueError(f"text_batch обслуживает только шаг text, получен {step!r}")
     settings = get_settings()
     prepare_data_dirs(settings)
     runtime = load_runtime_config(settings.data_dir / CONFIG_DIR / CONFIG_FILENAME)
@@ -88,19 +100,26 @@ def text_batch(scheduled_tick: bool | None = None) -> str:
         report = tick(
             connection,
             step=StepName.TEXT,
+            run_kind=run_kind,
+            producers=producers,
             data_dir=settings.data_dir,
             output_dir=generator_settings.output_dir,
             config=runtime.generator,
             now=datetime.now(UTC),
             scheduled=scheduled,
             uniq_output_dir=generator_settings.uniq_output_dir,
-            handler=make_text_handler(generator_settings, record=_recorder(connection)),
+            handler=make_text_handler(
+                generator_settings,
+                record=_recorder(connection),
+                require_gate=True,
+            ),
         )
     finally:
         connection.close()
     logger.bind(
         flow="text_batch",
         step=report.step.value,
+        run_kind=run_kind,
         released=report.released,
         claimed=report.claimed,
         advanced=report.advanced,

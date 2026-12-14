@@ -28,6 +28,7 @@ from content_factory.schemas.generator.run import (
     RunStatus,
     RunStep,
     RunTotals,
+    final_status,
 )
 from content_factory.utils.fields import optional_int, optional_text
 
@@ -86,7 +87,14 @@ def build_report(
         run_id=context.run_id,
         started_at=context.now,
         finished_at=None if context.dry_run else datetime.now(UTC),
-        status=_status(context.dry_run, items),
+        status=(
+            RunStatus.DRY_RUN
+            if context.dry_run
+            else final_status(
+                failed=any(item.status is RunStatus.FAILED for item in items),
+                retry=any(item.status is RunStatus.RETRY for item in items),
+            )
+        ),
         profiles=[profile.name],
         count=context.count,
         production=[
@@ -177,17 +185,6 @@ def _failure_item(layer: Layer, failure: ItemFailure) -> RunItem:
         type=content_type(layer.output),
         qa=list(layer.checks),
     )
-
-
-def _status(dry_run: bool, items: Sequence[RunItem]) -> RunStatus:
-    """Return the report status of one profile."""
-    if dry_run:
-        return RunStatus.DRY_RUN
-    if any(item.status is RunStatus.FAILED for item in items):
-        return RunStatus.FAILED
-    if any(item.status is RunStatus.RETRY for item in items):
-        return RunStatus.RETRY
-    return RunStatus.DONE
 
 
 def _totals(accepted: Sequence[Artifact], items: Sequence[RunItem]) -> RunTotals:

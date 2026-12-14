@@ -183,11 +183,17 @@ def _close_stale_runs(journal: RunJournalWriter, data_dir: Path) -> None:
     """Close uniq rows left running by an interrupted previous tick.
 
     The uniq lock is held here, so no other uniq flow owns these rows. The
-    generation recovery never sees them: it resumes only generation rows.
+    generation recovery never sees them: it resumes only generation rows. A
+    retry row is not stale work: :func:`supersede_retry_runs` already closed
+    it, and its items wait for the new run.
     """
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
-        stale = generator_runs.list_unfinished_runs(connection, run_kind=RUN_KIND_UNIQ)
+        stale = [
+            run
+            for run in generator_runs.list_unfinished_runs(connection, run_kind=RUN_KIND_UNIQ)
+            if run.status == generator_runs.RUNNING
+        ]
     finally:
         connection.close()
     for run in stale:

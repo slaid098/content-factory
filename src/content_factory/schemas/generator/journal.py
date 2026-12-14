@@ -13,6 +13,16 @@ RUN_KIND_GENERATION = "generation"
 RUN_KIND_UNIQ = "uniq"
 """Journal rows owned by the independent ``uniq_batch`` step."""
 
+GENERATION_PRODUCERS = ("vast", "script", "card")
+"""Producers of the generation lane, including its programmatic recipes."""
+UNIQ_PRODUCERS = ("uniq",)
+"""Producers of the independent uniq lane."""
+LANE_PRODUCERS = {
+    RUN_KIND_GENERATION: GENERATION_PRODUCERS,
+    RUN_KIND_UNIQ: UNIQ_PRODUCERS,
+}
+"""Producer set of every run kind; consumers never cross it."""
+
 
 @dataclass(frozen=True, slots=True)
 class JournalPlanItem:
@@ -175,4 +185,13 @@ class ServerJournal(Protocol):
         ...
 
 
-__all__ = ["JournalPlanItem", "RunJournal", "ServerJournal"]
+__all__ = [
+    "GENERATION_PRODUCERS",
+    "LANE_PRODUCERS",
+    "RUN_KIND_GENERATION",
+    "RUN_KIND_UNIQ",
+    "UNIQ_PRODUCERS",
+    "JournalPlanItem",
+    "RunJournal",
+    "ServerJournal",
+]

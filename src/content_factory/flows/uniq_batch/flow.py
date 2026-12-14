@@ -32,6 +32,7 @@ from content_factory.flows.uniq_batch.prepare import (
     load_profiles,
     scheduled_uniq,
 )
+from content_factory.flows.uniq_batch.retry_sweep import supersede_retry_runs
 from content_factory.schemas.generator.uniq_batch import BatchKind, UniqBatchOutcome
 from content_factory.schemas.steps.settings import StepSettings, TickOutcome
 from content_factory.services.generator import validate_count
@@ -77,6 +78,11 @@ def uniq_batch(
     settings = get_settings()
     prepare_data_dirs(settings)
     generator_settings = load_generator_settings()
+    superseded = supersede_retry_runs(settings.data_dir, generator_settings)
+    if superseded:
+        logger.bind(flow="uniq_batch", runs=superseded).info(
+            "Uniq вытеснил retry-раны предыдущего тика: items ждут новый run"
+        )
     scheduled = scheduled_run() if scheduled_tick is None else scheduled_tick
     if scheduled:
         return _scheduled(settings, generator_settings)

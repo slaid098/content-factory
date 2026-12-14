@@ -49,16 +49,22 @@ def _report(
 
 
 def _finalize(report: RunReport, run_dir: Path, items: tuple[_PlannedItem, ...]) -> None:
-    """Count downloaded sources and write the final generation report."""
+    """Count downloaded sources and write the final generation report.
+
+    A run whose remaining items wait for a retry is not done: the next tick
+    picks them up, so the report keeps ``retry`` until the item set settles.
+    A real failure still wins over a retry.
+    """
     generated = sum(1 for item in report.items if item.status == RunStatus.DONE)
     failed = sum(1 for item in report.items if item.status == RunStatus.FAILED)
+    retry = sum(1 for item in report.items if item.status == RunStatus.RETRY)
     size = sum(
         (run_dir / _SOURCE_DIR / item.filename).stat().st_size
         for item in items
         if (run_dir / _SOURCE_DIR / item.filename).is_file()
     )
     report.totals = RunTotals(generated=generated, failed=failed, bytes=size)
-    report.status = RunStatus.DONE if failed == 0 else RunStatus.FAILED
+    report.status = _status(generated, failed, retry)
     report.finished_at = datetime.now(UTC)
     _write_report(run_dir, report)
 
@@ -72,6 +78,11 @@ def _write_report(run_dir: Path, report: RunReport) -> None:
     temporary.replace(target)
 
 
-def _status(generated: int, failed: int) -> str:
-    """Return the final batch status."""
-    return RunStatus.FAILED.value if failed else RunStatus.DONE.value
+def _status(generated: int, failed: int, retry: int = 0) -> RunStatus:
+    """Return the final batch status from its item counters."""
+    del generated
+    if failed:
+        return RunStatus.FAILED
+    if retry:
+        return RunStatus.RETRY
+    return RunStatus.DONE

@@ -46,22 +46,32 @@ from content_factory.utils.run_id import profile_run_dir
 CLAIM_TTL = timedelta(minutes=30)
 _STALE_ERROR = "захват просрочен: тик шага не завершился"
 _ITEM_ERROR_LIMIT = 1000
+_ORPHAN_LOG_LIMIT = 50
 
 ItemHandler = Callable[[_Profile, QueueItem, Path], Path | None]
 
 
 @dataclass(frozen=True, slots=True)
 class _QueueOps:
-    """Database operations one queue tick depends on."""
+    """Database operations one queue tick depends on.
 
-    queued: str
+    The lane fields name the one consumer this tick serves. They are explicit:
+    the same local step runs once for the generation lane and once for the
+    uniq lane, and neither may touch the rows of the other.
+    """
+
+    run_kind: str
+    producers: tuple[str, ...]
+    step: StepName
+    queued: tuple[str, ...]
     claim: Callable[..., bool]
     mark: Callable[..., bool]
     release: Callable[..., bool]
     mark_failed: Callable[..., None]
     release_stale: Callable[..., int]
-    list_profiles: Callable[[Connection, str], list[str]]
+    list_profiles: Callable[[Connection, Sequence[str]], list[str]]
     list_rows: Callable[..., Sequence[QueueItem]]
+    list_orphans: Callable[[Connection, int], Sequence[QueueItem]]
     step_settings: Callable[..., StepSettings]
     record_tick: Callable[..., TripVerdict]
 
@@ -109,6 +119,7 @@ def tick(
         Counters of the tick and the profiles whose guard tripped.
     """
     moment = now.isoformat()
+    _log_orphans(connection, ops)
     released = ops.release_stale(
         connection,
         now=moment,
@@ -144,6 +155,27 @@ def tick(
         tripped=tuple(
             profile_id for profile_id, item in zip(profiles, results, strict=True) if item.tripped
         ),
+    )
+
+
+def _log_orphans(connection: Connection, ops: _QueueOps) -> None:
+    """Report queue rows whose run kind cannot be identified.
+
+    A JOIN would silently hide them and the item would wait forever. They are
+    outside every lane by construction, so the tick only makes them visible.
+    """
+    orphans = ops.list_orphans(connection, _ORPHAN_LOG_LIMIT)
+    if not orphans:
+        return
+    logger.bind(
+        step=ops.step.value,
+        run_kind=ops.run_kind,
+        count=len(orphans),
+        items=[f"{row.run_id}/{row.profile}/{row.file}" for row in orphans],
+    ).warning(
+        "Шаг {} линии {}: items без определимого run_kind не обрабатываются",
+        ops.step.value,
+        ops.run_kind,
     )
 
 
@@ -433,7 +465,7 @@ def _release_item(
     connection.commit()
     logger.bind(
         file=row.file,
-        step=ops.queued,
+        step=ops.step.value,
         error=str(ex),
         error_type=type(ex).__name__,
     ).warning("Ролик возвращён в очередь")
@@ -486,7 +518,7 @@ def _fail_rows(
     """Mark every selected row failed with the same reason."""
     failed = 0
     for row in rows:
-        if row.status != ops.queued:
+        if row.status not in ops.queued:
             continue
         ops.mark_failed(
             connection,

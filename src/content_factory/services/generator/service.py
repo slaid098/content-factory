@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import random
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,8 +16,6 @@ from content_factory.config.settings import (
     load_generator_settings,
 )
 from content_factory.constants import PROFILES_DIR
-from content_factory.db import generator_runs
-from content_factory.db.steps import get_settings as get_step_settings
 from content_factory.exceptions.generator import GeneratorError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.database.port import Connection
@@ -25,7 +23,7 @@ from content_factory.schemas.generator.journal import RunJournal
 from content_factory.schemas.generator.queue import TickReport
 from content_factory.schemas.generator.run import RunStatus
 from content_factory.schemas.steps.settings import StepName
-from content_factory.services.generator import media, profiles, rotation, safety
+from content_factory.services.generator import media, profiles, queue_lane, rotation, safety
 from content_factory.services.generator import queue as generator_queue
 from content_factory.services.generator.batch import _run_all
 from content_factory.services.generator.comfy import (
@@ -140,7 +138,7 @@ def generate_batch(
     prepared = _prepare(config, loaded, count, selected_run_id, randomizer, plan)
     checker = _prepare_media(config, dry_run, safety_checker)
     data_root = root.parent
-    run_dirs, generated, failed = _run_all(
+    run_dirs, generated, failed, retry = _run_all(
         prepared,
         layers,
         config,
@@ -156,7 +154,7 @@ def generate_batch(
         data_root,
         journal,
     )
-    return _batch_result(selected_run_id, dry_run, run_dirs, generated, failed)
+    return _batch_result(selected_run_id, dry_run, run_dirs, generated, failed, retry)
 
 
 def _batch_result(
@@ -165,12 +163,13 @@ def _batch_result(
     run_dirs: Sequence[Path],
     generated: int,
     failed: int,
+    retry: int = 0,
 ) -> _BatchResult:
     """Build the outcome of one batch from its counters."""
-    status = RunStatus.DRY_RUN.value if dry_run else _status(generated, failed)
+    status = RunStatus.DRY_RUN if dry_run else _status(generated, failed, retry)
     return _BatchResult(
         run_id=run_id,
-        status=status,
+        status=status.value,
         run_dirs=tuple(run_dirs),
         generated=generated,
         failed=failed,
@@ -252,36 +251,12 @@ def _prepare_from_plan(
     return prepared
 
 
-@dataclass(frozen=True, slots=True)
-class _QueueSpec:
-    """Statuses and database transitions of one local step."""
-
-    queued: str
-    claim: Callable[..., bool]
-    mark: Callable[..., bool]
-    release: Callable[..., bool]
-
-
-_QUEUES = {
-    StepName.TEXT: _QueueSpec(
-        queued=generator_runs.DOWNLOADED,
-        claim=generator_runs.claim_text,
-        mark=generator_runs.mark_text_ready,
-        release=generator_runs.release_text,
-    ),
-    StepName.ASSEMBLY: _QueueSpec(
-        queued=generator_runs.TEXT_READY,
-        claim=generator_runs.claim_assembly,
-        mark=generator_runs.mark_assembled,
-        release=generator_runs.release_assembly,
-    ),
-}
-
-
 def tick(
     connection: Connection,
     *,
     step: StepName,
+    run_kind: str,
+    producers: str | Sequence[str],
     data_dir: Path,
     output_dir: Path,
     config: GeneratorConfig,
@@ -290,11 +265,13 @@ def tick(
     handler: ItemHandler,
     uniq_output_dir: Path | None = None,
 ) -> TickReport:
-    """Process one pass of a local queue and record the guard outcomes.
+    """Process one pass of a local queue lane and record the guard outcomes.
 
     Args:
         connection: Open connection to the operational database.
         step: ``text`` or ``assembly``.
+        run_kind: ``generation`` or ``uniq`` lane of the consumer.
+        producers: Producers of the lane; the deployment passes a string.
         data_dir: Root ``app_data`` directory with profiles.
         output_dir: Root of generated runs.
         config: Global generator goal and threshold for missing settings rows.
@@ -307,8 +284,15 @@ def tick(
         Counters of the tick and the profiles whose guard tripped.
 
     Raises:
-        ValueError: The step is not a local queue step.
+        ValueError: The step, run kind or producer set is not a known lane.
     """
+    context = queue_lane.prepare(
+        connection,
+        data_dir=data_dir,
+        step=step,
+        run_kind=run_kind,
+        producers=producers,
+    )
     return generator_queue.tick(
         connection,
         step=step,
@@ -318,29 +302,8 @@ def tick(
         now=now,
         scheduled=scheduled,
         handler=handler,
-        ops=_queue_ops(step),
+        ops=queue_lane.ops(context),
         uniq_output_dir=uniq_output_dir,
-    )
-
-
-def _queue_ops(step: StepName) -> generator_queue._QueueOps:
-    """Bind the database operations of one local step."""
-    from content_factory.services.steps.service import record_tick
-
-    spec = _QUEUES.get(step)
-    if spec is None:
-        raise ValueError(f"шаг {step.value!r} не является локальной очередью")
-    return generator_queue._QueueOps(
-        queued=spec.queued,
-        claim=spec.claim,
-        mark=spec.mark,
-        release=spec.release,
-        mark_failed=generator_runs.mark_failed,
-        release_stale=generator_runs.release_stale,
-        list_profiles=generator_runs.list_profiles_by_status,
-        list_rows=generator_runs.list_by_status,
-        step_settings=get_step_settings,
-        record_tick=record_tick,
     )
 
 
