@@ -12,11 +12,13 @@ _UNIQ_KEYS = (
     "method",
     "pipeline",
     "language",
+    "theme",
     "engine_profile",
 )
 _SPLIT_COPY_KEYS = (
     "language",
     "niche",
+    "theme",
     "width",
     "height",
     "font",

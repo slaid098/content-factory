@@ -1,14 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createSettingsView } from "../../src/settings";
-import { flush, jsonResponse, mockFetch, node, resetPage } from "./helpers";
+import {
+  bodyOf,
+  type FetchHandler,
+  flush,
+  jsonResponse,
+  mockFetch,
+  node,
+  resetPage,
+} from "./helpers";
 
 function settings(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    languages: [
-      { code: "ru", enabled: true, stock_target: 10 },
-      { code: "en", enabled: false, stock_target: 3 },
-    ],
     run: { batch: 5, interval: "6h", max_duration: "45m" },
     session: { queries: 5, duration: "15m" },
     search: { max_queries: 20, scrolls: 5 },
@@ -41,6 +45,53 @@ function generator(overrides: Record<string, unknown> = {}): Record<string, unkn
   };
 }
 
+function themes(overrides: unknown[] = []): Record<string, unknown> {
+  return {
+    themes:
+      overrides.length > 0
+        ? overrides
+        : [
+            { code: "dating", title: "Знакомства" },
+            { code: "psychology", title: "Психология" },
+          ],
+  };
+}
+
+function addedLanguages(overrides: unknown[] = []): Record<string, unknown> {
+  return {
+    languages:
+      overrides.length > 0
+        ? overrides
+        : [
+            { code: "en", title: "Английский", stock_target: 3 },
+            { code: "ru", title: "Русский", stock_target: 10 },
+          ],
+  };
+}
+
+function languageCatalog(): Record<string, unknown> {
+  return {
+    languages: [
+      { code: "de", title: "Немецкий" },
+      { code: "en", title: "Английский" },
+      { code: "ru", title: "Русский" },
+    ],
+  };
+}
+
+function respond(input: string): Response {
+  if (input.endsWith("/settings/themes")) {
+    return jsonResponse(themes());
+  }
+  if (input.endsWith("/settings/languages/catalog")) {
+    return jsonResponse(languageCatalog());
+  }
+  if (input.endsWith("/settings/languages")) {
+    return jsonResponse(addedLanguages());
+  }
+  return jsonResponse(settings());
+}
+
 function createView(onLimits = vi.fn<(value: Record<string, unknown>) => void>()) {
   const view = createSettingsView({ onLimits });
   return { view, onLimits };
@@ -60,6 +111,18 @@ function changeInput(): void {
   node<HTMLFormElement>("settings-form").dispatchEvent(new Event("input", { bubbles: true }));
 }
 
+function submitTheme(): void {
+  node<HTMLFormElement>("settings-theme-form").dispatchEvent(
+    new Event("submit", { bubbles: true, cancelable: true }),
+  );
+}
+
+function submitLanguage(): void {
+  node<HTMLFormElement>("settings-language-form").dispatchEvent(
+    new Event("submit", { bubbles: true, cancelable: true }),
+  );
+}
+
 beforeEach(() => {
   resetPage();
 });
@@ -74,7 +137,7 @@ describe("createSettingsView", () => {
       if (String(input).endsWith("/settings/generator")) {
         return jsonResponse(generator());
       }
-      return jsonResponse(settings());
+      return respond(String(input));
     });
     const { view, onLimits } = createView();
 
@@ -85,6 +148,9 @@ describe("createSettingsView", () => {
     expect(fetched.calls().map((call) => call.url)).toEqual([
       "/api/v1/content/settings",
       "/api/v1/content/settings/generator",
+      "/api/v1/content/settings/themes",
+      "/api/v1/content/settings/languages",
+      "/api/v1/content/settings/languages/catalog",
     ]);
     expect(node("settings-generator").textContent).toContain("Пул аренды");
     expect(node("settings-generator").textContent).toContain("3");
@@ -95,16 +161,18 @@ describe("createSettingsView", () => {
     expect(node("settings-generator").textContent).toContain("да");
   });
 
-  it("fills the editable runtime form", async () => {
+  it("fills the editable runtime form and both catalogs", async () => {
     mockFetch((input) =>
       String(input).endsWith("/settings/generator")
         ? jsonResponse(generator())
-        : jsonResponse(settings()),
+        : respond(String(input)),
     );
     const { view } = createView();
 
     await view.load();
 
+    expect(node("settings-themes").children.length).toBe(2);
+    expect(node("settings-themes").textContent).toContain("Знакомства");
     expect(node("settings-languages").children.length).toBe(2);
     expect(node("settings-languages").textContent).toContain("Русский");
     expect(node<HTMLInputElement>("settings-batch").value).toBe("5");
@@ -117,29 +185,33 @@ describe("createSettingsView", () => {
     expect(node<HTMLInputElement>("settings-filter-max").value).toBe("100");
     expect(node<HTMLInputElement>("settings-workers").value).toBe("4");
     expect(node<HTMLInputElement>("settings-delivery-max").value).toBe("50");
+    const options = Array.from(node<HTMLSelectElement>("settings-language-catalog").options).map(
+      (option) => option.value,
+    );
+    expect(options).toEqual(["de"]);
   });
 
   it("loads once and only reloads when forced", async () => {
     const fetched = mockFetch((input) =>
       String(input).endsWith("/settings/generator")
         ? jsonResponse(generator())
-        : jsonResponse(settings()),
+        : respond(String(input)),
     );
     const { view } = createView();
 
     await view.load();
     await view.load();
-    expect(fetched.mock).toHaveBeenCalledTimes(2);
+    expect(fetched.mock).toHaveBeenCalledTimes(5);
 
     await view.load(true);
-    expect(fetched.mock).toHaveBeenCalledTimes(4);
+    expect(fetched.mock).toHaveBeenCalledTimes(10);
   });
 
   it("keeps the runtime form when the generator panel fails", async () => {
     mockFetch((input) =>
       String(input).endsWith("/settings/generator")
         ? jsonResponse({ detail: "генератор недоступен" }, 500)
-        : jsonResponse(settings()),
+        : respond(String(input)),
     );
     const { view } = createView();
 
@@ -152,11 +224,13 @@ describe("createSettingsView", () => {
   });
 
   it("shows a runtime read error and returns null", async () => {
-    mockFetch((input) =>
-      String(input).endsWith("/settings/generator")
-        ? jsonResponse(generator())
-        : jsonResponse({ detail: "нет файла" }, 500),
-    );
+    const handler: FetchHandler = (input) => {
+      if (String(input).endsWith("/settings/generator")) {
+        return jsonResponse(generator());
+      }
+      return jsonResponse({ detail: "нет файла" }, 500);
+    };
+    mockFetch(handler);
     const { view } = createView();
 
     const result = await view.load();
@@ -191,7 +265,7 @@ describe("createSettingsView", () => {
       if (String(input).endsWith("/settings/generator")) {
         return jsonResponse(generator());
       }
-      return jsonResponse(settings());
+      return respond(String(input));
     });
     const { view } = createView();
     await view.load();
@@ -224,7 +298,7 @@ describe("createSettingsView", () => {
           settings: updated,
         });
       }
-      return jsonResponse(settings());
+      return respond(String(input));
     });
     const { view, onLimits } = createView();
     await view.load();
@@ -255,7 +329,7 @@ describe("createSettingsView", () => {
       if (init?.method === "PUT") {
         return jsonResponse({ changed: false, diff: "", backup: null, settings: settings() });
       }
-      return jsonResponse(settings());
+      return respond(String(input));
     });
     const { view } = createView();
     await view.load();
@@ -274,7 +348,7 @@ describe("createSettingsView", () => {
     const fetched = mockFetch((input) =>
       String(input).endsWith("/settings/generator")
         ? jsonResponse(generator())
-        : jsonResponse(settings()),
+        : respond(String(input)),
     );
     const { view } = createView();
     await view.load();
@@ -297,7 +371,7 @@ describe("createSettingsView", () => {
       if (String(input).endsWith("/settings/generator")) {
         return jsonResponse(generator());
       }
-      return jsonResponse(settings());
+      return respond(String(input));
     });
     const { view } = createView();
     await view.load();
@@ -319,7 +393,7 @@ describe("createSettingsView", () => {
     mockFetch((input) =>
       String(input).endsWith("/settings/generator")
         ? jsonResponse(generator())
-        : jsonResponse(settings()),
+        : respond(String(input)),
     );
     const { view } = createView();
     await view.load();
@@ -338,7 +412,7 @@ describe("createSettingsView", () => {
         generatorCalls += 1;
         return jsonResponse(generator({ model: `gpt-${generatorCalls}` }));
       }
-      return jsonResponse(settings());
+      return respond(String(input));
     });
     const { view } = createView();
     await view.load();
@@ -351,6 +425,120 @@ describe("createSettingsView", () => {
     expect(fetched.calls().filter((call) => call.url === "/api/v1/content/settings")).toHaveLength(
       2,
     );
+  });
+});
+
+describe("settings catalogs", () => {
+  it("adds a theme and reloads the list", async () => {
+    let posted: Record<string, unknown> | null = null;
+    let list = themes();
+    const fetched = mockFetch((input, init) => {
+      if (String(input).endsWith("/settings/themes") && init?.method === "POST") {
+        posted = bodyOf(init);
+        list = themes([
+          ...((list.themes as unknown[]) ?? []),
+          { code: "fitness", title: "Фитнес" },
+        ]);
+        return jsonResponse({ code: "fitness", title: "Фитнес" }, 201);
+      }
+      if (String(input).endsWith("/settings/themes")) {
+        return jsonResponse(list);
+      }
+      return respond(String(input));
+    });
+    const { view } = createView();
+    await view.load();
+
+    node<HTMLInputElement>("settings-theme-code").value = "fitness";
+    node<HTMLInputElement>("settings-theme-title").value = "Фитнес";
+    submitTheme();
+    await flush();
+
+    expect(posted).toEqual({ code: "fitness", title: "Фитнес" });
+    expect(node("settings-themes").textContent).toContain("Фитнес");
+    expect(
+      fetched.calls().filter((call) => call.url === "/api/v1/content/settings/themes").length,
+    ).toBe(3);
+  });
+
+  it("shows the server conflict detail for a used theme", async () => {
+    mockFetch((input, init) => {
+      if (String(input).endsWith("/settings/themes") && init?.method === "POST") {
+        return jsonResponse({ detail: "тему dating используют профили (2)" }, 409);
+      }
+      return respond(String(input));
+    });
+    const { view } = createView();
+    await view.load();
+
+    node<HTMLInputElement>("settings-theme-code").value = "dating";
+    node<HTMLInputElement>("settings-theme-title").value = "Знакомства";
+    submitTheme();
+    await flush();
+
+    expect(node("settings-themes-message").hidden).toBe(false);
+    expect(node("settings-themes-message").textContent).toBe("тему dating используют профили (2)");
+  });
+
+  it("adds a language from the catalog with its General target", async () => {
+    let posted: Record<string, unknown> | null = null;
+    mockFetch((input, init) => {
+      if (String(input).endsWith("/settings/languages") && init?.method === "POST") {
+        posted = bodyOf(init);
+        return jsonResponse({ code: "de", title: "Немецкий", stock_target: 25 }, 201);
+      }
+      return respond(String(input));
+    });
+    const { view } = createView();
+    await view.load();
+
+    node<HTMLSelectElement>("settings-language-catalog").value = "de";
+    node<HTMLInputElement>("settings-language-target").value = "25";
+    submitLanguage();
+    await flush();
+
+    expect(posted).toEqual({ code: "de", stock_target: 25 });
+  });
+
+  it("saves a language target and deletes an unused language", async () => {
+    let targetBody: Record<string, unknown> | null = null;
+    let deleted = "";
+    mockFetch((input, init) => {
+      if (String(input).endsWith("/settings/languages/ru") && init?.method === "PUT") {
+        targetBody = bodyOf(init);
+        return jsonResponse({ code: "ru", title: "Русский", stock_target: 12 });
+      }
+      if (String(input).endsWith("/settings/languages/en") && init?.method === "DELETE") {
+        deleted = String(input);
+        return jsonResponse(null, 204);
+      }
+      return respond(String(input));
+    });
+    const { view } = createView();
+    await view.load();
+
+    const target = node("settings-languages").querySelector<HTMLInputElement>(
+      'input[aria-label="Цель General: Русский"]',
+    );
+    if (!target) {
+      throw new Error("Не найдено поле цели языка");
+    }
+    target.value = "12";
+    target.parentElement?.querySelector<HTMLButtonElement>("button")?.click();
+    await flush();
+
+    expect(targetBody).toEqual({ stock_target: 12 });
+
+    const remove = node("settings-languages").querySelector<HTMLButtonElement>(
+      'button[aria-label="Удалить язык Английский"]',
+    );
+    if (!remove) {
+      throw new Error("Не найдена кнопка удаления языка");
+    }
+    remove.click();
+    await flush();
+
+    expect(deleted).toBe("/api/v1/content/settings/languages/en");
   });
 });
 

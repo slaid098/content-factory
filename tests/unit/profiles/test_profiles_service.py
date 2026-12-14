@@ -17,7 +17,7 @@ from tests.unit.common.profile_helpers import (
     set_profile_step,
 )
 
-from content_factory.constants import DB_DIR, DB_FILENAME, LANGUAGE_LABELS
+from content_factory.constants import DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
 from content_factory.db.errors import OperationalError
 from content_factory.db.steps import upsert_settings, upsert_state
@@ -276,7 +276,10 @@ def test_list_profiles_response_counts_before_filter(tmp_path: Path) -> None:
     assert [profile.id for profile in response.profiles] == ["dating/profile_1"]
     assert response.total == 3
     assert response.niches == ("dating", "overlay")
-    assert len(response.languages) == len(LANGUAGE_LABELS)
+    assert [(option.code, option.label) for option in response.languages] == [
+        ("en", "Английский"),
+        ("de", "Немецкий"),
+    ]
 
 
 def test_list_profiles_response_adds_an_unknown_profile_language(tmp_path: Path) -> None:
@@ -306,7 +309,7 @@ def test_list_profiles_response_without_profiles_returns_the_catalog(
     assert response.profiles == ()
     assert response.total == 0
     assert response.niches == ()
-    assert len(response.languages) == len(LANGUAGE_LABELS)
+    assert response.languages == ()
 
 
 @pytest.mark.parametrize(

@@ -18,7 +18,7 @@ from content_factory.schemas.profiles.split import (
 )
 from content_factory.services.profile_split.inventory import _active_work
 from content_factory.services.profile_split.yaml_io import _write_yaml
-from content_factory.services.profiles import list_profiles
+from content_factory.services.profiles import index_profile, list_profiles, remove_profile
 from content_factory.services.steps import move_photo_goal
 from content_factory.services.stock import move_profile_stock_row
 
@@ -56,37 +56,54 @@ def apply_plan(
         raise ProfileSplitError("появилась активная работа, повторите dry-run: " + "; ".join(late))
     result = ApplyResult()
     for action in plan.active + plan.uniq:
-        _apply_yaml(action, result)
+        _apply_yaml(action, plan.data_dir, result)
     for split in plan.splits:
-        _apply_split(split, connection, now, result)
+        _apply_split(split, plan.data_dir, connection, now, result)
     for entry in plan.archive:
-        _archive(entry, result)
+        _archive(entry, plan.data_dir, result)
     _verify(plan)
     return result
 
 
-def _apply_yaml(action: YamlAction, result: ApplyResult) -> None:
-    """Write one planned YAML file and count the change."""
+def _apply_yaml(action: YamlAction, data_dir: Path, result: ApplyResult) -> None:
+    """Write one planned YAML file, index it and count the change.
+
+    A failed registry write must not leave a profile file without its row:
+    a new profile directory is removed, an updated file is restored from its
+    previous bytes, and the registry error is re-raised.
+    """
     if action.status == "create":
         if action.data is None:
             raise ProfileSplitError(f"нет данных для создания профиля {action.profile_id}")
         _write_yaml(action.path, action.data)
+        try:
+            index_profile(data_dir, action.profile_id)
+        except BaseException:
+            shutil.rmtree(action.path.parent, ignore_errors=True)
+            raise
         result.created.append(action.profile_id)
     elif action.status == "update":
         if action.data is None:
             raise ProfileSplitError(f"нет данных для обновления профиля {action.profile_id}")
+        previous = action.path.read_bytes()
         _write_yaml(action.path, action.data)
+        try:
+            index_profile(data_dir, action.profile_id)
+        except BaseException:
+            action.path.write_bytes(previous)
+            raise
         result.updated.append(action.profile_id)
 
 
 def _apply_split(
     split: SplitPlan,
+    data_dir: Path,
     connection: Connection | None,
     now: datetime,
     result: ApplyResult,
 ) -> None:
     """Create the posts profile, copy its assets and move the photo stock."""
-    _apply_yaml(split.yaml, result)
+    _apply_yaml(split.yaml, data_dir, result)
     for source, destination in split.assets:
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.exists():
@@ -129,12 +146,13 @@ def _move_file(source: Path, destination: Path) -> None:
     shutil.move(str(source), str(destination))
 
 
-def _archive(entry: ArchivePlan, result: ApplyResult) -> None:
+def _archive(entry: ArchivePlan, data_dir: Path, result: ApplyResult) -> None:
     """Move one unused profile directory out of the active registry."""
     if entry.destination.exists():
         raise ProfileSplitError(f"архивный путь уже занят: {entry.destination}")
     entry.destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(entry.source), str(entry.destination))
+    remove_profile(data_dir, entry.profile_id)
     result.archived.append(entry.profile_id)
 
 

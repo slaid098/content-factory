@@ -22,6 +22,7 @@ from content_factory.utils.profiles import (
     read_profile_identity,
     read_profile_language,
     read_profile_positive_int,
+    read_profile_theme,
     reject_uniq_generator_keys,
 )
 from content_factory.utils.prompts import read_text_prompt_file
@@ -38,6 +39,9 @@ def _build_posts_data(
     is the only valid production block of ``posts/programmatic``.
     """
     data = {key: copy.deepcopy(source[key]) for key in _SPLIT_COPY_KEYS if key in source}
+    if "theme" in data:
+        # The canonical theme wins over the legacy niche; keep one explicit key.
+        data.pop("niche", None)
     data.update(
         {
             "profile_type": split.profile_type.value,
@@ -144,6 +148,8 @@ def _validate_active(
     """Validate one active profile before apply."""
     try:
         identity = read_profile_identity(data, profile_id)
+        read_profile_theme(data, profile_id)
+        read_profile_language(data, profile_id)
         read_recipe(data, profile_id)
         read_profile_positive_int(data, "width", profile_id)
         read_profile_positive_int(data, "height", profile_id)
@@ -168,6 +174,7 @@ def _validate_uniq(
         reject_uniq_generator_keys(data, profile_id)
         read_profile_engine_profile(data, profile_id)
         read_profile_language(data, profile_id)
+        read_profile_theme(data, profile_id)
         read_recipe(data, profile_id)
     except ProfileError as ex:
         blockers.append(f"uniq-профиль {profile_id} не станет валидным: {ex}")
@@ -185,6 +192,8 @@ def _validate_split(
     """Validate a posts profile before apply."""
     try:
         read_profile_identity(data, profile_id)
+        read_profile_theme(data, profile_id)
+        read_profile_language(data, profile_id)
         read_recipe(data, profile_id)
         read_profile_positive_int(data, "width", profile_id)
         read_profile_positive_int(data, "height", profile_id)

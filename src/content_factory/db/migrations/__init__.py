@@ -28,6 +28,7 @@ MIGRATION_MODULES = (
     "content_factory.db.migrations.0023_content_manifest",
     "content_factory.db.migrations.0024_delivery_manifest",
     "content_factory.db.migrations.0025_asset_id",
+    "content_factory.db.migrations.0026_profile_registry",
 )
 
 __all__ = ["MIGRATION_MODULES"]

@@ -2,12 +2,14 @@
 
 import { byId, el, setMessage, toggle } from "./dom";
 import { errorMessage } from "./lib/errors";
-import { languageName } from "./lib/format";
-import { ApiError, MESSAGES, requestJson } from "./lib/http";
+import { ApiError, MESSAGES, request, requestJson } from "./lib/http";
 
 const SETTINGS_URL = "/api/v1/content/settings";
 const GENERATOR_URL = "/api/v1/content/settings/generator";
 const PREVIEW_URL = "/api/v1/content/settings/preview";
+const THEMES_URL = "/api/v1/content/settings/themes";
+const LANGUAGES_URL = "/api/v1/content/settings/languages";
+const LANGUAGE_CATALOG_URL = "/api/v1/content/settings/languages/catalog";
 
 const GENERATOR_FIELDS: Array<[string, string]> = [
   ["rent_pool_size", "Пул аренды"],
@@ -36,16 +38,37 @@ export interface SettingsView {
   load: (force?: boolean) => Promise<Record<string, unknown> | null>;
 }
 
-interface LanguageRow {
+interface ThemeEntry {
   code: string;
-  enabled: HTMLInputElement;
-  target: HTMLInputElement;
+  title: string;
+}
+
+interface LanguageEntry {
+  code: string;
+  title: string;
+  stock_target: number;
+}
+
+interface CatalogLanguage {
+  code: string;
+  title: string;
 }
 
 function settingsUi() {
   return {
     form: byId<HTMLFormElement>("settings-form"),
+    themes: byId("settings-themes"),
+    themeForm: byId<HTMLFormElement>("settings-theme-form"),
+    themeCode: byId<HTMLInputElement>("settings-theme-code"),
+    themeTitle: byId<HTMLInputElement>("settings-theme-title"),
+    themeAdd: byId<HTMLButtonElement>("settings-theme-add"),
+    themeMessage: byId("settings-themes-message"),
     languages: byId("settings-languages"),
+    languageForm: byId<HTMLFormElement>("settings-language-form"),
+    languageCatalog: byId<HTMLSelectElement>("settings-language-catalog"),
+    languageTarget: byId<HTMLInputElement>("settings-language-target"),
+    languageAdd: byId<HTMLButtonElement>("settings-language-add"),
+    languageMessage: byId("settings-languages-message"),
     batch: byId<HTMLInputElement>("settings-batch"),
     interval: byId<HTMLInputElement>("settings-interval"),
     maxDuration: byId<HTMLInputElement>("settings-max-duration"),
@@ -74,9 +97,11 @@ function settingsUi() {
  */
 export function createSettingsView(options: SettingsViewOptions): SettingsView {
   const ui = settingsUi();
-  let rows: LanguageRow[] = [];
   let loaded = false;
   let busy = false;
+  let catalogBusy = false;
+  let catalog: CatalogLanguage[] = [];
+  let added: LanguageEntry[] = [];
   let previewValid = false;
   let previewPayload: string | null = null;
 
@@ -92,17 +117,26 @@ export function createSettingsView(options: SettingsViewOptions): SettingsView {
     ui.form.setAttribute("aria-busy", "true");
     setMessage(ui.message, "");
     setMessage(ui.generatorMessage, "");
+    setMessage(ui.themeMessage, "");
+    setMessage(ui.languageMessage, "");
     setStatus("Загружаем настройки…", false);
     try {
-      const [settingsResult, generatorResult] = await Promise.allSettled([
-        requestJson(SETTINGS_URL),
-        requestJson(GENERATOR_URL),
-      ]);
+      const [settingsResult, generatorResult, themesResult, languagesResult, catalogResult] =
+        await Promise.allSettled([
+          requestJson(SETTINGS_URL),
+          requestJson(GENERATOR_URL),
+          requestJson(THEMES_URL),
+          requestJson(LANGUAGES_URL),
+          requestJson(LANGUAGE_CATALOG_URL),
+        ]);
       if (generatorResult.status === "fulfilled") {
         renderGenerator(generatorResult.value);
       } else {
         setMessage(ui.generatorMessage, errorMessage(generatorResult.reason));
       }
+      renderThemes(themesResult);
+      renderLanguages(languagesResult);
+      renderLanguageCatalog(catalogResult);
       if (settingsResult.status === "rejected") {
         loaded = false;
         setMessage(ui.message, errorMessage(settingsResult.reason));
@@ -139,6 +173,256 @@ export function createSettingsView(options: SettingsViewOptions): SettingsView {
       return row;
     });
     ui.generator.replaceChildren(...nodes);
+  }
+
+  function renderThemes(result: PromiseSettledResult<unknown>): void {
+    if (result.status === "rejected") {
+      setMessage(ui.themeMessage, catalogError(result.reason));
+      ui.themes.replaceChildren();
+      return;
+    }
+    const entries = asThemes(result.value);
+    const nodes = entries.map((theme) => {
+      const row = el("div", "settings-catalog-row");
+      const name = el("div", "settings-catalog-name");
+      name.append(el("span", "", theme.title), el("span", "settings-catalog-code", theme.code));
+      const remove = el("button", "button ghost", "Удалить");
+      remove.type = "button";
+      remove.setAttribute("aria-label", `Удалить тему ${theme.title}`);
+      remove.addEventListener("click", () => {
+        void removeTheme(theme.code);
+      });
+      const actions = el("div", "settings-catalog-actions");
+      actions.append(remove);
+      row.append(name, actions);
+      return row;
+    });
+    if (nodes.length === 0) {
+      ui.themes.replaceChildren(el("p", "empty", "Тем пока нет."));
+      return;
+    }
+    ui.themes.replaceChildren(...nodes);
+  }
+
+  function renderLanguages(result: PromiseSettledResult<unknown>): void {
+    if (result.status === "rejected") {
+      setMessage(ui.languageMessage, catalogError(result.reason));
+      ui.languages.replaceChildren();
+      return;
+    }
+    added = asLanguages(result.value);
+    const nodes = added.map((language) => {
+      const row = el("div", "settings-catalog-row");
+      const name = el("div", "settings-catalog-name");
+      name.append(
+        el("span", "", language.title),
+        el("span", "settings-catalog-code", language.code),
+      );
+      const target = el("input", "settings-catalog-target");
+      target.type = "number";
+      target.inputMode = "numeric";
+      target.min = "0";
+      target.max = "100000";
+      target.step = "1";
+      target.value = String(language.stock_target);
+      target.setAttribute("aria-label", `Цель General: ${language.title}`);
+      const save = el("button", "button secondary", "Сохранить");
+      save.type = "button";
+      save.addEventListener("click", () => {
+        void saveLanguageTarget(language.code, language.title, target);
+      });
+      const remove = el("button", "button ghost", "Удалить");
+      remove.type = "button";
+      remove.setAttribute("aria-label", `Удалить язык ${language.title}`);
+      remove.addEventListener("click", () => {
+        void removeLanguage(language.code);
+      });
+      const actions = el("div", "settings-catalog-actions");
+      actions.append(target, save, remove);
+      row.append(name, actions);
+      return row;
+    });
+    if (nodes.length === 0) {
+      ui.languages.replaceChildren(el("p", "empty", "Языки не добавлены."));
+    } else {
+      ui.languages.replaceChildren(...nodes);
+    }
+    fillLanguageCatalog();
+  }
+
+  function renderLanguageCatalog(result: PromiseSettledResult<unknown>): void {
+    if (result.status === "rejected") {
+      catalog = [];
+      setMessage(ui.languageMessage, catalogError(result.reason));
+    } else {
+      catalog = asCatalog(result.value);
+    }
+    fillLanguageCatalog();
+  }
+
+  function fillLanguageCatalog(): void {
+    const taken = new Set(added.map((language) => language.code));
+    const options = catalog.filter((language) => !taken.has(language.code));
+    const nodes = options.map((language) => {
+      const option = el("option", "", language.title);
+      option.value = language.code;
+      return option;
+    });
+    if (nodes.length === 0) {
+      const option = el("option", "", "Все языки добавлены");
+      option.value = "";
+      ui.languageCatalog.replaceChildren(option);
+      ui.languageCatalog.disabled = true;
+      ui.languageAdd.disabled = true;
+      return;
+    }
+    ui.languageCatalog.replaceChildren(...nodes);
+    ui.languageCatalog.disabled = false;
+    ui.languageAdd.disabled = catalogBusy;
+  }
+
+  async function addTheme(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    if (busy || catalogBusy) {
+      return;
+    }
+    const code = ui.themeCode.value.trim();
+    const title = ui.themeTitle.value.trim();
+    if (!code || !title) {
+      setMessage(ui.themeMessage, "Укажите код и название темы.");
+      return;
+    }
+    setCatalogBusy(true);
+    setMessage(ui.themeMessage, "");
+    try {
+      await requestJson(THEMES_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code, title }),
+      });
+      ui.themeCode.value = "";
+      ui.themeTitle.value = "";
+      await refreshCatalogs();
+    } catch (error) {
+      setMessage(ui.themeMessage, catalogError(error));
+    } finally {
+      setCatalogBusy(false);
+    }
+  }
+
+  async function removeTheme(code: string): Promise<void> {
+    if (busy || catalogBusy) {
+      return;
+    }
+    setCatalogBusy(true);
+    setMessage(ui.themeMessage, "");
+    try {
+      await request(`${THEMES_URL}/${encodeURIComponent(code)}`, { method: "DELETE" });
+      await refreshCatalogs();
+    } catch (error) {
+      setMessage(ui.themeMessage, catalogError(error));
+    } finally {
+      setCatalogBusy(false);
+    }
+  }
+
+  async function addLanguage(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    if (busy || catalogBusy) {
+      return;
+    }
+    const code = ui.languageCatalog.value;
+    if (!code) {
+      setMessage(ui.languageMessage, "Выберите язык из каталога.");
+      return;
+    }
+    let target: number;
+    try {
+      target = readInt(ui.languageTarget, "Цель General", 0, 100000);
+    } catch (error) {
+      setMessage(ui.languageMessage, errorMessage(error));
+      return;
+    }
+    setCatalogBusy(true);
+    setMessage(ui.languageMessage, "");
+    try {
+      await requestJson(LANGUAGES_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code, stock_target: target }),
+      });
+      await refreshCatalogs();
+    } catch (error) {
+      setMessage(ui.languageMessage, catalogError(error));
+    } finally {
+      setCatalogBusy(false);
+    }
+  }
+
+  async function saveLanguageTarget(
+    code: string,
+    title: string,
+    input: HTMLInputElement,
+  ): Promise<void> {
+    if (busy || catalogBusy) {
+      return;
+    }
+    let target: number;
+    try {
+      target = readInt(input, `Цель General (${title})`, 0, 100000);
+    } catch (error) {
+      setMessage(ui.languageMessage, errorMessage(error));
+      return;
+    }
+    setCatalogBusy(true);
+    setMessage(ui.languageMessage, "");
+    try {
+      await requestJson(`${LANGUAGES_URL}/${encodeURIComponent(code)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ stock_target: target }),
+      });
+      await refreshCatalogs();
+    } catch (error) {
+      setMessage(ui.languageMessage, catalogError(error));
+    } finally {
+      setCatalogBusy(false);
+    }
+  }
+
+  async function removeLanguage(code: string): Promise<void> {
+    if (busy || catalogBusy) {
+      return;
+    }
+    setCatalogBusy(true);
+    setMessage(ui.languageMessage, "");
+    try {
+      await request(`${LANGUAGES_URL}/${encodeURIComponent(code)}`, { method: "DELETE" });
+      await refreshCatalogs();
+    } catch (error) {
+      setMessage(ui.languageMessage, catalogError(error));
+    } finally {
+      setCatalogBusy(false);
+    }
+  }
+
+  async function refreshCatalogs(): Promise<void> {
+    const [themesResult, languagesResult, catalogResult] = await Promise.allSettled([
+      requestJson(THEMES_URL),
+      requestJson(LANGUAGES_URL),
+      requestJson(LANGUAGE_CATALOG_URL),
+    ]);
+    renderThemes(themesResult);
+    renderLanguages(languagesResult);
+    renderLanguageCatalog(catalogResult);
+  }
+
+  function setCatalogBusy(value: boolean): void {
+    catalogBusy = value;
+    ui.themeForm.setAttribute("aria-busy", String(value));
+    ui.languageForm.setAttribute("aria-busy", String(value));
+    ui.themeAdd.disabled = value;
+    ui.languageAdd.disabled = value || ui.languageCatalog.disabled;
   }
 
   async function apply(event: SubmitEvent): Promise<void> {
@@ -254,35 +538,6 @@ export function createSettingsView(options: SettingsViewOptions): SettingsView {
   }
 
   function fillForm(settings: Record<string, unknown>): void {
-    const languages = Array.isArray(settings.languages) ? settings.languages : [];
-    rows = [];
-    const cards = languages.map((item) => {
-      const source = asObject(item);
-      const code = String(source.code ?? "");
-      const row = el("div", "settings-language");
-      const toggleLabel = el("label", "settings-language-toggle");
-      const enabled = el("input");
-      enabled.type = "checkbox";
-      enabled.className = "settings-enabled";
-      enabled.checked = Boolean(source.enabled);
-      const target = el("input");
-      target.type = "number";
-      target.inputMode = "numeric";
-      target.min = "0";
-      target.max = "100000";
-      target.step = "1";
-      target.className = "settings-target";
-      target.value = String(Number(source.stock_target) || 0);
-      target.setAttribute("aria-label", `Целевой остаток: ${languageName(code)}`);
-      rows.push({ code, enabled, target });
-      toggleLabel.append(enabled, el("span", "settings-language-code", languageName(code)));
-      const targetField = el("label", "field");
-      targetField.append(el("span", "field-label", "Цель"), target);
-      row.append(toggleLabel, targetField);
-      return row;
-    });
-    ui.languages.replaceChildren(...cards);
-
     const run = asObject(settings.run);
     const session = asObject(settings.session);
     const search = asObject(settings.search);
@@ -303,11 +558,6 @@ export function createSettingsView(options: SettingsViewOptions): SettingsView {
 
   function buildPayload(): Record<string, unknown> {
     return {
-      languages: rows.map((row) => ({
-        code: row.code,
-        enabled: row.enabled.checked,
-        stock_target: readInt(row.target, `Целевой остаток (${languageName(row.code)})`, 0, 100000),
-      })),
       run: {
         batch: readInt(ui.batch, "run.batch", 1, 1000),
         interval: readText(ui.interval, "run.interval"),
@@ -385,6 +635,12 @@ export function createSettingsView(options: SettingsViewOptions): SettingsView {
   ui.refresh.addEventListener("click", () => {
     void load(true);
   });
+  ui.themeForm.addEventListener("submit", (event) => {
+    void addTheme(event);
+  });
+  ui.languageForm.addEventListener("submit", (event) => {
+    void addLanguage(event);
+  });
 
   return { load };
 }
@@ -424,8 +680,57 @@ function asObject(value: unknown): Record<string, unknown> {
 
 function asSettings(value: unknown): Record<string, unknown> {
   const body = asObject(value);
-  if (!Array.isArray(body.languages)) {
+  const sections = ["run", "session", "search", "filter", "download", "delivery"];
+  if (sections.some((key) => Object.keys(asObject(body[key])).length === 0)) {
     throw new ApiError(MESSAGES.badResponse, 0);
   }
   return body;
+}
+
+function asThemes(value: unknown): ThemeEntry[] {
+  const items = Array.isArray(asObject(value).themes) ? (asObject(value).themes as unknown[]) : [];
+  return items.flatMap((item) => {
+    const source = asObject(item);
+    if (typeof source.code !== "string" || typeof source.title !== "string") {
+      return [];
+    }
+    return [{ code: source.code, title: source.title }];
+  });
+}
+
+function asLanguages(value: unknown): LanguageEntry[] {
+  const items = Array.isArray(asObject(value).languages)
+    ? (asObject(value).languages as unknown[])
+    : [];
+  return items.flatMap((item) => {
+    const source = asObject(item);
+    if (
+      typeof source.code !== "string" ||
+      typeof source.title !== "string" ||
+      typeof source.stock_target !== "number"
+    ) {
+      return [];
+    }
+    return [{ code: source.code, title: source.title, stock_target: source.stock_target }];
+  });
+}
+
+function asCatalog(value: unknown): CatalogLanguage[] {
+  const items = Array.isArray(asObject(value).languages)
+    ? (asObject(value).languages as unknown[])
+    : [];
+  return items.flatMap((item) => {
+    const source = asObject(item);
+    if (typeof source.code !== "string" || typeof source.title !== "string") {
+      return [];
+    }
+    return [{ code: source.code, title: source.title }];
+  });
+}
+
+function catalogError(error: unknown): string {
+  if (error instanceof ApiError && error.detail) {
+    return error.detail;
+  }
+  return errorMessage(error);
 }

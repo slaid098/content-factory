@@ -33,6 +33,7 @@ from content_factory.schemas.supplier.video import (
     QueuedVideo,
     Video,
 )
+from content_factory.services.catalog import general_languages
 from content_factory.services.planner.service import plan_production
 from content_factory.services.stock.service import count_general_stock
 from content_factory.services.supplier.batch import (
@@ -184,8 +185,9 @@ def download_batch(
     """
     db_path = data_dir / DB_DIR / DB_FILENAME
     repo = Repository(db_path)
-    counts = count_general_stock(data_dir / CONTENT_DIR, runtime.languages)
-    plan = plan_production(counts, runtime.languages, runtime.run.batch)
+    languages = general_languages(data_dir)
+    counts = count_general_stock(data_dir / CONTENT_DIR, languages)
+    plan = plan_production(counts, languages, runtime.run.batch)
     if not plan:
         logger.bind(counts=counts).info("Остатки на цели, строки скачивания не арендуются")
         return BatchReport()

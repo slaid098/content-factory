@@ -3,7 +3,7 @@
 import { el, setMessage, toggle } from "./dom";
 import { formatDateTime, formatRemaining } from "./lib/datetime";
 import { errorMessage } from "./lib/errors";
-import { formatBytes, formatCount, languageName } from "./lib/format";
+import { formatBytes, formatCount } from "./lib/format";
 import { requestJson } from "./lib/http";
 
 const TICK_MS = 1000;
@@ -77,7 +77,13 @@ export function createArchivesView(elements: ArchivesElements): ArchivesView {
     const profile = typeof item.profile === "string" && item.profile ? item.profile : null;
     source.append(
       el("span", "archive-source-name", profile ?? "Общетематичные"),
-      el("span", "badge", languageName(String(item.language))),
+      el(
+        "span",
+        "badge",
+        typeof item.language_label === "string" && item.language_label
+          ? item.language_label
+          : String(item.language).toUpperCase(),
+      ),
       el("span", "badge", item.storage === "remote" ? "Litterbox" : "сервер"),
     );
     if (fresh) {

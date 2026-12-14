@@ -4,6 +4,7 @@ import { expect, type Page, test } from "@playwright/test";
 
 const RU_STOCK = {
   language: "ru",
+  label: "Русский",
   stock: 12,
   target: 20,
   deficit: 8,
@@ -15,7 +16,7 @@ const RU_STOCK = {
 const STOCK = {
   generated_at: "2026-11-26T10:00:00Z",
   languages: [RU_STOCK],
-  general: [{ language: "ru", stock: 4, target: 10 }],
+  general: [{ language: "ru", label: "Русский", stock: 4, target: 10 }],
 };
 
 const PROFILE = {
@@ -122,16 +123,34 @@ const PROMPTS = {
 };
 
 const RUNTIME_SETTINGS = {
-  languages: [
-    { code: "ru", enabled: true, stock_target: 10 },
-    { code: "en", enabled: false, stock_target: 3 },
-  ],
   run: { batch: 5, interval: "6h", max_duration: "45m" },
   session: { queries: 5, duration: "15m" },
   search: { max_queries: 20 },
   filter: { max: 100 },
   download: { workers: 4 },
   delivery: { max_count: 50 },
+};
+
+const THEMES = {
+  themes: [
+    { code: "dating", title: "Знакомства" },
+    { code: "psychology", title: "Психология" },
+  ],
+};
+
+const ADDED_LANGUAGES = {
+  languages: [
+    { code: "ru", title: "Русский", stock_target: 10 },
+    { code: "en", title: "Английский", stock_target: 3 },
+  ],
+};
+
+const LANGUAGE_CATALOG = {
+  languages: [
+    { code: "de", title: "Немецкий" },
+    { code: "ru", title: "Русский" },
+    { code: "en", title: "Английский" },
+  ],
 };
 
 const GENERATOR_SETTINGS = {
@@ -197,6 +216,15 @@ async function mockSettings(page: Page): Promise<void> {
   );
   await page.route(/\/api\/v1\/content\/settings\/preview$/, (route) =>
     route.fulfill({ json: { changed: true, diff: "- batch 5\n+ batch 6" } }),
+  );
+  await page.route(/\/api\/v1\/content\/settings\/themes$/, (route) =>
+    route.fulfill({ json: THEMES }),
+  );
+  await page.route(/\/api\/v1\/content\/settings\/languages$/, (route) =>
+    route.fulfill({ json: ADDED_LANGUAGES }),
+  );
+  await page.route(/\/api\/v1\/content\/settings\/languages\/catalog$/, (route) =>
+    route.fulfill({ json: LANGUAGE_CATALOG }),
   );
 }
 
@@ -424,7 +452,7 @@ test("keeps long query content and wide tables inside the scroll container", asy
   await mockStock(page, {
     ...STOCK,
     languages: [{ ...RU_STOCK, stock: 1, target: 1, titled: 1, untitled: 0 }],
-    general: [{ language: "ru", stock: 1, target: 1 }],
+    general: [{ language: "ru", label: "Русский", stock: 1, target: 1 }],
   });
   await mockProfiles(page, []);
   await page.route(/\/api\/v1\/content\/queries\?language=ru$/, (route) =>
@@ -507,8 +535,8 @@ test.describe("profiles", () => {
     await expect(page.locator("#profile-view-meta")).toHaveText(
       "шортсы · генерация · Русский · dating · 544×960 · видео",
     );
-    await expect(page.locator("#profile-tab-video")).toHaveText("Видео · 8");
-    await expect(page.locator("#profile-tab-photo")).toBeHidden();
+    await expect(page.locator("#profile-tab-shorts")).toHaveText("Шортсы · 8");
+    await expect(page.locator("#profile-tab-posts")).toBeHidden();
 
     const box = await page.locator(".profile-preview-box").boundingBox();
     expect(box?.width).toBe(112);

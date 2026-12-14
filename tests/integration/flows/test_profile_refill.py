@@ -19,6 +19,7 @@ from content_factory.flows.profile_refill.flow import profile_refill
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings, StepState
+from content_factory.services.profiles.registry import index_profile
 from content_factory.services.steps import reset_step
 
 _NOW = datetime(2026, 11, 24, 12, 0, tzinfo=UTC).isoformat()
@@ -76,6 +77,7 @@ def _make_profile(
         yaml.safe_dump(data, allow_unicode=True),
         encoding="utf-8",
     )
+    index_profile(root, f"{category}/{name}")
 
 
 def _make_uniq_profile(

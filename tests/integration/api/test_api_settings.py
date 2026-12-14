@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from tests.unit.common.profile_helpers import add_profile
 from tests.unit.common.settings_helpers import (
     DEFAULT_SETTINGS,
     config_path,
@@ -113,10 +114,8 @@ languages:
     body = response.json()
     assert body["run"]["interval"] == "90m"
     assert body["run"]["max_duration"] == "45m"
-    assert body["languages"] == [
-        {"code": "ru", "enabled": False, "stock_target": 7},
-        {"code": "en", "enabled": True, "stock_target": 8},
-    ]
+    assert "languages" not in body
+    assert "stock_target: 7" in config_path(data_dir).read_text(encoding="utf-8")
 
 
 def test_get_broken_config_returns_500(data_dir: Path) -> None:
@@ -256,24 +255,6 @@ languages:
         settings_body(download={"workers": 9}),
         settings_body(delivery={"max_count": 0}),
         settings_body(delivery={"max_count": 301}),
-        settings_body(
-            languages=[
-                {"code": "ru", "enabled": True, "stock_target": -1},
-                {"code": "en", "enabled": False, "stock_target": 100},
-            ]
-        ),
-        settings_body(
-            languages=[
-                {"code": "ru", "enabled": 1, "stock_target": 150},
-                {"code": "en", "enabled": False, "stock_target": 100},
-            ]
-        ),
-        settings_body(
-            languages=[
-                {"code": "ru", "enabled": True, "stock_target": 100001},
-                {"code": "en", "enabled": False, "stock_target": 100},
-            ]
-        ),
     ],
 )
 def test_apply_rejects_invalid_values(data_dir: Path, body: dict[str, object]) -> None:
@@ -288,32 +269,32 @@ def test_apply_rejects_invalid_values(data_dir: Path, body: dict[str, object]) -
     assert list(path.parent.glob("config.yaml.bak-*")) == []
 
 
-@pytest.mark.parametrize(
-    "languages",
-    [
-        [
-            {"code": "ru", "enabled": True, "stock_target": 150},
-            {"code": "de", "enabled": True, "stock_target": 100},
-        ],
-        [{"code": "ru", "enabled": True, "stock_target": 150}],
-        [
-            {"code": "ru", "enabled": True, "stock_target": 150},
-            {"code": "ru", "enabled": False, "stock_target": 100},
-        ],
-    ],
-)
-def test_apply_rejects_language_changes(
-    data_dir: Path,
-    languages: list[dict[str, object]],
-) -> None:
-    _get(_client(), "/api/v1/content/settings")
-    path = config_path(data_dir)
+def test_apply_leaves_the_legacy_languages_block_untouched(data_dir: Path) -> None:
+    path = write_config(
+        data_dir,
+        """
+run:
+  batch: 20
+  interval: "15m"
+  max_duration: "45m"
+languages:
+  ru:
+    enabled: true
+    stock_target: 150
+  en:
+    enabled: false
+    stock_target: 100
+""",
+    )
     original = path.read_text(encoding="utf-8")
 
-    response = _put(_client(), settings_body(languages=languages))
+    response = _put(_client(), settings_body(run={"batch": 25}))
 
-    assert response.status_code == 422
-    assert path.read_text(encoding="utf-8") == original
+    assert response.status_code == 200
+    updated = path.read_text(encoding="utf-8")
+    assert "  batch: 25" in updated
+    assert "  en:\n    enabled: false\n    stock_target: 100\n" in updated
+    assert updated.count("languages:") == original.count("languages:") == 1
 
 
 def test_apply_rejects_max_duration_below_pause(data_dir: Path) -> None:
@@ -464,3 +445,148 @@ def test_generator_settings_invalid_value_returns_500(
     assert response.status_code == 500
     assert response.json() == {"detail": "generator settings unavailable"}
     assert "not-a-number" not in response.text
+
+
+def _themes(client: TestClient) -> list[dict[str, object]]:
+    response = client.get("/api/v1/content/settings/themes", headers=_HEADERS)
+    assert response.status_code == 200
+    return response.json()["themes"]
+
+
+def _languages(client: TestClient) -> list[dict[str, object]]:
+    response = client.get("/api/v1/content/settings/languages", headers=_HEADERS)
+    assert response.status_code == 200
+    return response.json()["languages"]
+
+
+def test_theme_catalog_add_list_and_delete(data_dir: Path) -> None:
+    client = _client()
+
+    created = client.post(
+        "/api/v1/content/settings/themes",
+        json={"code": "psychology", "title": "Психология"},
+        headers=_HEADERS,
+    )
+
+    assert created.status_code == 201
+    assert created.json() == {"code": "psychology", "title": "Психология"}
+    assert _themes(client) == [{"code": "psychology", "title": "Психология"}]
+
+    duplicate = client.post(
+        "/api/v1/content/settings/themes",
+        json={"code": "psychology", "title": "Ещё раз"},
+        headers=_HEADERS,
+    )
+    assert duplicate.status_code == 409
+    assert "psychology" in duplicate.json()["detail"]
+
+    deleted = client.delete("/api/v1/content/settings/themes/psychology", headers=_HEADERS)
+    assert deleted.status_code == 204
+    assert _themes(client) == []
+    assert (
+        client.delete("/api/v1/content/settings/themes/psychology", headers=_HEADERS).status_code
+        == 404
+    )
+
+
+def test_theme_catalog_rejects_an_invalid_code(data_dir: Path) -> None:
+    response = _client().post(
+        "/api/v1/content/settings/themes",
+        json={"code": "Bad Code", "title": "Плохая"},
+        headers=_HEADERS,
+    )
+
+    assert response.status_code == 422
+
+
+def test_theme_used_by_a_profile_cannot_be_deleted(data_dir: Path) -> None:
+    client = _client()
+    assert (
+        client.post(
+            "/api/v1/content/settings/themes",
+            json={"code": "psychology", "title": "Психология"},
+            headers=_HEADERS,
+        ).status_code
+        == 201
+    )
+    add_profile(data_dir, "dating", "profile_1", niche="psychology")
+
+    response = client.delete("/api/v1/content/settings/themes/psychology", headers=_HEADERS)
+
+    assert response.status_code == 409
+    assert "psychology" in response.json()["detail"]
+    assert _themes(client) == [{"code": "psychology", "title": "Психология"}]
+
+
+def test_language_catalog_add_update_and_delete(data_dir: Path) -> None:
+    client = _client()
+    catalog = client.get("/api/v1/content/settings/languages/catalog", headers=_HEADERS)
+    assert catalog.status_code == 200
+    assert {"code": "ru", "title": "Русский"} in catalog.json()["languages"]
+
+    created = client.post(
+        "/api/v1/content/settings/languages",
+        json={"code": "ru", "stock_target": 10},
+        headers=_HEADERS,
+    )
+    assert created.status_code == 201
+    assert created.json() == {"code": "ru", "title": "Русский", "stock_target": 10}
+
+    duplicate = client.post(
+        "/api/v1/content/settings/languages",
+        json={"code": "ru", "stock_target": 20},
+        headers=_HEADERS,
+    )
+    assert duplicate.status_code == 409
+
+    updated = client.put(
+        "/api/v1/content/settings/languages/ru",
+        json={"stock_target": 25},
+        headers=_HEADERS,
+    )
+    assert updated.status_code == 200
+    assert _languages(client) == [{"code": "ru", "title": "Русский", "stock_target": 25}]
+
+    assert (
+        client.delete("/api/v1/content/settings/languages/ru", headers=_HEADERS).status_code == 204
+    )
+    assert _languages(client) == []
+    assert (
+        client.delete("/api/v1/content/settings/languages/ru", headers=_HEADERS).status_code == 404
+    )
+
+
+def test_language_catalog_rejects_unknown_or_invalid_values(data_dir: Path) -> None:
+    client = _client()
+
+    unknown = client.post(
+        "/api/v1/content/settings/languages",
+        json={"code": "zz", "stock_target": 10},
+        headers=_HEADERS,
+    )
+    assert unknown.status_code == 422
+
+    negative = client.post(
+        "/api/v1/content/settings/languages",
+        json={"code": "ru", "stock_target": -1},
+        headers=_HEADERS,
+    )
+    assert negative.status_code == 422
+
+    missing = client.put(
+        "/api/v1/content/settings/languages/ru",
+        json={"stock_target": 10},
+        headers=_HEADERS,
+    )
+    assert missing.status_code == 404
+
+
+def test_language_used_by_a_profile_cannot_be_deleted(data_dir: Path) -> None:
+    client = _client()
+    add_profile(data_dir, "dating", "profile_1", language="ru")
+
+    response = client.delete("/api/v1/content/settings/languages/ru", headers=_HEADERS)
+
+    assert response.status_code == 409
+    assert "ru" in response.json()["detail"]
+    assert _languages(client) == [{"code": "ru", "title": "Русский", "stock_target": 0}]

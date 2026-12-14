@@ -1,4 +1,9 @@
-"""Read-only registry of generator profiles.
+"""Registry of generator profiles backed by the operational database.
+
+The database holds the list of profiles and the theme and language of each
+one; ``profile.yaml`` stays the storage of recipes, prompts and assets. The
+directory of a profile is always derived from its id, so a GET never scans
+``app_data/profiles``.
 
 The registry deliberately does not call :func:`load_profile`: fonts, prompts
 and appearance cards stay unvalidated until the generator needs them. The
@@ -6,47 +11,72 @@ and appearance cards stay unvalidated until the generator needs them. The
 broken producer, step type or QA check skips the profile here and the refill
 never picks a recipe that ``generate_batch`` would reject.
 
-A profile is a directory ``profiles/<category>/<name>/profile.yaml``. The
-shared ``profiles/_shared`` directory holds assets for all profiles and is not
-a profile itself.
+Every writer of a profile indexes its YAML through :func:`index_profile`; the
+API creation, the profile split and the one-shot YAML backfill share it.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 from loguru import logger
 
-from content_factory.constants import PROFILES_DIR
+from content_factory.constants import (
+    DB_DIR,
+    DB_FILENAME,
+    PROFILES_DIR,
+    language_label,
+)
+from content_factory.db.connection import connect
+from content_factory.db.errors import DatabaseError
+from content_factory.db.profiles import (
+    delete_registry_profile,
+    deliverable_of,
+    get_language,
+    get_registry_profile,
+    insert_language,
+    insert_theme_if_missing,
+    list_languages,
+    list_registry_profiles,
+    upsert_registry_profile,
+)
 from content_factory.exceptions.generator import ProfileError
-from content_factory.schemas.profiles.registry import ProductionMethod, ProfileInfo
+from content_factory.schemas.profiles.registry import (
+    LanguageEntry,
+    ProductionMethod,
+    ProfileInfo,
+    RegistryProfile,
+)
 from content_factory.services import production
-from content_factory.utils.filesystem import child_directories
 from content_factory.utils.profiles import (
     read_profile_delivery,
     read_profile_engine_profile,
     read_profile_identity,
     read_profile_language,
-    read_profile_niche,
     read_profile_positive_int,
     read_profile_summary,
+    read_profile_theme,
     read_profile_title,
     reject_uniq_generator_keys,
 )
+
+if TYPE_CHECKING:
+    from content_factory.schemas.database.port import Connection
 
 _PROFILE_FILENAME = "profile.yaml"
 _SHARED_DIR = "_shared"
 
 
 def list_profiles(data_dir: Path) -> tuple[ProfileInfo, ...]:
-    """List readable profiles of ``<data_dir>/profiles`` in id order.
+    """List registered profiles in id order.
 
-    A directory without ``profile.yaml`` is not a profile. A broken YAML or an
-    invalid field skips only that profile with a warning: the rest stay
-    available, and an empty or missing root yields an empty tuple.
+    A profile whose ``profile.yaml`` is missing or malformed is skipped with a
+    warning: the rest stay available and an empty registry yields an empty
+    tuple. A database failure is logged and yields an empty tuple as well,
+    because the catalog must not fail the whole request.
 
     Args:
         data_dir: Root of the runtime data directory, usually ``app_data``.
@@ -54,27 +84,24 @@ def list_profiles(data_dir: Path) -> tuple[ProfileInfo, ...]:
     Returns:
         Profiles sorted by ``id``.
     """
+    try:
+        rows, titles = _read_registry(data_dir)
+    except (OSError, DatabaseError) as ex:
+        logger.bind(error=ex, error_type=type(ex).__name__).warning(
+            "Не удалось прочитать реестр профилей"
+        )
+        return ()
     profiles: list[ProfileInfo] = []
-    for category in child_directories(data_dir / PROFILES_DIR):
-        if category.name == _SHARED_DIR:
-            continue
-        for directory in child_directories(category):
-            if not (directory / _PROFILE_FILENAME).is_file():
-                continue
-            try:
-                profiles.append(_read_info(directory, category.name, directory.name))
-            except ProfileError as ex:
-                logger.bind().warning(
-                    "Профиль {}/{} пропущен: {}",
-                    category.name,
-                    directory.name,
-                    ex,
-                )
-    return tuple(sorted(profiles, key=lambda profile: profile.id))
+    for row in rows:
+        try:
+            profiles.append(_read_info(data_dir, row, titles.get(row.language, "")))
+        except ProfileError as ex:
+            logger.bind().warning("Профиль {} пропущен: {}", row.profile_id, ex)
+    return tuple(profiles)
 
 
 def get_profile(data_dir: Path, profile_id: str) -> ProfileInfo:
-    """Return one profile by ``<category>/<name>``.
+    """Return one registered profile by ``<category>/<name>``.
 
     Args:
         data_dir: Root of the runtime data directory, usually ``app_data``.
@@ -84,21 +111,56 @@ def get_profile(data_dir: Path, profile_id: str) -> ProfileInfo:
         Registry fields of the profile.
 
     Raises:
-        ProfileError: The id is unsafe, the profile is missing, or
-            ``profile.yaml`` is malformed.
+        ProfileError: The id is unsafe, the profile is not registered, or its
+            ``profile.yaml`` is missing or malformed.
+    """
+    _split_id(profile_id)
+    row, title = _read_one(data_dir, profile_id)
+    try:
+        return _read_info(data_dir, row, title)
+    except ProfileError as ex:
+        raise ProfileError(f"профиль не найден: {profile_id}") from ex
+
+
+def index_profile(data_dir: Path, profile_id: str) -> ProfileInfo:
+    """Index one ``profile.yaml`` into the database registry.
+
+    This is the shared writer path: the API creation, the profile split and
+    the YAML backfill all call it. Missing theme and language catalog rows are
+    created with safe defaults so an existing YAML profile never loses its
+    place; the API creation validates the catalogs before it writes anything.
+
+    Args:
+        data_dir: Root of the runtime data directory, usually ``app_data``.
+        profile_id: Profile identifier such as ``dating/profile_2``.
+
+    Returns:
+        Registry fields of the indexed profile.
+
+    Raises:
+        ProfileError: The id is unsafe, the YAML is missing or malformed, the
+            profile has no explicit theme, or its identity is invalid.
     """
     category, name = _split_id(profile_id)
     directory = data_dir / PROFILES_DIR / category / name
-    if (
-        category == _SHARED_DIR
-        or not directory.is_dir()
-        or not (directory / _PROFILE_FILENAME).is_file()
-    ):
-        raise ProfileError(f"профиль не найден: {profile_id}")
-    try:
-        return _read_info(directory, category, name)
-    except ProfileError as ex:
-        raise ProfileError(f"профиль не найден: {profile_id}") from ex
+    data = _read_yaml(directory / _PROFILE_FILENAME)
+    identity = read_profile_identity(data, profile_id)
+    language = read_profile_language(data, profile_id)
+    theme = read_profile_theme(data, profile_id)
+    if identity.method is ProductionMethod.UNIQUEIZATION:
+        reject_uniq_generator_keys(data, profile_id)
+    row = RegistryProfile(
+        profile_id=profile_id,
+        name=name,
+        language=language,
+        theme=theme,
+        profile_type=identity.profile_type,
+        method=identity.method,
+        pipeline=identity.pipeline,
+        deliverable=deliverable_of(identity.method),
+    )
+    _write_registry(data_dir, row)
+    return _read_info(data_dir, row, language_label(language))
 
 
 def is_safe_profile_id(profile_id: str) -> bool:
@@ -110,7 +172,85 @@ def is_safe_profile_id(profile_id: str) -> bool:
     Returns:
         ``True`` for exactly two non-empty segments without path escapes.
     """
-    return _safe_parts(profile_id) is not None
+    return _lexically_safe_parts(profile_id) is not None
+
+
+def remove_profile(data_dir: Path, profile_id: str) -> bool:
+    """Remove one profile from the registry after its directory is archived.
+
+    Args:
+        data_dir: Root of the runtime data directory, usually ``app_data``.
+        profile_id: Profile identifier such as ``dating/profile_2``.
+
+    Returns:
+        ``True`` when the row existed.
+
+    Raises:
+        ProfileError: The id is unsafe.
+    """
+    _split_id(profile_id)
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        removed = delete_registry_profile(connection, profile_id)
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+    return removed
+
+
+def _read_registry(data_dir: Path) -> tuple[tuple[RegistryProfile, ...], dict[str, str]]:
+    """Read every registry row and the language titles."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        return (
+            list_registry_profiles(connection),
+            {entry.code: entry.title for entry in list_languages(connection)},
+        )
+    finally:
+        connection.close()
+
+
+def _read_one(data_dir: Path, profile_id: str) -> tuple[RegistryProfile, str]:
+    """Read one registry row and its language title."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        row = get_registry_profile(connection, profile_id)
+        if row is None:
+            raise ProfileError(f"профиль не найден: {profile_id}")
+        return row, _language_title(connection, row.language)
+    finally:
+        connection.close()
+
+
+def _language_title(connection: Connection, code: str) -> str:
+    """Return the stored language title, or the catalog fallback."""
+    entry = get_language(connection, code)
+    return entry.title if entry is not None else language_label(code)
+
+
+def _write_registry(data_dir: Path, row: RegistryProfile) -> None:
+    """Store one profile row together with its theme and language references."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        insert_theme_if_missing(connection, row.theme, row.theme)
+        insert_language(
+            connection,
+            LanguageEntry(
+                code=row.language,
+                title=language_label(row.language),
+                stock_target=0,
+            ),
+        )
+        upsert_registry_profile(connection, row)
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def _split_id(profile_id: str) -> tuple[str, str]:
@@ -123,6 +263,14 @@ def _split_id(profile_id: str) -> tuple[str, str]:
 
 def _safe_parts(profile_id: str) -> tuple[str, str] | None:
     """Return the two id segments, or ``None`` for an unsafe id."""
+    parts = _lexically_safe_parts(profile_id)
+    if parts is None or parts[0] == _SHARED_DIR:
+        return None
+    return parts
+
+
+def _lexically_safe_parts(profile_id: str) -> tuple[str, str] | None:
+    """Return the two id segments without resolving reserved directories."""
     if Path(profile_id).is_absolute() or "\\" in profile_id:
         return None
     parts = profile_id.split("/")
@@ -131,41 +279,54 @@ def _safe_parts(profile_id: str) -> tuple[str, str] | None:
     return parts[0], parts[1]
 
 
-def _read_info(directory: Path, category: str, name: str) -> ProfileInfo:
-    """Build registry fields from one ``profile.yaml``."""
+def _read_info(data_dir: Path, row: RegistryProfile, language_title: str) -> ProfileInfo:
+    """Build registry fields from a database row and its ``profile.yaml``.
+
+    Raises:
+        ProfileError: The directory or the YAML is missing or malformed, or
+            the recipe is invalid.
+    """
+    category, name = _split_id(row.profile_id)
+    directory = data_dir / PROFILES_DIR / category / name
+    if (
+        category == _SHARED_DIR
+        or not directory.is_dir()
+        or not (directory / _PROFILE_FILENAME).is_file()
+    ):
+        raise ProfileError(f"профиль не найден: {row.profile_id}")
     data = _read_yaml(directory / _PROFILE_FILENAME)
-    label = f"{category}/{name}"
-    identity = read_profile_identity(data, label)
-    uniq = identity.method is ProductionMethod.UNIQUEIZATION
+    uniq = row.method is ProductionMethod.UNIQUEIZATION
     if uniq:
-        reject_uniq_generator_keys(data, label)
-    production.read_recipe(data, label)
+        reject_uniq_generator_keys(data, row.profile_id)
+    production.read_recipe(data, row.profile_id)
     return ProfileInfo(
-        id=label,
+        id=row.profile_id,
         category=category,
         name=name,
-        language=read_profile_language(data, label),
-        niche=read_profile_niche(data, label, category),
+        language=row.language,
+        niche=row.theme,
         dir=directory,
-        profile_type=identity.profile_type,
-        method=identity.method,
-        pipeline=identity.pipeline,
-        delivery=read_profile_delivery(data, label),
-        title=read_profile_title(data, label),
-        summary=read_profile_summary(data, label),
-        width=None if uniq else read_profile_positive_int(data, "width", label),
-        height=None if uniq else read_profile_positive_int(data, "height", label),
+        profile_type=row.profile_type,
+        method=row.method,
+        pipeline=row.pipeline,
+        delivery=read_profile_delivery(data, row.profile_id),
+        title=read_profile_title(data, row.profile_id),
+        summary=read_profile_summary(data, row.profile_id),
+        width=None if uniq else read_profile_positive_int(data, "width", row.profile_id),
+        height=None if uniq else read_profile_positive_int(data, "height", row.profile_id),
         audio=(
             False
             if uniq
             else bool(
                 data.get(
                     "audio",
-                    identity.method is ProductionMethod.GENERATION,
+                    row.method is ProductionMethod.GENERATION,
                 )
             )
         ),
-        engine_profile=read_profile_engine_profile(data, label) if uniq else None,
+        engine_profile=read_profile_engine_profile(data, row.profile_id) if uniq else None,
+        deliverable=row.deliverable,
+        language_title=language_title,
     )
 
 
@@ -184,4 +345,11 @@ def _read_yaml(path: Path) -> Mapping[str, Any]:
     return payload
 
 
-__all__ = ["ProfileInfo", "get_profile", "is_safe_profile_id", "list_profiles"]
+__all__ = [
+    "ProfileInfo",
+    "get_profile",
+    "index_profile",
+    "is_safe_profile_id",
+    "list_profiles",
+    "remove_profile",
+]

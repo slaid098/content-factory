@@ -8,15 +8,15 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from loguru import logger
 
 from content_factory.api.v1.routes.content import require_delivery_token
-from content_factory.config.runtime import load_runtime_config
 from content_factory.config.settings import Settings
-from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, LANGUAGE_CODE_RE
+from content_factory.constants import LANGUAGE_CODE_RE
 from content_factory.exceptions.errors import DeliveryError
 from content_factory.schemas.content.queries import (
     QueriesResponse,
     QueryCreateRequest,
     QueryCreateResponse,
 )
+from content_factory.services.catalog import general_languages
 from content_factory.services.delivery import add_language_query, list_language_queries
 
 queries_router = APIRouter()
@@ -29,12 +29,8 @@ _RESPONSES: dict[int | str, dict[str, Any]] = {
 
 
 def _require_configured_language(settings: Settings, language: str) -> None:
-    """Reject a language that is not present in the runtime config."""
-    runtime = load_runtime_config(
-        settings.data_dir / CONFIG_DIR / CONFIG_FILENAME,
-        seed=False,
-    )
-    if language not in runtime.languages:
+    """Reject a language that is not added to the system."""
+    if language not in general_languages(settings.data_dir):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="unknown language",

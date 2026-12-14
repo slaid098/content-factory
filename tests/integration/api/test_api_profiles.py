@@ -31,12 +31,13 @@ from content_factory.api.app import create_app
 from content_factory.constants import (
     CONFIG_DIR,
     DB_DIR,
-    LANGUAGES,
     PREVIEW_DIR,
     PROFILES_DIR,
 )
+from content_factory.exceptions.errors import ProfileStorageError
 from content_factory.services.generator.profiles import _OverlayStyle
 from content_factory.services.profiles import preview
+from content_factory.services.profiles.registry import index_profile
 from content_factory.utils import prompts
 
 _TOKEN = "delivery-secret"
@@ -186,7 +187,7 @@ def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path)
     assert _TOKEN not in response.text
 
 
-def test_list_without_profiles_returns_empty_list_and_full_catalog(
+def test_list_without_profiles_returns_empty_list_and_empty_catalog(
     data_dir: Path,
 ) -> None:
     response = _get(_client(), _PREFIX)
@@ -196,8 +197,7 @@ def test_list_without_profiles_returns_empty_list_and_full_catalog(
     assert body["profiles"] == []
     assert body["niches"] == []
     assert body["total"] == 0
-    assert [option["code"] for option in body["languages"]] == list(LANGUAGES)
-    assert {"code": "ru", "label": "Русский"} in body["languages"]
+    assert body["languages"] == []
 
 
 def test_list_filters_by_language(data_dir: Path) -> None:
@@ -257,7 +257,7 @@ def test_list_filters_by_profile_type_and_method(data_dir: Path) -> None:
         "uniq/shorts_ru",
     ]
     assert catalog["total"] == 3
-    assert catalog["niches"] == ["dating", "script", "uniq"]
+    assert catalog["niches"] == ["dating", "script"]
 
     for query, expected in (
         ("profile_type=posts", ["script/posts_ru"]),
@@ -288,7 +288,7 @@ def test_list_without_matching_profiles_keeps_total_and_catalog(data_dir: Path) 
     assert body["profiles"] == []
     assert body["total"] == 2
     assert body["niches"] == ["auto", "dating"]
-    assert [option["code"] for option in body["languages"]] == list(LANGUAGES)
+    assert [option["code"] for option in body["languages"]] == ["en", "de"]
 
 
 @pytest.mark.parametrize(
@@ -396,15 +396,15 @@ def test_list_does_not_change_stored_settings(data_dir: Path) -> None:
     assert rows == []
 
 
-def test_list_survives_broken_stock_database(data_dir: Path) -> None:
+def test_list_returns_empty_catalog_on_broken_database(data_dir: Path) -> None:
     add_profile(data_dir, "dating", "profile_1")
-    (data_dir / DB_DIR).write_text("not a directory", encoding="utf-8")
+    (data_dir / DB_DIR / "db.sqlite3").write_bytes(b"not a sqlite database")
 
     response = _get(_client(), _PREFIX)
 
     assert response.status_code == 200
-    assert response.json()["profiles"][0]["stock"] == 0
-    assert response.json()["profiles"][0]["target"] == 20
+    assert response.json()["profiles"] == []
+    assert response.json()["total"] == 0
 
 
 def test_list_returns_500_on_broken_runtime_config(data_dir: Path) -> None:
@@ -566,11 +566,16 @@ def test_patch_missing_profile_returns_404(data_dir: Path) -> None:
     assert response.status_code == 404
 
 
-def test_patch_storage_failure_returns_500(data_dir: Path) -> None:
+def test_patch_storage_failure_returns_500(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     add_profile(data_dir, "dating", "profile_1")
-    db_path = data_dir / DB_DIR / "db.sqlite3"
-    db_path.parent.mkdir(parents=True)
-    db_path.write_bytes(b"not a database")
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise ProfileStorageError("disk is read-only")
+
+    monkeypatch.setattr("content_factory.services.profiles.service.write_settings", fail)
 
     response = _patch(_client(), f"{_PREFIX}/dating/profile_1", {"mode": "auto"})
 
@@ -801,7 +806,9 @@ def _full_profile(
     **kwargs: Any,
 ) -> Path:
     """Create a fully valid profile under the runtime profiles root."""
-    return make_profile(data_dir / PROFILES_DIR, f"dating/{name}", **kwargs)
+    directory = make_profile(data_dir / PROFILES_DIR, f"dating/{name}", **kwargs)
+    index_profile(data_dir, f"dating/{name}")
+    return directory
 
 
 def test_get_detail_returns_outputs_recipe_and_safe_settings(data_dir: Path) -> None:

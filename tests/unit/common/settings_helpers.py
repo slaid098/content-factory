@@ -10,10 +10,6 @@ from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME
 from content_factory.schemas.settings.api import RuntimeSettings
 
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "languages": [
-        {"code": "ru", "enabled": True, "stock_target": 150},
-        {"code": "en", "enabled": False, "stock_target": 100},
-    ],
     "run": {"batch": 20, "interval": "15m", "max_duration": "45m"},
     "session": {"queries": 3, "duration": "5m"},
     "search": {"max_queries": 30, "scrolls": 8},

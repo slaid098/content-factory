@@ -25,6 +25,7 @@ from content_factory.schemas.notify.alert import AlertKind
 from content_factory.schemas.supplier.policy import FailureAction
 from content_factory.schemas.supplier.runtime import CycleFunnel, FlowState
 from content_factory.schemas.supplier.tick import QueriesOutcome, QueriesTickResult
+from content_factory.services.catalog import general_languages
 from content_factory.services.planner.service import plan_production
 from content_factory.services.stock.service import count_general_stock
 from content_factory.services.supplier.alerting import alert_result
@@ -100,8 +101,9 @@ def run_queries_tick(
     if funnel is not None:
         _log_funnel(funnel)
 
-    counts = count_general_stock(settings.data_dir / CONTENT_DIR, runtime.languages)
-    plan = plan_production(counts, runtime.languages, runtime.run.batch)
+    languages = general_languages(settings.data_dir)
+    counts = count_general_stock(settings.data_dir / CONTENT_DIR, languages)
+    plan = plan_production(counts, languages, runtime.run.batch)
     if not plan:
         logger.bind(outcome=QueriesOutcome.ENOUGH_STOCK.value, counts=counts).info(
             "Остатки на цели, цикл запросов не открывается"

@@ -8,6 +8,7 @@ filters, downloads or checks frames: those steps read the queue later.
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -20,7 +21,7 @@ from content_factory.config.settings import (
 )
 from content_factory.constants import CONTENT_DIR, DB_DIR, DB_FILENAME, QUERIES_DIR
 from content_factory.exceptions.errors import SupplierError
-from content_factory.schemas.config.runtime import RuntimeConfig
+from content_factory.schemas.config.runtime import LanguageConfig, RuntimeConfig
 from content_factory.schemas.supplier.browser import (
     BrowserSession,
     OpenedProfile,
@@ -35,6 +36,7 @@ from content_factory.schemas.supplier.collect import (
 from content_factory.schemas.supplier.runtime import CycleQuery, SupplierCycle
 from content_factory.schemas.supplier.search import QuerySpec
 from content_factory.schemas.supplier.settings import SupplierConfig
+from content_factory.services.catalog import general_languages
 from content_factory.services.incidents import record_incident
 from content_factory.services.planner.service import plan_production
 from content_factory.services.stock.service import count_general_stock
@@ -86,9 +88,10 @@ def collect_window(
     moment = now or datetime.now(UTC)
     db_path = settings.data_dir / DB_DIR / DB_FILENAME
     _cleanup(db_path, moment)
-    counts, plan = _production_plan(runtime, settings)
+    languages = general_languages(settings.data_dir)
+    counts, plan = _production_plan(runtime, settings, languages)
     cycles = open_cycles(db_path)
-    planned = _cycle_queries(db_path, moment, cycles, runtime)
+    planned = _cycle_queries(db_path, moment, cycles, languages)
     queries = planned[: runtime.session.queries]
     if not queries:
         return _idle_window(cycles, plan, counts)
@@ -197,10 +200,11 @@ def _cleanup(db_path: Path, moment: datetime) -> None:
 def _production_plan(
     runtime: RuntimeConfig,
     settings: Settings,
+    languages: Mapping[str, LanguageConfig],
 ) -> tuple[dict[str, int], dict[str, int]]:
     """Return the stock counts and the deficits that justify a new cycle."""
-    counts = count_general_stock(settings.data_dir / CONTENT_DIR, runtime.languages)
-    plan = plan_production(counts, runtime.languages, runtime.run.batch)
+    counts = count_general_stock(settings.data_dir / CONTENT_DIR, languages)
+    plan = plan_production(counts, languages, runtime.run.batch)
     return counts, plan
 
 
@@ -208,7 +212,7 @@ def _cycle_queries(
     db_path: Path,
     moment: datetime,
     cycles: list[SupplierCycle],
-    runtime: RuntimeConfig,
+    languages: Mapping[str, LanguageConfig],
 ) -> list[CycleQuery]:
     """Return the unstarted queries of the first open cycle that still has any.
 
@@ -222,7 +226,7 @@ def _cycle_queries(
         language = cycle.language
         if language is None:
             continue
-        config = runtime.languages.get(language)
+        config = languages.get(language)
         if config is None or not config.enabled:
             continue
         planned = next_cycle_queries(

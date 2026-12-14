@@ -15,6 +15,7 @@ class ArchiveInfo(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     language: str
+    language_label: str = ""
     request_id: UUID
     size: int
     created_at: datetime

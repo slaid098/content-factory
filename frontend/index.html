@@ -273,19 +273,19 @@
 
               <div class="profile-view-main">
                 <div class="segmented" id="profile-tabs" role="group" aria-label="Разделы профиля">
-                  <button type="button" class="segmented-option is-active" id="profile-tab-video"
-                          aria-pressed="true">Видео</button>
-                  <button type="button" class="segmented-option" id="profile-tab-photo"
-                          aria-pressed="false" hidden>Фото</button>
+                  <button type="button" class="segmented-option is-active" id="profile-tab-shorts"
+                          aria-pressed="true">Шортсы</button>
+                  <button type="button" class="segmented-option" id="profile-tab-posts"
+                          aria-pressed="false" hidden>Посты</button>
                   <button type="button" class="segmented-option" id="profile-tab-settings"
                           aria-pressed="false">Настройки</button>
                 </div>
 
-                <div class="profile-tab-panel" id="profile-panel-video">
+                <div class="profile-tab-panel" id="profile-panel-shorts">
                   <div id="profile-video"></div>
                 </div>
 
-                <div class="profile-tab-panel" id="profile-panel-photo" hidden>
+                <div class="profile-tab-panel" id="profile-panel-posts" hidden>
                   <div id="profile-photo"></div>
                 </div>
 
@@ -353,17 +353,61 @@
             <dl class="settings-list" id="settings-generator"></dl>
           </section>
 
+          <section class="settings-block" aria-labelledby="settings-themes-title">
+            <div class="panel-head">
+              <h3 id="settings-themes-title">Темы</h3>
+            </div>
+            <p class="hint">Тема профиля — явное значение, а не имя каталога.</p>
+            <p class="message is-error" id="settings-themes-message"
+               role="status" aria-live="polite" hidden></p>
+            <div class="settings-catalog" id="settings-themes"></div>
+            <form class="settings-catalog-form" id="settings-theme-form" novalidate>
+              <div class="field">
+                <label class="field-label" for="settings-theme-code">Код</label>
+                <input id="settings-theme-code" type="text" autocomplete="off"
+                       placeholder="psychology" required>
+              </div>
+              <div class="field">
+                <label class="field-label" for="settings-theme-title">Название</label>
+                <input id="settings-theme-title" type="text" autocomplete="off"
+                       placeholder="Психология" required>
+              </div>
+              <button type="submit" class="button secondary" id="settings-theme-add">
+                Добавить тему
+              </button>
+            </form>
+          </section>
+
+          <section class="settings-block" aria-labelledby="settings-languages-title">
+            <div class="panel-head">
+              <h3 id="settings-languages-title">Языки</h3>
+            </div>
+            <p class="hint">Язык добавляется только из каталога и задаёт цель General-добора.</p>
+            <p class="message is-error" id="settings-languages-message"
+               role="status" aria-live="polite" hidden></p>
+            <div class="settings-catalog" id="settings-languages"></div>
+            <form class="settings-catalog-form" id="settings-language-form" novalidate>
+              <div class="field">
+                <label class="field-label" for="settings-language-catalog">Язык</label>
+                <select id="settings-language-catalog"></select>
+              </div>
+              <div class="field">
+                <label class="field-label" for="settings-language-target">Цель General</label>
+                <input id="settings-language-target" type="number" inputmode="numeric"
+                       min="0" max="100000" step="1" value="0">
+              </div>
+              <button type="submit" class="button secondary" id="settings-language-add">
+                Добавить язык
+              </button>
+            </form>
+          </section>
+
           <section class="settings-block" aria-labelledby="settings-runtime-title">
             <div class="panel-head">
               <h3 id="settings-runtime-title">Runtime</h3>
             </div>
 
             <form id="settings-form" novalidate>
-              <div class="field">
-                <span class="field-label">Языки</span>
-                <div class="settings-languages" id="settings-languages"></div>
-              </div>
-
               <div class="settings-grid">
                 <div class="field">
                   <label class="field-label" for="settings-batch">run.batch</label>

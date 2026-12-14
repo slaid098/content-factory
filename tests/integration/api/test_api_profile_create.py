@@ -9,9 +9,12 @@ from typing import Any
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from tests.unit.common.profile_helpers import seed_catalog
 from tests.unit.generator.helpers import SHARED_WORKFLOW
 
 from content_factory.api.app import create_app
+from content_factory.constants import DB_DIR, DB_FILENAME
+from content_factory.db.connection import connect
 from content_factory.services.generator.profiles import load_profile
 
 _TOKEN = "delivery-secret"
@@ -32,6 +35,16 @@ def data_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setenv("CONTENT_FACTORY_DELIVERY_TOKEN", _TOKEN)
     monkeypatch.setenv("GENERATOR_OUTPUT_DIR", str(tmp_path / "generated"))
     return tmp_path
+
+
+@pytest.fixture(autouse=True)
+def _catalog(data_dir: Path) -> None:
+    """Profile creation accepts only themes and languages from the catalog."""
+    seed_catalog(
+        data_dir,
+        themes=("auto", "dating", "posts", "psychology", "script", "uniq"),
+        languages=("ru",),
+    )
 
 
 def _client() -> TestClient:
@@ -117,6 +130,25 @@ def _profile_dir(data_dir: Path, profile_id: str) -> Path:
     return data_dir / "profiles" / category / name
 
 
+def _registry_rows(data_dir: Path) -> tuple[set[str], set[str], set[str]]:
+    """Return the theme, language and profile codes stored in the database."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        themes = {
+            str(row["code"]) for row in connection.execute("SELECT code FROM themes").fetchall()
+        }
+        languages = {
+            str(row["code"]) for row in connection.execute("SELECT code FROM languages").fetchall()
+        }
+        profiles = {
+            str(row["profile_id"])
+            for row in connection.execute("SELECT profile_id FROM profiles").fetchall()
+        }
+    finally:
+        connection.close()
+    return themes, languages, profiles
+
+
 def test_create_generation_profile_returns_201_and_derived_recipe(data_dir: Path) -> None:
     _shared_assets(data_dir)
 
@@ -157,6 +189,47 @@ def test_create_generation_profile_returns_201_and_derived_recipe(data_dir: Path
     assert [layer.producer for layer in profile.production] == ["vast"]
 
 
+def test_created_profile_appears_in_filters_without_stock(data_dir: Path) -> None:
+    """A new theme and its profile reach the list filters before any stock."""
+    _shared_assets(data_dir)
+    client = _client()
+    added = client.post(
+        "/api/v1/content/settings/themes",
+        json={"code": "fashion", "title": "Мода"},
+        headers=_headers(),
+    )
+    assert added.status_code == 201
+
+    empty = client.get(_PREFIX, headers=_headers())
+    assert empty.status_code == 200
+    assert empty.json()["profiles"] == []
+    assert empty.json()["niches"] == []
+    assert empty.json()["languages"] == []
+
+    created = _post(
+        client,
+        _generation_payload(profile_id="fashion/profile_new", theme="fashion"),
+    )
+    listing = client.get(_PREFIX, headers=_headers())
+    filtered = client.get(
+        _PREFIX,
+        params={"niche": "fashion", "language": "ru"},
+        headers=_headers(),
+    )
+
+    assert created.status_code == 201
+    assert created.json()["stock"] == 0
+    assert listing.status_code == 200
+    body = listing.json()
+    assert [item["id"] for item in body["profiles"]] == ["fashion/profile_new"]
+    assert body["profiles"][0]["theme"] == "fashion"
+    assert body["profiles"][0]["stock"] == 0
+    assert body["niches"] == ["fashion"]
+    assert [language["code"] for language in body["languages"]] == ["ru"]
+    assert filtered.status_code == 200
+    assert [item["id"] for item in filtered.json()["profiles"]] == ["fashion/profile_new"]
+
+
 def test_create_defaults_to_none_title_policy(data_dir: Path) -> None:
     _shared_assets(data_dir)
 
@@ -183,6 +256,28 @@ def test_create_occupied_id_returns_409(data_dir: Path) -> None:
     assert second.status_code == 409
     assert second.json()["detail"] == "profile already exists"
     assert client.get(f"{_PREFIX}/{_GENERATION_ID}", headers=_headers()).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (_generation_payload(theme="fashion"), "тема 'fashion' не добавлена"),
+        (_generation_payload(language="de"), "язык 'de' не добавлен"),
+    ],
+)
+def test_create_rejects_a_theme_or_language_outside_the_catalogs(
+    data_dir: Path,
+    payload: dict[str, Any],
+    message: str,
+) -> None:
+    before = _registry_rows(data_dir)
+
+    response = _post(_client(), payload)
+
+    assert response.status_code == 422
+    assert message in response.text
+    assert not _profile_dir(data_dir, payload["profile_id"]).exists()
+    assert _registry_rows(data_dir) == before
 
 
 def test_create_requires_the_delivery_token(data_dir: Path) -> None:

@@ -1,18 +1,6 @@
-/** Russian formatting for counts, sizes, languages and statuses. */
+/** Russian formatting for counts, sizes and statuses. */
 
 const BYTE_UNITS = ["Б", "КБ", "МБ", "ГБ"] as const;
-const LANGUAGE_NAMES: Record<string, string> = {
-  de: "Немецкий",
-  en: "Английский",
-  es: "Испанский",
-  fr: "Французский",
-  it: "Итальянский",
-  kk: "Казахский",
-  pt: "Португальский",
-  ru: "Русский",
-  tr: "Турецкий",
-  uk: "Украинский",
-};
 const STATUS_NAMES: Record<string, string> = {
   building: "сборка",
   ready: "готово",
@@ -46,7 +34,7 @@ export function formatBytes(bytes: number): string {
 }
 
 export function languageName(code: string): string {
-  return LANGUAGE_NAMES[code] ?? String(code).toUpperCase();
+  return String(code).toUpperCase();
 }
 
 export function statusLabel(status: string): string {

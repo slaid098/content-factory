@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from content_factory.constants import PROFILES_DIR
+from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.generator.server import ServerConnection, ServerInfo
 from content_factory.services.generator.profiles import _Profile, load_profile
+from content_factory.services.profiles.registry import index_profile
 
 SHARED_WORKFLOW: dict[str, Any] = {
     "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "ltx.safetensors"}},
@@ -151,7 +155,20 @@ def make_profile(
         (shared / "video_gen_workflow.json").write_text(
             json.dumps(SHARED_WORKFLOW), encoding="utf-8"
         )
+    _index_when_profiles_root(root, name)
     return directory
+
+
+def _index_when_profiles_root(root: Path, name: str) -> None:
+    """Index a fixture profile when *root* is the runtime profiles directory.
+
+    Generator-only fixtures pass an arbitrary root that is not the runtime
+    layout; indexing those would make the helper reach outside its sandbox.
+    """
+    if root.name != PROFILES_DIR:
+        return
+    with suppress(ProfileError):
+        index_profile(root.parent, name)
 
 
 def fixture_profile(root: Path, **kwargs: Any) -> _Profile:
@@ -216,6 +233,7 @@ def make_uniq_profile(
         yaml.safe_dump(data, allow_unicode=True),
         encoding="utf-8",
     )
+    _index_when_profiles_root(root, name)
     return directory
 
 

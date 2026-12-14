@@ -4,16 +4,32 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from content_factory.constants import CONTENT_DIR, DB_DIR, DB_FILENAME, PROFILES_DIR
+from content_factory.config.settings import get_settings
+from content_factory.constants import (
+    CONTENT_DIR,
+    DB_DIR,
+    DB_FILENAME,
+    PROFILES_DIR,
+    language_label,
+)
 from content_factory.db.connection import connect
+from content_factory.db.profiles import (
+    insert_language,
+    insert_theme_if_missing,
+    update_language_target,
+)
 from content_factory.db.steps import upsert_settings
+from content_factory.exceptions.generator import ProfileError
+from content_factory.schemas.profiles.registry import LanguageEntry
 from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings
+from content_factory.services.profiles.registry import index_profile
 from content_factory.services.stock.layout import photo_sidecar
 
 _FINISHED = datetime(2026, 5, 1, 12, 30, tzinfo=UTC)
@@ -54,6 +70,7 @@ def add_profile(
         yaml.safe_dump(data, allow_unicode=True),
         encoding="utf-8",
     )
+    _index(data_dir, category, name)
     return directory
 
 
@@ -108,6 +125,7 @@ def make_uniq_profile(
         yaml.safe_dump(data, allow_unicode=True),
         encoding="utf-8",
     )
+    _index(data_dir, category, name)
     return directory
 
 
@@ -138,6 +156,39 @@ def make_programmatic_profile(
         production=production or default_production,
         **values,
     )
+
+
+def _index(data_dir: Path, category: str, name: str) -> None:
+    """Index a fixture profile, tolerating deliberately invalid YAML."""
+    with suppress(ProfileError):
+        index_profile(data_dir, f"{category}/{name}")
+
+
+def seed_catalog(
+    data_dir: Path,
+    *,
+    themes: tuple[str, ...] = ("auto", "dating", "psychology", "script"),
+    languages: tuple[str, ...] = ("de", "en", "kaz", "ru"),
+    targets: dict[str, int] | None = None,
+) -> None:
+    """Add fixture themes and languages before a profile creation test."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        for theme in themes:
+            insert_theme_if_missing(connection, theme, theme)
+        for code in languages:
+            target = (targets or {}).get(code, 0)
+            insert_language(
+                connection,
+                LanguageEntry(code=code, title=language_label(code), stock_target=target),
+            )
+            update_language_target(connection, code, target)
+        connection.commit()
+    finally:
+        connection.close()
+    # ``connect`` reads settings, so a fixture that seeds before the test
+    # sets its environment must not leave the first settings cached.
+    get_settings.cache_clear()
 
 
 def add_profile_video(

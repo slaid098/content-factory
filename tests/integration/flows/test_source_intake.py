@@ -179,7 +179,11 @@ def test_flow_without_uniq_profiles_is_a_noop(tmp_path: Path) -> None:
     (tmp_path / SOURCES_DIR / "russian" / "unknown").mkdir(parents=True)
 
     assert source_intake.fn().startswith("done profiles=0 added=0")
-    assert not (tmp_path / DB_DIR / DB_FILENAME).exists()
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM source_items").fetchone()[0] == 0
+    finally:
+        connection.close()
 
 
 def test_parallel_runs_do_not_scan_at_the_same_time(
@@ -232,7 +236,11 @@ def test_busy_lock_does_not_open_the_database(tmp_path: Path) -> None:
     finally:
         lock.release()
 
-    assert not (tmp_path / DB_DIR / DB_FILENAME).exists()
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM source_items").fetchone()[0] == 0
+    finally:
+        connection.close()
 
 
 def test_previous_profiles_stay_committed_when_one_profile_fails(

@@ -15,6 +15,7 @@ from tests.unit.supplier.supplier_helpers import (
     make_runtime,
     make_supplier_settings,
     make_video,
+    seed_general_languages,
 )
 
 from content_factory.config.settings import ClassifierSettings
@@ -44,6 +45,12 @@ from content_factory.services.supplier.repository import Repository
 download_module = import_module("content_factory.services.supplier.download_batch")
 
 _NOW = datetime.now(UTC)
+
+
+@pytest.fixture(autouse=True)
+def _catalog(tmp_path: Path) -> None:
+    """General production needs at least one language in the catalog."""
+    seed_general_languages(tmp_path / "app_data")
 
 
 def _repo(tmp_path: Path) -> Repository:
@@ -345,6 +352,7 @@ def test_language_without_deficit_keeps_the_row_in_the_queue(
     stock.parent.mkdir(parents=True)
     stock.write_bytes(b"video")
     runtime = make_runtime(languages={"ru": LanguageConfig(enabled=True, stock_target=1)})
+    seed_general_languages(tmp_path / "app_data", {"ru": 1})
     calls = _fake_downloader(monkeypatch)
 
     report = _run(tmp_path, runtime=runtime)
@@ -403,6 +411,7 @@ def test_reached_target_is_not_downloaded_on_the_next_tick(
     runtime = make_runtime(
         languages={"ru": LanguageConfig(enabled=True, stock_target=1)},
     )
+    seed_general_languages(tmp_path / "app_data", {"ru": 1})
     _fake_downloader(monkeypatch)
 
     first = _run(tmp_path, runtime=runtime)

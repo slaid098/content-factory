@@ -24,8 +24,15 @@ interface ApiData {
 }
 
 function stockRow(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const language = String(overrides.language ?? "ru");
+  const labels: Record<string, string> = {
+    de: "Немецкий",
+    en: "Английский",
+    ru: "Русский",
+  };
   return {
-    language: "ru",
+    language,
+    label: labels[language] ?? language.toUpperCase(),
     stock: 12,
     target: 20,
     deficit: 8,
@@ -65,7 +72,6 @@ function profileRow(overrides: Record<string, unknown> = {}): Record<string, unk
 }
 
 const defaultSettings = {
-  languages: [{ code: "ru", enabled: true, stock_target: 20 }],
   run: { batch: 5, interval: "6h", max_duration: "45m" },
   search: { max_queries: 20 },
   filter: { max: 100 },
@@ -80,8 +86,8 @@ const defaultStock = {
     stockRow({ language: "en", stock: 0, target: 5, titled: 0, untitled: 0 }),
   ],
   general: [
-    { language: "ru", stock: 4, target: 10 },
-    { language: "en", stock: 0, target: 5 },
+    { language: "ru", label: "Русский", stock: 4, target: 10 },
+    { language: "en", label: "Английский", stock: 0, target: 5 },
   ],
 };
 
@@ -438,7 +444,7 @@ describe("app", () => {
             : {
                 generated_at: "2026-11-26T10:00:00Z",
                 languages: [stockRow({ language: "de", stock: 7, target: 10, titled: 7 })],
-                general: [{ language: "de", stock: 7, target: 10 }],
+                general: [{ language: "de", label: "Немецкий", stock: 7, target: 10 }],
               },
         );
       }
