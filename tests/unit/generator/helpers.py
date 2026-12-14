@@ -112,6 +112,15 @@ def make_profile(
         "text_bg_color": "#FFF1DC",
         "text_color": "#3B2A20",
         "text_bg_alpha": 215,
+        # A profile without an explicit delivery block is `none`; generator
+        # fixtures keep the old generated stock semantics.
+        "delivery": {
+            "title": {
+                "mode": "generated",
+                "model": "profile-titles-model",
+                "rules": "- Describe only what is visible in the frames.",
+            }
+        },
     }
     if block2_y:
         data["block2_y"] = 0.78

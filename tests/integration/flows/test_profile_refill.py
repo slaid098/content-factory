@@ -63,8 +63,15 @@ def _make_profile(
         data["production"] = production or [
             {"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}
         ]
-    if delivery is not None:
-        data["delivery"] = delivery
+    if delivery is None:
+        delivery = {
+            "title": {
+                "mode": "generated",
+                "model": "profile-titles-model",
+                "rules": "- Describe only what is visible in the frames.",
+            }
+        }
+    data["delivery"] = delivery
     (directory / "profile.yaml").write_text(
         yaml.safe_dump(data, allow_unicode=True),
         encoding="utf-8",

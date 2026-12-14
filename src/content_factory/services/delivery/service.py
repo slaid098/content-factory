@@ -19,7 +19,7 @@ from content_factory.db.stock import list_available, mark_delivered
 from content_factory.db.video_meta import load_video_meta as load_video_meta
 from content_factory.exceptions.errors import DeliveryError, LockError
 from content_factory.schemas.content.delivery import GENERAL_PROFILE, ContentType
-from content_factory.schemas.profiles.delivery import TitleConfig, TitlePolicy
+from content_factory.schemas.profiles.delivery import TitlePolicy
 from content_factory.services.delivery.archives import is_archive_expired
 from content_factory.services.delivery.packing import (
     build_archive as _build_archive,
@@ -32,6 +32,7 @@ from content_factory.services.delivery.packing import remove_sources as _remove_
 from content_factory.services.delivery.selection import select_sources
 from content_factory.services.delivery.sidecars import read_job_file
 from content_factory.services.profiles import get_profile, title_policy
+from content_factory.services.profiles.generated_title import GeneratedTitle
 from content_factory.services.stock import sync_stock
 
 _ZIP_SUFFIX = ".zip"
@@ -84,8 +85,8 @@ def deliver(
         language,
         None if profile_info is None else profile_info.language,
     )
-    policy = title_policy(
-        profile_info.delivery.title if profile_info is not None else TitleConfig()
+    policy: TitlePolicy = (
+        title_policy(profile_info.delivery.title) if profile_info is not None else GeneratedTitle()
     )
     hashtags = () if profile_info is None else profile_info.delivery.hashtags
     moment = now or datetime.now(UTC)
