@@ -29,7 +29,7 @@ from content_factory.db.uniq import COMPLETED, read_claim_by_item
 from content_factory.exceptions.errors import LockError
 from content_factory.exceptions.generator import GeneratorError
 from content_factory.schemas.generator.queue import QueueItem
-from content_factory.schemas.generator.uniq import UniqResult
+from content_factory.schemas.generator.uniq import UniqResult, supports_schema_version
 from content_factory.schemas.stock.uniqueization import (
     StockUniqueization,
     Uniqueization,
@@ -217,6 +217,8 @@ def _claim_uniqueization(item: QueueItem, data_root: Path) -> Uniqueization:
         result = UniqResult.model_validate_json(claim.result_json)
     except ValueError as ex:
         raise GeneratorError(f"результат uniq не соответствует контракту: {item.file}") from ex
+    if not supports_schema_version(result.schema_version):
+        raise GeneratorError(f"результат uniq с несовместимой schema_version: {item.file}")
     engine_version = str(result.engine_version or "").strip()
     recipe_version = str(result.recipe_version or "").strip()
     if not engine_version or not recipe_version or result.seed is None:

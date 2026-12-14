@@ -22,6 +22,8 @@ from content_factory.schemas.generator.uniq import (
     PreflightResult,
     UniqResult,
     UniqStatus,
+    error_code,
+    error_text,
     qc_passed,
     sha256_text,
     supports_schema_version,
@@ -66,7 +68,7 @@ _PROFILES_COMMAND = "profiles"
 def preflight(
     executable: str,
     *,
-    profiles: Sequence[str] = (),
+    engine_profiles: Sequence[str] = (),
     timeout: int = _PREFLIGHT_TIMEOUT,
     cwd: Path | None = None,
 ) -> PreflightResult:
@@ -76,12 +78,13 @@ def preflight(
     ``render`` command and verifies the required flags. An old
     ``--job/--result`` CLI is therefore rejected before a single item is
     claimed. When the engine also supports the optional ``profiles --json``
-    command, every requested profile is verified as known; an engine without
-    that command keeps the render contract as the source of truth.
+    command, every requested engine profile is verified as known; an engine
+    without that command keeps the render contract as the source of truth.
 
     Args:
         executable: Engine executable from ``GENERATOR_UNIQ_EXECUTABLE``.
-        profiles: Profile ids that the run is going to use.
+        engine_profiles: ``engine_profile`` ids of the uniq profiles that the
+            run is going to use, never CF profile ids.
         timeout: Hard limit of each probe process in seconds.
         cwd: Working directory of the probes, or the process directory.
 
@@ -116,7 +119,7 @@ def preflight(
             False,
             f"движок uniq поддерживает несовместимый CLI: нет флагов {', '.join(missing)}",
         )
-    unknown = _unknown_profiles(resolved, profiles, timeout=timeout, cwd=cwd)
+    unknown = _unknown_profiles(resolved, engine_profiles, timeout=timeout, cwd=cwd)
     if unknown is not None:
         return PreflightResult(False, unknown)
     return PreflightResult(True, None)
@@ -132,13 +135,13 @@ def is_incompatibility(text: str) -> bool:
 
 def _unknown_profiles(
     executable: str,
-    profiles: Sequence[str],
+    engine_profiles: Sequence[str],
     *,
     timeout: int,
     cwd: Path | None,
 ) -> str | None:
     """Return a reason when the optional profile list misses a profile."""
-    if not profiles:
+    if not engine_profiles:
         return None
     try:
         process = subprocess.run(
@@ -159,14 +162,18 @@ def _unknown_profiles(
     known = _profile_ids(data)
     if known is None:
         return None
-    missing = [profile for profile in profiles if profile not in known]
+    missing = [profile for profile in engine_profiles if profile not in known]
     if not missing:
         return None
-    return f"движок uniq не знает профили: {', '.join(missing)}"
+    return f"движок uniq не знает profile: {', '.join(missing)}"
 
 
 def _profile_ids(data: Any) -> set[str] | None:
-    """Extract profile ids from the optional ``profiles`` JSON document."""
+    """Extract engine profile ids from the optional ``profiles`` document.
+
+    The engine contract is ``{"profiles": [{"id": "...", ...}]}``; a plain
+    list of ids stays accepted so a minimal manifest can still be checked.
+    """
     if isinstance(data, dict):
         data = data.get("profiles", data.get("items"))
     if not isinstance(data, list):
@@ -178,10 +185,9 @@ def _profile_ids(data: Any) -> set[str] | None:
             continue
         if not isinstance(item, dict):
             continue
-        for key in ("id", "name"):
-            value = item.get(key)
-            if isinstance(value, str):
-                ids.add(value)
+        value = item.get("id")
+        if isinstance(value, str):
+            ids.add(value)
     return ids
 
 
@@ -197,7 +203,7 @@ def run_engine(
     input_path: Path,
     output_path: Path,
     result_path: Path,
-    profile: str,
+    engine_profile: str,
     copy_index: int,
     attempt: int,
     timeout: int,
@@ -210,7 +216,8 @@ def run_engine(
         input_path: Absolute profile source passed as ``--input``.
         output_path: Absolute MP4 the engine must write.
         result_path: Absolute JSON result the engine must write.
-        profile: Profile identifier passed as ``--profile``.
+        engine_profile: ``engine_profile`` of the uniq profile passed as
+            ``--profile``; a CF profile id never reaches the engine.
         copy_index: One-based logical copy index.
         attempt: One-based attempt of this copy.
         timeout: Hard limit of the subprocess in seconds.
@@ -231,7 +238,7 @@ def run_engine(
         "--output",
         str(output_path),
         "--profile",
-        profile,
+        engine_profile,
         "--copy-index",
         str(copy_index),
         "--attempt",
@@ -323,11 +330,16 @@ def validate_completed(model: UniqResult, output: Path) -> tuple[str, int]:
 
 
 def classify_status(model: UniqResult) -> Exception:
-    """Build the retryable or permanent error of a non-completed result."""
+    """Build the retryable or permanent error of a non-completed result.
+
+    Both result schemas end here: a v1 string and a v2 ``{code, message}``
+    object are normalized before the permanent-code check, so an error object
+    cannot turn a permanent failure into a retry.
+    """
     if model.status is UniqStatus.QC_FAILED:
         return UniqRetryableError("QC движка uniq не пройден")
-    error = (model.error or "движок uniq вернул failed без error").strip()
-    if _is_permanent(model, error):
+    error = error_text(model) or "движок uniq вернул failed без error"
+    if _is_permanent(model):
         return UniqPermanentError(error)
     return UniqRetryableError(error)
 
@@ -349,15 +361,11 @@ def failure_text(process: subprocess.CompletedProcess[bytes]) -> str:
     return f"exit={process.returncode}: {detail[-500:]}"
 
 
-def _is_permanent(model: UniqResult, error: str) -> bool:
+def _is_permanent(model: UniqResult) -> bool:
     """Return whether a failed result names a permanent engine problem."""
-    code = ""
-    if model.model_extra:
-        raw_code = model.model_extra.get("error_code")
-        code = str(raw_code).strip().lower() if raw_code is not None else ""
-    if code in _PERMANENT_CODES:
+    if error_code(model) in _PERMANENT_CODES:
         return True
-    text = error.lower()
+    text = error_text(model).lower()
     return any(marker in text for marker in _PERMANENT_MARKERS)
 
 

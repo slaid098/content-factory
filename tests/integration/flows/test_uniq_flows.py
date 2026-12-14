@@ -181,6 +181,25 @@ def _old_cli_engine(path: Path) -> Path:
     return path
 
 
+def _manifest_engine(path: Path, known: list[str]) -> Path:
+    """Write an engine whose ``profiles --json`` lists only *known* ids."""
+    path.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "if sys.argv[1:] == ['render', '--help']:\n"
+        "    print('usage: render --input --output --profile --copy-index "
+        "--attempt --result')\n"
+        "    raise SystemExit(0)\n"
+        "if sys.argv[1:] == ['profiles', '--json']:\n"
+        f"    print(json.dumps({{'profiles': [{{'id': item}} for item in {known!r}]}}))\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
 def _settings(data_dir: Path) -> Any:
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
@@ -442,6 +461,29 @@ def test_batch_preflight_pauses_a_missing_engine(
     assert _settings(tmp_path).mode is StepMode.MANUAL
 
 
+def test_batch_preflight_checks_the_engine_profile_not_the_cf_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    _seed_source(tmp_path)
+    _configure(
+        monkeypatch,
+        tmp_path,
+        _manifest_engine(tmp_path / "manifest-engine.py", ["uniq/other-v1"]),
+        install=False,
+    )
+
+    result = uniq_batch.fn(_PROFILE, 1)
+
+    assert result.startswith("preflight:")
+    assert "не знает profile" in result
+    assert "uniq/segment-speed-v1" in result
+    assert _settings(tmp_path).mode is StepMode.MANUAL
+    assert not (tmp_path / "uniq").exists()
+
+
 def test_shadow_writes_only_to_its_root(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -495,6 +537,7 @@ def test_shadow_relative_root_passes_absolute_paths_and_downloads(
     assert run["status"] == "done"
     assert run["generated"] == "1"
     argv = json.loads(argv_path.read_text(encoding="utf-8"))
+    assert argv[argv.index("--profile") + 1] == "uniq/segment-speed-v1"
     paths = {flag: Path(argv[argv.index(flag) + 1]) for flag in ("--input", "--output", "--result")}
     assert all(path.is_absolute() for path in paths.values())
     assert paths["--output"].is_file()
@@ -526,6 +569,27 @@ def test_shadow_preflight_failure_keeps_the_manual_mode(
     assert not (tmp_path / "shadow").exists()
     assert _settings(tmp_path).mode is StepMode.MANUAL
     assert _state(tmp_path).trip_reason is None
+
+
+def test_shadow_preflight_checks_the_engine_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, mode=StepMode.MANUAL)
+    _seed_source(tmp_path)
+    _configure(
+        monkeypatch,
+        tmp_path,
+        _manifest_engine(tmp_path / "manifest-engine.py", ["uniq/other-v1"]),
+        install=False,
+    )
+
+    result = uniq_shadow.fn(_PROFILE, 1)
+
+    assert result.startswith("preflight:")
+    assert "uniq/segment-speed-v1" in result
+    assert not (tmp_path / "shadow").exists()
 
 
 def test_shadow_reports_an_empty_source_queue(

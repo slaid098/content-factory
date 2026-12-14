@@ -180,7 +180,7 @@ def make_uniq_profile(
     *,
     pipeline: list[str] | None = None,
     text: bool = False,
-    engine_profile: str = "shorts_ru",
+    engine_profile: str = "uniq/segment-speed-v1",
     extra: dict[str, Any] | None = None,
 ) -> Path:
     """Create a minimal uniqueization profile and its optional text asset."""

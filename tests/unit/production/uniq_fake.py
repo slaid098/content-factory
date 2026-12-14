@@ -21,6 +21,9 @@ import time
 from pathlib import Path
 
 args = sys.argv[1:]
+if args == ["profiles", "--json"]:
+    print(json.dumps({"profiles": [{"id": "uniq/segment-speed-v1", "recipe_version": "recipe-1"}]}))
+    raise SystemExit(0)
 if not args or args[0] != "render":
     raise SystemExit(f"unexpected command: {args!r}")
 if args[1:] == ["--help"]:
@@ -46,9 +49,9 @@ output.write_bytes(payload)
 digest = hashlib.sha256(payload).hexdigest()
 
 
-def write_result(status="completed", **extra):
+def write_result(status="completed", schema_version=1, **extra):
     data = {
-        "schema_version": 1,
+        "schema_version": schema_version,
         "status": status,
         "engine_version": "fake-1",
         "output_sha256": digest,
@@ -66,6 +69,8 @@ def write_result(status="completed", **extra):
 
 if scenario == "success":
     write_result()
+elif scenario == "v2_success":
+    write_result(schema_version=2, vendor={"engine": "fake"})
 elif scenario == "crash_after_output":
     write_result()
     os._exit(9)
@@ -75,13 +80,32 @@ elif scenario == "qc_failed":
         qc={"passed": False, "reason": "too similar"},
         error="QC не пройден",
     )
+elif scenario == "v2_qc_failed":
+    write_result(
+        status="qc_failed",
+        schema_version=2,
+        qc={"passed": False, "reason": "too similar"},
+        error={"code": "qc_similar", "message": "QC не пройден", "retryable": True},
+    )
 elif scenario == "malformed":
     result.parent.mkdir(parents=True, exist_ok=True)
     result.write_text("{not-json", encoding="utf-8")
 elif scenario == "failed":
     write_result(status="failed", error="временный сбой ffmpeg")
+elif scenario == "v2_failed":
+    write_result(
+        status="failed",
+        schema_version=2,
+        error={"code": "ffmpeg_transient", "message": "временный сбой ffmpeg", "retryable": True},
+    )
 elif scenario == "permanent":
     write_result(status="failed", error="unknown effect", error_code="unknown_effect")
+elif scenario == "v2_permanent":
+    write_result(
+        status="failed",
+        schema_version=2,
+        error={"code": "unknown_profile", "message": "движок не знает выбранный профиль"},
+    )
 elif scenario == "bad_schema":
     write_result(schema_version=999)
 elif scenario == "sha_mismatch":

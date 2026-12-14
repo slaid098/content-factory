@@ -64,7 +64,7 @@ def run_batch(
             "Uniq не запущен: ни у одного профиля шаг не в auto; исход not_auto"
         )
         return "not_auto"
-    reason = preflight_reason(settings, [profile.name for profile in loaded])
+    reason = preflight_reason(settings, [profile.engine_profile for profile in loaded])
     if reason is not None:
         pause_all(data_dir, loaded, reason, runtime.generator, now)
         logger.bind(flow="uniq_batch", reason=reason).warning(

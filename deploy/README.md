@@ -345,6 +345,8 @@ EOF
 | `GENERATOR_SAFETY_NUDE_THRESHOLD` | нет | `0.3` | порог вопроса `nude` |
 | `GENERATOR_SAFETY_FRAME_ATTEMPTS` | нет | `2` | сколько раз генерировать ролик при браке кадров (1–3); затем слот `failed` |
 | `GENERATOR_CLEF_MODEL` | нет | `clef` | имя модели Clef в `/systemone` |
+| `GENERATOR_UNIQ_EXECUTABLE` | нет | `/opt/video-uniq-engine/current/venv/bin/video-uniq-engine` | абсолютный путь к внешнему движку уникализации в воркере |
+| `GENERATOR_UNIQ_WORK_DIR` | нет | `/app/app_data/uniq/work` | рабочий каталог движка; `GENERATOR_UNIQ_CWD` не задаётся, чтобы движок работал в каталоге попытки |
 | `CONTENT_FACTORY_LOG_LEVEL` | нет | `INFO` | уровень loguru в API и воркере |
 
 Пул аренды держит до `GENERATOR_RENT_POOL_SIZE` оплачиваемых инстансов, пока
@@ -443,6 +445,77 @@ sudo env IMAGE_TAG="$(sudo cat .deploy-image-tag)" docker compose up -d worker
 
 Без `IMAGE_TAG` compose подставит `latest` и может поднять не тот образ,
 который задеплоен (а при отсутствии `latest` — собрать локальный из `build: .`).
+
+### 5.1 Движок уникализации `video-uniq-engine`
+
+Движок разрабатывается отдельно: он не коммитится в content-factory, не
+копируется в Docker image и не собирается `deploy.sh`. Воркер монтирует
+`/opt/video-uniq-engine` только для чтения, поэтому обновление и откат
+движка не меняют код CF или БД.
+
+Релиз ставится в `/opt/video-uniq-engine/releases/<version>/venv`, а
+`current` — единственная ссылка, которую читает CF:
+
+```bash
+sudo install -d -o root -g root -m 0755 \
+  /opt/video-uniq-engine /opt/video-uniq-engine/releases
+# Распакуйте готовый артефакт релиза в releases/0.2.0 (venv уже внутри).
+sudo chown -R root:root /opt/video-uniq-engine/releases/0.2.0
+# Каталоги 0755, файлы 0644; исполняемые файлы venv восстанавливаются ниже.
+sudo find /opt/video-uniq-engine/releases/0.2.0 -type d -exec chmod 0755 {} +
+sudo find /opt/video-uniq-engine/releases/0.2.0 -type f -exec chmod 0644 {} +
+sudo chmod 0755 /opt/video-uniq-engine/releases/0.2.0/venv/bin/video-uniq-engine
+sudo find /opt/video-uniq-engine/releases/0.2.0/venv/bin \
+  -maxdepth 1 -name 'python*' -exec chmod 0755 {} +
+sudo ln -sfn releases/0.2.0 /opt/video-uniq-engine/current
+namei -l /opt/video-uniq-engine/current/venv/bin/video-uniq-engine
+```
+
+`namei` должен показать `root root` на всех компонентах. UID `10001`
+(пользователь `app` в воркере) читает и исполняет движок, но не пишет в
+`/opt/video-uniq-engine`; кэш и временные файлы движок обязан держать в
+`GENERATOR_UNIQ_WORK_DIR` (`app_data/uniq/work`), а не рядом с бинарником.
+
+После установки или переустановки `.env` пересоздайте воркер: `env_file`
+читается при создании контейнера, а не при рестарте процесса.
+
+```bash
+cd /root/dockers/content-factory
+sudo docker compose up -d --force-recreate worker
+```
+
+Проверка внутри контейнера (UID и доступ к движку):
+
+```bash
+sudo docker compose exec -T worker id
+sudo docker compose exec -T worker sh -c \
+  'test -x /opt/video-uniq-engine/current/venv/bin/video-uniq-engine && echo executable'
+sudo docker compose exec -T worker sh -c \
+  'test ! -w /opt/video-uniq-engine && echo read-only'
+sudo docker compose exec -T worker \
+  /opt/video-uniq-engine/current/venv/bin/video-uniq-engine render --help
+sudo docker compose exec -T worker \
+  /opt/video-uniq-engine/current/venv/bin/video-uniq-engine profiles --json
+sudo docker compose exec -T worker ffmpeg -version
+sudo docker compose exec -T worker ffprobe -version
+```
+
+`render --help` должен показать `--input`, `--output`, `--profile`,
+`--copy-index`, `--attempt` и `--result`; `profiles --json` должен содержать
+`id`, равный `engine_profile` профиля (для `uniq/shorts_ru` это
+`uniq/segment-speed-v1`). Если артефакт собран на другом дистрибутиве,
+проверьте импорты и `ldd` внутри воркера и добавьте недостающие системные
+библиотеки в `docker/prod/Dockerfile`; сам движок в образ не добавляется.
+
+Обновление и откат — переключение `current` на другой релиз:
+
+```bash
+sudo ln -sfn releases/0.2.1 /opt/video-uniq-engine/current
+sudo docker compose up -d --force-recreate worker
+# откат
+sudo ln -sfn releases/0.2.0 /opt/video-uniq-engine/current
+sudo docker compose up -d --force-recreate worker
+```
 
 ## 6. sshd
 

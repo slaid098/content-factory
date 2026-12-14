@@ -16,14 +16,36 @@ from content_factory.constants import DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
 from content_factory.db.sources import count_available_sources
 from content_factory.exceptions.generator import ProfileError
+from content_factory.schemas.profiles.registry import ProfileInfo
 from content_factory.services.production import preflight
 
 
-def preflight_reason(settings: GeneratorSettings, names: Sequence[str]) -> str | None:
-    """Return why the engine is incompatible, or ``None`` when it is usable."""
+def require_engine_profile(profile: ProfileInfo) -> str:
+    """Return the required engine profile of a uniq profile.
+
+    Raises:
+        ProfileError: The profile has no ``engine_profile``. Substituting the
+            CF id or a hard-coded default is forbidden: the engine knows only
+            its own profile ids.
+    """
+    engine = (profile.engine_profile or "").strip()
+    if not engine:
+        raise ProfileError(f"у uniq-профиля {profile.id} нет engine_profile")
+    return engine
+
+
+def preflight_reason(
+    settings: GeneratorSettings,
+    engine_profiles: Sequence[str],
+) -> str | None:
+    """Return why the engine is incompatible, or ``None`` when it is usable.
+
+    The call takes ``engine_profile`` ids of the uniq profiles, never their CF
+    ids: the engine manifest and its ``--profile`` flag know only the former.
+    """
     result = preflight(
         settings.uniq_executable,
-        profiles=list(names),
+        engine_profiles=list(engine_profiles),
         timeout=min(settings.uniq_timeout, 30),
         cwd=settings.uniq_cwd,
     )
@@ -50,4 +72,4 @@ def missing_sources(data_dir: Path, profiles: Sequence[tuple[str, str]]) -> list
     return [name for name, _language in profiles if available[name] == 0]
 
 
-__all__ = ["ensure_output_root", "missing_sources", "preflight_reason"]
+__all__ = ["ensure_output_root", "missing_sources", "preflight_reason", "require_engine_profile"]

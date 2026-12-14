@@ -64,20 +64,33 @@ def test_help_failure_is_incompatible(tmp_path: Path) -> None:
     assert "кодом 2" in result.reason
 
 
-def test_engine_contract_passes_and_unknown_profile_is_rejected(tmp_path: Path) -> None:
+def test_engine_contract_passes_and_unknown_engine_profile_is_rejected(tmp_path: Path) -> None:
     engine = _good_engine(
         tmp_path / "engine.py",
         "if sys.argv[1:] == ['profiles', '--json']:\n"
-        "    print('[\"dating/profile_2\"]')\n"
+        '    print(\'{"profiles": [{"id": "uniq/segment-speed-v1", '
+        '"recipe_version": "1"}]}\')\n'
         "    raise SystemExit(0)\n",
     )
 
-    assert preflight(str(engine), profiles=["dating/profile_2"]).ok is True
-    unknown = preflight(str(engine), profiles=["dating/profile_9"])
+    assert preflight(str(engine), engine_profiles=["uniq/segment-speed-v1"]).ok is True
+    unknown = preflight(str(engine), engine_profiles=["uniq/other-v1"])
 
     assert unknown.ok is False
     assert unknown.reason is not None
-    assert "не знает профили" in unknown.reason
+    assert "не знает profile" in unknown.reason
+    assert "uniq/other-v1" in unknown.reason
+
+
+def test_engine_profile_manifest_accepts_a_plain_id_list(tmp_path: Path) -> None:
+    engine = _good_engine(
+        tmp_path / "engine.py",
+        "if sys.argv[1:] == ['profiles', '--json']:\n"
+        "    print('[\"uniq/segment-speed-v1\"]')\n"
+        "    raise SystemExit(0)\n",
+    )
+
+    assert preflight(str(engine), engine_profiles=["uniq/segment-speed-v1"]).ok is True
 
 
 def test_engine_without_profiles_command_keeps_the_contract(tmp_path: Path) -> None:
@@ -86,7 +99,7 @@ def test_engine_without_profiles_command_keeps_the_contract(tmp_path: Path) -> N
         "if sys.argv[1:] == ['profiles', '--json']:\n    raise SystemExit(1)\n",
     )
 
-    assert preflight(str(engine), profiles=["dating/profile_2"]).ok is True
+    assert preflight(str(engine), engine_profiles=["uniq/segment-speed-v1"]).ok is True
 
 
 def test_profiles_output_without_ids_is_not_a_rejection(tmp_path: Path) -> None:
@@ -95,14 +108,14 @@ def test_profiles_output_without_ids_is_not_a_rejection(tmp_path: Path) -> None:
         "if sys.argv[1:] == ['profiles', '--json']:\n    print('[]')\n    raise SystemExit(0)\n",
     )
 
-    result = preflight(str(engine), profiles=["dating/profile_2"])
+    result = preflight(str(engine), engine_profiles=["uniq/segment-speed-v1"])
 
     assert result.ok is False
     assert result.reason is not None
-    assert "не знает профили" in result.reason
+    assert "не знает profile" in result.reason
 
 
 def test_incompatibility_markers() -> None:
     assert is_incompatibility("unknown effect") is True
-    assert is_incompatibility("unknown_profile: dating/profile_2") is True
+    assert is_incompatibility("unknown_profile: uniq/segment-speed-v1") is True
     assert is_incompatibility("временный сбой ffmpeg") is False
