@@ -15,10 +15,11 @@ from content_factory.db.connection import connect, connect_readonly
 from content_factory.db.delivery import load_language_queries as load_language_queries
 from content_factory.db.errors import DatabaseError
 from content_factory.db.lock import DELIVERY_LOCK, lock_path, locked
+from content_factory.db.manifest import save_delivery
 from content_factory.db.stock import list_available, mark_delivered
 from content_factory.db.video_meta import load_video_meta as load_video_meta
 from content_factory.exceptions.errors import DeliveryError, LockError
-from content_factory.schemas.content.delivery import GENERAL_PROFILE, ContentType
+from content_factory.schemas.content.delivery import GENERAL_PROFILE, ContentType, DeliveryAsset
 from content_factory.schemas.profiles.delivery import TitlePolicy
 from content_factory.services.delivery.archives import is_archive_expired
 from content_factory.services.delivery.packing import (
@@ -146,7 +147,7 @@ def _deliver_locked(
     if content_type is ContentType.PHOTO and profile_id is None:
         return None
 
-    sources = _write_archive(
+    assets = _write_archive(
         data_dir,
         archive_path,
         count,
@@ -157,20 +158,20 @@ def _deliver_locked(
         policy=policy,
         hashtags=hashtags,
     )
-    if sources is None:
+    if assets is None:
         return None
 
     try:
-        _mark_delivered(data_dir, sources, request_id, now)
+        _mark_delivered(data_dir, assets, request_id, now)
     except (OSError, DatabaseError) as ex:
         raise DeliveryError(f"не удалось отметить выдачу {request_id}") from ex
-    _remove_sources(sources, content_type)
+    _remove_sources([asset.path for asset in assets], content_type)
     logger.bind(
         request_id=str(request_id),
         language=language,
-        files=len(sources),
+        files=len(assets),
         path=str(archive_path),
-    ).info("Собрана выдача {}: {} файлов", request_id, len(sources))
+    ).info("Собрана выдача {}: {} файлов", request_id, len(assets))
     return archive_path
 
 
@@ -185,37 +186,30 @@ def _write_archive(
     content_type: ContentType,
     policy: TitlePolicy,
     hashtags: tuple[str, ...],
-) -> list[Path] | None:
+) -> list[DeliveryAsset] | None:
     """Select ready stock and write its archive; ``None`` when nothing matched."""
     try:
         _remove_stale(archive_path)
-        sources, titles, uniqueization = select_sources(
+        assets = select_sources(
             _available_sources(data_dir, language, profile_id, content_type),
             count,
             db_path=data_dir / DB_DIR / DB_FILENAME,
             data_dir=data_dir,
+            language=language,
             profile_id=profile_id,
             content_type=content_type,
             query=query,
             policy=policy,
+            hashtags=hashtags,
         )
-        if not sources:
+        if not assets:
             return None
         archive_path.parent.mkdir(parents=True, exist_ok=True)
-        _build_archive(
-            archive_path,
-            sources,
-            titles,
-            content_type=content_type,
-            language=language,
-            profile_id=profile_id,
-            hashtags=hashtags,
-            uniqueization=uniqueization,
-        )
+        _build_archive(archive_path, assets)
     except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile) as ex:
         _discard_tmp(archive_path)
         raise DeliveryError(f"не удалось собрать архив {archive_path.stem}") from ex
-    return sources
+    return assets
 
 
 def cleanup_expired_archives(
@@ -449,15 +443,22 @@ def _available_sources(
 
 def _mark_delivered(
     data_dir: Path,
-    sources: Sequence[Path],
+    assets: Sequence[DeliveryAsset],
     request_id: UUID,
     now: datetime,
 ) -> None:
-    """Record the delivered stock rows before their files are removed."""
-    paths = [source.relative_to(data_dir).as_posix() for source in sources]
+    """Record delivered stock rows and their snapshot in one transaction.
+
+    The delivery snapshot keeps the values actually handed out, including a
+    null title, for the full retention window. Both tables commit together, so
+    a failed snapshot never leaves stock marked as delivered without its
+    provenance.
+    """
+    paths = [asset.relative for asset in assets]
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
         mark_delivered(connection, paths, str(request_id), now.isoformat())
+        save_delivery(connection, str(request_id), now.isoformat(), assets)
         connection.commit()
     finally:
         connection.close()

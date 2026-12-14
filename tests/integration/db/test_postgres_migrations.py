@@ -27,6 +27,7 @@ _TABLES = (
     "title_failures",
     "stock_items",
     "content_manifest",
+    "delivery_manifest",
     "source_items",
     "source_cursors",
     "trusted_devices",
@@ -87,6 +88,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0021",
             "0022",
             "0023",
+            "0024",
         )
     finally:
         first.close()
@@ -118,6 +120,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0021",
             "0022",
             "0023",
+            "0024",
         )
     finally:
         second.close()
@@ -132,6 +135,7 @@ def test_adapter_reports_columns_and_tables(pg: Path) -> None:
         assert {"cycle_id", "lease_until", "lease_owner"} <= connection.columns("videos")
         assert connection.has_table("downloads") is True
         assert connection.has_table("content_manifest") is True
+        assert connection.has_table("delivery_manifest") is True
         assert connection.has_table("missing_table") is False
         assert connection.has_table("flow_runs") is True
         assert connection.has_table("supplier_cycles") is True

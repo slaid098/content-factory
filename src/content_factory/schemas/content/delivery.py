@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
@@ -21,6 +24,23 @@ class ContentType(StrEnum):
 
     VIDEO = "video"
     PHOTO = "photo"
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryAsset:
+    """One ready stock file and the values actually handed out with it."""
+
+    path: Path
+    relative: str
+    content_id: str
+    asset_sha256: str
+    language: str
+    content_type: ContentType
+    profile_id: str | None
+    title: str | None
+    hashtags: tuple[str, ...]
+    text: str | None
+    uniqueization: Mapping[str, object] | None
 
 
 class DeliveryRequest(BaseModel):

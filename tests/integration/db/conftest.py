@@ -26,6 +26,7 @@ from content_factory.db.connection import connect
 ALL_TABLES = (
     "stock_items",
     "content_manifest",
+    "delivery_manifest",
     "titles",
     "title_failures",
     "step_settings",

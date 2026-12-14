@@ -633,6 +633,39 @@ def test_content_manifest_migration_creates_the_table_and_indexes(tmp_path: Path
     } <= indexes
 
 
+def test_delivery_manifest_migration_creates_the_table_and_index(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        assert "0024" in applied_versions(connection)
+        assert connection.has_table("delivery_manifest") is True
+        assert connection.columns("delivery_manifest") == {
+            "request_id",
+            "content_id",
+            "entry",
+            "path",
+            "asset_sha256",
+            "language",
+            "content_type",
+            "profile_id",
+            "title",
+            "hashtags",
+            "text",
+            "uniqueization",
+            "delivered_at",
+            "expires_at",
+        }
+        indexes = {
+            str(row["name"])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            ).fetchall()
+        }
+    finally:
+        connection.close()
+
+    assert "idx_delivery_manifest_expires_at" in indexes
+
+
 def test_content_manifest_migration_backfills_legacy_stock_once(tmp_path: Path) -> None:
     connection = connect(tmp_path / "db" / "db.sqlite3")
     try:

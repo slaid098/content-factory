@@ -18,8 +18,15 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
+
+from loguru import logger
+
+from content_factory.db.connection import connect_readonly, db_exists
+from content_factory.db.errors import DatabaseError
+from content_factory.schemas.content.delivery import DeliveryAsset
 
 if TYPE_CHECKING:
     from content_factory.schemas.database.port import Connection, Row
@@ -33,23 +40,49 @@ ORIGIN_LEGACY = "legacy"
 
 _BATCH_SIZE = 500
 
-_INSERT = """
-INSERT INTO content_manifest (
+_MANIFEST_COLUMNS = """
     content_id, path, asset_sha256, profile_id, profile_type, method, theme,
     language, content_type, origin, created_at, expires_at, data
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+_INSERT = f"""
+INSERT INTO content_manifest ({_MANIFEST_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(path) DO NOTHING
 """
 
-_SELECT = """
-SELECT
-    content_id, path, asset_sha256, profile_id, profile_type, method, theme,
-    language, content_type, origin, created_at, expires_at, data
+_SELECT = f"""
+SELECT {_MANIFEST_COLUMNS}
 FROM content_manifest
 WHERE path = ?
 """
 
+_INSERT_DELIVERY = """
+INSERT INTO delivery_manifest (
+    request_id, content_id, entry, path, asset_sha256, language, content_type,
+    profile_id, title, hashtags, text, uniqueization, delivered_at, expires_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT DO NOTHING
+"""
+
+_EXTEND_DELIVERY = """
+UPDATE content_manifest
+SET expires_at = ?
+WHERE path = ?
+"""
+
+_DELIVERY_SIGNATURE = """
+SELECT content_id, entry, path, asset_sha256, language, content_type,
+       profile_id, title, hashtags, text, uniqueization
+FROM delivery_manifest
+WHERE request_id = ?
+ORDER BY entry
+"""
+
+_DELETE_DELIVERY = "DELETE FROM delivery_manifest WHERE request_id = ?"
+
 _PURGE = "DELETE FROM content_manifest WHERE expires_at < ?"
+
+_PURGE_DELIVERY = "DELETE FROM delivery_manifest WHERE expires_at < ?"
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +186,132 @@ def existing_paths(connection: Connection, paths: Sequence[str]) -> set[str]:
     return found
 
 
+def load_manifests(db_path: Path, paths: Sequence[str]) -> dict[str, ContentManifest]:
+    """Read the production manifests of stock paths by their relative names.
+
+    A missing or unreadable database must not stop delivery: the caller treats
+    every record as one it cannot pack. A manifest without a logical identity
+    is omitted, so the caller skips that asset instead of inventing an id.
+
+    Args:
+        db_path: Path to the operational SQLite database.
+        paths: Relative POSIX stock paths selected for delivery.
+
+    Returns:
+        Mapping from stock path to its stored manifest.
+    """
+    if not paths or not db_exists(db_path):
+        return {}
+    manifests: dict[str, ContentManifest] = {}
+    try:
+        connection = connect_readonly(db_path)
+        try:
+            for start in range(0, len(paths), _BATCH_SIZE):
+                batch = list(paths[start : start + _BATCH_SIZE])
+                manifests.update(_load_manifests_batch(connection, batch))
+        finally:
+            connection.close()
+    except (OSError, DatabaseError) as ex:
+        logger.bind(error=ex, error_type=type(ex).__name__).warning(
+            "Не удалось прочитать манифесты контента"
+        )
+        return {}
+    return manifests
+
+
+def _load_manifests_batch(
+    connection: Connection,
+    paths: Sequence[str],
+) -> dict[str, ContentManifest]:
+    """Read one batch of manifest rows, one placeholder per path."""
+    placeholders = ", ".join("?" for _ in paths)
+    rows = connection.execute(
+        f"SELECT {_MANIFEST_COLUMNS} FROM content_manifest WHERE path IN ({placeholders})",
+        list(paths),
+    ).fetchall()
+    return {str(row["path"]): _row(row) for row in rows if str(row["content_id"] or "").strip()}
+
+
+def save_delivery(
+    connection: Connection,
+    request_id: str,
+    delivered_at: str,
+    assets: Sequence[DeliveryAsset],
+) -> int:
+    """Snapshot the delivered values and extend their production manifests.
+
+    A repeated identical snapshot is left in place, so the same request never
+    creates duplicates. When the delivered values of a request change, its
+    snapshot rows are replaced in the same transaction: an expired archive
+    rebuilt under the same ``request_id`` then keeps the values actually
+    handed out instead of the stale first delivery. The manifest deadline of
+    every asset is set to the delivery snapshot deadline, so both survive the
+    same retention window.
+
+    Args:
+        connection: Open connection to the operational database.
+        request_id: Client request identifier that received the archive.
+        delivered_at: ISO 8601 delivery moment.
+        assets: Delivered assets in archive entry order.
+
+    Returns:
+        Number of rows written to the snapshot; zero when the same request
+        already holds the identical snapshot.
+    """
+    deadline = expires_at(delivered_at)
+    rows = [
+        (
+            request_id,
+            asset.content_id,
+            entry,
+            asset.relative,
+            asset.asset_sha256,
+            asset.language,
+            asset.content_type.value,
+            asset.profile_id,
+            asset.title,
+            json.dumps(list(asset.hashtags), ensure_ascii=False),
+            asset.text,
+            None if asset.uniqueization is None else _dump_json(asset.uniqueization),
+            delivered_at,
+            deadline,
+        )
+        for entry, asset in enumerate(assets, start=1)
+    ]
+    if not rows:
+        return 0
+    existing = [
+        (
+            row["content_id"],
+            row["entry"],
+            row["path"],
+            row["asset_sha256"],
+            row["language"],
+            row["content_type"],
+            row["profile_id"],
+            row["title"],
+            row["hashtags"],
+            row["text"],
+            row["uniqueization"],
+        )
+        for row in connection.execute(_DELIVERY_SIGNATURE, (request_id,)).fetchall()
+    ]
+    if existing and existing == [row[1:12] for row in rows]:
+        connection.executemany(
+            _EXTEND_DELIVERY,
+            [(deadline, asset.relative) for asset in assets],
+        )
+        return 0
+    if existing:
+        connection.execute(_DELETE_DELIVERY, (request_id,))
+    inserted = connection.executemany(_INSERT_DELIVERY, rows).rowcount
+    connection.executemany(
+        _EXTEND_DELIVERY,
+        [(deadline, asset.relative) for asset in assets],
+    )
+    return max(inserted, 0)
+
+
 def expires_at(created_at: str) -> str:
     """Return the retention deadline of a manifest created at *created_at*."""
     try:
@@ -165,18 +324,21 @@ def expires_at(created_at: str) -> str:
 def purge_expired(connection: Connection, *, now: datetime | None = None) -> int:
     """Delete manifests whose retention deadline has passed.
 
-    The caller commits. Deleting a manifest never touches stock, archives or
-    the media file; it only drops provenance older than the retention window.
+    Both the production manifest and the delivery snapshot are purged. The
+    caller commits. Deleting a manifest never touches stock, archives or the
+    media file; it only drops provenance older than the retention window.
 
     Args:
         connection: Open connection to the operational database.
         now: Moment used for the comparison; defaults to UTC now.
 
     Returns:
-        Number of removed manifest rows.
+        Number of removed manifest rows of both tables.
     """
     moment = (now or datetime.now(UTC)).isoformat()
-    return connection.execute(_PURGE, (moment,)).rowcount
+    removed = connection.execute(_PURGE, (moment,)).rowcount
+    removed += connection.execute(_PURGE_DELIVERY, (moment,)).rowcount
+    return removed
 
 
 def _row(row: Row) -> ContentManifest:
@@ -221,5 +383,7 @@ __all__ = [
     "ensure_content",
     "existing_paths",
     "expires_at",
+    "load_manifests",
     "purge_expired",
+    "save_delivery",
 ]
