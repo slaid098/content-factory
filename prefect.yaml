@@ -117,11 +117,12 @@ deployments:
     # запуск передаёт profiles явно и не зависит от режима и цели. Отдельный
     # output namespace и lock, чтобы не делить генерацию, run id и
     # rotation.json. concurrency_limit держит один run на всю систему.
+    # Расписание выключено: автозапуск запрещён до лимита копий, ручной запуск доступен.
     schedules:
       - slug: every-15-minutes
         cron: "*/15 * * * *"
         timezone: UTC
-        active: true
+        active: false
     concurrency_limit: 1
 
   - name: uniq_qc
@@ -133,11 +134,12 @@ deployments:
     # shorts+uniqueization с блоком qc; ручной запуск передаёт profiles явно.
     # Проверка локальная и не берёт UNIQ_LOCK: строки очереди защищены
     # собственной арендой. concurrency_limit держит один QC на всю систему.
+    # Расписание выключено: автозапуск запрещён до лимита копий, ручной запуск доступен.
     schedules:
       - slug: every-10-minutes
         cron: "*/10 * * * *"
         timezone: UTC
-        active: true
+        active: false
     concurrency_limit: 1
 
   - name: uniq_shadow
@@ -185,6 +187,7 @@ deployments:
       name: content-factory
     # Тот же entrypoint и расписание, другая линия: producer uniq и только
     # профили short+uniqueization с блоком text.
+    # Расписание выключено: автозапуск запрещён до лимита копий, ручной запуск доступен.
     parameters:
       run_kind: uniq
       producers: uniq
@@ -193,7 +196,7 @@ deployments:
       - slug: every-10-minutes
         cron: "*/10 * * * *"
         timezone: UTC
-        active: true
+        active: false
     concurrency_limit: 1
 
   - name: assembly_batch
@@ -222,6 +225,7 @@ deployments:
       name: content-factory
     # Тот же entrypoint и расписание, другая линия. Uniq сохраняет звук
     # исходника: музыка и вырезание дорожки здесь не применяются.
+    # Расписание выключено: автозапуск запрещён до лимита копий, ручной запуск доступен.
     parameters:
       run_kind: uniq
       producers: uniq
@@ -230,7 +234,7 @@ deployments:
       - slug: every-10-minutes
         cron: "*/10 * * * *"
         timezone: UTC
-        active: true
+        active: false
     concurrency_limit: 1
 
   - name: overlay_batch

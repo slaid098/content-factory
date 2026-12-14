@@ -531,7 +531,7 @@ def test_prefect_uniq_batch_deployment_contract() -> None:
             "slug": "every-15-minutes",
             "cron": "*/15 * * * *",
             "timezone": "UTC",
-            "active": True,
+            "active": False,
         }
     ]
 
