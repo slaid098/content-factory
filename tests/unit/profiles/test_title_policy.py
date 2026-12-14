@@ -10,10 +10,10 @@ from content_factory.schemas.profiles.delivery import (
     TitleConfig,
     TitleMode,
 )
+from content_factory.services.profiles import general_title_policy, title_policy
 from content_factory.services.profiles.fixed_title import FixedTitle
 from content_factory.services.profiles.generated_title import GeneratedTitle
 from content_factory.services.profiles.none_title import NoneTitle
-from content_factory.services.profiles.titles import title_policy
 from content_factory.utils.profiles import read_profile_delivery
 
 _SHA256 = "a" * 64
@@ -136,6 +136,16 @@ def test_generated_policy_carries_model_and_rules() -> None:
     assert policy.needs_generation is True
     assert policy.model == "profile-model"
     assert policy.rules == "- Be short."
+    assert policy.title_for(_SHA256, {_SHA256: "Название"}) == "Название"
+
+
+def test_general_policy_is_generated_without_profile_model_and_rules() -> None:
+    policy = general_title_policy()
+
+    assert isinstance(policy, GeneratedTitle)
+    assert policy.needs_generation is True
+    assert policy.model is None
+    assert policy.rules is None
     assert policy.title_for(_SHA256, {_SHA256: "Название"}) == "Название"
 
 

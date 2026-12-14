@@ -62,4 +62,23 @@ def title_policy(config: TitleConfig) -> TitlePolicy:
             raise ProfileError(f"в профиле неизвестный режим названия: {config.mode!r}")
 
 
-__all__ = ["FixedTitle", "GeneratedTitle", "NoneTitle", "TitlePolicy", "title_policy"]
+def general_title_policy() -> TitlePolicy:
+    """Build the title policy of a General delivery.
+
+    General has no profile, so the title is always generated with the global
+    title model and rules; the policy carries neither of its own.
+
+    Returns:
+        The generated policy with unset model and rules.
+    """
+    return GeneratedTitle()
+
+
+__all__ = [
+    "FixedTitle",
+    "GeneratedTitle",
+    "NoneTitle",
+    "TitlePolicy",
+    "general_title_policy",
+    "title_policy",
+]

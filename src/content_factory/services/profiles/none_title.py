@@ -13,6 +13,5 @@ class NoneTitle:
     rules: str | None = None
 
     def title_for(self, sha256: str, stored: Mapping[str, str]) -> str | None:
-        """Return ``None``, ignoring the stored title."""
-        del sha256, stored
+        """Return ``None``: a none-profile never names a delivered video."""
         return None

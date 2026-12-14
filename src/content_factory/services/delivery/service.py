@@ -31,8 +31,7 @@ from content_factory.services.delivery.packing import discard_tmp as _discard_tm
 from content_factory.services.delivery.packing import remove_sources as _remove_sources
 from content_factory.services.delivery.selection import select_sources
 from content_factory.services.delivery.sidecars import read_job_file
-from content_factory.services.profiles import get_profile, title_policy
-from content_factory.services.profiles.generated_title import GeneratedTitle
+from content_factory.services.profiles import general_title_policy, get_profile, title_policy
 from content_factory.services.stock import sync_stock
 
 _ZIP_SUFFIX = ".zip"
@@ -86,7 +85,9 @@ def deliver(
         None if profile_info is None else profile_info.language,
     )
     policy: TitlePolicy = (
-        title_policy(profile_info.delivery.title) if profile_info is not None else GeneratedTitle()
+        title_policy(profile_info.delivery.title)
+        if profile_info is not None
+        else general_title_policy()
     )
     hashtags = () if profile_info is None else profile_info.delivery.hashtags
     moment = now or datetime.now(UTC)
