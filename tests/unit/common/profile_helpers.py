@@ -39,6 +39,15 @@ def add_profile(
         "width": 544,
         "height": 960,
         "audio": True,
+        # A profile without an explicit delivery block is `none`; most test
+        # profiles exercise generated stock, so they opt in by default.
+        "delivery": {
+            "title": {
+                "mode": "generated",
+                "model": "profile-titles-model",
+                "rules": "- Describe only what is visible in the frames.",
+            }
+        },
     }
     data.update(values)
     (directory / "profile.yaml").write_text(

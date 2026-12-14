@@ -171,7 +171,7 @@ class ProfileDeliverySettings(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    title_mode: Literal["generated", "fixed"]
+    title_mode: Literal["none", "generated", "fixed"]
     title: str | None
     hashtags: tuple[str, ...]
 

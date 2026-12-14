@@ -21,6 +21,7 @@ from content_factory.constants import (
     CONTENT_DIR,
     DB_DIR,
     DB_FILENAME,
+    PROFILES_DIR,
     QUERIES_DIR,
 )
 from content_factory.db import titles as titles_db
@@ -41,7 +42,7 @@ from content_factory.services.titles import assign_titles
 from content_factory.services.titles import client as titles_client
 from content_factory.services.titles import frames as titles_frames
 from content_factory.services.titles import service as titles_service
-from content_factory.services.titles.client import generate_titles
+from content_factory.services.titles.client import GENERAL_TITLE_RULES, generate_titles
 from content_factory.services.titles.frames import extract_frames, frame_times
 from content_factory.services.titles.text import (
     clean_title,
@@ -52,6 +53,8 @@ from content_factory.services.titles.text import (
 
 _NOW = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
 _SECRET = "test-secret"
+_CLIENT_MODEL = "client-model"
+_CLIENT_RULES = "- Describe the visible action."
 _CYRILLIC_TAG = str.maketrans(
     "abcdefghijklmnopqrstuvwxyz",
     "абвгдежзийклмнопрстуфхцчшщ",
@@ -437,6 +440,8 @@ def test_generate_titles_sends_frames_language_and_reasoning(
             "к" * 600,
             ["Старое название"],
             _settings(reasoning_effort="high"),
+            model=_CLIENT_MODEL,
+            rules=_CLIENT_RULES,
             client=http_client,
         )
 
@@ -444,7 +449,7 @@ def test_generate_titles_sends_frames_language_and_reasoning(
     assert seen["url"] == "https://ollama.com/v1/chat/completions"
     assert seen["authorization"] == f"Bearer {_SECRET}"
     payload = seen["payload"]
-    assert payload["model"] == "deepseek-v4.1-flash"
+    assert payload["model"] == _CLIENT_MODEL
     assert payload["temperature"] == 0.9
     assert payload["max_tokens"] == 64000
     assert payload["reasoning_effort"] == "high"
@@ -455,6 +460,7 @@ def test_generate_titles_sends_frames_language_and_reasoning(
     user_text = user_content[0]["text"]
     assert "Russian (ru)" in system
     assert "- Старое название" in system
+    assert _CLIENT_RULES in system
     assert "Here are three frames." in user_text
     assert "Video language: ru (Russian)" in user_text
     assert '"' + "д" * 500 + '"' in user_text
@@ -483,6 +489,8 @@ def test_generate_titles_omits_authorization_without_key(
             "",
             [],
             _settings(OPENAI_API_KEY=None),
+            model=_CLIENT_MODEL,
+            rules=_CLIENT_RULES,
             client=http_client,
         )
 
@@ -509,6 +517,8 @@ def test_generate_titles_rejects_malformed_api_key() -> None:
             "",
             [],
             _settings(OPENAI_API_KEY=SecretStr(secret)),
+            model=_CLIENT_MODEL,
+            rules=_CLIENT_RULES,
             client=http_client,
         )
 
@@ -537,7 +547,17 @@ def test_generate_titles_wraps_local_protocol_error(
         _http_client(httpx.MockTransport(handler)) as http_client,
         pytest.raises(TitleClientError, match="запрос") as error,
     ):
-        generate_titles([b"one"], "ru", "", "", [], _settings(), client=http_client)
+        generate_titles(
+            [b"one"],
+            "ru",
+            "",
+            "",
+            [],
+            _settings(),
+            model=_CLIENT_MODEL,
+            rules=_CLIENT_RULES,
+            client=http_client,
+        )
 
     assert calls == 1
     assert error.value.__cause__ is None
@@ -560,7 +580,16 @@ def test_generate_titles_uses_default_client_with_timeout(
 
     monkeypatch.setattr(titles_client.httpx, "Client", fake_client)
 
-    titles = generate_titles([b"one"], "ru", "", "", [], _settings())
+    titles = generate_titles(
+        [b"one"],
+        "ru",
+        "",
+        "",
+        [],
+        _settings(),
+        model=_CLIENT_MODEL,
+        rules=_CLIENT_RULES,
+    )
 
     assert titles == ("Утренний свет на кухне",)
     assert seen["timeout"] == 60
@@ -580,7 +609,17 @@ def test_generate_titles_retries_server_error(
         return httpx.Response(200, json=_completion("Утренний свет на кухне"))
 
     with _http_client(httpx.MockTransport(handler)) as http_client:
-        titles = generate_titles([b"one"], "ru", "", "", [], _settings(), client=http_client)
+        titles = generate_titles(
+            [b"one"],
+            "ru",
+            "",
+            "",
+            [],
+            _settings(),
+            model=_CLIENT_MODEL,
+            rules=_CLIENT_RULES,
+            client=http_client,
+        )
 
     assert calls == 2
     assert titles == ("Утренний свет на кухне",)
@@ -600,7 +639,17 @@ def test_generate_titles_retries_rate_limit(
         return httpx.Response(200, json=_completion("Утренний свет на кухне"))
 
     with _http_client(httpx.MockTransport(handler)) as http_client:
-        generate_titles([b"one"], "ru", "", "", [], _settings(), client=http_client)
+        generate_titles(
+            [b"one"],
+            "ru",
+            "",
+            "",
+            [],
+            _settings(),
+            model=_CLIENT_MODEL,
+            rules=_CLIENT_RULES,
+            client=http_client,
+        )
 
     assert calls == 2
 
@@ -619,7 +668,17 @@ def test_generate_titles_retries_transport_error(
         return httpx.Response(200, json=_completion("Утренний свет на кухне"))
 
     with _http_client(httpx.MockTransport(handler)) as http_client:
-        generate_titles([b"one"], "ru", "", "", [], _settings(), client=http_client)
+        generate_titles(
+            [b"one"],
+            "ru",
+            "",
+            "",
+            [],
+            _settings(),
+            model=_CLIENT_MODEL,
+            rules=_CLIENT_RULES,
+            client=http_client,
+        )
 
     assert calls == 2
 
@@ -638,7 +697,17 @@ def test_generate_titles_wraps_invalid_url(monkeypatch: pytest.MonkeyPatch) -> N
         _http_client(httpx.MockTransport(handler)) as http_client,
         pytest.raises(TitleClientError, match="адрес"),
     ):
-        generate_titles([b"one"], "ru", "", "", [], _settings(), client=http_client)
+        generate_titles(
+            [b"one"],
+            "ru",
+            "",
+            "",
+            [],
+            _settings(),
+            model=_CLIENT_MODEL,
+            rules=_CLIENT_RULES,
+            client=http_client,
+        )
 
     assert calls == 1
 
@@ -658,7 +727,17 @@ def test_generate_titles_gives_up_after_three_transient_errors(
         _http_client(httpx.MockTransport(handler)) as http_client,
         pytest.raises(TransientTitleError, match="код 503"),
     ):
-        generate_titles([b"one"], "ru", "", "", [], _settings(), client=http_client)
+        generate_titles(
+            [b"one"],
+            "ru",
+            "",
+            "",
+            [],
+            _settings(),
+            model=_CLIENT_MODEL,
+            rules=_CLIENT_RULES,
+            client=http_client,
+        )
 
     assert calls == 3
 
@@ -680,7 +759,17 @@ def test_generate_titles_does_not_retry_client_error(
         _http_client(httpx.MockTransport(handler)) as http_client,
         pytest.raises(TitleClientError, match=f"код {status}") as error,
     ):
-        generate_titles([b"one"], "ru", "", "", [], _settings(), client=http_client)
+        generate_titles(
+            [b"one"],
+            "ru",
+            "",
+            "",
+            [],
+            _settings(),
+            model=_CLIENT_MODEL,
+            rules=_CLIENT_RULES,
+            client=http_client,
+        )
 
     assert calls == 1
     assert _SECRET not in str(error.value)
@@ -710,7 +799,17 @@ def test_generate_titles_rejects_bad_response(body: dict[str, Any]) -> None:
         _http_client(httpx.MockTransport(handler)) as http_client,
         pytest.raises(TitleClientError),
     ):
-        generate_titles([b"one"], "ru", "", "", [], _settings(), client=http_client)
+        generate_titles(
+            [b"one"],
+            "ru",
+            "",
+            "",
+            [],
+            _settings(),
+            model=_CLIENT_MODEL,
+            rules=_CLIENT_RULES,
+            client=http_client,
+        )
 
 
 def test_generate_titles_rejects_non_json_response() -> None:
@@ -721,7 +820,17 @@ def test_generate_titles_rejects_non_json_response() -> None:
         _http_client(httpx.MockTransport(handler)) as http_client,
         pytest.raises(TitleClientError, match="не JSON"),
     ):
-        generate_titles([b"one"], "ru", "", "", [], _settings(), client=http_client)
+        generate_titles(
+            [b"one"],
+            "ru",
+            "",
+            "",
+            [],
+            _settings(),
+            model=_CLIENT_MODEL,
+            rules=_CLIENT_RULES,
+            client=http_client,
+        )
 
 
 def test_generate_titles_does_not_log_secret_or_response(
@@ -746,6 +855,8 @@ def test_generate_titles_does_not_log_secret_or_response(
                 "запрос",
                 [],
                 _settings(),
+                model=_CLIENT_MODEL,
+                rules=_CLIENT_RULES,
                 client=http_client,
             )
     finally:
@@ -759,7 +870,57 @@ def test_generate_titles_does_not_log_secret_or_response(
 
 def test_generate_titles_requires_frames() -> None:
     with pytest.raises(TitleError, match="кадров"):
-        generate_titles([], "ru", "", "", [], _settings())
+        generate_titles(
+            [],
+            "ru",
+            "",
+            "",
+            [],
+            _settings(),
+            model=_CLIENT_MODEL,
+            rules=_CLIENT_RULES,
+        )
+
+
+_PSYCHOLOGY_RULES = (
+    "- Make the options different in kind: one says what happens, one names a mood or\n"
+    "  a detail, one is a short lively phrase.\n"
+    "- Do not start every option with the same word."
+)
+
+_PSYCHOLOGY_PROMPT = """You write short titles for short vertical videos.
+Return exactly 3 different title options as a JSON object:
+{"titles": ["...", "...", "..."]}.
+Rules:
+- Each title must describe something visible in the frames.
+- Use 2 to 7 words and 15 to 70 characters.
+- Write the titles in Russian (ru).
+- Make the options different in kind: one says what happens, one names a mood or
+  a detail, one is a short lively phrase.
+- Do not start every option with the same word.
+- Do not invent places, names, brands or events that are not visible.
+- Do not use the words "видео", "video", "ролик", "shorts", "клип" or "clip".
+- Do not use hashtags, links, @mentions, emojis or quotation marks.
+- Use only letters, digits, spaces and the punctuation .,!?—:-…
+- Do not repeat or closely paraphrase these recent titles:
+- Старое название
+Return JSON only, with no explanation."""
+
+
+def test_system_prompt_reproduces_previous_psychology_prompt() -> None:
+    prompt = titles_client._system_prompt("ru", ["Старое название"], _PSYCHOLOGY_RULES)
+
+    assert prompt == _PSYCHOLOGY_PROMPT
+    assert GENERAL_TITLE_RULES == _PSYCHOLOGY_RULES
+
+
+def test_system_prompt_keeps_fixed_parts_around_custom_rules() -> None:
+    prompt = titles_client._system_prompt("en", [], "CUSTOM PROFILE RULE")
+
+    assert prompt.startswith("You write short titles for short vertical videos.")
+    assert "CUSTOM PROFILE RULE" in prompt
+    assert "There are no recent titles yet." in prompt
+    assert prompt.endswith("Return JSON only, with no explanation.")
 
 
 # --- settings ---------------------------------------------------------------
@@ -897,6 +1058,9 @@ def _patch_generation(
         query: str,
         recent: list[str],
         settings: TitlesSettings,
+        *,
+        model: str,
+        rules: str,
     ) -> tuple[str, ...]:
         del settings
         tag = frames[0].decode()
@@ -907,6 +1071,8 @@ def _patch_generation(
                     "description": description,
                     "query": query,
                     "recent": list(recent),
+                    "model": model,
+                    "rules": rules,
                     "tag": tag,
                 }
             )
@@ -1301,38 +1467,84 @@ def test_assign_titles_titles_generated_profile_and_general_stock(
 ) -> None:
     calls: list[dict[str, Any]] = []
     _patch_generation(monkeypatch, calls=calls)
+    settings = _settings()
     add_profile(
         tmp_path,
         "dating",
         "fixed",
         delivery={"title": {"mode": "fixed", "value": "Название профиля"}},
     )
-    add_profile(tmp_path, "dating", "generated", delivery={"hashtags": ["#dating"]})
+    add_profile(
+        tmp_path,
+        "dating",
+        "generated",
+        delivery={
+            "title": {
+                "mode": "generated",
+                "model": "profile-model",
+                "rules": "- Профильное правило.",
+            },
+            "hashtags": ["#dating"],
+        },
+    )
     add_profile_video(tmp_path, "dating", "fixed")
     add_profile_video(tmp_path, "dating", "generated")
     _stock(tmp_path, "ru", "a" * 64)
 
-    result = assign_titles(tmp_path, _settings(), now=_NOW)
+    result = assign_titles(tmp_path, settings, now=_NOW)
 
     assert result == TitlePassResult(candidates=2, titled=2, skipped=0)
     assert len(calls) == 2
     stored = load_titles(_db_path(tmp_path), ["dating_generated_run_001", "a" * 64])
     assert set(stored) == {"dating_generated_run_001", "a" * 64}
+    by_tag = {call["tag"]: call for call in calls}
+    assert by_tag["dating_generated_run_001"]["model"] == "profile-model"
+    assert by_tag["dating_generated_run_001"]["rules"] == "- Профильное правило."
+    assert by_tag["a" * 64]["model"] == settings.model
+    assert by_tag["a" * 64]["rules"] == GENERAL_TITLE_RULES
 
 
-def test_assign_titles_treats_unknown_profile_as_generated(
+def test_assign_titles_skips_none_profile_without_generation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[dict[str, Any]] = []
     _patch_generation(monkeypatch, calls=calls)
-    touch_mp4(tmp_path / CONTENT_DIR / "dating" / "ru" / "missing_profile_run_001.mp4")
+    add_profile(tmp_path, "dating", "none", delivery=None)
+    add_profile_video(tmp_path, "dating", "none")
 
     result = assign_titles(tmp_path, _settings(), now=_NOW)
 
-    assert result == TitlePassResult(candidates=1, titled=1, skipped=0)
-    assert len(calls) == 1
-    assert load_titles(_db_path(tmp_path), ["missing_profile_run_001"]) != {}
+    assert result == TitlePassResult(candidates=0, titled=0, skipped=0)
+    assert calls == []
+    assert load_titles(_db_path(tmp_path), ["dating_none_run_001"]) == {}
+
+
+def test_assign_titles_skips_archived_profile_without_foreign_title(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    log_records: list[dict[str, Any]],
+) -> None:
+    calls: list[dict[str, Any]] = []
+    _patch_generation(monkeypatch, calls=calls)
+    (tmp_path / PROFILES_DIR).mkdir()
+    archive = tmp_path / ARCHIVE_DIR / PROFILES_DIR / "2026-05-01" / "dating" / "old"
+    archive.mkdir(parents=True)
+    (archive / "profile.yaml").write_text(
+        "profile_type: shorts\nmethod: generation\npipeline: [generation, assembly]\n",
+        encoding="utf-8",
+    )
+    touch_mp4(tmp_path / CONTENT_DIR / "dating" / "ru" / "dating_old_run_001.mp4")
+
+    result = assign_titles(tmp_path, _settings(), now=_NOW)
+
+    assert result == TitlePassResult(candidates=0, titled=0, skipped=0)
+    assert calls == []
+    assert load_titles(_db_path(tmp_path), ["dating_old_run_001"]) == {}
+    assert any(
+        record["level"].name == "WARNING" and "dating/old" in record["message"]
+        for record in log_records
+    )
 
 
 # --- flow -------------------------------------------------------------------

@@ -1608,7 +1608,14 @@ def test_generated_profile_writes_title_and_hashtags(tmp_path: Path) -> None:
         tmp_path,
         "dating",
         "profile_1",
-        delivery={"hashtags": ["#dating"]},
+        delivery={
+            "title": {
+                "mode": "generated",
+                "model": "profile-model",
+                "rules": "- Describe the visible action.",
+            },
+            "hashtags": ["#dating"],
+        },
     )
     add_profile_video(
         tmp_path,

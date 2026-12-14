@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -24,9 +26,11 @@ from content_factory.exceptions.titles import TitleError
 from content_factory.schemas.content.titles import TitlePassResult
 from content_factory.schemas.content.video import VideoMeta
 from content_factory.schemas.database.port import Connection
+from content_factory.schemas.profiles.delivery import TitlePolicy
+from content_factory.schemas.stock.layout import StockFile
 from content_factory.services.profiles import list_profiles, title_policy
 from content_factory.services.stock import stock_files
-from content_factory.services.titles.client import generate_titles
+from content_factory.services.titles.client import GENERAL_TITLE_RULES, generate_titles
 from content_factory.services.titles.frames import extract_frames
 from content_factory.services.titles.text import (
     clean_title,
@@ -42,6 +46,15 @@ _EMPTY_META = VideoMeta(description="", query="")
 _STUCK_AFTER = 3
 
 
+@dataclass(frozen=True, slots=True)
+class _Target:
+    """One untitled stock file and the prompt settings of its source."""
+
+    item: StockFile
+    model: str
+    rules: str
+
+
 def assign_titles(
     data_dir: Path,
     settings: TitlesSettings,
@@ -54,10 +67,12 @@ def assign_titles(
     legacy flat ``content/<language>``. The language comes from the language
     directory name. A file without a row in ``downloads``/``videos`` is still
     titled from its frames, with an empty description and no duration. Files
-    of a profile with a fixed delivery title need no generation and are left
-    out of the candidates; an unknown or missing profile id counts as
-    ``generated``. Errors of one file are logged and skipped; database errors
-    are not swallowed.
+    of a ``fixed`` or ``none`` profile need no generation and are left out of
+    the candidates. A non-empty profile id missing from the registry is logged
+    and skipped: an archived or broken profile never gets a General title.
+    General stock without a profile uses ``TITLES_MODEL`` and
+    ``GENERAL_TITLE_RULES``. Errors of one file are logged and skipped;
+    database errors are not swallowed.
 
     Args:
         data_dir: Root of the runtime data directory.
@@ -71,43 +86,41 @@ def assign_titles(
     moment = now or datetime.now(UTC)
     db_path = data_dir / DB_DIR / DB_FILENAME
     files = stock_files(data_dir / CONTENT_DIR)
-    fixed_profiles = _fixed_profiles(data_dir)
+    policies = _title_policies(data_dir)
     connection = connect(db_path)
     try:
         _prune_failures(connection, {item.path.stem for item in files})
         stored = load_titles(db_path, [item.path.stem for item in files])
-        pending = [
-            item
-            for item in files
-            if item.path.stem not in stored and item.profile_id not in fixed_profiles
-        ]
-        meta = load_video_meta(db_path, [item.path.stem for item in pending])
+        targets = _targets(files, stored, policies, settings)
+        meta = load_video_meta(db_path, [target.item.path.stem for target in targets])
         recent = list(recent_titles(db_path))
         titled = 0
         skipped = 0
         failed = 0
         stuck: list[str] = []
-        for item in pending:
+        for target in targets:
             result, recent, failures = _title_one(
                 connection,
-                item.path,
-                item.language,
-                meta.get(item.path.stem, _EMPTY_META),
+                target.item.path,
+                target.item.language,
+                meta.get(target.item.path.stem, _EMPTY_META),
                 recent,
                 settings,
+                target.model,
+                target.rules,
                 moment,
             )
             if result is None:
                 skipped += 1
                 failed += 1
                 if failures == _STUCK_AFTER:
-                    stuck.append(str(item.path))
+                    stuck.append(str(target.item.path))
             else:
                 titled += 1
     finally:
         connection.close()
     return TitlePassResult(
-        candidates=len(pending),
+        candidates=len(targets),
         titled=titled,
         skipped=skipped,
         failed=failed,
@@ -115,13 +128,68 @@ def assign_titles(
     )
 
 
-def _fixed_profiles(data_dir: Path) -> frozenset[str]:
-    """Return ids of profiles whose videos need no generated title."""
-    return frozenset(
-        profile.id
-        for profile in list_profiles(data_dir)
-        if not title_policy(profile.delivery.title).needs_generation
+def _title_policies(data_dir: Path) -> dict[str, TitlePolicy]:
+    """Return the title policy of every readable profile by its id."""
+    return {profile.id: title_policy(profile.delivery.title) for profile in list_profiles(data_dir)}
+
+
+def _targets(
+    files: Sequence[StockFile],
+    stored: Mapping[str, str],
+    policies: Mapping[str, TitlePolicy],
+    settings: TitlesSettings,
+) -> list[_Target]:
+    """Return untitled files that need a title and their prompt settings.
+
+    General stock has no profile id and uses the global model and rules. A
+    profile keeps its own generated settings; ``fixed`` and ``none`` profiles
+    are skipped. An unknown non-empty profile id is reported once and skipped
+    instead of inheriting the General configuration.
+    """
+    unknown = sorted(
+        {
+            item.profile_id
+            for item in files
+            if item.profile_id is not None
+            and item.path.stem not in stored
+            and item.profile_id not in policies
+        }
     )
+    for profile_id in unknown:
+        logger.bind(profile_id=profile_id).warning(
+            "Профиль {} не найден: названия его стока не генерируются",
+            profile_id,
+        )
+    targets: list[_Target] = []
+    for item in files:
+        if item.path.stem in stored:
+            continue
+        config = _generation_config(item.profile_id, policies, settings)
+        if config is None:
+            continue
+        model, rules = config
+        targets.append(_Target(item, model, rules))
+    return targets
+
+
+def _generation_config(
+    profile_id: str | None,
+    policies: Mapping[str, TitlePolicy],
+    settings: TitlesSettings,
+) -> tuple[str, str] | None:
+    """Return the model and rules for one file, or ``None`` to skip it."""
+    if profile_id is None:
+        return settings.model, GENERAL_TITLE_RULES
+    policy = policies.get(profile_id)
+    if policy is None or not policy.needs_generation:
+        return None
+    if policy.model is None or policy.rules is None:
+        logger.bind(profile_id=profile_id).warning(
+            "Профиль {} не задал model и rules названий: генерация пропущена",
+            profile_id,
+        )
+        return None
+    return policy.model, policy.rules
 
 
 def _title_one(
@@ -131,6 +199,8 @@ def _title_one(
     meta: VideoMeta,
     recent: list[str],
     settings: TitlesSettings,
+    model: str,
+    rules: str,
     moment: datetime,
 ) -> tuple[str | None, list[str], int]:
     """Title one stock file, returning the title, the recent list and failures."""
@@ -146,6 +216,8 @@ def _title_one(
             meta.query,
             recent,
             settings,
+            model=model,
+            rules=rules,
         )
     except (TitleError, OSError) as ex:
         logger.bind(path=str(path), error=ex, error_type=type(ex).__name__).warning(

@@ -11,12 +11,13 @@ from content_factory.services.profiles.service import (
     preview_for_profile,
     update_profile_settings,
 )
-from content_factory.services.profiles.titles import title_policy
+from content_factory.services.profiles.titles import general_title_policy, title_policy
 from content_factory.services.profiles.views import select_profiles
 
 __all__ = [
     "decide_refill",
     "describe_profile",
+    "general_title_policy",
     "get_profile",
     "get_profile_view",
     "is_safe_profile_id",

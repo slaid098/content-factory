@@ -9,7 +9,13 @@ from typing import Any
 
 from content_factory.constants import LANGUAGE_CODE_RE, NICHE_CODE_RE
 from content_factory.exceptions.generator import ProfileError
-from content_factory.schemas.profiles.delivery import DeliveryInfo, TitleConfig, TitleMode
+from content_factory.schemas.profiles.delivery import (
+    MAX_TITLE_LENGTH,
+    MAX_TITLE_RULES_LENGTH,
+    DeliveryInfo,
+    TitleConfig,
+    TitleMode,
+)
 from content_factory.schemas.profiles.registry import (
     PipelineBlock,
     ProductionMethod,
@@ -59,7 +65,7 @@ _UNIQ_FORBIDDEN_KEYS = frozenset(
 """Keys that belong to a generation profile and never to a uniq one."""
 
 _HASHTAG_RE = re.compile(r"[\w][\w-]*")
-_MAX_TITLE_LENGTH = 100
+_TITLE_KEYS = frozenset({"mode", "value", "model", "rules"})
 _MAX_HASHTAGS = 10
 _MISSING = object()
 _DESCRIPTION_TITLE_MIN = 3
@@ -282,9 +288,10 @@ def read_profile_summary(data: Mapping[str, Any], label: str) -> str | None:
 def read_profile_delivery(data: Mapping[str, Any], label: str) -> DeliveryInfo:
     """Return the optional delivery policy of one profile.
 
-    A missing ``delivery`` block, ``null`` and an empty mapping all mean the
-    backward-compatible policy: the title of every video comes from ``titles``
-    and the sidecar has no hashtags.
+    A missing ``delivery`` block, ``null``, an empty mapping and a missing
+    ``delivery.title`` all mean ``none``: the profile generates no titles and
+    the sidecar has no hashtags. Only an explicit ``generated`` block opts the
+    profile into title generation.
 
     Args:
         data: Parsed ``profile.yaml``.
@@ -340,15 +347,52 @@ def _read_description_line(
 
 
 def _read_title_config(raw: object, label: str) -> TitleConfig:
-    """Validate the ``delivery.title`` object."""
+    """Validate the ``delivery.title`` object.
+
+    ``mode`` is mandatory inside an explicit block: an implicit ``generated``
+    fallback would make a profile spend the global title model by accident.
+    Fields of another mode and unknown fields are rejected instead of ignored.
+    """
     if not isinstance(raw, Mapping):
         raise ProfileError(f"в профиле {label} delivery.title должен быть словарём")
-    mode = _read_title_mode(raw.get("mode", TitleMode.GENERATED.value), label)
-    if mode is TitleMode.GENERATED:
-        if "value" in raw:
-            raise ProfileError(f"в профиле {label} generated-название не принимает value")
-        return TitleConfig()
-    return TitleConfig(mode=mode, value=_read_fixed_title(raw.get("value"), label))
+    for key in raw:
+        if not isinstance(key, str):
+            raise ProfileError(
+                f"в профиле {label} delivery.title содержит нестроковое поле: {key!r}"
+            )
+    extra = sorted(set(raw) - _TITLE_KEYS)
+    if extra:
+        raise ProfileError(
+            f"в профиле {label} delivery.title содержит неизвестные поля: {', '.join(extra)}"
+        )
+    if "mode" not in raw:
+        raise ProfileError(f"в профиле {label} delivery.title должен содержать mode")
+    mode = _read_title_mode(raw["mode"], label)
+    if mode is TitleMode.NONE:
+        _reject_title_fields(raw, ("value", "model", "rules"), "none-название", label)
+        return TitleConfig(mode=TitleMode.NONE)
+    if mode is TitleMode.FIXED:
+        _reject_title_fields(raw, ("model", "rules"), "fixed-название", label)
+        return TitleConfig(mode=TitleMode.FIXED, value=_read_fixed_title(raw.get("value"), label))
+    if "value" in raw:
+        raise ProfileError(f"в профиле {label} generated-название не принимает value")
+    return TitleConfig(
+        mode=TitleMode.GENERATED,
+        model=_read_title_model(raw.get("model"), label),
+        rules=_read_title_rules(raw.get("rules"), label),
+    )
+
+
+def _reject_title_fields(
+    raw: Mapping[object, object],
+    keys: tuple[str, ...],
+    kind: str,
+    label: str,
+) -> None:
+    """Reject fields that belong to another title mode."""
+    found = [key for key in keys if key in raw]
+    if found:
+        raise ProfileError(f"в профиле {label} {kind} не принимает {', '.join(found)}")
 
 
 def _read_title_mode(raw: object, label: str) -> TitleMode:
@@ -366,9 +410,39 @@ def _read_fixed_title(raw: object, label: str) -> str:
     if not isinstance(raw, str):
         raise ProfileError(f"в профиле {label} fixed-название должно быть строкой")
     value = " ".join(raw.split())
-    if not value or len(value) > _MAX_TITLE_LENGTH:
+    if not value or len(value) > MAX_TITLE_LENGTH:
         raise ProfileError(
-            f"в профиле {label} fixed-название должно быть длиной 1..{_MAX_TITLE_LENGTH} символов"
+            f"в профиле {label} fixed-название должно быть длиной 1..{MAX_TITLE_LENGTH} символов"
+        )
+    return value
+
+
+def _read_title_model(raw: object, label: str) -> str:
+    """Return the model of a ``generated`` profile without whitespace."""
+    if not isinstance(raw, str):
+        raise ProfileError(f"в профиле {label} model названия должен быть строкой")
+    if not raw or any(char.isspace() for char in raw):
+        raise ProfileError(
+            f"в профиле {label} model названия должен быть непустой строкой без пробелов"
+        )
+    return raw
+
+
+def _read_title_rules(raw: object, label: str) -> str:
+    """Return the literal editorial rules of a ``generated`` profile."""
+    if not isinstance(raw, str):
+        raise ProfileError(f"в профиле {label} rules названия должны быть строкой")
+    value = raw.strip()
+    if not value:
+        raise ProfileError(f"в профиле {label} rules названия должны быть непустым текстом")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as ex:
+        raise ProfileError(f"в профиле {label} rules названия нельзя закодировать в UTF-8") from ex
+    if len(value) > MAX_TITLE_RULES_LENGTH:
+        raise ProfileError(
+            f"в профиле {label} rules названия должны быть не длиннее "
+            f"{MAX_TITLE_RULES_LENGTH} символов"
         )
     return value
 

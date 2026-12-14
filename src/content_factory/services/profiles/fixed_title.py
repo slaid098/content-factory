@@ -9,6 +9,8 @@ class FixedTitle:
     """Use the single title of the profile for every video."""
 
     needs_generation = False
+    model: str | None = None
+    rules: str | None = None
 
     def __init__(self, value: str) -> None:
         self._value = value

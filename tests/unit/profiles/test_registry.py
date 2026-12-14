@@ -340,19 +340,19 @@ def test_registry_does_not_need_prompts_fonts_or_looks(tmp_path: Path) -> None:
     assert sorted(path.name for path in profile.dir.iterdir()) == ["profile.yaml"]
 
 
-def test_profile_without_delivery_is_generated_without_hashtags(tmp_path: Path) -> None:
+def test_profile_without_delivery_is_none_without_hashtags(tmp_path: Path) -> None:
     _make_profile(tmp_path, "dating", "profile_2")
 
     profile = get_profile(tmp_path, "dating/profile_2")
 
     assert profile.delivery == DeliveryInfo(
-        title=TitleConfig(mode=TitleMode.GENERATED),
+        title=TitleConfig(mode=TitleMode.NONE),
         hashtags=(),
     )
 
 
 @pytest.mark.parametrize("delivery", [None, {}])
-def test_empty_delivery_is_generated_without_hashtags(
+def test_empty_delivery_is_none_without_hashtags(
     tmp_path: Path,
     delivery: object,
 ) -> None:
@@ -403,14 +403,32 @@ def test_fixed_title_collapses_whitespace(tmp_path: Path) -> None:
         "fixed",
         {"title": "fixed"},
         {"title": None},
+        {"title": {}},
+        {"title": {"value": "Название"}},
         {"title": {"mode": "unknown"}},
+        {"title": {"mode": None}},
+        {"title": {"mode": 123}},
+        {"title": {"mode": "none", "value": "Название"}},
+        {"title": {"mode": "none", "model": "model"}},
+        {"title": {"mode": "none", "rules": "rules"}},
+        {"title": {"mode": "none", "extra": True}},
+        {"title": {True: True}},
         {"title": {"mode": "fixed"}},
         {"title": {"mode": "fixed", "value": 123}},
         {"title": {"mode": "fixed", "value": "   "}},
         {"title": {"mode": "fixed", "value": "я" * 101}},
-        {"title": {"mode": "generated", "value": "Название"}},
-        {"title": {"mode": "generated", "value": ""}},
-        {"title": {"mode": "generated", "value": None}},
+        {"title": {"mode": "fixed", "value": "Название", "model": "model"}},
+        {"title": {"mode": "fixed", "value": "Название", "rules": "rules"}},
+        {"title": {"mode": "generated"}},
+        {"title": {"mode": "generated", "model": "model"}},
+        {"title": {"mode": "generated", "rules": "rules"}},
+        {"title": {"mode": "generated", "model": "", "rules": "rules"}},
+        {"title": {"mode": "generated", "model": "model name", "rules": "rules"}},
+        {"title": {"mode": "generated", "model": "model", "rules": "   "}},
+        {"title": {"mode": "generated", "model": "model", "rules": "я" * 4001}},
+        {"title": {"mode": "generated", "model": "model", "rules": "rules", "value": "Название"}},
+        {"title": {"mode": "generated", "model": "model", "rules": "rules", "value": None}},
+        {"title": {"mode": "generated", "model": "model", "rules": "rules", "extra": True}},
         {"hashtags": "#tag"},
         {"hashtags": [42]},
         {"hashtags": [""]},
@@ -431,7 +449,43 @@ def test_invalid_delivery_skips_only_that_profile(
         get_profile(tmp_path, "dating/profile_2")
 
 
-def test_profile_info_without_delivery_uses_generated_default(tmp_path: Path) -> None:
+def test_generated_delivery_reads_model_and_rules(tmp_path: Path) -> None:
+    _make_profile(
+        tmp_path,
+        "dating",
+        "profile_2",
+        delivery={
+            "title": {
+                "mode": "generated",
+                "model": "profile-model",
+                "rules": "- Сначала крючок.\n- Потом деталь.",
+            }
+        },
+    )
+
+    delivery = get_profile(tmp_path, "dating/profile_2").delivery
+
+    assert delivery.title == TitleConfig(
+        mode=TitleMode.GENERATED,
+        model="profile-model",
+        rules="- Сначала крючок.\n- Потом деталь.",
+    )
+
+
+def test_none_delivery_is_read_explicitly(tmp_path: Path) -> None:
+    _make_profile(
+        tmp_path,
+        "dating",
+        "profile_2",
+        delivery={"title": {"mode": "none"}},
+    )
+
+    assert get_profile(tmp_path, "dating/profile_2").delivery == DeliveryInfo(
+        title=TitleConfig(mode=TitleMode.NONE)
+    )
+
+
+def test_profile_info_without_delivery_uses_none_default(tmp_path: Path) -> None:
     profile = ProfileInfo(
         id="dating/profile_1",
         category="dating",

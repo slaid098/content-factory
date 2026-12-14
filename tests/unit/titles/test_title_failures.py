@@ -77,8 +77,11 @@ def _title_success(monkeypatch: pytest.MonkeyPatch) -> None:
         query: str,
         recent: list[str],
         settings: TitlesSettings,
+        *,
+        model: str,
+        rules: str,
     ) -> tuple[str, ...]:
-        del language, description, query, recent, settings
+        del language, description, query, recent, settings, model, rules
         tag = frames[0].decode()[:6].translate(str.maketrans("abc", "абв"))
         return (f"Название файла {tag}",)
 

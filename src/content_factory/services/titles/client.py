@@ -24,6 +24,30 @@ _MAX_DATA_LENGTH = 500
 _TITLES_IN_RESPONSE = 3
 _PRINTABLE_KEY_RANGE = range(33, 127)
 
+# Editorial rules of General stock; profiles carry their own rules.
+GENERAL_TITLE_RULES = (
+    "- Make the options different in kind: one says what happens, one names a mood or\n"
+    "  a detail, one is a short lively phrase.\n"
+    "- Do not start every option with the same word."
+)
+
+_TITLE_PROMPT_PRELUDE = """You write short titles for short vertical videos.
+Return exactly {count} different title options as a JSON object:
+{{"titles": ["...", "...", "..."]}}.
+Rules:
+- Each title must describe something visible in the frames.
+- Use 2 to 7 words and 15 to 70 characters.
+- Write the titles in {name} ({language}).
+"""
+
+_TITLE_PROMPT_TAIL = """- Do not invent places, names, brands or events that are not visible.
+- Do not use the words "видео", "video", "ролик", "shorts", "клип" or "clip".
+- Do not use hashtags, links, @mentions, emojis or quotation marks.
+- Use only letters, digits, spaces and the punctuation .,!?—:-…
+- Do not repeat or closely paraphrase these recent titles:
+{recent_text}
+Return JSON only, with no explanation."""
+
 
 def generate_titles(
     frames: Sequence[bytes],
@@ -33,6 +57,8 @@ def generate_titles(
     recent: Sequence[str],
     settings: TitlesSettings,
     *,
+    model: str,
+    rules: str,
     client: httpx.Client | None = None,
 ) -> tuple[str, ...]:
     """Ask the title API for three options based on video frames.
@@ -48,6 +74,8 @@ def generate_titles(
         query: Search query that found the video, used as untrusted data.
         recent: Titles already stored in the network, newest first.
         settings: Title API settings.
+        model: Title model of the profile, or the General model.
+        rules: Literal editorial rules inserted between the fixed prompt parts.
         client: Optional HTTP client, used by tests to avoid real network.
 
     Returns:
@@ -63,7 +91,17 @@ def generate_titles(
     retrying = _retrying()
     for attempt in retrying:
         with attempt:
-            return _request(frames, language, description, query, recent, settings, client)
+            return _request(
+                frames,
+                language,
+                description,
+                query,
+                recent,
+                settings,
+                model,
+                rules,
+                client,
+            )
     raise TitleClientError("не удалось получить названия")  # pragma: no cover
 
 
@@ -90,11 +128,13 @@ def _request(
     query: str,
     recent: Sequence[str],
     settings: TitlesSettings,
+    model: str,
+    rules: str,
     client: httpx.Client | None,
 ) -> tuple[str, ...]:
     """Send one chat-completions request and parse its title list."""
     authorization = _authorization(settings)
-    payload = _payload(frames, language, description, query, recent, settings)
+    payload = _payload(frames, language, description, query, recent, model, rules, settings)
     headers = {"Content-Type": "application/json"}
     if authorization is not None:
         headers["Authorization"] = authorization
@@ -149,6 +189,8 @@ def _payload(
     description: str,
     query: str,
     recent: Sequence[str],
+    model: str,
+    rules: str,
     settings: TitlesSettings,
 ) -> dict[str, Any]:
     """Build the OpenAI-compatible chat-completions payload."""
@@ -164,9 +206,9 @@ def _payload(
             }
         )
     return {
-        "model": settings.model,
+        "model": model,
         "messages": [
-            {"role": "system", "content": _system_prompt(language, recent)},
+            {"role": "system", "content": _system_prompt(language, recent, rules)},
             {"role": "user", "content": content},
         ],
         "temperature": 0.9,
@@ -177,31 +219,26 @@ def _payload(
     }
 
 
-def _system_prompt(language: str, recent: Sequence[str]) -> str:
-    """Build the English system prompt with the language and recent titles."""
+def _system_prompt(language: str, recent: Sequence[str], rules: str) -> str:
+    """Build the English system prompt around the profile editorial rules.
+
+    The prelude and the tail are fixed: a profile may only fill the middle
+    part between them. Language, its English name and recent titles are
+    substituted by the code, never by the profile rules.
+    """
     name = language_name(language)
     recent_text = (
         "\n".join(f"- {title}" for title in recent)
         if recent
         else "- There are no recent titles yet."
     )
-    return f"""You write short titles for short vertical videos.
-Return exactly {_TITLES_IN_RESPONSE} different title options as a JSON object:
-{{"titles": ["...", "...", "..."]}}.
-Rules:
-- Each title must describe something visible in the frames.
-- Use 2 to 7 words and 15 to 70 characters.
-- Write the titles in {name} ({language}).
-- Make the options different in kind: one says what happens, one names a mood or
-  a detail, one is a short lively phrase.
-- Do not start every option with the same word.
-- Do not invent places, names, brands or events that are not visible.
-- Do not use the words "видео", "video", "ролик", "shorts", "клип" or "clip".
-- Do not use hashtags, links, @mentions, emojis or quotation marks.
-- Use only letters, digits, spaces and the punctuation .,!?—:-…
-- Do not repeat or closely paraphrase these recent titles:
-{recent_text}
-Return JSON only, with no explanation."""
+    prelude = _TITLE_PROMPT_PRELUDE.format(
+        count=_TITLES_IN_RESPONSE,
+        name=name,
+        language=language,
+    )
+    tail = _TITLE_PROMPT_TAIL.format(recent_text=recent_text)
+    return f"{prelude}{rules}\n{tail}"
 
 
 def _user_text(language: str, description: str, query: str) -> str:
