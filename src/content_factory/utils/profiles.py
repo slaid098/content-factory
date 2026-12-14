@@ -355,6 +355,11 @@ def _read_title_config(raw: object, label: str) -> TitleConfig:
     """
     if not isinstance(raw, Mapping):
         raise ProfileError(f"в профиле {label} delivery.title должен быть словарём")
+    for key in raw:
+        if not isinstance(key, str):
+            raise ProfileError(
+                f"в профиле {label} delivery.title содержит нестроковое поле: {key!r}"
+            )
     extra = sorted(set(raw) - _TITLE_KEYS)
     if extra:
         raise ProfileError(

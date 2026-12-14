@@ -412,6 +412,7 @@ def test_fixed_title_collapses_whitespace(tmp_path: Path) -> None:
         {"title": {"mode": "none", "model": "model"}},
         {"title": {"mode": "none", "rules": "rules"}},
         {"title": {"mode": "none", "extra": True}},
+        {"title": {True: True}},
         {"title": {"mode": "fixed"}},
         {"title": {"mode": "fixed", "value": 123}},
         {"title": {"mode": "fixed", "value": "   "}},

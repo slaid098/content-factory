@@ -206,6 +206,13 @@ def test_unknown_fields_of_title_are_rejected() -> None:
         read_profile_delivery(_delivery(title), _LABEL)
 
 
+def test_non_string_fields_of_title_are_rejected() -> None:
+    title = {"mode": "generated", "model": "profile-model", "rules": "- Be short.", True: True}
+
+    with pytest.raises(ProfileError, match="нестроковое поле"):
+        read_profile_delivery(_delivery(title), _LABEL)
+
+
 @pytest.mark.parametrize("mode", ["unknown", None, 123])
 def test_unknown_mode_is_rejected(mode: object) -> None:
     with pytest.raises(ProfileError, match="режим названия"):
