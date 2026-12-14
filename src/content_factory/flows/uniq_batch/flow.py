@@ -24,13 +24,15 @@ from content_factory.db.lock import (
     try_acquire,
 )
 from content_factory.flows.schedule.flow import scheduled_run
-from content_factory.flows.uniq_batch.batch import run_batch
+from content_factory.flows.uniq_batch.batch import BatchKind, UniqBatchOutcome, run_batch
 from content_factory.flows.uniq_batch.prepare import (
     ScheduledUniq,
     _UniqProfile,
     load_profiles,
+    record_scheduled,
     scheduled_uniq,
 )
+from content_factory.schemas.steps.settings import TickOutcome
 from content_factory.services.generator import validate_count
 from content_factory.services.stock import sync_stock
 
@@ -78,23 +80,39 @@ def uniq_batch(
         return _scheduled(settings, generator_settings)
     validate_count(count)
     loaded = load_profiles(settings.data_dir, profiles)
-    return _start(settings.data_dir, generator_settings, loaded, count)
+    return _start(settings.data_dir, generator_settings, loaded, count).code
 
 
 def _scheduled(settings: Settings, generator_settings: GeneratorSettings) -> str:
-    """Choose the target deficit of the tick and start one uniq batch."""
+    """Choose the target deficit of the tick and record its guard outcome."""
     runtime = load_runtime_config(settings.data_dir / CONFIG_DIR / CONFIG_FILENAME)
     sync_stock(settings.data_dir)
-    tick = scheduled_uniq(settings.data_dir, runtime.generator, datetime.now(UTC))
+    now = datetime.now(UTC)
+    tick = scheduled_uniq(settings.data_dir, runtime.generator, now)
     if tick is None:
         logger.bind(flow="uniq_batch").info(
             "Uniq не запущен: нет auto-профиля shorts+uniqueization с целью; исход uniq_idle"
         )
         return "uniq_idle"
     if tick.count <= 0:
+        record_scheduled(settings.data_dir, tick.settings, TickOutcome.PROGRESS, now)
         _log_covered(tick)
         return "uniq_idle"
-    return _start(settings.data_dir, generator_settings, (tick.profile,), tick.count)
+    try:
+        result = _start(settings.data_dir, generator_settings, (tick.profile,), tick.count)
+    except Exception as ex:
+        record_scheduled(
+            settings.data_dir,
+            tick.settings,
+            TickOutcome.FAILED,
+            now,
+            error=f"{type(ex).__name__}: {ex}",
+        )
+        raise
+    outcome = result.tick
+    if outcome is not None:
+        record_scheduled(settings.data_dir, tick.settings, outcome, now)
+    return result.code
 
 
 def _log_covered(tick: ScheduledUniq) -> None:
@@ -122,17 +140,17 @@ def _start(
     settings: GeneratorSettings,
     loaded: tuple[_UniqProfile, ...],
     count: int,
-) -> str:
+) -> UniqBatchOutcome:
     """Run the batch while the uniq lock is held."""
     lock = try_acquire(lock_path(data_dir / DB_DIR, UNIQ_LOCK))
     if lock is None:
         logger.bind(flow="uniq_batch").info("Uniq уже запущен; исход uniq_busy")
-        return "uniq_busy"
+        return UniqBatchOutcome(BatchKind.BUSY, "uniq_busy")
     try:
         source_lock = try_acquire(lock_path(data_dir / DB_DIR, SOURCE_IMPORT_LOCK))
         if source_lock is None:
             logger.bind(flow="uniq_batch").info("Приём источников уже идёт; исход source_busy")
-            return "source_busy"
+            return UniqBatchOutcome(BatchKind.BUSY, "source_busy")
         try:
             return run_batch(data_dir, settings, loaded, count)
         finally:

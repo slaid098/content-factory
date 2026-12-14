@@ -118,6 +118,7 @@ def test_migration_creates_the_source_tables(connection: Connection) -> None:
         "0017",
         "0018",
         "0019",
+        "0020",
     ]
 
 

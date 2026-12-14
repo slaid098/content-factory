@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from loguru import logger
 from tests.unit.common.delivery_helpers import add_title
+from tests.unit.common.profile_helpers import add_profile
 from tests.unit.generator.helpers import make_uniq_profile
 from tests.unit.production import uniq_fake
 
@@ -124,6 +125,8 @@ def _set_step(
     mode: StepMode = StepMode.AUTO,
     target: int = 2,
     refill_at: int = 0,
+    max_errors: int = 3,
+    max_idle_ticks: int = 6,
 ) -> None:
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
@@ -136,8 +139,8 @@ def _set_step(
                 target=target,
                 refill_at=refill_at,
                 limit=1,
-                max_errors=3,
-                max_idle_ticks=6,
+                max_errors=max_errors,
+                max_idle_ticks=max_idle_ticks,
             ),
             _NOW,
         )
@@ -232,6 +235,31 @@ def _claim(
 
 def _outcome(result: str) -> dict[str, str]:
     return dict(part.split("=", 1) for part in result.split() if "=" in part)
+
+
+def _failed_item(data_dir: Path, *, profile_id: str = _PROFILE) -> None:
+    """Insert one closed uniq run with a terminal failed item."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        connection.execute(
+            """
+            INSERT INTO generator_runs (
+                run_id, status, profiles, count, started_at, updated_at, run_kind
+            ) VALUES ('failed-run', 'done', ?, 1, ?, ?, ?)
+            """,
+            (f'["{profile_id}"]', _NOW, _NOW, RUN_KIND_UNIQ),
+        )
+        connection.execute(
+            """
+            INSERT INTO generator_items (
+                run_id, profile, file, producer, type, status, updated_at
+            ) VALUES ('failed-run', ?, 'failed.mp4', 'uniq', 'video', ?, ?)
+            """,
+            (profile_id, generator_runs.ITEM_FAILED, _NOW),
+        )
+        connection.commit()
+    finally:
+        connection.close()
 
 
 def _old_cli_engine(path: Path) -> Path:
@@ -678,6 +706,128 @@ def test_scheduled_tick_takes_the_first_auto_profile(
     assert run is not None
     assert run.profiles == ("a/shorts_ru",)
     assert any("больше одного профиля" in message for message in messages)
+
+
+def test_scheduled_tick_ignores_a_foreign_auto_row_without_the_uniq_block(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A generation profile with a leftover auto uniq row is never selected."""
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, mode=StepMode.MANUAL, target=2)
+    add_profile(tmp_path, name="profile_2")
+    _set_step(tmp_path, profile_id="dating/profile_2", mode=StepMode.AUTO, target=2)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    assert uniq_batch.fn(scheduled_tick=True) == "uniq_idle"
+    assert not (tmp_path / "uniq").exists()
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        assert generator_runs.list_unfinished_runs(connection) == []
+    finally:
+        connection.close()
+
+
+def test_scheduled_tick_does_not_hold_quota_for_a_failed_item(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, target=1)
+    _seed_source(tmp_path)
+    _failed_item(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    result = uniq_batch.fn(scheduled_tick=True)
+
+    outcome = _outcome(result)
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        run = generator_runs.get_run(connection, outcome["run"])
+        in_flight = generator_runs.count_in_flight_items(connection, _PROFILE)
+    finally:
+        connection.close()
+    assert run is not None
+    assert run.count == 1
+    assert in_flight == 1
+    assert outcome["generated"] == "1"
+
+
+def test_scheduled_no_sources_ticks_move_the_guard_and_pause_the_step(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, target=2, max_idle_ticks=2)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    first = uniq_batch.fn(scheduled_tick=True)
+
+    assert first == f"no_sources:{_PROFILE}"
+    state = _state(tmp_path)
+    assert state.idle_ticks == 1
+    assert state.last_tick_at is not None
+    assert _settings(tmp_path).mode is StepMode.AUTO
+
+    second = uniq_batch.fn(scheduled_tick=True)
+
+    assert second == f"no_sources:{_PROFILE}"
+    state = _state(tmp_path)
+    assert state.idle_ticks == 2
+    assert state.trip_reason is not None
+    assert _settings(tmp_path).mode is StepMode.MANUAL
+    assert uniq_batch.fn(scheduled_tick=True) == "uniq_idle"
+
+
+def test_scheduled_retry_ticks_move_the_guard_and_pause_the_step(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, target=1, max_idle_ticks=2)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py", scenario="failed")
+
+    first = uniq_batch.fn(scheduled_tick=True)
+
+    assert "status=retry" in first
+    state = _state(tmp_path)
+    assert state.idle_ticks == 1
+    assert _settings(tmp_path).mode is StepMode.AUTO
+
+    # The retry claim fills the target, but the next tick still resumes it.
+    second = uniq_batch.fn(scheduled_tick=True)
+
+    assert "status=retry" in second
+    state = _state(tmp_path)
+    assert state.idle_ticks == 2
+    assert state.trip_reason is not None
+    assert _settings(tmp_path).mode is StepMode.MANUAL
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        claims = uniq.list_claims(connection, _PROFILE)
+    finally:
+        connection.close()
+    assert [claim.status for claim in claims] == [uniq.RETRY]
+    assert uniq_batch.fn(scheduled_tick=True) == "uniq_idle"
+
+
+def test_scheduled_success_records_the_successful_tick(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, target=1)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    result = uniq_batch.fn(scheduled_tick=True)
+
+    assert "status=done" in result
+    state = _state(tmp_path)
+    assert state.last_success_at is not None
+    assert state.error_streak == 0
+    assert state.idle_ticks == 0
 
 
 def test_batch_reports_an_empty_source_queue_without_a_run(

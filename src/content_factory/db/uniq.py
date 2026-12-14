@@ -147,6 +147,22 @@ WHERE c.profile_id = ?
   )
 """.format(statuses=", ".join("?" for _ in generator_runs.IN_FLIGHT_ITEM_STATUSES))
 
+_RESUMABLE_CLAIMS = """
+SELECT COUNT(*) FROM uniq_claims c
+WHERE c.profile_id = ?
+  AND (
+    c.status = ?
+    OR (c.status = ? AND c.lease_until < ?)
+    OR (
+      c.status = ? AND c.journaled = 0 AND c.lease_until < ? AND NOT EXISTS (
+        SELECT 1 FROM generator_items i
+        WHERE i.run_id = c.run_id AND i.profile = c.profile_id AND i.file = c.item
+          AND i.status IN ({statuses})
+      )
+    )
+  )
+""".format(statuses=", ".join("?" for _ in generator_runs.IN_FLIGHT_ITEM_STATUSES))
+
 _INSERT_CURSOR = """
 INSERT INTO uniq_cursors (language, profile_id, last_path, updated_at)
 VALUES (?, ?, ?, ?)
@@ -607,6 +623,37 @@ def count_active_claims(connection: Connection, profile_id: str, now: datetime) 
     return 0 if row is None else int(row[0])
 
 
+def count_resumable_claims(connection: Connection, profile_id: str, now: datetime) -> int:
+    """Return claims that the next run can retry or adopt.
+
+    A retry claim is always resumable. An expired running claim and a
+    completed claim whose journal entry is missing are resumable once their
+    lease expires. A completed claim whose item already waits in the text or
+    assembly queue is not resumable: that queue owns the copy now.
+
+    Args:
+        connection: Open connection to the operational database.
+        profile_id: Profile identifier such as ``uniq/shorts_ru``.
+        now: Current aware UTC time used for the lease comparison.
+
+    Returns:
+        Number of claims the next run can take over.
+    """
+    row = connection.execute(
+        _RESUMABLE_CLAIMS,
+        (
+            profile_id,
+            RETRY,
+            RUNNING,
+            _stamp(now),
+            COMPLETED,
+            _stamp(now),
+            *generator_runs.IN_FLIGHT_ITEM_STATUSES,
+        ),
+    ).fetchone()
+    return 0 if row is None else int(row[0])
+
+
 def read_claim(
     connection: Connection,
     profile_id: str,
@@ -1030,6 +1077,7 @@ __all__ = [
     "claim_next",
     "complete_claim",
     "count_active_claims",
+    "count_resumable_claims",
     "fail_claim",
     "get_uniq_cursor",
     "invalidate_claim",
