@@ -71,6 +71,15 @@ def test_ensure_content_creates_a_uuid4_identity_once_per_path(
     assert second.data == {"run_id": "run-1"}
 
 
+def test_ensure_content_reuses_a_provided_identity(connection: Connection) -> None:
+    fixed = "11111111-1111-4111-8111-111111111111"
+    first = _ensure(connection, content_id=fixed)
+    second = _ensure(connection, content_id="22222222-2222-4222-8222-222222222222")
+
+    assert first.content_id == fixed
+    assert second.content_id == fixed
+
+
 def test_ensure_content_gives_identical_bytes_on_two_paths_different_ids(
     connection: Connection,
 ) -> None:

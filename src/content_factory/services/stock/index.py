@@ -11,7 +11,7 @@ from loguru import logger
 from content_factory.constants import CONTENT_DIR, DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
 from content_factory.db.manifest import ORIGIN_LEGACY, ensure_content, existing_paths
-from content_factory.db.stock import prune_missing, upsert_items
+from content_factory.db.stock import content_ids, prune_missing, upsert_items
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.stock.layout import StockFile
 from content_factory.services.stock.layout import stock_files
@@ -52,15 +52,24 @@ def _ensure_legacy_manifests(
     rows: list[_ScanRow],
     data_dir: Path,
 ) -> None:
-    """Create a legacy manifest for every scanned path that has none."""
-    known = existing_paths(connection, [item.path.as_posix() for item, _, _ in rows])
-    for item, _, created_at in rows:
+    """Create a legacy manifest for every scanned path that has none.
+
+    A path whose stock row already has a logical identity reuses it, so a
+    manifest dropped by retention never changes ``content_id``. The manifest is
+    stamped with the moment of the write, not the file mtime, so it receives
+    the full retention window instead of expiring immediately.
+    """
+    paths = [item.path.as_posix() for item, _, _ in rows]
+    known = existing_paths(connection, paths)
+    identities = content_ids(connection, paths)
+    for item, _, _ in rows:
         path = item.path.as_posix()
         if path in known:
             continue
         ensure_content(
             connection,
             path,
+            content_id=identities.get(path),
             asset_sha256=_sha256_file(data_dir / item.path),
             profile_id=item.profile_id,
             theme=item.niche,
@@ -68,7 +77,6 @@ def _ensure_legacy_manifests(
             content_type=item.content_type.value,
             origin=ORIGIN_LEGACY,
             data={"legacy": True},
-            created_at=created_at,
         )
         known.add(path)
 

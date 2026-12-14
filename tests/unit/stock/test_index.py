@@ -5,17 +5,21 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from tests.unit.common.delivery_helpers import touch_mp4, touch_photo
 
 from content_factory.constants import CONTENT_DIR
 from content_factory.db.connection import connect
-from content_factory.db.manifest import ORIGIN_GENERATION, ensure_content
+from content_factory.db.manifest import (
+    ORIGIN_GENERATION,
+    ensure_content,
+    purge_expired,
+)
 from content_factory.services.stock import sync_stock
 
 
@@ -254,3 +258,87 @@ def test_sync_stock_keeps_a_published_manifest_and_its_identity(tmp_path: Path) 
     assert stored[0] == manifest.content_id
     assert stored[6] == "generation"
     assert stored[9] == '{"run_id":"run-1"}'
+
+
+def test_sync_stock_keeps_the_stock_identity_after_a_manifest_purge(
+    tmp_path: Path,
+) -> None:
+    source = touch_mp4(tmp_path / CONTENT_DIR / "general" / "ru" / "old.mp4", b"old")
+    old_mtime = (datetime.now(UTC) - timedelta(days=400)).timestamp()
+    os.utime(source, (old_mtime, old_mtime))
+    before = datetime.now(UTC) - timedelta(seconds=1)
+    relative = "content/general/ru/old.mp4"
+
+    assert sync_stock(tmp_path) == 1
+
+    stock_id = _content_ids(tmp_path)[relative]
+    manifest = _manifests(tmp_path)[relative]
+    assert stock_id == manifest[0]
+    created = datetime.fromisoformat(str(manifest[7]))
+    assert created >= before
+    assert datetime.fromisoformat(str(manifest[8])) - created == timedelta(days=180)
+
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        removed = purge_expired(
+            connection,
+            now=datetime.now(UTC) + timedelta(days=181),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    assert removed == 1
+    assert _manifests(tmp_path) == {}
+
+    assert sync_stock(tmp_path) == 1
+
+    assert _content_ids(tmp_path)[relative] == stock_id
+    recreated = _manifests(tmp_path)[relative]
+    assert recreated[0] == stock_id
+    recreated_at = datetime.fromisoformat(str(recreated[7]))
+    assert recreated_at >= before
+    assert datetime.fromisoformat(str(recreated[8])) - recreated_at == timedelta(days=180)
+
+
+def test_sync_stock_reuses_the_identity_of_an_expired_migrated_manifest(
+    tmp_path: Path,
+) -> None:
+    relative = "content/general/ru/migrated.mp4"
+    touch_mp4(tmp_path / CONTENT_DIR / "general" / "ru" / "migrated.mp4", b"migrated")
+    stock_id = str(uuid4())
+    old = (datetime.now(UTC) - timedelta(days=200)).isoformat()
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        connection.execute(
+            """
+            INSERT INTO stock_items (
+                path, language, niche, content_type, size, created_at, content_id
+            ) VALUES (?, 'ru', 'general', 'video', 8, ?, ?)
+            """,
+            (relative, old, stock_id),
+        )
+        connection.execute(
+            """
+            INSERT INTO content_manifest (
+                content_id, path, asset_sha256, theme, language, content_type,
+                origin, created_at, expires_at, data
+            ) VALUES (?, ?, '', 'general', 'ru', 'video', 'legacy', ?, ?, '{"legacy":true}')
+            """,
+            (stock_id, relative, old, old),
+        )
+        connection.commit()
+        removed = purge_expired(connection, now=datetime.now(UTC))
+        connection.commit()
+    finally:
+        connection.close()
+    assert removed == 1
+    assert _manifests(tmp_path) == {}
+
+    assert sync_stock(tmp_path) == 1
+
+    assert _content_ids(tmp_path)[relative] == stock_id
+    manifest = _manifests(tmp_path)[relative]
+    assert manifest[0] == stock_id
+    created = datetime.fromisoformat(str(manifest[7]))
+    assert created > datetime.fromisoformat(old)
+    assert datetime.fromisoformat(str(manifest[8])) - created == timedelta(days=180)

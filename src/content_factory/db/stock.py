@@ -95,6 +95,28 @@ def upsert_items(
     _link_content_ids(connection, (row[0] for row in params))
 
 
+def content_ids(connection: Connection, paths: Iterable[str]) -> dict[str, str]:
+    """Return the logical identities already stored for *paths*.
+
+    Paths without an identity are absent from the result. The read is batched
+    so a large synchronization pass stays within the SQLite parameter limit.
+    """
+    unique = list(dict.fromkeys(paths))
+    found: dict[str, str] = {}
+    for start in range(0, len(unique), _BATCH_SIZE):
+        batch = unique[start : start + _BATCH_SIZE]
+        placeholders = ", ".join("?" for _ in batch)
+        rows = connection.execute(
+            f"""
+            SELECT path, content_id FROM stock_items
+            WHERE content_id IS NOT NULL AND path IN ({placeholders})
+            """,
+            batch,
+        ).fetchall()
+        found.update({str(row["path"]): str(row["content_id"]) for row in rows})
+    return found
+
+
 def _link_content_ids(connection: Connection, paths: Iterable[str]) -> None:
     """Fill a missing stock identity from the manifest of its path.
 
@@ -543,6 +565,7 @@ def _params(
 
 
 __all__ = [
+    "content_ids",
     "count_ready",
     "delete_uniqueization",
     "get_uniqueization",

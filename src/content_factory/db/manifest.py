@@ -75,6 +75,7 @@ def ensure_content(
     connection: Connection,
     path: str,
     *,
+    content_id: str | None = None,
     asset_sha256: str = "",
     profile_id: str | None = None,
     profile_type: str | None = None,
@@ -96,6 +97,8 @@ def ensure_content(
     Args:
         connection: Open connection to the operational database.
         path: Relative POSIX stock path of the asset.
+        content_id: Existing logical identity to reuse when the path has no
+            manifest yet; defaults to a fresh UUID4.
         asset_sha256: SHA-256 of the media bytes, empty when unknown.
         profile_id: Profile identifier, ``None`` for General and legacy rows.
         profile_type: ``shorts`` or ``posts`` when the profile is known.
@@ -115,7 +118,7 @@ def ensure_content(
     connection.execute(
         _INSERT,
         (
-            str(uuid4()),
+            content_id or str(uuid4()),
             path,
             asset_sha256,
             profile_id,
