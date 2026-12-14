@@ -1122,6 +1122,59 @@
     gap: 0;
   }
 
+  .settings-catalog {
+    display: grid;
+    gap: 0;
+  }
+
+  .settings-catalog-row {
+    display: grid;
+    gap: var(--space-2);
+    grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+    align-items: end;
+    padding: var(--space-2) 0;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .settings-catalog-row:last-child {
+    border-bottom: 0;
+  }
+
+  .settings-catalog-name {
+    display: grid;
+    gap: var(--space-1);
+    min-width: 0;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+
+  .settings-catalog-code {
+    color: var(--color-muted);
+    font-size: var(--text-xs);
+    font-weight: 400;
+  }
+
+  .settings-catalog-actions {
+    display: flex;
+    gap: var(--space-2);
+    align-items: end;
+    flex-wrap: wrap;
+    justify-content: end;
+  }
+
+  .settings-catalog-target {
+    width: 8rem;
+  }
+
+  .settings-catalog-form {
+    display: grid;
+    gap: var(--space-3);
+    grid-template-columns: minmax(0, 1fr);
+    align-items: end;
+    padding-top: var(--space-2);
+  }
+
   .settings-language {
     display: grid;
     gap: var(--space-2);

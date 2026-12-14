@@ -7,7 +7,7 @@ import { byId, el, setMessage, setText, toggle } from "./dom";
 import { createJobsView, type DeliveryAddress } from "./jobs";
 import { formatDateTime } from "./lib/datetime";
 import { errorMessage } from "./lib/errors";
-import { formatCount, languageName } from "./lib/format";
+import { formatCount } from "./lib/format";
 import { MESSAGES, requestJson } from "./lib/http";
 import { createProfilesView } from "./profiles";
 import { createQueriesView } from "./queries";
@@ -19,12 +19,14 @@ const MAX_COUNT_FALLBACK = 100;
 
 interface LanguageRow {
   language: string;
+  label: string;
   stock: number;
   target: number;
 }
 
 interface GeneralRow {
   language: string;
+  label: string;
   stock: number;
   target: number;
 }
@@ -138,11 +140,13 @@ async function loadStock(): Promise<void> {
     const data = asObject(await requestJson("/api/v1/stock"));
     state.languages = rows(data.languages).map((item) => ({
       language: String(item.language),
+      label: typeof item.label === "string" ? item.label : String(item.language).toUpperCase(),
       stock: Number(item.stock) || 0,
       target: Number(item.target) || 0,
     }));
     state.general = rows(data.general).map((item) => ({
       language: String(item.language),
+      label: typeof item.label === "string" ? item.label : String(item.language).toUpperCase(),
       stock: Number(item.stock) || 0,
       target: Number(item.target) || 0,
     }));
@@ -205,7 +209,7 @@ function renderGeneral(): void {
   const row = generalRow();
   const stock = row?.stock ?? 0;
   const target = row?.target ?? 0;
-  setText(ui.generalLanguage, state.language === null ? "—" : languageName(state.language));
+  setText(ui.generalLanguage, row?.label ?? "—");
   setText(ui.generalValue, `${formatCount(stock)} / ${formatCount(target)}`);
   setBar(ui.generalBar, ui.generalBarFill, stock, target, "Общетематичные");
   setText(
@@ -271,7 +275,7 @@ function fillLanguageSelect(select: HTMLSelectElement): void {
     return;
   }
   const options = state.languages.map((row) => {
-    const option = el("option", "", languageName(row.language));
+    const option = el("option", "", row.label);
     option.value = row.language;
     return option;
   });

@@ -454,10 +454,10 @@ describe("createProfilesView", () => {
     expect(node("profile-view-meta").textContent).toBe(
       "шортсы · генерация · Русский · dating · 544×960 · видео",
     );
-    expect(node("profile-tab-video").textContent).toBe("Видео · 8");
-    expect(node<HTMLElement>("profile-tab-photo").hidden).toBe(true);
+    expect(node("profile-tab-shorts").textContent).toBe("Шортсы · 8");
+    expect(node<HTMLElement>("profile-tab-posts").hidden).toBe(true);
     expect(node("profile-tab-settings").textContent).toBe("Настройки");
-    expect(node("profile-panel-video").hidden).toBe(false);
+    expect(node("profile-panel-shorts").hidden).toBe(false);
     expect(chipTexts(node("profile-video"))).toEqual([
       "vast",
       "проверка кадров",
@@ -695,10 +695,10 @@ describe("createProfilesView", () => {
 
     await openProfile();
 
-    expect(node("profile-tab-video").hidden).toBe(true);
-    expect(node<HTMLButtonElement>("profile-tab-photo").getAttribute("aria-pressed")).toBe("true");
-    expect(node("profile-panel-video").hidden).toBe(true);
-    expect(node("profile-panel-photo").hidden).toBe(false);
+    expect(node("profile-tab-shorts").hidden).toBe(true);
+    expect(node<HTMLButtonElement>("profile-tab-posts").getAttribute("aria-pressed")).toBe("true");
+    expect(node("profile-panel-shorts").hidden).toBe(true);
+    expect(node("profile-panel-posts").hidden).toBe(false);
     expect(node("profile-photo").querySelector(".prompt-card")).not.toBeNull();
   });
 

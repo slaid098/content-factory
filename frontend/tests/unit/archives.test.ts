@@ -19,6 +19,7 @@ function archive(overrides: Record<string, unknown> = {}): Record<string, unknow
   return {
     request_id: "a1",
     language: "ru",
+    language_label: "Русский",
     storage: "local",
     size: 2048,
     files: 2,
@@ -47,6 +48,7 @@ describe("createArchivesView", () => {
         archive({
           request_id: "b2",
           language: "en",
+          language_label: "Английский",
           profile: "dating/profile_1",
           storage: "remote",
           size: 100,

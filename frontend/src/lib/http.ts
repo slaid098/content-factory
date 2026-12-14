@@ -18,11 +18,13 @@ export const DELIVERY_TIMEOUT_MS = 300000;
 
 export class ApiError extends Error {
   readonly status: number;
+  readonly detail: string;
 
-  constructor(message: string, status = 0) {
+  constructor(message: string, status = 0, detail = "") {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.detail = detail;
   }
 }
 
@@ -90,10 +92,10 @@ async function statusError(response: Response): Promise<ApiError> {
     return new ApiError(MESSAGES.disabled, 503);
   }
   if (response.status === 404) {
-    return new ApiError(MESSAGES.archiveGone, 404);
+    return new ApiError(MESSAGES.archiveGone, 404, await errorDetail(response));
   }
   if (response.status === 409) {
-    return new ApiError(MESSAGES.busy, 409);
+    return new ApiError(MESSAGES.busy, 409, await errorDetail(response));
   }
   const detail = await errorDetail(response);
   if (response.status === 422) {

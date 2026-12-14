@@ -9,7 +9,7 @@ const PROFILES_URL = "/api/v1/content/profiles";
 const AUTOSAVE_MS = 500;
 
 type ContentType = "video" | "photo";
-type ProfileTab = ContentType | "settings";
+type ProfileTab = "shorts" | "posts" | "settings";
 type StepMode = "manual" | "auto";
 type CheckStage = "source" | "final";
 type ProfileType = "shorts" | "posts";
@@ -167,11 +167,11 @@ function profilesUi() {
     lightboxTitle: byId("profile-lightbox-title"),
     lightboxImage: byId<HTMLImageElement>("profile-lightbox-image"),
     lightboxClose: byId<HTMLButtonElement>("profile-lightbox-close"),
-    tabVideo: byId<HTMLButtonElement>("profile-tab-video"),
-    tabPhoto: byId<HTMLButtonElement>("profile-tab-photo"),
+    tabShorts: byId<HTMLButtonElement>("profile-tab-shorts"),
+    tabPosts: byId<HTMLButtonElement>("profile-tab-posts"),
     tabSettings: byId<HTMLButtonElement>("profile-tab-settings"),
-    panelVideo: byId("profile-panel-video"),
-    panelPhoto: byId("profile-panel-photo"),
+    panelShorts: byId("profile-panel-shorts"),
+    panelPosts: byId("profile-panel-posts"),
     panelSettings: byId("profile-panel-settings"),
     video: byId("profile-video"),
     photo: byId("profile-photo"),
@@ -198,7 +198,7 @@ export function createProfilesView(): ProfilesView {
   const pending = new Set<string>();
   const cleanups: Array<() => void> = [];
   let viewProfile: ProfileDetail | null = null;
-  let currentTab: ProfileTab = "video";
+  let currentTab: ProfileTab = "shorts";
   let lastTrigger: HTMLButtonElement | null = null;
   let lightboxTrigger: HTMLElement | null = null;
   let viewToken = 0;
@@ -481,20 +481,20 @@ export function createProfilesView(): ProfilesView {
   }
 
   function renderTabs(profile: ProfileDetail): void {
-    const video = profile.profileType === "shorts";
-    const photo = profile.profileType === "posts";
-    ui.tabVideo.hidden = !video;
-    ui.tabPhoto.hidden = !photo;
-    setText(ui.tabVideo, `Видео · ${formatCount(profile.stock)}`);
-    setText(ui.tabPhoto, `Фото · ${formatCount(profile.stock)}`);
+    const shorts = profile.profileType === "shorts";
+    const posts = profile.profileType === "posts";
+    ui.tabShorts.hidden = !shorts;
+    ui.tabPosts.hidden = !posts;
+    setText(ui.tabShorts, `Шортсы · ${formatCount(profile.stock)}`);
+    setText(ui.tabPosts, `Посты · ${formatCount(profile.stock)}`);
     setText(ui.tabSettings, "Настройки");
   }
 
   function selectTab(tab: ProfileTab): void {
     currentTab = tab;
     const tabs: Array<[ProfileTab, HTMLButtonElement, HTMLElement]> = [
-      ["video", ui.tabVideo, ui.panelVideo],
-      ["photo", ui.tabPhoto, ui.panelPhoto],
+      ["shorts", ui.tabShorts, ui.panelShorts],
+      ["posts", ui.tabPosts, ui.panelPosts],
       ["settings", ui.tabSettings, ui.panelSettings],
     ];
     for (const [name, button, panel] of tabs) {
@@ -876,11 +876,11 @@ export function createProfilesView(): ProfilesView {
     toggle(ui.previewFallback, true);
     setText(ui.previewFallback, "Нет превью");
   });
-  ui.tabVideo.addEventListener("click", () => {
-    selectTab("video");
+  ui.tabShorts.addEventListener("click", () => {
+    selectTab("shorts");
   });
-  ui.tabPhoto.addEventListener("click", () => {
-    selectTab("photo");
+  ui.tabPosts.addEventListener("click", () => {
+    selectTab("posts");
   });
   ui.tabSettings.addEventListener("click", () => {
     selectTab("settings");
@@ -929,7 +929,7 @@ function dimensions(profile: ProfileSummary): string {
 }
 
 function firstTab(profile: ProfileSummary): ProfileTab {
-  return profile.profileType === "posts" ? "photo" : "video";
+  return profile.profileType === "posts" ? "posts" : "shorts";
 }
 
 function typeName(type: ContentType): string {

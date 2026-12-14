@@ -26,9 +26,9 @@ describe("formatBytes", () => {
 });
 
 describe("languageName", () => {
-  it("maps known codes and uppercases unknown ones", () => {
-    expect(languageName("ru")).toBe("Русский");
-    expect(languageName("de")).toBe("Немецкий");
+  it("uppercases the code: the title comes from the API", () => {
+    expect(languageName("ru")).toBe("RU");
+    expect(languageName("de")).toBe("DE");
     expect(languageName("xx")).toBe("XX");
   });
 });
