@@ -38,8 +38,8 @@ class QueueItem(Protocol):
     def source_path(self) -> str | None: ...
 
     @property
-    def run_kind(self) -> str:
-        """Kind of the run that owns the row."""
+    def run_kind(self) -> str | None:
+        """Kind of the run that owns the row; ``None`` for an orphan."""
         ...
 
 

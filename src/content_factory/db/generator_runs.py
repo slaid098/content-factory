@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from content_factory.schemas.generator.journal import (
+    LANE_PRODUCERS,
     RUN_KIND_GENERATION,
     RUN_KIND_UNIQ,
     JournalPlanItem,
@@ -41,7 +42,7 @@ RETRY = "retry"
 ITEM_DONE = "done"
 ITEM_FAILED = "failed"
 
-_UNFINISHED_RUN_STATUSES = (RUNNING,)
+_UNFINISHED_RUN_STATUSES = (RUNNING, RETRY)
 TERMINAL_ITEM_STATUSES = (ITEM_DONE, ITEM_FAILED)
 PENDING_ITEM_STATUSES = (PLANNED, QUEUED)
 GENERATION_DONE_STATUSES = (
@@ -59,6 +60,8 @@ IN_FLIGHT_ITEM_STATUSES = (
     TEXT_READY,
     ASSEMBLING,
 )
+
+_KNOWN_RUN_KINDS = tuple(LANE_PRODUCERS)
 
 _RUN_COLUMNS = (
     "run_id, status, profiles, count, content_type, started_at, updated_at, finished_at, error, "
@@ -209,18 +212,6 @@ SET status = ?, final_path = ?, error = NULL, updated_at = ?
 WHERE run_id = ? AND profile = ? AND file = ? AND status = ?
 """
 
-_RELEASE_STALE_TEXT = """
-UPDATE generator_items
-SET status = ?, error = ?, updated_at = ?
-WHERE status = ? AND updated_at < ?
-"""
-
-_RELEASE_STALE_ASSEMBLY = """
-UPDATE generator_items
-SET status = ?, error = ?, updated_at = ?
-WHERE status = ? AND updated_at < ?
-"""
-
 
 @dataclass(frozen=True, slots=True)
 class GeneratorRunRow:
@@ -258,7 +249,7 @@ class GeneratorItemRow:
     final_path: str | None
     error: str | None
     updated_at: str
-    run_kind: str = RUN_KIND_GENERATION
+    run_kind: str | None = None
 
 
 def insert_run(
@@ -480,16 +471,31 @@ def claim_text(
     profile: str,
     file: str,
     now: str,
+    run_kind: str,
+    producers: Sequence[str],
+    profiles: Sequence[str],
 ) -> bool:
-    """Take one downloaded item for the text step.
+    """Take one downloaded item of the text lane.
 
-    The status check lives inside the ``UPDATE``: two processes cannot claim
-    the same item, and the second one gets ``False``.
+    The status check and the lane predicate live inside the ``UPDATE``: two
+    processes cannot claim the same item, and a consumer of another run kind,
+    producer or profile block gets ``False``.
+
+    Args:
+        connection: Open connection to the operational database.
+        run_id: Run that owns the item.
+        profile: Profile identifier such as ``dating/profile_2``.
+        file: Item file name.
+        now: Moment of the claim.
+        run_kind: ``generation`` or ``uniq`` lane of the consumer.
+        producers: Producers the lane may take.
+        profiles: Profiles whose pipeline declares the ``text`` block.
 
     Returns:
         ``True`` when this call moved the item from ``downloaded`` to
         ``text_running``.
     """
+    lane, lane_params = _lane_predicate(run_kind, producers, profiles)
     return _claimed(
         connection,
         run_id=run_id,
@@ -498,6 +504,8 @@ def claim_text(
         expected=DOWNLOADED,
         status=TEXT_RUNNING,
         now=now,
+        lane=lane,
+        lane_params=lane_params,
     )
 
 
@@ -541,16 +549,43 @@ def claim_assembly(
     profile: str,
     file: str,
     now: str,
+    run_kind: str,
+    producers: Sequence[str],
+    profiles: Sequence[str],
+    text_ready: bool = True,
 ) -> bool:
-    """Take one text-ready item for the assembly step."""
-    return _claimed(
+    """Take one assembly item of the lane.
+
+    A profile with a ``text`` block may only take ``text_ready``; a profile
+    without one takes ``downloaded`` directly or the ``text_ready`` marker
+    its producer writes when the pipeline has no text step.
+
+    Args:
+        connection: Open connection to the operational database.
+        run_id: Run that owns the item.
+        profile: Profile identifier such as ``dating/profile_2``.
+        file: Item file name.
+        now: Moment of the claim.
+        run_kind: ``generation`` or ``uniq`` lane of the consumer.
+        producers: Producers the lane may take.
+        profiles: Profiles whose pipeline declares the ``assembly`` block.
+        text_ready: Whether the profile pipeline has a ``text`` block.
+
+    Returns:
+        ``True`` when this call moved the item to ``assembling``.
+    """
+    lane, lane_params = _lane_predicate(run_kind, producers, profiles)
+    expected = (TEXT_READY,) if text_ready else (DOWNLOADED, TEXT_READY)
+    return _claimed_any(
         connection,
         run_id=run_id,
         profile=profile,
         file=file,
-        expected=TEXT_READY,
+        expected=expected,
         status=ASSEMBLING,
         now=now,
+        lane=lane,
+        lane_params=lane_params,
     )
 
 
@@ -579,12 +614,19 @@ def release_assembly(
     file: str,
     error: str,
     now: str,
+    text_ready: bool = True,
 ) -> bool:
-    """Return a claimed assembly item to ``text_ready`` for the next tick."""
+    """Return a claimed assembly item to its queue for the next tick.
+
+    A profile with a ``text`` block returns the item to ``text_ready``; a
+    profile without one returns it to ``downloaded`` so the assembly queue
+    keeps the item even if an older producer wrote ``text_ready``.
+    """
+    target = TEXT_READY if text_ready else DOWNLOADED
     return _transition(
         connection,
         _RELEASE,
-        (TEXT_READY, error, now, run_id, profile, file, ASSEMBLING),
+        (target, error, now, run_id, profile, file, ASSEMBLING),
     )
 
 
@@ -660,50 +702,121 @@ def release_stale(
     now: str,
     stale_before: str,
     error: str,
+    run_kind: str,
+    producers: Sequence[str],
+    profiles: Sequence[str],
+    text_profiles: Sequence[str] | None = None,
 ) -> int:
-    """Release claims left by a killed tick.
+    """Release claims left by a killed tick of one lane.
 
-    ``text_running`` items return to ``downloaded`` and ``assembling`` items
-    return to ``text_ready`` when their claim is older than *stale_before*.
-    The error explains the release until the next successful step clears it.
+    Only items of the given run kind, producer set and applicable profiles are
+    touched. ``text_running`` returns to ``downloaded``. ``assembling``
+    returns to ``text_ready`` for a profile with a ``text`` block and to
+    ``downloaded`` for a profile without one. ``text_profiles=None`` keeps the
+    old target for callers that do not distinguish the two assembly queues.
+
+    Args:
+        connection: Open connection to the operational database.
+        now: Moment of the release.
+        stale_before: Claims updated before this moment are stale.
+        error: Reason stored on the released item.
+        run_kind: ``generation`` or ``uniq`` lane of the consumer.
+        producers: Producers the lane may release.
+        profiles: Profiles whose pipeline declares the step block.
+        text_profiles: Profiles with a ``text`` block, or ``None`` when the
+            caller wants every assembly item back in ``text_ready``.
 
     Returns:
         Number of released items across both queues.
     """
-    released = 0
-    released += connection.execute(
-        _RELEASE_STALE_TEXT,
-        (DOWNLOADED, error, now, TEXT_RUNNING, stale_before),
+    lane, lane_params = _lane_predicate(run_kind, producers, profiles)
+    released = connection.execute(
+        f"""
+        UPDATE generator_items
+        SET status = ?, error = ?, updated_at = ?
+        WHERE status = ? AND updated_at < ? AND {lane}
+        """,
+        (DOWNLOADED, error, now, TEXT_RUNNING, stale_before, *lane_params),
     ).rowcount
-    released += connection.execute(
-        _RELEASE_STALE_ASSEMBLY,
-        (TEXT_READY, error, now, ASSEMBLING, stale_before),
-    ).rowcount
+    if text_profiles is None:
+        released += connection.execute(
+            f"""
+            UPDATE generator_items
+            SET status = ?, error = ?, updated_at = ?
+            WHERE status = ? AND updated_at < ? AND {lane}
+            """,
+            (TEXT_READY, error, now, ASSEMBLING, stale_before, *lane_params),
+        ).rowcount
+        return released
+    if text_profiles:
+        placeholders = ", ".join("?" for _ in text_profiles)
+        released += connection.execute(
+            f"""
+            UPDATE generator_items
+            SET status = CASE WHEN profile IN ({placeholders}) THEN ? ELSE ? END,
+                error = ?, updated_at = ?
+            WHERE status = ? AND updated_at < ? AND {lane}
+            """,
+            (
+                *text_profiles,
+                TEXT_READY,
+                DOWNLOADED,
+                error,
+                now,
+                ASSEMBLING,
+                stale_before,
+                *lane_params,
+            ),
+        ).rowcount
+    else:
+        released += connection.execute(
+            f"""
+            UPDATE generator_items
+            SET status = ?, error = ?, updated_at = ?
+            WHERE status = ? AND updated_at < ? AND {lane}
+            """,
+            (DOWNLOADED, error, now, ASSEMBLING, stale_before, *lane_params),
+        ).rowcount
     return released
 
 
 def list_by_status(
     connection: Connection,
-    status: str,
+    status: str | Sequence[str],
     limit: int,
     *,
     profile: str | None = None,
+    run_kind: str,
+    producers: Sequence[str],
+    profiles: Sequence[str],
 ) -> list[GeneratorItemRow]:
-    """Return the oldest items of one status and, optionally, one profile.
+    """Return the oldest items of the lane and, optionally, one profile.
+
+    The lane predicate is the same one used by the claims: producers, the run
+    kind of the owning run and the profiles whose pipeline declares the step.
+    Items without an identifiable run, of another lane or of another pipeline
+    are never returned.
 
     Args:
         connection: Open connection to the operational database.
-        status: Item status to select.
+        status: Item status or statuses to select.
         limit: Maximum number of rows; a non-positive limit selects nothing.
-        profile: Profile id to narrow the queue; every profile when omitted.
+        profile: Profile id to narrow the queue; every applicable profile
+            when omitted.
+        run_kind: ``generation`` or ``uniq`` lane of the consumer.
+        producers: Producers the lane may take.
+        profiles: Profiles whose pipeline declares the step block.
 
     Returns:
         Rows ordered by ``updated_at`` and their identity.
     """
-    if limit <= 0:
+    statuses = _status_tuple(status)
+    if limit <= 0 or not statuses:
         return []
-    params: list[object] = [status]
-    condition = "status = ?"
+    lane, lane_params = _lane_predicate(run_kind, producers, profiles)
+    placeholders = ", ".join("?" for _ in statuses)
+    params: list[object] = [*statuses, *lane_params]
+    condition = f"status IN ({placeholders}) AND {lane}"
     if profile is not None:
         condition += " AND profile = ?"
         params.append(profile)
@@ -720,17 +833,102 @@ def list_by_status(
     return [_item_row(row) for row in rows]
 
 
-def list_profiles_by_status(connection: Connection, status: str) -> list[str]:
-    """Return the profiles that have at least one item of *status*."""
+def list_profiles_by_status(
+    connection: Connection,
+    status: str | Sequence[str],
+    *,
+    run_kind: str,
+    producers: Sequence[str],
+    profiles: Sequence[str],
+) -> list[str]:
+    """Return the profiles of the lane that have at least one item of *status*."""
+    statuses = _status_tuple(status)
+    if not statuses:
+        return []
+    lane, lane_params = _lane_predicate(run_kind, producers, profiles)
+    placeholders = ", ".join("?" for _ in statuses)
     rows = connection.execute(
-        """
+        f"""
         SELECT DISTINCT profile FROM generator_items
-        WHERE status = ?
+        WHERE status IN ({placeholders}) AND {lane}
         ORDER BY profile
         """,
-        (status,),
+        (*statuses, *lane_params),
     ).fetchall()
     return [str(row["profile"]) for row in rows]
+
+
+def list_lane_profiles(
+    connection: Connection,
+    status: str | Sequence[str],
+    *,
+    run_kind: str,
+    producers: Sequence[str],
+) -> list[str]:
+    """Return profiles with an item of the lane, without the pipeline filter.
+
+    The service uses this list to find rows of a broken or removed profile:
+    such a profile has no readable pipeline, so it cannot be in the applicable
+    set, but its items must still be failed and reported instead of silently
+    waiting forever.
+    """
+    statuses = _status_tuple(status)
+    if not statuses:
+        return []
+    lane, lane_params = _lane_base(run_kind, producers)
+    placeholders = ", ".join("?" for _ in statuses)
+    rows = connection.execute(
+        f"""
+        SELECT DISTINCT profile FROM generator_items
+        WHERE status IN ({placeholders}) AND {lane}
+        ORDER BY profile
+        """,
+        (*statuses, *lane_params),
+    ).fetchall()
+    return [str(row["profile"]) for row in rows]
+
+
+def list_orphan_items(connection: Connection, *, limit: int = 50) -> list[GeneratorItemRow]:
+    """Return items whose run is missing or has an unknown kind.
+
+    These rows are outside every consumer lane: no claim, release or report
+    may touch them. The queue tick logs them, so an orphan is visible instead
+    of disappearing behind a JOIN.
+    """
+    if limit <= 0:
+        return []
+    placeholders = ", ".join("?" for _ in _KNOWN_RUN_KINDS)
+    rows = connection.execute(
+        f"""
+        SELECT {_ITEM_COLUMNS} FROM generator_items
+        WHERE NOT EXISTS (
+            SELECT 1 FROM generator_runs
+            WHERE generator_runs.run_id = generator_items.run_id
+              AND generator_runs.run_kind IN ({placeholders})
+        )
+        ORDER BY updated_at, run_id, profile, file
+        LIMIT ?
+        """,
+        (*_KNOWN_RUN_KINDS, limit),
+    ).fetchall()
+    return [_item_row(row) for row in rows]
+
+
+def count_orphan_items(connection: Connection) -> int:
+    """Return the number of items without an identifiable run kind."""
+    placeholders = ", ".join("?" for _ in _KNOWN_RUN_KINDS)
+    row = connection.execute(
+        f"""
+        SELECT COUNT(*) FROM generator_items
+        WHERE NOT EXISTS (
+            SELECT 1 FROM generator_runs
+            WHERE generator_runs.run_id = generator_items.run_id
+              AND generator_runs.run_kind IN ({placeholders})
+        )
+        """,
+        _KNOWN_RUN_KINDS,
+    ).fetchone()
+    return 0 if row is None else int(row[0])
 
 
 def count_in_flight_items(connection: Connection, profile_id: str) -> int:
@@ -818,6 +1016,44 @@ def list_items(connection: Connection, run_id: str) -> list[GeneratorItemRow]:
     return [_item_row(row) for row in rows]
 
 
+def _lane_base(
+    run_kind: str,
+    producers: Sequence[str],
+) -> tuple[str, tuple[object, ...]]:
+    """Build the producer and run-kind part of the queue predicate."""
+    allowed = LANE_PRODUCERS.get(run_kind)
+    if allowed is None:
+        raise ValueError(f"неизвестный run_kind очереди: {run_kind!r}")
+    selected = tuple(dict.fromkeys(producers))
+    if not selected or not set(selected) <= set(allowed):
+        raise ValueError(f"продюсеры {selected!r} не принадлежат линии {run_kind!r}")
+    placeholders = ", ".join("?" for _ in selected)
+    return (
+        f"producer IN ({placeholders}) "
+        "AND run_id IN (SELECT run_id FROM generator_runs WHERE run_kind = ?)",
+        (*selected, run_kind),
+    )
+
+
+def _lane_predicate(
+    run_kind: str,
+    producers: Sequence[str],
+    profiles: Sequence[str],
+) -> tuple[str, tuple[object, ...]]:
+    """Build the full lane predicate including the pipeline profiles."""
+    base, params = _lane_base(run_kind, producers)
+    selected = tuple(dict.fromkeys(profiles))
+    if not selected:
+        return "0 = 1", ()
+    placeholders = ", ".join("?" for _ in selected)
+    return f"{base} AND profile IN ({placeholders})", (*params, *selected)
+
+
+def _status_tuple(status: str | Sequence[str]) -> tuple[str, ...]:
+    """Return one or several statuses as a tuple."""
+    return (status,) if isinstance(status, str) else tuple(status)
+
+
 def _claimed(
     connection: Connection,
     *,
@@ -827,12 +1063,40 @@ def _claimed(
     expected: str,
     status: str,
     now: str,
+    lane: str,
+    lane_params: tuple[object, ...],
 ) -> bool:
-    """Move one item from *expected* to *status* when the row still has it."""
+    """Move one item from *expected* to *status* when it still has the lane."""
     return _transition(
         connection,
-        _CLAIM,
-        (status, now, run_id, profile, file, expected),
+        f"{_CLAIM} AND {lane}",
+        (status, now, run_id, profile, file, expected, *lane_params),
+    )
+
+
+def _claimed_any(
+    connection: Connection,
+    *,
+    run_id: str,
+    profile: str,
+    file: str,
+    expected: Sequence[str],
+    status: str,
+    now: str,
+    lane: str,
+    lane_params: tuple[object, ...],
+) -> bool:
+    """Move one item from any of *expected* statuses when it still has the lane."""
+    placeholders = ", ".join("?" for _ in expected)
+    return _transition(
+        connection,
+        f"""
+        UPDATE generator_items
+        SET status = ?, error = NULL, updated_at = ?
+        WHERE run_id = ? AND profile = ? AND file = ?
+          AND status IN ({placeholders}) AND {lane}
+        """,
+        (status, now, run_id, profile, file, *expected, *lane_params),
     )
 
 
@@ -882,7 +1146,7 @@ def _item_row(row: Row) -> GeneratorItemRow:
         final_path=None if row["final_path"] is None else str(row["final_path"]),
         error=None if row["error"] is None else str(row["error"]),
         updated_at=str(row["updated_at"]),
-        run_kind=str(row["run_kind"]),
+        run_kind=None if row["run_kind"] is None else str(row["run_kind"]),
     )
 
 
@@ -909,12 +1173,15 @@ __all__ = [
     "claim_assembly",
     "claim_text",
     "count_in_flight_items",
+    "count_orphan_items",
     "finish_run",
     "get_run",
     "insert_plan",
     "insert_run",
     "list_by_status",
     "list_items",
+    "list_lane_profiles",
+    "list_orphan_items",
     "list_profiles_by_status",
     "list_unfinished_runs",
     "mark_assembled",

@@ -410,6 +410,8 @@ def test_canary_copy_gets_frames_and_reaches_stock_after_text_and_assembly(
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('{"blocks": [{"lines": ["Текст копии"]}]}\n', encoding="utf-8")
 
+    mixes: list[tuple[Path | None, bool]] = []
+
     def mix(
         profile: Any,
         overlay: Any,
@@ -419,7 +421,8 @@ def test_canary_copy_gets_frames_and_reaches_stock_after_text_and_assembly(
         *,
         keep_audio: bool = False,
     ) -> None:
-        del profile, overlay, audio, keep_audio
+        del profile, overlay
+        mixes.append((audio, keep_audio))
         output.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, output)
 
@@ -436,8 +439,9 @@ def test_canary_copy_gets_frames_and_reaches_stock_after_text_and_assembly(
     )
     monkeypatch.setattr(postprocess.qa, "check_video", check)
 
-    assert text_batch.fn(scheduled_tick=False) == "done:1"
-    assert assembly_batch.fn(scheduled_tick=False) == "done:1"
+    assert text_batch.fn("uniq", "uniq", scheduled_tick=False) == "done:1"
+    assert assembly_batch.fn("uniq", "uniq", scheduled_tick=False) == "done:1"
+    assert mixes == [(None, True)]
 
     published = tmp_path / CONTENT_DIR / "dating" / "ru" / item.file
     assert published.is_file()
@@ -494,8 +498,13 @@ def test_canary_copy_without_text_reaches_stock_after_assembly(
         lambda path: SimpleNamespace(width=1080, height=1920, duration=119 / 24, has_audio=True),
     )
     monkeypatch.setattr(postprocess.qa, "check_video", check)
+    monkeypatch.setattr(
+        postprocess.overlay,
+        "mix_music",
+        lambda *args, **kwargs: pytest.fail("uniq never replaces the source audio"),
+    )
 
-    assert assembly_batch.fn(scheduled_tick=False) == "done:1"
+    assert assembly_batch.fn("uniq", "uniq", scheduled_tick=False) == "done:1"
 
     published = tmp_path / CONTENT_DIR / "dating" / "ru" / item.file
     assert published.is_file()
@@ -1705,3 +1714,41 @@ def test_recovery_does_not_resume_an_active_uniq_run(
     assert finished is not None
     assert finished.status == "retry"
     assert (tmp_path / "uniq" / "ru" / _SLUG / run_id / "run.json").is_file()
+
+
+def test_next_tick_supersedes_a_retry_run_and_keeps_its_claim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A retry run is terminal for itself; its claim waits for a fresh run."""
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, mode=StepMode.MANUAL, target=0)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py", scenario="failed")
+
+    first = _outcome(uniq_batch.fn(_PROFILE, 1))
+    assert first["status"] == "retry"
+    run_id = first["run"]
+    report_path = tmp_path / "uniq" / "ru" / _SLUG / run_id / "run.json"
+    assert json.loads(report_path.read_text(encoding="utf-8"))["status"] == "retry"
+
+    assert uniq_batch.fn(scheduled_tick=True) == "uniq_idle"
+
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        run = generator_runs.get_run(connection, run_id)
+        items = generator_runs.list_items(connection, run_id)
+        claims = uniq.list_claims(connection, _PROFILE)
+    finally:
+        connection.close()
+    assert run is not None
+    assert run.status == "failed"
+    assert run.error == "retry_superseded"
+    assert [item.status for item in items] == [generator_runs.RETRY]
+    assert [claim.status for claim in claims] == [uniq.RETRY]
+    assert json.loads(report_path.read_text(encoding="utf-8"))["status"] == "failed"
+
+    second = _outcome(uniq_batch.fn(_PROFILE, 1))
+
+    assert second["status"] == "retry"
+    assert second["run"] != run_id

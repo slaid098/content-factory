@@ -160,12 +160,35 @@ deployments:
     concurrency_limit: 1
 
   - name: text_batch
-    description: "Текстовый шаг: карточка для каждого скачанного исходника"
+    description: "Текстовый шаг линии generation: карточка для каждого скачанного исходника"
     entrypoint: src/content_factory/flows/text_batch/flow.py:text_batch
     work_pool:
       name: content-factory
-    # Локальный шаг без аренды: берёт до limit items профиля из очереди
-    # downloaded и пишет текст. Тик каждые 10 минут, один за раз.
+    # Линия задана явно: генерация не берёт uniq-сток, uniq не берёт её
+    # исходники. Локальный шаг без аренды: берёт до limit items профиля из
+    # очереди downloaded и пишет текст. Тик каждые 10 минут, один за раз.
+    parameters:
+      run_kind: generation
+      producers: vast,script,card
+      step: text
+    schedules:
+      - slug: every-10-minutes
+        cron: "*/10 * * * *"
+        timezone: UTC
+        active: true
+    concurrency_limit: 1
+
+  - name: uniq_text_batch
+    description: "Текстовый шаг линии uniq: карточка для каждого скачанного копией"
+    entrypoint: src/content_factory/flows/text_batch/flow.py:text_batch
+    work_pool:
+      name: content-factory
+    # Тот же entrypoint и расписание, другая линия: producer uniq и только
+    # профили short+uniqueization с блоком text.
+    parameters:
+      run_kind: uniq
+      producers: uniq
+      step: text
     schedules:
       - slug: every-10-minutes
         cron: "*/10 * * * *"
@@ -174,12 +197,35 @@ deployments:
     concurrency_limit: 1
 
   - name: assembly_batch
-    description: "Шаг сборки: карточка и музыка в mp4, проверка и публикация"
+    description: "Шаг сборки линии generation: карточка и музыка в mp4, проверка и публикация"
     entrypoint: src/content_factory/flows/assembly_batch/flow.py:assembly_batch
     work_pool:
       name: content-factory
     # Локальный шаг без аренды: берёт до limit items профиля из очереди
-    # text_ready, собирает mp4, проверяет и публикует в сток.
+    # text_ready (или downloaded у профиля без блока text), собирает mp4,
+    # проверяет и публикует в сток.
+    parameters:
+      run_kind: generation
+      producers: vast,script,card
+      step: assembly
+    schedules:
+      - slug: every-10-minutes
+        cron: "*/10 * * * *"
+        timezone: UTC
+        active: true
+    concurrency_limit: 1
+
+  - name: uniq_assembly_batch
+    description: "Шаг сборки линии uniq: готовый результат копии в сток"
+    entrypoint: src/content_factory/flows/assembly_batch/flow.py:assembly_batch
+    work_pool:
+      name: content-factory
+    # Тот же entrypoint и расписание, другая линия. Uniq сохраняет звук
+    # исходника: музыка и вырезание дорожки здесь не применяются.
+    parameters:
+      run_kind: uniq
+      producers: uniq
+      step: assembly
     schedules:
       - slug: every-10-minutes
         cron: "*/10 * * * *"

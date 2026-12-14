@@ -856,13 +856,20 @@ def _report(
     items = [_run_item(profile, row, recipe) for row in rows]
     done = [row for row in rows if row.status in generator_runs.GENERATION_DONE_STATUSES]
     failed = [row for row in rows if row.status == generator_runs.ITEM_FAILED]
+    retry = [row for row in rows if row.status == generator_runs.RETRY]
     source_dir = run_dir / _SOURCE_DIR
     size = sum(path.stat().st_size for row in done if (path := source_dir / row.file).is_file())
+    if force_failed or failed:
+        status = RunStatus.FAILED
+    elif retry:
+        status = RunStatus.RETRY
+    else:
+        status = RunStatus.DONE
     return RunReport(
         run_id=run.run_id,
         started_at=start_moment(run.started_at),
         finished_at=datetime.now(UTC),
-        status=RunStatus.FAILED if force_failed or failed else RunStatus.DONE,
+        status=status,
         profiles=[profile.name],
         count=run.count,
         production=[
@@ -934,16 +941,22 @@ def _item_status(status: str, producer: str) -> RunStatus:
         return RunStatus.DONE
     if status == generator_runs.ITEM_FAILED:
         return RunStatus.FAILED
+    if status == generator_runs.RETRY:
+        return RunStatus.RETRY
     return RunStatus.RUNNING
 
 
 def _status(rows: Sequence[generator_runs.GeneratorItemRow]) -> str:
-    """Return the run status implied by its items."""
-    return (
-        generator_runs.FAILED
-        if any(row.status == generator_runs.ITEM_FAILED for row in rows)
-        else generator_runs.DONE
-    )
+    """Return the run status implied by its items.
+
+    A retry item is unfinished work, not a failure: the next tick resumes it.
+    Only a real failure closes the run as ``failed``.
+    """
+    if any(row.status == generator_runs.ITEM_FAILED for row in rows):
+        return generator_runs.FAILED
+    if any(row.status == generator_runs.RETRY for row in rows):
+        return generator_runs.RETRY
+    return generator_runs.DONE
 
 
 def _outcome(

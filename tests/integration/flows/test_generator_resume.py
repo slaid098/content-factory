@@ -138,10 +138,10 @@ def _stub_new_group(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str
     """Replace the new batch with a recorder that reads the old run status."""
     seen: list[str] = []
 
-    def fake_run_group(*args: Any, **kwargs: Any) -> tuple[str, int, int]:
+    def fake_run_group(*args: Any, **kwargs: Any) -> tuple[str, int, int, int]:
         del args, kwargs
         seen.append(_run_row(tmp_path).status)
-        return "new-run", 0, 0
+        return "new-run", 0, 0, 0
 
     monkeypatch.setattr(flow_module, "_run_group", fake_run_group)
     return seen

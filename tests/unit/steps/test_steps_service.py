@@ -11,7 +11,12 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from tests.unit.common.profile_helpers import add_profile, make_uniq_profile, set_profile_step
+from tests.unit.common.profile_helpers import (
+    add_profile,
+    make_programmatic_profile,
+    make_uniq_profile,
+    set_profile_step,
+)
 
 from content_factory.db.connection import connect
 from content_factory.db.errors import OperationalError
@@ -569,6 +574,86 @@ def test_queue_steps_start_auto_with_their_own_limit(tmp_path: Path) -> None:
     assert views[StepName.GENERATION].mode is StepMode.MANUAL
     assert StepName.UNIQ not in views
     assert StepName.UNIQ_QC not in views
+
+
+def test_queue_steps_follow_the_profile_pipeline(tmp_path: Path) -> None:
+    add_profile(tmp_path, name="no_text", pipeline=["generation", "assembly"])
+    add_profile(tmp_path, name="with_text")
+    make_uniq_profile(tmp_path)
+    make_uniq_profile(tmp_path, name="shorts_text", pipeline=["uniq", "qc", "text", "assembly"])
+    make_programmatic_profile(tmp_path, category="script", name="posts", profile_type="posts")
+
+    views = service.list_step_views(tmp_path, _CONFIG)
+    steps = {
+        profile_id: [view.step for view in views if view.profile_id == profile_id]
+        for profile_id in {view.profile_id for view in views}
+    }
+
+    assert steps == {
+        "dating/no_text": [StepName.GENERATION, StepName.ASSEMBLY],
+        "dating/with_text": [StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY],
+        "uniq/shorts_ru": [StepName.ASSEMBLY, StepName.UNIQ, StepName.UNIQ_QC],
+        "uniq/shorts_text": [StepName.TEXT, StepName.ASSEMBLY, StepName.UNIQ, StepName.UNIQ_QC],
+        "script/posts": [StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY],
+    }
+    modes = {(view.profile_id, view.step): view.mode for view in views}
+    assert modes[("uniq/shorts_ru", StepName.ASSEMBLY)] is StepMode.AUTO
+    assert modes[("uniq/shorts_text", StepName.TEXT)] is StepMode.AUTO
+    assert modes[("dating/no_text", StepName.GENERATION)] is StepMode.MANUAL
+
+
+def test_old_rows_of_absent_blocks_are_inert(tmp_path: Path) -> None:
+    make_uniq_profile(tmp_path)
+    _persist_step(tmp_path, "uniq/shorts_ru", StepName.TEXT, StepMode.MANUAL)
+    _persist_step(tmp_path, "uniq/shorts_ru", StepName.ASSEMBLY, StepMode.MANUAL)
+
+    views = [
+        view
+        for view in service.list_step_views(tmp_path, _CONFIG)
+        if view.profile_id == "uniq/shorts_ru"
+    ]
+
+    assert [view.step for view in views] == [StepName.ASSEMBLY, StepName.UNIQ, StepName.UNIQ_QC]
+
+    service.update_profile_mode(
+        tmp_path,
+        "uniq/shorts_ru",
+        StepMode.AUTO,
+        config=_CONFIG,
+        target=3,
+        now=_NOW,
+    )
+
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        assert (
+            get_settings(connection, "uniq/shorts_ru", StepName.TEXT, _CONFIG).mode
+            is StepMode.MANUAL
+        )
+        assert (
+            get_settings(connection, "uniq/shorts_ru", StepName.ASSEMBLY, _CONFIG).mode
+            is StepMode.AUTO
+        )
+    finally:
+        connection.close()
+
+
+def test_guard_trip_of_one_profile_leaves_another_profile_untouched(
+    connection: Connection,
+    _quiet_alerts: list[tuple[str, datetime]],
+) -> None:
+    first = replace(_SETTINGS, profile_id="dating/profile_1", step=StepName.TEXT)
+
+    for _ in range(6):
+        service.record_tick(connection, first, TickOutcome.IDLE, now=_NOW)
+
+    assert (
+        get_settings(connection, "dating/profile_1", StepName.TEXT, _CONFIG).mode is StepMode.MANUAL
+    )
+    assert (
+        get_settings(connection, "dating/profile_2", StepName.TEXT, _CONFIG).mode is StepMode.AUTO
+    )
+    assert get_state(connection, "dating/profile_2", StepName.TEXT) == EMPTY_STATE
 
 
 def test_pause_moves_the_step_to_manual_with_its_reason(

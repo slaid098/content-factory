@@ -21,10 +21,16 @@ from content_factory.db.steps import get_settings as get_step_settings
 from content_factory.exceptions.generator import GeneratorError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.database.port import Connection
-from content_factory.schemas.generator.journal import RunJournal
+from content_factory.schemas.generator.journal import (
+    LANE_PRODUCERS,
+    RUN_KIND_GENERATION,
+    RUN_KIND_UNIQ,
+    RunJournal,
+)
 from content_factory.schemas.generator.queue import TickReport
 from content_factory.schemas.generator.run import RunStatus
-from content_factory.schemas.steps.settings import StepName
+from content_factory.schemas.profiles.registry import PipelineBlock, ProductionMethod
+from content_factory.schemas.steps.settings import StepName, is_applicable
 from content_factory.services.generator import media, profiles, rotation, safety
 from content_factory.services.generator import queue as generator_queue
 from content_factory.services.generator.batch import _run_all
@@ -140,7 +146,7 @@ def generate_batch(
     prepared = _prepare(config, loaded, count, selected_run_id, randomizer, plan)
     checker = _prepare_media(config, dry_run, safety_checker)
     data_root = root.parent
-    run_dirs, generated, failed = _run_all(
+    run_dirs, generated, failed, retry = _run_all(
         prepared,
         layers,
         config,
@@ -156,7 +162,7 @@ def generate_batch(
         data_root,
         journal,
     )
-    return _batch_result(selected_run_id, dry_run, run_dirs, generated, failed)
+    return _batch_result(selected_run_id, dry_run, run_dirs, generated, failed, retry)
 
 
 def _batch_result(
@@ -165,12 +171,13 @@ def _batch_result(
     run_dirs: Sequence[Path],
     generated: int,
     failed: int,
+    retry: int = 0,
 ) -> _BatchResult:
     """Build the outcome of one batch from its counters."""
-    status = RunStatus.DRY_RUN.value if dry_run else _status(generated, failed)
+    status = RunStatus.DRY_RUN if dry_run else _status(generated, failed, retry)
     return _BatchResult(
         run_id=run_id,
-        status=status,
+        status=status.value,
         run_dirs=tuple(run_dirs),
         generated=generated,
         failed=failed,
@@ -254,23 +261,50 @@ def _prepare_from_plan(
 
 @dataclass(frozen=True, slots=True)
 class _QueueSpec:
-    """Statuses and database transitions of one local step."""
+    """Statuses and database transitions of one lane and local step."""
 
-    queued: str
+    run_kind: str
+    producers: tuple[str, ...]
+    step: StepName
+    queued: tuple[str, ...]
     claim: Callable[..., bool]
     mark: Callable[..., bool]
     release: Callable[..., bool]
 
 
 _QUEUES = {
-    StepName.TEXT: _QueueSpec(
-        queued=generator_runs.DOWNLOADED,
+    (RUN_KIND_GENERATION, StepName.TEXT): _QueueSpec(
+        run_kind=RUN_KIND_GENERATION,
+        producers=LANE_PRODUCERS[RUN_KIND_GENERATION],
+        step=StepName.TEXT,
+        queued=(generator_runs.DOWNLOADED,),
         claim=generator_runs.claim_text,
         mark=generator_runs.mark_text_ready,
         release=generator_runs.release_text,
     ),
-    StepName.ASSEMBLY: _QueueSpec(
-        queued=generator_runs.TEXT_READY,
+    (RUN_KIND_GENERATION, StepName.ASSEMBLY): _QueueSpec(
+        run_kind=RUN_KIND_GENERATION,
+        producers=LANE_PRODUCERS[RUN_KIND_GENERATION],
+        step=StepName.ASSEMBLY,
+        queued=(generator_runs.DOWNLOADED, generator_runs.TEXT_READY),
+        claim=generator_runs.claim_assembly,
+        mark=generator_runs.mark_assembled,
+        release=generator_runs.release_assembly,
+    ),
+    (RUN_KIND_UNIQ, StepName.TEXT): _QueueSpec(
+        run_kind=RUN_KIND_UNIQ,
+        producers=LANE_PRODUCERS[RUN_KIND_UNIQ],
+        step=StepName.TEXT,
+        queued=(generator_runs.DOWNLOADED,),
+        claim=generator_runs.claim_text,
+        mark=generator_runs.mark_text_ready,
+        release=generator_runs.release_text,
+    ),
+    (RUN_KIND_UNIQ, StepName.ASSEMBLY): _QueueSpec(
+        run_kind=RUN_KIND_UNIQ,
+        producers=LANE_PRODUCERS[RUN_KIND_UNIQ],
+        step=StepName.ASSEMBLY,
+        queued=(generator_runs.DOWNLOADED, generator_runs.TEXT_READY),
         claim=generator_runs.claim_assembly,
         mark=generator_runs.mark_assembled,
         release=generator_runs.release_assembly,
@@ -278,10 +312,44 @@ _QUEUES = {
 }
 
 
+def lane(
+    step: StepName,
+    run_kind: str,
+    producers: str | Sequence[str],
+) -> tuple[str, tuple[str, ...]]:
+    """Validate an explicit consumer lane of a local queue step.
+
+    Args:
+        step: ``text`` or ``assembly``.
+        run_kind: ``generation`` or ``uniq``.
+        producers: Comma-separated string of the deployment or a sequence.
+
+    Returns:
+        The run kind and the producer tuple of the lane.
+
+    Raises:
+        ValueError: The step is not a local queue, the run kind is unknown or
+            the producers do not exactly match that lane.
+    """
+    selected_step = StepName(step)
+    if selected_step not in (StepName.TEXT, StepName.ASSEMBLY):
+        raise ValueError(f"шаг {selected_step.value!r} не является локальной очередью")
+    kind = str(run_kind)
+    allowed = LANE_PRODUCERS.get(kind)
+    if allowed is None:
+        raise ValueError(f"неизвестный run_kind очереди: {kind!r}")
+    selected = _producers(producers)
+    if selected != allowed:
+        raise ValueError(f"продюсеры {selected!r} не принадлежат линии {kind!r}")
+    return kind, selected
+
+
 def tick(
     connection: Connection,
     *,
     step: StepName,
+    run_kind: str,
+    producers: str | Sequence[str],
     data_dir: Path,
     output_dir: Path,
     config: GeneratorConfig,
@@ -290,11 +358,13 @@ def tick(
     handler: ItemHandler,
     uniq_output_dir: Path | None = None,
 ) -> TickReport:
-    """Process one pass of a local queue and record the guard outcomes.
+    """Process one pass of a local queue lane and record the guard outcomes.
 
     Args:
         connection: Open connection to the operational database.
         step: ``text`` or ``assembly``.
+        run_kind: ``generation`` or ``uniq`` lane of the consumer.
+        producers: Producers of the lane; the deployment passes a string.
         data_dir: Root ``app_data`` directory with profiles.
         output_dir: Root of generated runs.
         config: Global generator goal and threshold for missing settings rows.
@@ -307,8 +377,16 @@ def tick(
         Counters of the tick and the profiles whose guard tripped.
 
     Raises:
-        ValueError: The step is not a local queue step.
+        ValueError: The step, run kind or producer set is not a known lane.
     """
+    kind, selected = lane(step, run_kind, producers)
+    profiles, text_profiles = _lane_profiles(
+        connection,
+        data_dir=data_dir,
+        step=step,
+        run_kind=kind,
+        producers=selected,
+    )
     return generator_queue.tick(
         connection,
         step=step,
@@ -318,27 +396,243 @@ def tick(
         now=now,
         scheduled=scheduled,
         handler=handler,
-        ops=_queue_ops(step),
+        ops=_queue_ops(
+            step,
+            kind,
+            selected,
+            profiles=profiles,
+            text_profiles=text_profiles,
+        ),
         uniq_output_dir=uniq_output_dir,
     )
 
 
-def _queue_ops(step: StepName) -> generator_queue._QueueOps:
-    """Bind the database operations of one local step."""
+def _producers(value: str | Sequence[str]) -> tuple[str, ...]:
+    """Return a deployment string or a sequence as a producer tuple."""
+    parts = value.split(",") if isinstance(value, str) else value
+    return tuple(dict.fromkeys(str(part).strip() for part in parts if str(part).strip()))
+
+
+def _lane_profiles(
+    connection: Connection,
+    *,
+    data_dir: Path,
+    step: StepName,
+    run_kind: str,
+    producers: Sequence[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return applicable profiles and the subset with a ``text`` block.
+
+    A profile that disappeared from the registry has no readable pipeline.
+    Its queue rows are added to the applicable set, so the tick fails them
+    with a reason instead of leaving them invisible.
+    """
+    from content_factory.services.profiles.registry import list_profiles
+
+    registry = list_profiles(data_dir)
+    known = {profile.id: profile for profile in registry}
+    lane_profiles = {
+        profile.id: profile for profile in registry if _in_lane(profile.method, run_kind)
+    }
+    applicable = {
+        profile.id for profile in lane_profiles.values() if is_applicable(step, profile.pipeline)
+    }
+    queued = set(
+        generator_runs.list_lane_profiles(
+            connection,
+            _QUEUE_STATUSES[step],
+            run_kind=run_kind,
+            producers=producers,
+        )
+    )
+    unknown = queued - known.keys()
+    text_profiles = {
+        profile.id for profile in lane_profiles.values() if PipelineBlock.TEXT in profile.pipeline
+    }
+    return tuple(sorted(applicable | unknown)), tuple(sorted(text_profiles))
+
+
+def _in_lane(method: ProductionMethod, run_kind: str) -> bool:
+    """Return whether a profile method belongs to the run kind."""
+    uniqueization = method is ProductionMethod.UNIQUEIZATION
+    return uniqueization if run_kind == RUN_KIND_UNIQ else not uniqueization
+
+
+_QUEUE_STATUSES = {
+    StepName.TEXT: (generator_runs.DOWNLOADED,),
+    StepName.ASSEMBLY: (generator_runs.DOWNLOADED, generator_runs.TEXT_READY),
+}
+
+
+def _queue_ops(
+    step: StepName,
+    run_kind: str,
+    producers: Sequence[str],
+    *,
+    profiles: Sequence[str] = (),
+    text_profiles: Sequence[str] = (),
+) -> generator_queue._QueueOps:
+    """Bind the database operations of one lane and local step."""
     from content_factory.services.steps.service import record_tick
 
-    spec = _QUEUES.get(step)
+    spec = _QUEUES.get((run_kind, step))
     if spec is None:
-        raise ValueError(f"шаг {step.value!r} не является локальной очередью")
+        raise ValueError(f"шаг {step.value!r} линии {run_kind!r} не является очередью")
+    selected = tuple(producers)
+    if selected != spec.producers:
+        raise ValueError(f"продюсеры {selected!r} не принадлежат линии {run_kind!r}")
+    applicable = tuple(dict.fromkeys(profiles))
+    text_ready = frozenset(text_profiles)
+    text_lane = tuple(profile for profile in applicable if profile in text_ready)
+    plain_lane = tuple(profile for profile in applicable if profile not in text_ready)
+
+    def claim(
+        connection: Connection,
+        *,
+        run_id: str,
+        profile: str,
+        file: str,
+        now: str,
+    ) -> bool:
+        if step is StepName.TEXT:
+            return generator_runs.claim_text(
+                connection,
+                run_id=run_id,
+                profile=profile,
+                file=file,
+                now=now,
+                run_kind=run_kind,
+                producers=selected,
+                profiles=applicable,
+            )
+        return generator_runs.claim_assembly(
+            connection,
+            run_id=run_id,
+            profile=profile,
+            file=file,
+            now=now,
+            run_kind=run_kind,
+            producers=selected,
+            profiles=applicable,
+            text_ready=profile in text_ready,
+        )
+
+    def release(
+        connection: Connection,
+        *,
+        run_id: str,
+        profile: str,
+        file: str,
+        error: str,
+        now: str,
+    ) -> bool:
+        if step is StepName.TEXT:
+            return generator_runs.release_text(
+                connection,
+                run_id=run_id,
+                profile=profile,
+                file=file,
+                error=error,
+                now=now,
+            )
+        return generator_runs.release_assembly(
+            connection,
+            run_id=run_id,
+            profile=profile,
+            file=file,
+            error=error,
+            now=now,
+            text_ready=profile in text_ready,
+        )
+
+    def release_stale(
+        connection: Connection,
+        *,
+        now: str,
+        stale_before: str,
+        error: str,
+    ) -> int:
+        return generator_runs.release_stale(
+            connection,
+            now=now,
+            stale_before=stale_before,
+            error=error,
+            run_kind=run_kind,
+            producers=selected,
+            profiles=applicable,
+            text_profiles=tuple(text_ready),
+        )
+
+    def list_profiles(connection: Connection, statuses: Sequence[str]) -> list[str]:
+        if step is StepName.TEXT:
+            return generator_runs.list_profiles_by_status(
+                connection,
+                statuses,
+                run_kind=run_kind,
+                producers=selected,
+                profiles=applicable,
+            )
+        found = set(
+            generator_runs.list_profiles_by_status(
+                connection,
+                generator_runs.TEXT_READY,
+                run_kind=run_kind,
+                producers=selected,
+                profiles=text_lane,
+            )
+        )
+        found.update(
+            generator_runs.list_profiles_by_status(
+                connection,
+                (generator_runs.DOWNLOADED, generator_runs.TEXT_READY),
+                run_kind=run_kind,
+                producers=selected,
+                profiles=plain_lane,
+            )
+        )
+        return sorted(found)
+
+    def list_rows(
+        connection: Connection,
+        statuses: Sequence[str],
+        limit: int,
+        *,
+        profile: str | None = None,
+    ) -> Sequence[generator_runs.GeneratorItemRow]:
+        if step is StepName.ASSEMBLY and profile is not None:
+            statuses = (
+                (generator_runs.TEXT_READY,)
+                if profile in text_ready
+                else (generator_runs.DOWNLOADED, generator_runs.TEXT_READY)
+            )
+        return generator_runs.list_by_status(
+            connection,
+            statuses,
+            limit,
+            profile=profile,
+            run_kind=run_kind,
+            producers=selected,
+            profiles=applicable,
+        )
+
+    def list_orphans(
+        connection: Connection, limit: int
+    ) -> Sequence[generator_runs.GeneratorItemRow]:
+        return generator_runs.list_orphan_items(connection, limit=limit)
+
     return generator_queue._QueueOps(
+        run_kind=run_kind,
+        producers=selected,
+        step=step,
         queued=spec.queued,
-        claim=spec.claim,
+        claim=claim,
         mark=spec.mark,
-        release=spec.release,
+        release=release,
         mark_failed=generator_runs.mark_failed,
-        release_stale=generator_runs.release_stale,
-        list_profiles=generator_runs.list_profiles_by_status,
-        list_rows=generator_runs.list_by_status,
+        release_stale=release_stale,
+        list_profiles=list_profiles,
+        list_rows=list_rows,
+        list_orphans=list_orphans,
         step_settings=get_step_settings,
         record_tick=record_tick,
     )

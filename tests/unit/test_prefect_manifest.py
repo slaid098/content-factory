@@ -106,3 +106,52 @@ def test_uniq_qc_is_scheduled_and_runs_alone() -> None:
         }
     ]
     assert "schedules" not in _deployment("uniq_shadow")
+
+
+def test_text_and_assembly_deployments_pass_an_explicit_lane() -> None:
+    deployments = {
+        "text_batch": (
+            "src/content_factory/flows/text_batch/flow.py:text_batch",
+            "generation",
+            "vast,script,card",
+            "text",
+        ),
+        "uniq_text_batch": (
+            "src/content_factory/flows/text_batch/flow.py:text_batch",
+            "uniq",
+            "uniq",
+            "text",
+        ),
+        "assembly_batch": (
+            "src/content_factory/flows/assembly_batch/flow.py:assembly_batch",
+            "generation",
+            "vast,script,card",
+            "assembly",
+        ),
+        "uniq_assembly_batch": (
+            "src/content_factory/flows/assembly_batch/flow.py:assembly_batch",
+            "uniq",
+            "uniq",
+            "assembly",
+        ),
+    }
+
+    for name, (entrypoint, run_kind, producers, step) in deployments.items():
+        deployment = _deployment(name)
+
+        assert deployment["entrypoint"] == entrypoint
+        assert deployment["work_pool"]["name"] == "content-factory"
+        assert deployment["concurrency_limit"] == 1
+        assert deployment["parameters"] == {
+            "run_kind": run_kind,
+            "producers": producers,
+            "step": step,
+        }
+        assert deployment["schedules"] == [
+            {
+                "slug": "every-10-minutes",
+                "cron": "*/10 * * * *",
+                "timezone": "UTC",
+                "active": True,
+            }
+        ]

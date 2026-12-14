@@ -214,7 +214,7 @@ def test_no_text_pipeline_reaches_stock_after_assembly(
     monkeypatch.setattr(postprocess.overlay, "mix_music", mix_music)
     monkeypatch.setattr(postprocess.qa, "check_video", check)
 
-    assert assembly_batch.fn(scheduled_tick=False) == "done:1"
+    assert assembly_batch.fn("generation", "vast,script,card", scheduled_tick=False) == "done:1"
 
     run_dir = profile_run_dir(
         tmp_path / "generated",

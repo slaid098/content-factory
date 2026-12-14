@@ -60,11 +60,12 @@ def _run_all(
     randomizer: random.Random,
     data_root: Path,
     journal: RunJournal | None = None,
-) -> tuple[list[Path], int, int]:
+) -> tuple[list[Path], int, int, int]:
     """Write one report per profile, produce its sources and count the outcomes."""
     run_dirs: list[Path] = []
     generated = 0
     failed = 0
+    retry = 0
     for (profile, items), layer in zip(prepared, layers, strict=True):
         slug = profiles.profile_slug(profile)
         run_dir = profile_run_dir(config.output_dir, profile.language, slug, run_id)
@@ -100,7 +101,8 @@ def _run_all(
         )
         generated += report.totals.generated
         failed += report.totals.failed
-    return run_dirs, generated, failed
+        retry += sum(1 for item in report.items if item.status is RunStatus.RETRY)
+    return run_dirs, generated, failed, retry
 
 
 def _produce_safely(

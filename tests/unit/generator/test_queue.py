@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.unit.generator.helpers import make_profile
+from tests.unit.generator.helpers import make_profile, make_uniq_profile
 
 from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR
 from content_factory.db import generator_runs
@@ -16,7 +16,12 @@ from content_factory.db.steps import get_settings, get_state, upsert_settings
 from content_factory.exceptions.generator import ProfileError, QaError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.database.port import Connection
-from content_factory.schemas.generator.journal import JournalPlanItem
+from content_factory.schemas.generator.journal import (
+    GENERATION_PRODUCERS,
+    RUN_KIND_GENERATION,
+    RUN_KIND_UNIQ,
+    JournalPlanItem,
+)
 from content_factory.schemas.steps.settings import (
     StepMode,
     StepName,
@@ -28,8 +33,15 @@ from content_factory.utils.run_id import profile_run_dir
 
 _PROFILE = "dating/profile_2"
 _RUN_ID = "20260101T000000Z"
+_UNIQ_PROFILE = "uniq/shorts_ru"
+_UNIQ_RUN = "20260102T000000Z"
 _NOW = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
 _CONFIG = GeneratorConfig(target=20, refill_at=2)
+_LANE = {
+    "run_kind": RUN_KIND_GENERATION,
+    "producers": GENERATION_PRODUCERS,
+    "profiles": (_PROFILE,),
+}
 
 
 def _settings(
@@ -118,9 +130,13 @@ def _seed(
 
 
 def _rows(tmp_path: Path) -> list[generator_runs.GeneratorItemRow]:
+    return _rows_of(tmp_path, _RUN_ID)
+
+
+def _rows_of(tmp_path: Path, run_id: str) -> list[generator_runs.GeneratorItemRow]:
     connection = _connect(tmp_path)
     try:
-        return generator_runs.list_items(connection, _RUN_ID)
+        return generator_runs.list_items(connection, run_id)
     finally:
         connection.close()
 
@@ -134,6 +150,7 @@ def _text_ready(tmp_path: Path, file: str = "a.mp4") -> None:
             profile=_PROFILE,
             file=file,
             now=_NOW.isoformat(),
+            **_LANE,
         )
         generator_runs.mark_text_ready(
             connection,
@@ -151,6 +168,8 @@ def _tick(
     tmp_path: Path,
     *,
     step: StepName = StepName.TEXT,
+    run_kind: str = RUN_KIND_GENERATION,
+    producers: str | tuple[str, ...] = GENERATION_PRODUCERS,
     scheduled: bool = True,
     handler: queue.ItemHandler | None = None,
 ) -> queue.TickReport:
@@ -159,8 +178,11 @@ def _tick(
         return service.tick(
             connection,
             step=step,
+            run_kind=run_kind,
+            producers=producers,
             data_dir=tmp_path,
             output_dir=tmp_path / "generated",
+            uniq_output_dir=tmp_path / "uniq",
             config=_CONFIG,
             now=_NOW,
             scheduled=scheduled,
@@ -168,6 +190,95 @@ def _tick(
         )
     finally:
         connection.close()
+
+
+def _seed_uniq(tmp_path: Path, file: str = "u.mp4") -> None:
+    """Insert one downloaded item of the uniq lane and its profile."""
+    make_uniq_profile(tmp_path / PROFILES_DIR, text=True)
+    connection = _connect(tmp_path)
+    try:
+        generator_runs.insert_run(
+            connection,
+            run_id=_UNIQ_RUN,
+            profiles=(_UNIQ_PROFILE,),
+            count=1,
+            content_type="video",
+            now=_NOW.isoformat(),
+            run_kind=RUN_KIND_UNIQ,
+        )
+        generator_runs.insert_plan(
+            connection,
+            _UNIQ_RUN,
+            (
+                JournalPlanItem(
+                    profile=_UNIQ_PROFILE,
+                    file=file,
+                    producer="uniq",
+                    type="video",
+                    frames=119,
+                ),
+            ),
+            _NOW.isoformat(),
+        )
+        path = (
+            profile_run_dir(tmp_path / "uniq", "ru", "uniq_shorts_ru", _UNIQ_RUN) / "source" / file
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"video")
+        generator_runs.mark_downloaded(
+            connection,
+            run_id=_UNIQ_RUN,
+            profile=_UNIQ_PROFILE,
+            file=file,
+            source_path=str(path),
+            now=_NOW.isoformat(),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def test_generation_tick_never_takes_uniq_rows(tmp_path: Path) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path)
+    _seed_uniq(tmp_path)
+
+    report = _tick(tmp_path)
+
+    assert (report.claimed, report.advanced) == (1, 1)
+    uniq_row = _rows_of(tmp_path, _UNIQ_RUN)[0]
+    assert uniq_row.status == generator_runs.DOWNLOADED
+
+
+def test_uniq_tick_never_takes_generation_rows(tmp_path: Path) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path)
+    _seed_uniq(tmp_path)
+
+    report = _tick(tmp_path, run_kind=RUN_KIND_UNIQ, producers=("uniq",))
+
+    assert (report.claimed, report.advanced) == (1, 1)
+    assert _rows(tmp_path)[0].status == generator_runs.DOWNLOADED
+    uniq_row = _rows_of(tmp_path, _UNIQ_RUN)[0]
+    assert uniq_row.status == generator_runs.TEXT_READY
+
+
+def test_uniq_tick_output_dir_picks_the_uniq_root(tmp_path: Path) -> None:
+    _seed_uniq(tmp_path)
+    calls: list[Path] = []
+
+    def handler(profile: Any, item: Any, run_dir: Path) -> None:
+        del profile, item
+        calls.append(run_dir)
+
+    _tick(
+        tmp_path,
+        run_kind=RUN_KIND_UNIQ,
+        producers=("uniq",),
+        handler=handler,
+    )
+
+    assert calls == [profile_run_dir(tmp_path / "uniq", "ru", "uniq_shorts_ru", _UNIQ_RUN)]
 
 
 def test_text_tick_writes_the_text_and_moves_the_item(tmp_path: Path) -> None:
@@ -204,6 +315,37 @@ def test_assembly_tick_records_the_final_path(tmp_path: Path) -> None:
     row = _rows(tmp_path)[0]
     assert row.status == generator_runs.ITEM_DONE
     assert row.final_path == str(_run_dir(tmp_path) / "final" / "a.mp4")
+
+
+def test_assembly_tick_of_a_text_profile_skips_downloaded_items(tmp_path: Path) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path, ("a.mp4", "b.mp4"))
+    _text_ready(tmp_path, "b.mp4")
+    connection = _connect(tmp_path)
+    try:
+        upsert_settings(
+            connection,
+            _settings(StepName.ASSEMBLY, limit=1),
+            _NOW.isoformat(),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    calls: list[str] = []
+
+    def handler(profile: Any, item: Any, run_dir: Path) -> Path:
+        del profile
+        calls.append(item.file)
+        return run_dir / "final" / item.file
+
+    report = _tick(tmp_path, step=StepName.ASSEMBLY, handler=handler)
+
+    assert calls == ["b.mp4"]
+    assert report.code() == "done:1"
+    assert {row.file: row.status for row in _rows(tmp_path)} == {
+        "a.mp4": generator_runs.DOWNLOADED,
+        "b.mp4": generator_runs.ITEM_DONE,
+    }
 
 
 def test_scheduled_tick_skips_a_manual_profile(tmp_path: Path) -> None:
@@ -360,6 +502,7 @@ def _advance_to(connection: Connection, status: str, tmp_path: Path) -> None:
         profile=_PROFILE,
         file="a.mp4",
         now=now,
+        **_LANE,
     )
     if status == generator_runs.TEXT_RUNNING:
         return
@@ -378,6 +521,7 @@ def _advance_to(connection: Connection, status: str, tmp_path: Path) -> None:
         profile=_PROFILE,
         file="a.mp4",
         now=now,
+        **_LANE,
     )
     if status == generator_runs.ASSEMBLING:
         return
@@ -555,6 +699,7 @@ def test_stale_claims_are_released_before_listing(tmp_path: Path) -> None:
             profile=_PROFILE,
             file="a.mp4",
             now="2025-01-01T00:00:00+00:00",
+            **_LANE,
         )
         connection.commit()
     finally:
