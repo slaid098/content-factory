@@ -10,7 +10,6 @@ from typing import Protocol
 from loguru import logger
 
 from content_factory.config.settings import GeneratorSettings
-from content_factory.db import generator_runs
 from content_factory.exceptions.generator import GeneratorError
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.generator.journal import RunJournal
@@ -74,6 +73,7 @@ def resume_local(
     terminal_statuses: Sequence[str],
     done_statuses: Sequence[str],
     postprocessing_status: str,
+    downloaded_status: str,
 ) -> None:
     """Finish local sources without renting a server or repeating text.
 
@@ -95,6 +95,7 @@ def resume_local(
         terminal_statuses: Item statuses that need no resume work.
         done_statuses: Statuses whose source is already journaled.
         postprocessing_status: Legacy status of a photo pair left half-published.
+        downloaded_status: Journal status of a source waiting for text.
     """
     local = [row for row in rows if row.producer != production.VAST_PRODUCER]
     if not local:
@@ -103,8 +104,6 @@ def resume_local(
     run_dir = profile_run_dir(
         settings.output_dir, profile.language, profile_slug(profile), run.run_id
     )
-    script = ScriptProducer()
-    card = production.card_producer()
     for row in local:
         if row.status in terminal_statuses:
             continue
@@ -112,40 +111,23 @@ def resume_local(
             _finish_legacy_photo(profile, row, run_dir, data_dir, journal)
             continue
         if row.source_path:
-            source_present = Path(row.source_path).is_file()
-            if not source_present and PipelineBlock.TEXT not in profile.pipeline:
-                error = MissingSource(f"исходник не найден: {row.source_path}")
-                logger.bind(
-                    file=row.file,
-                    error=str(error),
-                    error_type=type(error).__name__,
-                ).warning("Исходник без text-блока потерян — item помечен failed")
-                journal.failed(run.run_id, row.profile, row.file, str(error))
-                continue
-            text_ready = PipelineBlock.TEXT not in profile.pipeline and source_present
-            if row.status not in done_statuses:
-                journal.downloaded(
-                    run.run_id,
-                    row.profile,
-                    row.file,
-                    row.source_path,
-                    text_ready=text_ready,
-                )
-            elif row.status == generator_runs.DOWNLOADED and text_ready:
-                journal.downloaded(
-                    run.run_id,
-                    row.profile,
-                    row.file,
-                    row.source_path,
-                    text_ready=True,
-                )
-            if row.type == ContentType.VIDEO.value:
-                advance_cursor(profile, settings.output_dir, run.run_id, row.look_id)
+            _resume_source(
+                profile,
+                row,
+                run,
+                run_dir,
+                settings,
+                journal,
+                advance_cursor,
+                done_statuses,
+                downloaded_status,
+                row.source_path or "",
+            )
             continue
         if row.type == ContentType.VIDEO.value:
             if row.producer != production.SCRIPT_PRODUCER:
                 continue
-            produced = script.produce_one(
+            produced = ScriptProducer().produce_one(
                 profile,
                 row.file,
                 run_dir,
@@ -161,7 +143,55 @@ def resume_local(
             # No background is a valid finished source: assembly draws the
             # opaque canvas of the profile.
             continue
-        card.produce_one(profile, row.file, run_dir, context)
+        production.card_producer().produce_one(profile, row.file, run_dir, context)
+
+
+def _resume_source(
+    profile: _Profile,
+    row: _Item,
+    run: _Run,
+    run_dir: Path,
+    settings: GeneratorSettings,
+    journal: RunJournal,
+    advance_cursor: _AdvanceCursor,
+    done_statuses: Sequence[str],
+    downloaded_status: str,
+    source_path: str,
+) -> None:
+    """Journal a recorded source, or fail it when its file disappeared.
+
+    A text pipeline waits for the text step; a pipeline without a ``text``
+    block moves the source straight to the assembly queue.
+    """
+    source_present = Path(source_path).is_file()
+    if not source_present and PipelineBlock.TEXT not in profile.pipeline:
+        error = MissingSource(f"исходник не найден: {source_path}")
+        logger.bind(
+            file=row.file,
+            error=str(error),
+            error_type=type(error).__name__,
+        ).warning("Исходник без text-блока потерян — item помечен failed")
+        journal.failed(run.run_id, row.profile, row.file, str(error))
+        return
+    text_ready = PipelineBlock.TEXT not in profile.pipeline and source_present
+    if row.status not in done_statuses:
+        journal.downloaded(
+            run.run_id,
+            row.profile,
+            row.file,
+            source_path,
+            text_ready=text_ready,
+        )
+    elif row.status == downloaded_status and text_ready:
+        journal.downloaded(
+            run.run_id,
+            row.profile,
+            row.file,
+            source_path,
+            text_ready=True,
+        )
+    if row.type == ContentType.VIDEO.value:
+        advance_cursor(profile, settings.output_dir, run.run_id, row.look_id)
 
 
 def _finish_legacy_photo(

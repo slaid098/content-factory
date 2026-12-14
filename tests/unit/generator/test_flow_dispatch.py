@@ -18,7 +18,6 @@ from content_factory.db import generator_runs
 from content_factory.db.connection import connect
 from content_factory.db.run_journal import RunJournalWriter as journal_type
 from content_factory.exceptions.generator import GeneratorError, ProfileError
-from content_factory.flows.generate_batch import flow as generate_flow
 from content_factory.flows.generate_batch.flow import generate_batch
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.content.delivery import ContentType
@@ -31,7 +30,7 @@ from content_factory.schemas.generator.pipeline import (
 from content_factory.schemas.generator.queue import TickReport
 from content_factory.schemas.steps.settings import StepName
 from content_factory.services.generator import load_profile, service
-from content_factory.services.production import registry
+from content_factory.services.production import filter_recipe, registry
 
 _ENV_NAMES = (
     "OPENAI_API_KEY",
@@ -561,4 +560,4 @@ def test_filtered_layer_with_an_input_of_another_type_is_rejected() -> None:
     )
 
     with pytest.raises(ProfileError, match="другого типа"):
-        generate_flow._filter_recipe("dating/profile_2", layers, ContentType.PHOTO)
+        filter_recipe("dating/profile_2", layers, ContentType.PHOTO)

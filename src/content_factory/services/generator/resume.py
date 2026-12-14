@@ -245,6 +245,7 @@ def _resume_content(
             terminal_statuses=generator_runs.TERMINAL_ITEM_STATUSES,
             done_statuses=generator_runs.GENERATION_DONE_STATUSES,
             postprocessing_status=generator_runs.POSTPROCESSING,
+            downloaded_status=generator_runs.DOWNLOADED,
         )
         _resume_videos(
             connection,

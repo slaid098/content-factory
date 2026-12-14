@@ -42,7 +42,7 @@ from content_factory.schemas.steps.settings import (
 from content_factory.services.notify.service import send_critical
 from content_factory.services.profiles import get_profile, list_profiles
 from content_factory.services.steps.guard import evaluate
-from content_factory.services.steps.pause import pause, pause_step
+from content_factory.services.steps.pause import pause, pause_step, reset, reset_mode, set_mode
 from content_factory.utils.storage import log_storage_failure
 
 
@@ -85,72 +85,6 @@ def record_tick(
             settings.profile_id,
         )
         return TripVerdict()
-
-
-def set_mode(
-    connection: Connection,
-    profile_id: str,
-    step: StepName,
-    mode: StepMode,
-    *,
-    config: GeneratorConfig,
-    now: datetime,
-) -> StepSettings:
-    """Switch the mode of one profile and step and keep its other settings.
-
-    Args:
-        connection: Open connection to the operational database.
-        profile_id: Profile identifier such as ``dating/profile_2``.
-        step: Production step whose mode changes.
-        mode: New mode.
-        config: Global generator goal and threshold for a missing row.
-        now: Moment of the change.
-
-    Returns:
-        The effective settings after the change.
-    """
-    current = read_settings(connection, profile_id, step, config)
-    updated = replace(current, mode=mode)
-    upsert_settings(connection, updated, now.isoformat())
-    connection.commit()
-    return updated
-
-
-def reset(
-    connection: Connection,
-    profile_id: str,
-    step: StepName,
-    *,
-    config: GeneratorConfig,
-    now: datetime,
-) -> StepSettings:
-    """Clear the guard counters and restore the default mode of the step.
-
-    Generation returns to ``auto``. The uniq canary returns to ``manual``:
-    reset is the documented rollback after a trip and must not restart a paid
-    external render by itself.
-
-    Args:
-        connection: Open connection to the operational database.
-        profile_id: Profile identifier such as ``dating/profile_2``.
-        step: Production step to reset.
-        config: Global generator goal and threshold for a missing row.
-        now: Moment of the change.
-
-    Returns:
-        The effective settings after the reset; the state is empty.
-    """
-    current = read_settings(connection, profile_id, step, config)
-    updated = replace(current, mode=_reset_mode(step))
-    upsert_settings(connection, updated, now.isoformat())
-    reset_state(connection, profile_id, step)
-    connection.commit()
-    return updated
-
-
-def _reset_mode(step: StepName) -> StepMode:
-    """Return the mode a reset restores for one step."""
-    return StepMode.MANUAL if step is StepName.UNIQ else StepMode.AUTO
 
 
 def list_step_views(
@@ -368,7 +302,7 @@ def reset_profile(
         views: list[StepView] = []
         for step in steps:
             current = read_settings(connection, profile_id, step, config)
-            updated = replace(current, mode=_reset_mode(step))
+            updated = replace(current, mode=reset_mode(step))
             upsert_settings(connection, updated, moment.isoformat())
             reset_state(connection, profile_id, step)
             views.append(_view(updated, get_state(connection, profile_id, step)))

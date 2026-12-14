@@ -14,14 +14,15 @@ type and method pair.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
 from typing import Any
 
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.generator.pipeline import Layer, artifact_kind
+from content_factory.schemas.profiles.recipe import ProfileRecipe
 from content_factory.schemas.profiles.registry import (
     ProductionMethod,
+    ProfileIdentity,
     ProfileType,
     content_type_of,
 )
@@ -44,15 +45,6 @@ _PRODUCERS: Mapping[tuple[ProfileType, ProductionMethod], frozenset[str]] = {
 _ENGINE_KEYS = frozenset(
     {"effects", "filter_graph", "opacity", "params", "ranges", "recipe_version", "seed"}
 )
-
-
-@dataclass(frozen=True, slots=True)
-class ProfileRecipe:
-    """Validated production recipe together with the profile identity."""
-
-    layers: tuple[Layer, ...]
-    profile_type: ProfileType
-    method: ProductionMethod
 
 
 def read_recipe(data: Mapping[str, Any], name: str) -> ProfileRecipe:
@@ -103,46 +95,75 @@ def read_recipe(data: Mapping[str, Any], name: str) -> ProfileRecipe:
     layers: list[Layer] = []
     seen: set[str] = set()
     for index, item in enumerate(raw, start=1):
-        if not isinstance(item, dict):
-            raise ProfileError(f"шаг production {index} в профиле {name} должен быть словарём")
-        _reject_engine_keys(item, name, f"шага production {index}")
-        producer = str(item.get("producer") or "").strip()
-        if not producer:
-            raise ProfileError(f"у шага production {index} в профиле {name} нет producer")
-        if producer == registry.UNIQ_PRODUCER:
-            raise ProfileError(
-                f"producer {producer!r} в профиле {name} — независимый шаг: "
-                "его нельзя объявлять в production"
-            )
-        if producer in seen:
-            raise ProfileError(f"повтор producer {producer!r} в production профиля {name}")
-        if producer not in allowed_producers:
-            allowed = ", ".join(sorted(allowed_producers))
-            raise ProfileError(
-                f"неизвестный producer {producer!r} в профиле {name} для "
-                f"{identity.profile_type.value}/{identity.method.value}: допустимы {allowed}"
-            )
-        engine = registry.resolve(producer)
-        content_type = _content_type(item.get("type"), name, expected_type)
-        output = artifact_kind(content_type)
-        if output not in engine.supported_outputs:
-            supported = ", ".join(sorted(kind.value for kind in engine.supported_outputs))
-            raise ProfileError(
-                f"producer {producer!r} в профиле {name} не производит "
-                f"type={content_type.value!r}: поддержаны {supported}"
-            )
-        seen.add(producer)
         layers.append(
-            Layer(
-                name=producer,
-                producer=producer,
-                inputs=(),
-                output=output,
-                checks=_qa_names(item.get("qa"), name, index, allowed_qa, content_type),
+            _read_layer(
+                item,
+                index,
+                name,
+                identity,
+                allowed_producers,
+                expected_type,
+                allowed_qa,
+                seen,
             )
         )
     return ProfileRecipe(
         layers=tuple(layers), profile_type=identity.profile_type, method=identity.method
+    )
+
+
+def _read_layer(
+    item: object,
+    index: int,
+    name: str,
+    identity: ProfileIdentity,
+    allowed_producers: frozenset[str],
+    expected_type: ContentType,
+    allowed_qa: tuple[str, ...],
+    seen: set[str],
+) -> Layer:
+    """Validate one ``production`` step and build its layer.
+
+    Raises:
+        ProfileError: The step is not a mapping, repeats the previous one,
+            names an engine key, an unknown producer or a producer that does
+            not match the profile type, or declares an unfit QA check.
+    """
+    if not isinstance(item, dict):
+        raise ProfileError(f"шаг production {index} в профиле {name} должен быть словарём")
+    _reject_engine_keys(item, name, f"шага production {index}")
+    producer = str(item.get("producer") or "").strip()
+    if not producer:
+        raise ProfileError(f"у шага production {index} в профиле {name} нет producer")
+    if producer == registry.UNIQ_PRODUCER:
+        raise ProfileError(
+            f"producer {producer!r} в профиле {name} — независимый шаг: "
+            "его нельзя объявлять в production"
+        )
+    if producer in seen:
+        raise ProfileError(f"повтор producer {producer!r} в production профиля {name}")
+    if producer not in allowed_producers:
+        allowed = ", ".join(sorted(allowed_producers))
+        raise ProfileError(
+            f"неизвестный producer {producer!r} в профиле {name} для "
+            f"{identity.profile_type.value}/{identity.method.value}: допустимы {allowed}"
+        )
+    engine = registry.resolve(producer)
+    content_type = _content_type(item.get("type"), name, expected_type)
+    output = artifact_kind(content_type)
+    if output not in engine.supported_outputs:
+        supported = ", ".join(sorted(kind.value for kind in engine.supported_outputs))
+        raise ProfileError(
+            f"producer {producer!r} в профиле {name} не производит "
+            f"type={content_type.value!r}: поддержаны {supported}"
+        )
+    seen.add(producer)
+    return Layer(
+        name=producer,
+        producer=producer,
+        inputs=(),
+        output=output,
+        checks=_qa_names(item.get("qa"), name, index, allowed_qa, content_type),
     )
 
 

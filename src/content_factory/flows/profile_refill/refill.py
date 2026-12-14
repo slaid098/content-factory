@@ -30,21 +30,23 @@ from content_factory.schemas.profiles.registry import (
     ProductionMethod,
     ProfileInfo,
 )
-from content_factory.schemas.steps.settings import StepName, TickOutcome
+from content_factory.schemas.steps.settings import StepName, StepSettings, TickOutcome
 from content_factory.services.profiles import decide_refill
 from content_factory.services.stock import sync_stock
 
 
-def run_tick(
+def _tick_inputs(
     connection: Connection,
-    settings: Settings,
-    profiles: Iterable[ProfileInfo],
+    profiles: tuple[ProfileInfo, ...],
     config: GeneratorConfig,
-    starter: Callable[[str, int, ContentType], None] | None,
-    uniq_starter: Callable[[str, int], None] | None,
-) -> str:
-    """Run one refill tick and return the combined outcome code."""
-    profiles = tuple(profiles)
+) -> tuple[
+    dict[str, StepSettings],
+    dict[str, StepSettings],
+    tuple[ProfileInfo, ...],
+    tuple[StepSettings, ...],
+    tuple[StepSettings, ...],
+]:
+    """Load the settings and select the generation and uniq participants."""
     step_settings = list_settings(
         connection,
         (profile.id for profile in profiles),
@@ -63,8 +65,28 @@ def run_tick(
         if profile.method in (ProductionMethod.GENERATION, ProductionMethod.PROGRAMMATIC)
         and PipelineBlock.GENERATION in profile.pipeline
     )
-    gen_participants = participants(generation, step_settings)
-    canaries = uniq_candidates(profiles, uniq_settings)
+    return (
+        step_settings,
+        uniq_settings,
+        generation,
+        participants(generation, step_settings),
+        uniq_candidates(profiles, uniq_settings),
+    )
+
+
+def run_tick(
+    connection: Connection,
+    settings: Settings,
+    profiles: Iterable[ProfileInfo],
+    config: GeneratorConfig,
+    starter: Callable[[str, int, ContentType], None] | None,
+    uniq_starter: Callable[[str, int], None] | None,
+) -> str:
+    """Run one refill tick and return the combined outcome code."""
+    profiles = tuple(profiles)
+    step_settings, uniq_settings, generation, gen_participants, canaries = _tick_inputs(
+        connection, profiles, config
+    )
     now = datetime.now(UTC)
     if not gen_participants and not canaries:
         record_all(

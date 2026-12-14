@@ -1,9 +1,10 @@
-"""Pause of one production step with an observable reason.
+"""Pause and mode changes of one production step.
 
 A pause is not a guard trip: the counters stay as they are, but the pair moves
 to ``manual`` and its trip reason names the incompatibility. The caller still
 gets the critical alert of a stopped step, so a blocked step is not a silent
-idle.
+idle. Mode and reset writes live here with the pause: all three are one-row
+adapters over the step settings and state.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from content_factory.constants import DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
 from content_factory.db.steps import get_settings as read_settings
-from content_factory.db.steps import get_state, upsert_settings, upsert_state
+from content_factory.db.steps import get_state, reset_state, upsert_settings, upsert_state
 from content_factory.exceptions.errors import ProfileStorageError
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
@@ -134,4 +135,70 @@ def pause_step(
     return _view(updated, state)
 
 
-__all__ = ["pause", "pause_step"]
+def set_mode(
+    connection: Connection,
+    profile_id: str,
+    step: StepName,
+    mode: StepMode,
+    *,
+    config: GeneratorConfig,
+    now: datetime,
+) -> StepSettings:
+    """Switch the mode of one profile and step and keep its other settings.
+
+    Args:
+        connection: Open connection to the operational database.
+        profile_id: Profile identifier such as ``dating/profile_2``.
+        step: Production step whose mode changes.
+        mode: New mode.
+        config: Global generator goal and threshold for a missing row.
+        now: Moment of the change.
+
+    Returns:
+        The effective settings after the change.
+    """
+    current = read_settings(connection, profile_id, step, config)
+    updated = replace(current, mode=mode)
+    upsert_settings(connection, updated, now.isoformat())
+    connection.commit()
+    return updated
+
+
+def reset(
+    connection: Connection,
+    profile_id: str,
+    step: StepName,
+    *,
+    config: GeneratorConfig,
+    now: datetime,
+) -> StepSettings:
+    """Clear the guard counters and restore the default mode of the step.
+
+    Generation returns to ``auto``. The uniq canary returns to ``manual``:
+    reset is the documented rollback after a trip and must not restart a paid
+    external render by itself.
+
+    Args:
+        connection: Open connection to the operational database.
+        profile_id: Profile identifier such as ``dating/profile_2``.
+        step: Production step to reset.
+        config: Global generator goal and threshold for a missing row.
+        now: Moment of the change.
+
+    Returns:
+        The effective settings after the reset; the state is empty.
+    """
+    current = read_settings(connection, profile_id, step, config)
+    updated = replace(current, mode=reset_mode(step))
+    upsert_settings(connection, updated, now.isoformat())
+    reset_state(connection, profile_id, step)
+    connection.commit()
+    return updated
+
+
+def reset_mode(step: StepName) -> StepMode:
+    """Return the mode a reset restores for one step."""
+    return StepMode.MANUAL if step is StepName.UNIQ else StepMode.AUTO
+
+
+__all__ = ["pause", "pause_step", "reset", "reset_mode", "set_mode"]

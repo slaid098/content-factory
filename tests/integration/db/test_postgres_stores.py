@@ -169,16 +169,14 @@ def test_title_failures_streak_upsert_and_prune(pg: Path) -> None:
 
 def test_step_settings_and_state(pg: Path) -> None:
     settings = StepSettings(
-        "dating/profile_1",
-        StepName.GENERATION,
-        StepMode.AUTO,
-        30,
-        5,
-        10,
-        4,
-        2,
-        7,
-        9,
+        profile_id="dating/profile_1",
+        step=StepName.GENERATION,
+        mode=StepMode.AUTO,
+        target=30,
+        refill_at=5,
+        limit=2,
+        max_errors=7,
+        max_idle_ticks=9,
     )
     state = StepState(2, 3, _NOW, None, _NOW, None, None)
     connection = connect(pg)

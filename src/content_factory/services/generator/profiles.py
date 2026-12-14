@@ -178,6 +178,37 @@ def profile_dir(name: str, root: Path) -> Path:
     return candidates[0]
 
 
+def _read_media_assets(
+    directory: Path,
+    root: Path,
+    data: Mapping[str, Any],
+    name: str,
+    pipeline: tuple[PipelineBlock, ...],
+    generation: bool,
+    producers: set[str],
+) -> tuple[Path | None, Path | None, int, int, bool]:
+    """Resolve the fonts, geometry and video flag of a loaded profile.
+
+    Raises:
+        ProfileError: A text font or a non-zero photo size is missing or
+            malformed.
+    """
+    wants_text = PipelineBlock.TEXT in pipeline
+    font = _resolve_font(directory, _string(data, "font", name), root) if wants_text else None
+    footer_font_name = _optional_str(data.get("footer_font"))
+    footer_font = (
+        _resolve_font(directory, footer_font_name, root)
+        if footer_font_name and wants_text
+        else None
+    )
+    width = read_profile_positive_int(data, "width", name) if "width" in data else 0
+    height = read_profile_positive_int(data, "height", name) if "height" in data else 0
+    if width and height:
+        _validate_image_size(name, width, height)
+    video_source = production.VAST_PRODUCER in producers or production.SCRIPT_PRODUCER in producers
+    return font, footer_font, width, height, video_source
+
+
 def load_profile(name: str, root: Path) -> _Profile:
     """Read and validate a generation or programmatic profile.
 
@@ -218,18 +249,9 @@ def load_profile(name: str, root: Path) -> _Profile:
         raise ProfileError(f"renderer={renderer!r} не поддержан в v0: допустим только default")
     profile_name = _profile_name(directory, root)
     wants_text = PipelineBlock.TEXT in identity.pipeline
-    font = _resolve_font(directory, _string(data, "font", name), root) if wants_text else None
-    footer_font_name = _optional_str(data.get("footer_font"))
-    footer_font = (
-        _resolve_font(directory, footer_font_name, root)
-        if footer_font_name and wants_text
-        else None
+    font, footer_font, width, height, video_source = _read_media_assets(
+        directory, root, data, name, identity.pipeline, generation, producers
     )
-    width = read_profile_positive_int(data, "width", name) if "width" in data else 0
-    height = read_profile_positive_int(data, "height", name) if "height" in data else 0
-    if width and height:
-        _validate_image_size(name, width, height)
-    video_source = production.VAST_PRODUCER in producers or production.SCRIPT_PRODUCER in producers
     profile = _Profile(
         name=profile_name,
         language=read_profile_language(data, name),

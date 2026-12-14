@@ -40,7 +40,7 @@ from content_factory.services import production
 from content_factory.services.profiles.reports import latest_run
 
 
-def settings_step(profile: ProfileInfo) -> StepName:
+def _settings_step(profile: ProfileInfo) -> StepName:
     """Return the step that owns the goal of a profile."""
     return (
         StepName.UNIQ if profile.method is ProductionMethod.UNIQUEIZATION else StepName.GENERATION
@@ -63,7 +63,7 @@ def aggregate_settings(
     every applicable step is automatic. Callers pass every applicable step,
     filling a missing stored row with its effective defaults.
     """
-    goal = by_step[settings_step(profile)]
+    goal = by_step[_settings_step(profile)]
     modes = tuple(by_step[step].mode for step in profile_steps(profile) if step in by_step)
     mode = (
         StepMode.AUTO if modes and all(item is StepMode.AUTO for item in modes) else StepMode.MANUAL
