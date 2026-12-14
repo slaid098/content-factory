@@ -344,6 +344,11 @@ check_id = "dead_module"
 path = "src/content_factory/db/migrations/0020_uniq_target.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
 
+[[tool.audit.ignore]]
+check_id = "dead_module"
+path = "src/content_factory/db/migrations/0021_uniq_qc.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
 # Producer теневого прогона — адаптер внешнего движка, как и UniqProducer:
 # источники и публикация идут через db-порт (connection/sources), ORM-моделей
 # в капсуле нет. Вынести доступ в отдельный repository ради проверки значило
@@ -605,6 +610,24 @@ reason = "контракт prefect.yaml на стыке доменов: отде
 check_id = "orm_in_core"
 path = "src/content_factory/services/production/uniq.py"
 reason = "адаптер шага uniq: db.uniq и db.sources — порт базы, ORM-моделей нет"
+
+# uniq_qc.py — адаптер независимого QC шага uniq: очередь, claim/lease и
+# журнал item читаются через db.uniq_qc, db.generator_runs и db.sources;
+# ORM-моделей и обхода слоя здесь нет. Своего service.py у шага нет, вход —
+# flow uniq_qc.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/production/uniq_qc.py"
+reason = "адаптер QC uniq: db.uniq_qc/db.generator_runs/db.sources — порт базы, ORM-моделей нет"
+
+# flow uniq_qc — единственный вход шага. Капсула production не имеет service.py,
+# а её публичная дверь уже импортируется генератором: импорт uniq_qc из двери
+# замкнул бы цикл services.generator.profiles → production → uniq_qc. Поэтому
+# flow берёт внутренний модуль напрямую; service.py-двери у капсулы нет.
+[[tool.audit.ignore]]
+check_id = "capsule_door"
+path = "src/content_factory/flows/uniq_qc/flow.py"
+reason = "единственный вход шага: дверь production замыкает цикл с services.generator.profiles"
 
 # Миграция 0017 подключается по строке из MIGRATION_MODULES, как остальные
 # миграции: прямой импорт модуля не требуется.

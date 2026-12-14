@@ -525,6 +525,37 @@ def test_uniq_target_migration_skips_a_missing_settings_table(tmp_path: Path) ->
         connection.close()
 
 
+def test_uniq_qc_migration_creates_the_queue_table_and_index(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        assert connection.has_table("uniq_qc") is True
+        assert connection.columns("uniq_qc") == {
+            "profile_id",
+            "source_path",
+            "copy_index",
+            "status",
+            "owner",
+            "lease_until",
+            "attempt",
+            "result_sha256",
+            "output_sha256",
+            "reason",
+            "checked_at",
+            "created_at",
+            "updated_at",
+        }
+        indexes = {
+            str(row["name"])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'uniq_qc'"
+            ).fetchall()
+        }
+        assert "idx_uniq_qc_queue" in indexes
+        assert "0021" in applied_versions(connection)
+    finally:
+        connection.close()
+
+
 def test_uniq_target_migration_resets_every_old_uniq_row(tmp_path: Path) -> None:
     connection = connect(tmp_path / "db" / "db.sqlite3")
     try:

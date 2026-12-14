@@ -33,6 +33,7 @@ PLANNED = "planned"
 QUEUED = "queued"
 DOWNLOADED = "downloaded"
 POSTPROCESSING = "postprocessing"
+QC_PENDING = "qc_pending"
 TEXT_RUNNING = "text_running"
 TEXT_READY = "text_ready"
 ASSEMBLING = "assembling"
@@ -51,7 +52,13 @@ GENERATION_DONE_STATUSES = (
     ASSEMBLING,
     ITEM_DONE,
 )
-IN_FLIGHT_ITEM_STATUSES = (DOWNLOADED, TEXT_RUNNING, TEXT_READY, ASSEMBLING)
+IN_FLIGHT_ITEM_STATUSES = (
+    QC_PENDING,
+    DOWNLOADED,
+    TEXT_RUNNING,
+    TEXT_READY,
+    ASSEMBLING,
+)
 
 _RUN_COLUMNS = (
     "run_id, status, profiles, count, content_type, started_at, updated_at, finished_at, error, "
@@ -101,6 +108,50 @@ UPDATE generator_items
 SET status = ?, frames = COALESCE(?, frames), source_path = ?, error = NULL, updated_at = ?
 WHERE run_id = ? AND profile = ? AND file = ?
   AND status IN ('planned', 'queued', 'downloaded', 'postprocessing', 'retry')
+"""
+
+_QC_INSERT = """
+INSERT INTO generator_items (
+    run_id, profile, file, producer, type, seed, frames, status, attempt,
+    source_path, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (run_id, profile, file) DO NOTHING
+"""
+
+_QC_PENDING = """
+UPDATE generator_items
+SET status = ?, frames = COALESCE(?, frames), source_path = ?, error = NULL,
+    updated_at = ?
+WHERE run_id = ? AND profile = ? AND file = ?
+  AND status IN ('planned', 'queued', 'qc_pending')
+"""
+
+_QC_RELEASE = """
+UPDATE generator_items
+SET status = ?, frames = COALESCE(?, frames), source_path = ?, error = NULL,
+    updated_at = ?
+WHERE run_id = ? AND profile = ? AND file = ?
+  AND status IN ('planned', 'queued', 'qc_pending')
+"""
+
+_QC_RETRY = """
+UPDATE generator_items
+SET status = 'retry', error = ?, updated_at = ?
+WHERE run_id = ? AND profile = ? AND file = ?
+  AND status IN (
+    'planned', 'queued', 'qc_pending',
+    'downloaded', 'text_ready', 'assembling'
+  )
+"""
+
+_QC_FAIL = """
+UPDATE generator_items
+SET status = 'failed', error = ?, updated_at = ?
+WHERE run_id = ? AND profile = ? AND file = ?
+  AND status IN (
+    'planned', 'queued', 'qc_pending',
+    'downloaded', 'text_running', 'text_ready', 'assembling'
+  )
 """
 
 _POSTPROCESSING = """
@@ -304,6 +355,122 @@ def mark_downloaded(
         _DOWNLOADED,
         (status, frames, source_path, now, run_id, profile, file),
     )
+
+
+def mark_qc_pending(
+    connection: Connection,
+    *,
+    run_id: str,
+    profile: str,
+    file: str,
+    source_path: str,
+    frames: int | None = None,
+    producer: str = "uniq",
+    content_type: str = "video",
+    seed: int | None = None,
+    attempt: int | None = None,
+    now: str,
+) -> None:
+    """Journal a uniq source that still waits for its independent QC gate.
+
+    The plan row usually exists and only changes status. The insert heals the
+    crash window where the plan was never written, without ever downgrading an
+    item that the QC step already released to ``downloaded`` or ``text_ready``.
+    """
+    connection.execute(
+        _QC_INSERT,
+        (
+            run_id,
+            profile,
+            file,
+            producer,
+            content_type,
+            seed,
+            frames,
+            QC_PENDING,
+            attempt,
+            source_path,
+            now,
+        ),
+    )
+    connection.execute(
+        _QC_PENDING,
+        (QC_PENDING, frames, source_path, now, run_id, profile, file),
+    )
+
+
+def release_qc(
+    connection: Connection,
+    *,
+    run_id: str,
+    profile: str,
+    file: str,
+    status: str,
+    source_path: str,
+    frames: int | None = None,
+    now: str,
+) -> bool:
+    """Release a QC-pending item into the next local queue.
+
+    Args:
+        connection: Open connection to the operational database.
+        run_id: Run that owns the item.
+        profile: Profile identifier such as ``uniq/shorts_ru``.
+        file: Item file name.
+        status: ``downloaded`` or ``text_ready`` according to the pipeline.
+        source_path: Published uniq MP4 of the validated copy.
+        frames: Frame count measured by the QC probe.
+        now: Moment of the release.
+
+    Returns:
+        ``True`` when the item was released or already downstream.
+    """
+    changed = _transition(
+        connection,
+        _QC_RELEASE,
+        (status, frames, source_path, now, run_id, profile, file),
+    )
+    if changed:
+        return True
+    row = connection.execute(
+        "SELECT status FROM generator_items WHERE run_id = ? AND profile = ? AND file = ?",
+        (run_id, profile, file),
+    ).fetchone()
+    if row is None:
+        return False
+    return str(row["status"]) in (
+        DOWNLOADED,
+        TEXT_RUNNING,
+        TEXT_READY,
+        ASSEMBLING,
+        ITEM_DONE,
+    )
+
+
+def retry_qc_item(
+    connection: Connection,
+    *,
+    run_id: str,
+    profile: str,
+    file: str,
+    error: str,
+    now: str,
+) -> bool:
+    """Return a QC item, including an already released one, to its producer."""
+    return _transition(connection, _QC_RETRY, (error, now, run_id, profile, file))
+
+
+def fail_qc_item(
+    connection: Connection,
+    *,
+    run_id: str,
+    profile: str,
+    file: str,
+    error: str,
+    now: str,
+) -> bool:
+    """Close a QC item, including an already released one, permanently."""
+    return _transition(connection, _QC_FAIL, (error, now, run_id, profile, file))
 
 
 def claim_text(

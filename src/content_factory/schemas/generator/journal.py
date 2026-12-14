@@ -80,6 +80,25 @@ class RunJournal(Protocol):
         """
         ...
 
+    def qc_pending(
+        self,
+        run_id: str,
+        profile: str,
+        file: str,
+        source: str,
+        frames: int | None = None,
+        *,
+        seed: int | None = None,
+        attempt: int | None = None,
+    ) -> None:
+        """Journal a rendered uniq source that waits for its QC check.
+
+        A normal downloaded hook would let the text queue take the copy before
+        the independent QC step has passed it, so the uniq producer uses this
+        explicit state instead.
+        """
+        ...
+
     def postprocessing(
         self,
         run_id: str,

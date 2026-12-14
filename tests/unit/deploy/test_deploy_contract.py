@@ -489,6 +489,7 @@ def test_prefect_declares_all_deployments() -> None:
         "profile_refill",
         "generate_batch",
         "uniq_batch",
+        "uniq_qc",
         "uniq_shadow",
         "source_intake",
         "text_batch",

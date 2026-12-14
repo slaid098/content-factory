@@ -20,7 +20,7 @@ from typing import Any
 from loguru import logger
 
 from content_factory.constants import DB_DIR, DB_FILENAME, SOURCES_DIR
-from content_factory.db import uniq
+from content_factory.db import uniq, uniq_qc
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
 from content_factory.db.sources import get_source, is_source_path, mark_missing
@@ -94,7 +94,6 @@ class UniqProducer:
                 info = _profile_info(profile, context)
                 run_dir = context_run_dir(context, info.language, profile_slug(profile))
                 names = _planned_names(planned, profile.name, run_dir, context)
-                text_ready = PipelineBlock.TEXT not in info.pipeline
                 for filename in names:
                     artifacts.append(
                         self._produce_item(
@@ -105,7 +104,6 @@ class UniqProducer:
                             filename,
                             run_dir,
                             seen,
-                            text_ready=text_ready,
                         )
                     )
         finally:
@@ -121,8 +119,6 @@ class UniqProducer:
         filename: str,
         run_dir: Path,
         seen: set[str],
-        *,
-        text_ready: bool,
     ) -> Artifact:
         """Claim, render and publish one item; failures stay on the artifact."""
         source_dir = run_dir / _SOURCE_DIR
@@ -144,7 +140,6 @@ class UniqProducer:
                 filename,
                 source_dir,
                 now,
-                text_ready=text_ready,
             )
         except UniqSourceError as ex:
             return self._source_failure(connection, claim, profile, filename, source_dir, ex)
@@ -220,8 +215,6 @@ class UniqProducer:
         filename: str,
         source_dir: Path,
         now: datetime,
-        *,
-        text_ready: bool,
     ) -> Artifact:
         """Render, publish and journal one claimed copy."""
         copy = self._copy(connection, context, claim, language, profile, source_dir, now)
@@ -252,16 +245,24 @@ class UniqProducer:
                     source=claim.source_path,
                 ),
             )
-        _journal(context, profile, filename, published, frames, text_ready=text_ready)
+        _journal(
+            context,
+            profile,
+            filename,
+            published,
+            frames,
+            seed=copy.model.seed,
+            attempt=claim.attempt,
+        )
         uniq.mark_journaled(connection, claim, self._clock())
         logger.bind(file=filename, profile=profile, copy_index=claim.copy_index).info(
-            "Копия uniq опубликована"
+            "Копия uniq опубликована и ждёт QC"
         )
         return _artifact(
             filename,
             profile,
             published,
-            _downloaded_meta(claim, copy, published_result, frames),
+            _qc_pending_meta(claim, copy, published_result, frames),
         )
 
     def _source_failure(
@@ -353,7 +354,7 @@ class UniqProducer:
         row = get_source(connection, claim.source_path)
         if row is None or row.sha256 != claim.source_sha256:
             raise UniqSourceError("sha256 источника uniq изменился")
-        if row.use_count != claim.copy_index - 1:
+        if row.use_count < claim.copy_index - 1:
             raise UniqSourceError("use_count источника uniq уже изменился")
         try:
             digest = sha256_file(source)
@@ -396,6 +397,19 @@ class UniqProducer:
     ) -> bool:
         """Commit a rendered copy, or verify an already completed claim."""
         if claim.status == uniq.COMPLETED:
+            # A crash between the claim commit and the journal leaves a
+            # completed claim without a QC row; create only the missing row so
+            # an existing pass is never reset.
+            uniq_qc.ensure_pending(
+                connection,
+                profile_id=claim.profile_id,
+                source_path=claim.source_path,
+                copy_index=claim.copy_index,
+                result_json=claim.result_json,
+                output_sha256=claim.output_sha256,
+                now=now,
+            )
+            connection.commit()
             return True
         return uniq.complete_claim(
             connection,
@@ -592,6 +606,15 @@ def _raise_process_failure(result: Path, process: Any) -> None:
     raise UniqRetryableError(failure_text(process))
 
 
+def claim_source_path(data_dir: Path, claim: uniq.UniqClaim) -> Path | None:
+    """Resolve the profile source of a uniq claim inside its own folder.
+
+    The QC step re-checks the source identity through this path so it applies
+    the same containment rule as the producer.
+    """
+    return _source_file(data_dir, claim.language, claim.profile_id, claim.source_path)
+
+
 def _source_file(data_dir: Path, language: str, profile: str, stored: str) -> Path | None:
     """Resolve a stored source inside its profile folder, or return ``None``."""
     if not is_source_path(stored):
@@ -679,21 +702,24 @@ def _journal(
     source: Path,
     frames: int,
     *,
-    text_ready: bool,
+    seed: int | None = None,
+    attempt: int | None = None,
 ) -> None:
-    """Journal a valid published source and its measured frame count immediately.
+    """Journal a valid published source and its measured frame count.
 
-    A pipeline without a ``text`` block has nothing left before the assembly,
-    so the item is journaled as text-ready at once.
+    The item stops at ``qc_pending``: the independent QC step owns the
+    transition to ``downloaded`` or ``text_ready``. The uniq producer never
+    writes the old ``downloaded`` status.
     """
     if context.journal is not None:
-        context.journal.downloaded(
+        context.journal.qc_pending(
             context.run_id,
             profile,
             filename,
             str(source),
             frames,
-            text_ready=text_ready,
+            seed=seed,
+            attempt=attempt,
         )
 
 
@@ -709,18 +735,18 @@ def _meta(status: str, *, error: str | None = None, source: str | None = None) -
     }
 
 
-def _downloaded_meta(
+def _qc_pending_meta(
     claim: uniq.UniqClaim,
     copy: RenderedCopy,
     published_result: Path,
     frames: int,
 ) -> dict[str, object]:
-    """Describe a valid published copy for the next pipeline layers."""
+    """Describe a valid published copy that still waits for the QC gate."""
     return {
         "look_id": None,
         "seed": copy.model.seed,
         "frames": frames,
-        "status": "downloaded",
+        "status": "qc_pending",
         "error": None,
         "source": claim.source_path,
         "copy_index": claim.copy_index,
@@ -796,4 +822,4 @@ def _stamp(value: datetime) -> str:
     return value.astimezone(UTC).isoformat()
 
 
-__all__ = ["UniqProducer"]
+__all__ = ["UniqProducer", "claim_source_path"]

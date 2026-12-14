@@ -138,6 +138,10 @@ def _item(
         status, error = RunStatus.DRY_RUN, None
     elif meta.get("status") == "retry":
         status, error = RunStatus.RETRY, _meta_error(artifact)
+    elif meta.get("status") == "qc_pending":
+        # The copy is rendered but has not passed the independent QC gate.
+        # It is neither ready nor failed, and every retry must stay visible.
+        status, error = RunStatus.RETRY, None
     elif not passed:
         status = RunStatus.FAILED
         error = failure.reason if failure is not None else _meta_error(artifact)
@@ -189,10 +193,17 @@ def _status(dry_run: bool, items: Sequence[RunItem]) -> RunStatus:
 def _totals(accepted: Sequence[Artifact], items: Sequence[RunItem]) -> RunTotals:
     """Count finished or downloaded items, failed items and written bytes.
 
-    A retryable item is neither generated nor failed: it stays in the queue for
-    the next tick and must not inflate either counter.
+    A rendered uniq copy that waits for the independent QC gate is work done:
+    it has no error and must reset the guard, even though its report status is
+    ``retry`` until the gate releases it. A retry with a reason stays in the
+    queue and inflates neither counter.
     """
-    generated = sum(1 for item in items if item.status in (RunStatus.DONE, RunStatus.DOWNLOADED))
+    generated = sum(
+        1
+        for item in items
+        if item.status in (RunStatus.DONE, RunStatus.DOWNLOADED)
+        or (item.status is RunStatus.RETRY and item.error is None)
+    )
     failed = sum(1 for item in items if item.status is RunStatus.FAILED)
     size = sum(_size(artifact.path) for artifact in accepted)
     return RunTotals(generated=generated, failed=failed, bytes=size)

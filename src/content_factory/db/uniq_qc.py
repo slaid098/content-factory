@@ -1,0 +1,864 @@
+"""Independent QC queue of the uniq copies.
+
+The table is keyed by the same ``(profile_id, source_path, copy_index)`` as a
+``uniq_claims`` row. The producer creates or resets a ``pending`` row in the
+same transaction that completes the claim, the QC worker claims it with a
+conditional update and a lease, and only a ``passed`` row lets the journal item
+leave ``qc_pending``. Every transition is a conditional ``UPDATE`` whose
+rowcount is the single-writer guard, so an expired lease is reclaimed and a
+stale owner cannot complete the check twice.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
+
+from content_factory.db import generator_runs
+from content_factory.db.uniq_claims import COMPLETED, RETRY
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from content_factory.schemas.database.port import Connection, Row
+
+PENDING = "pending"
+RUNNING = "running"
+PASSED = "passed"
+FAILED = "failed"
+
+_QC_COLUMNS = (
+    "profile_id, source_path, copy_index, status, owner, lease_until, attempt, "
+    "result_sha256, output_sha256, reason, checked_at, created_at, updated_at"
+)
+
+_PENDING = """
+INSERT INTO uniq_qc (
+    profile_id, source_path, copy_index, status, owner, lease_until, attempt,
+    result_sha256, output_sha256, reason, checked_at, created_at, updated_at
+) VALUES (?, ?, ?, 'pending', '', ?, 0, ?, ?, NULL, NULL, ?, ?)
+ON CONFLICT(profile_id, source_path, copy_index) DO UPDATE SET
+    status = 'pending',
+    owner = '',
+    lease_until = excluded.lease_until,
+    attempt = 0,
+    result_sha256 = excluded.result_sha256,
+    output_sha256 = excluded.output_sha256,
+    reason = NULL,
+    checked_at = NULL,
+    updated_at = excluded.updated_at
+"""
+
+_ENSURE_PENDING = """
+INSERT INTO uniq_qc (
+    profile_id, source_path, copy_index, status, owner, lease_until, attempt,
+    result_sha256, output_sha256, reason, checked_at, created_at, updated_at
+) VALUES (?, ?, ?, 'pending', '', ?, 0, ?, ?, NULL, NULL, ?, ?)
+ON CONFLICT(profile_id, source_path, copy_index) DO NOTHING
+"""
+
+_DUE = """
+SELECT q.*
+FROM uniq_qc q
+JOIN uniq_claims c
+  ON c.profile_id = q.profile_id
+ AND c.source_path = q.source_path
+ AND c.copy_index = q.copy_index
+WHERE c.status = 'completed'
+  AND (
+    q.status IN ('pending', 'retry')
+    OR (q.status = 'running' AND q.lease_until < ?)
+  )
+{profiles}
+ORDER BY q.updated_at, q.profile_id, q.source_path, q.copy_index
+LIMIT ?
+"""
+
+_CLAIM = """
+UPDATE uniq_qc
+SET status = 'running', owner = ?, lease_until = ?, attempt = attempt + 1,
+    reason = NULL, updated_at = ?
+WHERE profile_id = ? AND source_path = ? AND copy_index = ?
+  AND (
+    status IN ('pending', 'retry')
+    OR (status = 'running' AND lease_until < ?)
+  )
+"""
+
+_PASS = """
+UPDATE uniq_qc
+SET status = 'passed', owner = ?, lease_until = ?, output_sha256 = ?,
+    result_sha256 = ?, reason = NULL, checked_at = ?, updated_at = ?
+WHERE profile_id = ? AND source_path = ? AND copy_index = ?
+  AND status = 'running' AND owner = ?
+"""
+
+_CHECKED_CLAIM = """
+UPDATE uniq_claims
+SET journaled = 1, updated_at = ?
+WHERE profile_id = ? AND source_path = ? AND copy_index = ?
+  AND status = ? AND run_id = ? AND item = ?
+"""
+
+_RETRY = """
+UPDATE uniq_qc
+SET status = 'retry', owner = ?, lease_until = ?, reason = ?, checked_at = ?,
+    updated_at = ?
+WHERE profile_id = ? AND source_path = ? AND copy_index = ?
+  AND status = 'running' AND owner = ?
+"""
+
+_FAIL = """
+UPDATE uniq_qc
+SET status = 'failed', owner = ?, lease_until = ?, reason = ?, checked_at = ?,
+    updated_at = ?
+WHERE profile_id = ? AND source_path = ? AND copy_index = ?
+  AND status = 'running' AND owner = ?
+"""
+
+_FAIL_CHECK = _FAIL
+
+_INVALIDATE = """
+UPDATE uniq_qc
+SET status = 'retry', owner = '', lease_until = ?, reason = ?, checked_at = ?,
+    updated_at = ?
+WHERE profile_id = ? AND source_path = ? AND copy_index = ? AND status = 'passed'
+"""
+
+_RESET = """
+DELETE FROM uniq_qc
+WHERE profile_id = ? AND source_path = ? AND copy_index = ?
+"""
+
+_CLAIM_COMPLETED = """
+UPDATE uniq_claims
+SET status = ?, error = ?, lease_until = ?, journaled = 0,
+    published_path = NULL, published_result_path = NULL, output_sha256 = NULL,
+    result_json = NULL, updated_at = ?
+WHERE profile_id = ? AND source_path = ? AND copy_index = ? AND status = ?
+  AND run_id = ? AND item = ?
+"""
+
+_CLAIM_CLOSED = """
+UPDATE uniq_claims
+SET status = ?, error = ?, lease_until = ?, journaled = 1, updated_at = ?
+WHERE profile_id = ? AND source_path = ? AND copy_index = ? AND status = ?
+  AND run_id = ? AND item = ?
+"""
+
+_READ = f"""
+SELECT {_QC_COLUMNS} FROM uniq_qc
+WHERE profile_id = ? AND source_path = ? AND copy_index = ?
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class UniqQc:
+    """One row of the independent QC queue."""
+
+    profile_id: str
+    source_path: str
+    copy_index: int
+    status: str
+    owner: str
+    lease_until: str
+    attempt: int
+    result_sha256: str | None
+    output_sha256: str | None
+    reason: str | None
+    checked_at: str | None
+    created_at: str
+    updated_at: str
+
+
+def qc_from_row(row: Row) -> UniqQc:
+    """Build one QC row from a database row."""
+    return UniqQc(
+        profile_id=str(row["profile_id"]),
+        source_path=str(row["source_path"]),
+        copy_index=int(row["copy_index"]),
+        status=str(row["status"]),
+        owner=str(row["owner"]),
+        lease_until=str(row["lease_until"]),
+        attempt=int(row["attempt"]),
+        result_sha256=None if row["result_sha256"] is None else str(row["result_sha256"]),
+        output_sha256=None if row["output_sha256"] is None else str(row["output_sha256"]),
+        reason=None if row["reason"] is None else str(row["reason"]),
+        checked_at=None if row["checked_at"] is None else str(row["checked_at"]),
+        created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"]),
+    )
+
+
+def reset_pending(
+    connection: Connection,
+    *,
+    profile_id: str,
+    source_path: str,
+    copy_index: int,
+    result_json: bytes | str,
+    output_sha256: str,
+    now: datetime,
+) -> None:
+    """Create or reset the pending check of one freshly completed claim.
+
+    The call is part of the claim-completion transaction: a render that replaced
+    the artifact starts a new QC attempt, and an old pass can never leak to the
+    new bytes.
+    """
+    stamp = _stamp(now)
+    connection.execute(
+        _PENDING,
+        (
+            profile_id,
+            source_path,
+            copy_index,
+            stamp,
+            _result_sha256(result_json),
+            output_sha256,
+            stamp,
+            stamp,
+        ),
+    )
+
+
+def ensure_pending(
+    connection: Connection,
+    *,
+    profile_id: str,
+    source_path: str,
+    copy_index: int,
+    result_json: str | None,
+    output_sha256: str | None,
+    now: datetime,
+) -> None:
+    """Heal a completed-but-unjournaled claim whose QC row is missing."""
+    stamp = _stamp(now)
+    connection.execute(
+        _ENSURE_PENDING,
+        (
+            profile_id,
+            source_path,
+            copy_index,
+            stamp,
+            None if result_json is None else _result_sha256(result_json),
+            output_sha256,
+            stamp,
+            stamp,
+        ),
+    )
+
+
+def read_qc(
+    connection: Connection,
+    profile_id: str,
+    source_path: str,
+    copy_index: int,
+) -> UniqQc | None:
+    """Return one QC row by its logical key, or ``None``."""
+    row = connection.execute(_READ, (profile_id, source_path, copy_index)).fetchone()
+    return None if row is None else qc_from_row(row)
+
+
+def claim_due(
+    connection: Connection,
+    *,
+    owner: str,
+    now: datetime,
+    lease_seconds: int,
+    profiles: Sequence[str] | None = None,
+    limit: int = 50,
+) -> list[UniqQc]:
+    """Claim due checks of *profiles* with a fresh lease.
+
+    Only a pending row, a retry row or a running row with an expired lease is
+    claimable, and only when its claim is still completed. Two workers that
+    read the same row cannot both update it: the conditional ``UPDATE`` and its
+    rowcount decide the single writer.
+
+    Args:
+        connection: Open connection to the operational database.
+        owner: Identifier of this QC worker.
+        now: Current aware UTC time.
+        lease_seconds: How long the claimed rows belong to *owner*.
+        profiles: Restrict the queue to these profile ids, or ``None``.
+        limit: Maximum number of rows to claim.
+
+    Returns:
+        The claimed rows in queue order.
+    """
+    stamp = _stamp(now)
+    lease_until = _stamp(now + timedelta(seconds=lease_seconds))
+    rows = _due_rows(connection, stamp, profiles, limit)
+    if not rows:
+        return []
+    claimed: list[UniqQc] = []
+    try:
+        for qc in rows:
+            changed = connection.execute(
+                _CLAIM,
+                (
+                    owner,
+                    lease_until,
+                    stamp,
+                    qc.profile_id,
+                    qc.source_path,
+                    qc.copy_index,
+                    stamp,
+                ),
+            ).rowcount
+            if changed:
+                claimed.append(
+                    replace(
+                        qc,
+                        status=RUNNING,
+                        owner=owner,
+                        lease_until=lease_until,
+                        attempt=qc.attempt + 1,
+                        reason=None,
+                        updated_at=stamp,
+                    )
+                )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    return claimed
+
+
+def _release_item(
+    connection: Connection,
+    *,
+    run_id: str,
+    profile: str,
+    file: str,
+    source_path: str,
+    release_status: str,
+    frames: int | None,
+    stamp: str,
+) -> bool:
+    """Create the journal item if needed and release it to the next queue."""
+    generator_runs.mark_qc_pending(
+        connection,
+        run_id=run_id,
+        profile=profile,
+        file=file,
+        source_path=source_path,
+        frames=frames,
+        attempt=None,
+        now=stamp,
+    )
+    return generator_runs.release_qc(
+        connection,
+        run_id=run_id,
+        profile=profile,
+        file=file,
+        status=release_status,
+        source_path=source_path,
+        frames=frames,
+        now=stamp,
+    )
+
+
+def _complete_check(
+    connection: Connection,
+    qc: UniqQc,
+    *,
+    owner: str,
+    output_sha256: str,
+    result_sha256: str,
+    stamp: str,
+) -> bool:
+    """Move the leased QC row to ``passed`` with the checked hashes."""
+    changed = connection.execute(
+        _PASS,
+        (
+            owner,
+            stamp,
+            output_sha256,
+            result_sha256,
+            stamp,
+            stamp,
+            qc.profile_id,
+            qc.source_path,
+            qc.copy_index,
+            owner,
+        ),
+    ).rowcount
+    return changed > 0
+
+
+def _journal_checked_claim(
+    connection: Connection,
+    qc: UniqQc,
+    *,
+    run_id: str,
+    file: str,
+    stamp: str,
+) -> bool:
+    """Mark the checked claim journaled unless a producer adopted another item.
+
+    A crash between the claim completion and its journal leaves the claim
+    completed with ``journaled = 0``. A producer tick may adopt it and move the
+    row to a new ``run_id``/``item`` while QC still checks the old one. Releasing
+    the stale item would leave the adopted ``qc_pending`` item unreachable, so
+    the conditional update refuses that change and the check is retried against
+    the current journal item.
+    """
+    changed = connection.execute(
+        _CHECKED_CLAIM,
+        (
+            stamp,
+            qc.profile_id,
+            qc.source_path,
+            qc.copy_index,
+            COMPLETED,
+            run_id,
+            file,
+        ),
+    ).rowcount
+    return changed > 0
+
+
+def pass_qc(
+    connection: Connection,
+    qc: UniqQc,
+    *,
+    owner: str,
+    output_sha256: str,
+    result_sha256: str,
+    run_id: str,
+    profile: str,
+    file: str,
+    source_path: str,
+    release_status: str,
+    frames: int | None,
+    now: datetime,
+) -> bool:
+    """Mark the check passed and release its item in one transaction.
+
+    The item is created idempotently when the producer crashed before writing
+    the journal row. An item that is already downstream keeps its state, so a
+    repeated pass never rewinds the workflow. The transaction also marks the
+    checked claim journaled: adoption can no longer move the claim to another
+    item after the QC pass, which would strand the new ``qc_pending`` row.
+
+    Returns:
+        ``False`` when another worker owns the row, the checked claim moved to
+        an adopted item, or the release failed. The caller requeues the check.
+    """
+    stamp = _stamp(now)
+    connection.begin()
+    try:
+        if not _complete_check(
+            connection,
+            qc,
+            owner=owner,
+            output_sha256=output_sha256,
+            result_sha256=result_sha256,
+            stamp=stamp,
+        ):
+            connection.rollback()
+            return False
+        if not _journal_checked_claim(
+            connection,
+            qc,
+            run_id=run_id,
+            file=file,
+            stamp=stamp,
+        ):
+            connection.rollback()
+            return False
+        if not _release_item(
+            connection,
+            run_id=run_id,
+            profile=profile,
+            file=file,
+            source_path=source_path,
+            release_status=release_status,
+            frames=frames,
+            stamp=stamp,
+        ):
+            connection.rollback()
+            return False
+        connection.commit()
+        return True
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+def retry_check(
+    connection: Connection,
+    qc: UniqQc,
+    *,
+    owner: str,
+    reason: str,
+    now: datetime,
+) -> bool:
+    """Return a transiently failed check to the queue of the same artifact."""
+    return _transition(
+        connection,
+        _RETRY,
+        (
+            owner,
+            _stamp(now),
+            reason,
+            _stamp(now),
+            _stamp(now),
+            qc.profile_id,
+            qc.source_path,
+            qc.copy_index,
+            owner,
+        ),
+    )
+
+
+def _claim_checked(
+    connection: Connection,
+    qc: UniqQc,
+    statement: str,
+    params: tuple[object, ...],
+    *,
+    claim_run_id: str,
+    claim_item: str,
+) -> bool:
+    """Apply a claim transition only to the item the check actually read.
+
+    A producer tick may adopt a completed claim after a crash and move its
+    ``run_id``/``item``. The old journal item must not be touched then; the
+    mismatch rolls the whole QC transaction back so the next tick re-reads the
+    adopted claim.
+    """
+    changed = connection.execute(
+        statement,
+        (
+            *params,
+            qc.profile_id,
+            qc.source_path,
+            qc.copy_index,
+            COMPLETED,
+            claim_run_id,
+            claim_item,
+        ),
+    ).rowcount
+    return changed > 0
+
+
+def _settle_item(
+    connection: Connection,
+    *,
+    run_id: str,
+    profile: str,
+    file: str,
+    source_path: str,
+    reason: str,
+    retry: bool,
+    stamp: str,
+) -> bool:
+    """Create the checked journal item and move it to ``retry`` or ``failed``.
+
+    The producer may crash after adopting the claim but before its journal
+    hook, so the row can still be missing. Creating it first also protects the
+    decision from a late ``qc_pending`` hook: that hook never downgrades a
+    ``retry`` or ``failed`` row.
+    """
+    generator_runs.mark_qc_pending(
+        connection,
+        run_id=run_id,
+        profile=profile,
+        file=file,
+        source_path=source_path,
+        frames=None,
+        now=stamp,
+    )
+    transition = generator_runs.retry_qc_item if retry else generator_runs.fail_qc_item
+    return transition(
+        connection,
+        run_id=run_id,
+        profile=profile,
+        file=file,
+        error=reason,
+        now=stamp,
+    )
+
+
+def retry_quality(
+    connection: Connection,
+    qc: UniqQc,
+    *,
+    owner: str,
+    claim_run_id: str,
+    claim_profile: str,
+    claim_item: str,
+    claim_published_path: str,
+    reason: str,
+    now: datetime,
+) -> bool:
+    """Retry a poor copy: QC, claim and the old item move to ``retry`` together.
+
+    The producer starts a new engine attempt on the next uniq tick. ``use_count``
+    is not rolled back here: the copy index stays the same, and the next
+    completion of the same claim accepts the already counted version. A claim
+    adopted to another ``run_id``/``item`` rolls the whole transaction back and
+    leaves the QC row for the next tick.
+    """
+    stamp = _stamp(now)
+    connection.begin()
+    try:
+        changed = connection.execute(
+            _RETRY,
+            (
+                owner,
+                stamp,
+                reason,
+                stamp,
+                stamp,
+                qc.profile_id,
+                qc.source_path,
+                qc.copy_index,
+                owner,
+            ),
+        ).rowcount
+        if changed == 0:
+            connection.rollback()
+            return False
+        if not _claim_checked(
+            connection,
+            qc,
+            _CLAIM_COMPLETED,
+            (RETRY, reason, stamp, stamp),
+            claim_run_id=claim_run_id,
+            claim_item=claim_item,
+        ):
+            connection.rollback()
+            return False
+        if not _settle_item(
+            connection,
+            run_id=claim_run_id,
+            profile=claim_profile,
+            file=claim_item,
+            source_path=claim_published_path,
+            reason=reason,
+            retry=True,
+            stamp=stamp,
+        ):
+            connection.rollback()
+            return False
+        connection.commit()
+        return True
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+def fail_check(
+    connection: Connection,
+    qc: UniqQc,
+    *,
+    owner: str,
+    reason: str,
+    now: datetime,
+) -> bool:
+    """Close a check whose producer claim is already terminal."""
+    return _transition(
+        connection,
+        _FAIL_CHECK,
+        (
+            owner,
+            _stamp(now),
+            reason,
+            _stamp(now),
+            _stamp(now),
+            qc.profile_id,
+            qc.source_path,
+            qc.copy_index,
+            owner,
+        ),
+    )
+
+
+def fail_qc(
+    connection: Connection,
+    qc: UniqQc,
+    *,
+    owner: str,
+    claim_run_id: str,
+    claim_profile: str,
+    claim_item: str,
+    claim_published_path: str,
+    claim_status: str,
+    reason: str,
+    now: datetime,
+) -> bool:
+    """Close a check permanently and stop its claim from an automatic retry.
+
+    ``failed`` and ``source_failed`` claims are never selected by the producer
+    queue; the item is closed as well. A re-imported source or an explicit
+    reset is the only way back. A claim adopted to another ``run_id``/``item``
+    rolls the whole transaction back and leaves the QC row for the next tick.
+    """
+    stamp = _stamp(now)
+    connection.begin()
+    try:
+        changed = connection.execute(
+            _FAIL,
+            (
+                owner,
+                stamp,
+                reason,
+                stamp,
+                stamp,
+                qc.profile_id,
+                qc.source_path,
+                qc.copy_index,
+                owner,
+            ),
+        ).rowcount
+        if changed == 0:
+            connection.rollback()
+            return False
+        if not _claim_checked(
+            connection,
+            qc,
+            _CLAIM_CLOSED,
+            (claim_status, reason, stamp, stamp),
+            claim_run_id=claim_run_id,
+            claim_item=claim_item,
+        ):
+            connection.rollback()
+            return False
+        if not _settle_item(
+            connection,
+            run_id=claim_run_id,
+            profile=claim_profile,
+            file=claim_item,
+            source_path=claim_published_path,
+            reason=reason,
+            retry=False,
+            stamp=stamp,
+        ):
+            connection.rollback()
+            return False
+        connection.commit()
+        return True
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+def invalidate_passed(
+    connection: Connection,
+    *,
+    profile_id: str,
+    source_path: str,
+    copy_index: int,
+    reason: str,
+    now: datetime,
+) -> bool:
+    """Return a passed check to the queue after its artifact changed.
+
+    The stock gate re-hashes the published MP4 and its result sidecar before a
+    copy leaves the workflow. When either no longer matches the bytes the check
+    passed, the pass is withdrawn and the next QC tick inspects the artifact
+    again; the quality failure then returns the claim to the producer.
+
+    Returns:
+        ``True`` when a passed row was withdrawn.
+    """
+    stamp = _stamp(now)
+    return _transition(
+        connection,
+        _INVALIDATE,
+        (
+            stamp,
+            reason,
+            stamp,
+            stamp,
+            profile_id,
+            source_path,
+            copy_index,
+        ),
+    )
+
+
+def reset_for_claim(
+    connection: Connection,
+    *,
+    profile_id: str,
+    source_path: str,
+    copy_index: int,
+) -> None:
+    """Drop the check of a claim reused for a new source version.
+
+    A new source version must never inherit the pass of the old bytes. The next
+    completion creates a fresh pending row in the same transaction.
+    """
+    connection.execute(_RESET, (profile_id, source_path, copy_index))
+
+
+def _due_rows(
+    connection: Connection,
+    stamp: str,
+    profiles: Sequence[str] | None,
+    limit: int,
+) -> list[UniqQc]:
+    """Return the due rows restricted to *profiles*."""
+    params: tuple[object, ...]
+    if profiles is None:
+        sql, params = _DUE.format(profiles=""), (stamp, limit)
+    else:
+        placeholders = ", ".join("?" for _ in profiles)
+        sql = _DUE.format(profiles=f"  AND q.profile_id IN ({placeholders})\n")
+        params = (stamp, *profiles, limit)
+    return [qc_from_row(row) for row in connection.execute(sql, params).fetchall()]
+
+
+def _transition(
+    connection: Connection,
+    statement: str,
+    params: tuple[object, ...],
+) -> bool:
+    """Run one conditional transition and commit it."""
+    try:
+        changed = connection.execute(statement, params).rowcount
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    return changed > 0
+
+
+def _result_sha256(result_json: bytes | str) -> str:
+    """Return the SHA-256 of the exact stored result document."""
+    raw = result_json.encode("utf-8") if isinstance(result_json, str) else result_json
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _stamp(value: datetime) -> str:
+    """Return an aware datetime as an ISO 8601 UTC string."""
+    return value.astimezone(UTC).isoformat()
+
+
+__all__ = [
+    "FAILED",
+    "PASSED",
+    "PENDING",
+    "RETRY",
+    "RUNNING",
+    "UniqQc",
+    "claim_due",
+    "ensure_pending",
+    "fail_check",
+    "fail_qc",
+    "invalidate_passed",
+    "pass_qc",
+    "qc_from_row",
+    "read_qc",
+    "reset_for_claim",
+    "reset_pending",
+    "retry_check",
+    "retry_quality",
+]

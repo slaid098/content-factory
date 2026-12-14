@@ -428,7 +428,7 @@ def test_profile_reset_keeps_uniq_manual_and_clears_qc(data_dir: Path) -> None:
     assert response.status_code == 200
     steps = {item["step"]: item for item in response.json()["steps"]}
     assert steps["uniq"]["mode"] == "manual"
-    assert steps["uniq_qc"]["mode"] == "auto"
+    assert steps["uniq_qc"]["mode"] == "manual"
     assert steps["uniq_qc"]["trip_reason"] is None
     assert steps["assembly"]["mode"] == "auto"
 
