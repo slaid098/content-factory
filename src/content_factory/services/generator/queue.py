@@ -22,16 +22,25 @@ from content_factory.exceptions.generator import GeneratorError, ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.database.port import Connection
+from content_factory.schemas.generator.journal import RUN_KIND_UNIQ
 from content_factory.schemas.generator.queue import QueueItem, TickReport
+from content_factory.schemas.profiles.registry import ProductionMethod
 from content_factory.schemas.steps.settings import (
     StepMode,
     StepName,
     StepSettings,
     TickOutcome,
     TripVerdict,
+    block_of,
 )
 from content_factory.services.generator.postprocess import MissingSource
-from content_factory.services.generator.profiles import _Profile, load_profile, profile_slug
+from content_factory.services.generator.profiles import (
+    _Profile,
+    load_profile,
+    load_uniq_profile,
+    profile_identity,
+    profile_slug,
+)
 from content_factory.utils.run_id import profile_run_dir
 
 CLAIM_TTL = timedelta(minutes=30)
@@ -80,6 +89,7 @@ def tick(
     scheduled: bool,
     handler: ItemHandler,
     ops: _QueueOps,
+    uniq_output_dir: Path | None = None,
 ) -> TickReport:
     """Process one pass of a local queue and record the guard outcomes.
 
@@ -89,6 +99,7 @@ def tick(
         data_dir: Root ``app_data`` directory with profiles.
         output_dir: Root of generated runs.
         config: Global generator goal and threshold for missing settings rows.
+        uniq_output_dir: Root of uniq runs; falls back to *output_dir*.
         now: Moment of the tick.
         scheduled: True for an automatic schedule tick, False for a manual run.
         handler: Local work of one claimed item.
@@ -114,6 +125,7 @@ def tick(
             step=step,
             data_dir=data_dir,
             output_dir=output_dir,
+            uniq_output_dir=uniq_output_dir,
             config=config,
             now=now,
             moment=moment,
@@ -143,6 +155,7 @@ def _tick_profile(
     step: StepName,
     data_dir: Path,
     output_dir: Path,
+    uniq_output_dir: Path | None,
     config: GeneratorConfig,
     now: datetime,
     moment: str,
@@ -166,6 +179,8 @@ def _tick_profile(
     loaded = load_step_profile(profile_id, data_dir)
     if loaded is None:
         return _failed_profile(connection, ops, settings, rows, profile_id, now, moment)
+    if block_of(step) not in loaded.pipeline:
+        return _ProfileTick(TickOutcome.SKIPPED, skipped=1)
     outcome, claimed, advanced, failed = _run_rows(
         connection,
         ops=ops,
@@ -173,6 +188,7 @@ def _tick_profile(
         profile=loaded,
         handler=handler,
         output_dir=output_dir,
+        uniq_output_dir=uniq_output_dir,
         moment=moment,
         step=step,
         profile_id=profile_id,
@@ -229,6 +245,7 @@ def _run_rows(
     profile: _Profile,
     handler: ItemHandler,
     output_dir: Path,
+    uniq_output_dir: Path | None,
     moment: str,
     step: StepName,
     profile_id: str,
@@ -242,6 +259,7 @@ def _run_rows(
             profile=profile,
             handler=handler,
             output_dir=output_dir,
+            uniq_output_dir=uniq_output_dir,
             moment=moment,
         )
     except Exception as ex:  # one broken row must not stop the profile loop
@@ -262,6 +280,7 @@ def _process_rows(
     profile: _Profile,
     handler: ItemHandler,
     output_dir: Path,
+    uniq_output_dir: Path | None,
     moment: str,
 ) -> tuple[TickOutcome, int, int, int]:
     """Claim and run the selected rows of one profile."""
@@ -273,6 +292,7 @@ def _process_rows(
             profile=profile,
             handler=handler,
             output_dir=output_dir,
+            uniq_output_dir=uniq_output_dir,
             moment=moment,
         )
         for row in rows
@@ -297,6 +317,7 @@ def _process_row(
     profile: _Profile,
     handler: ItemHandler,
     output_dir: Path,
+    uniq_output_dir: Path | None,
     moment: str,
 ) -> tuple[bool, bool, bool]:
     """Claim and run one row; return ``(claimed, advanced, failed)``."""
@@ -310,7 +331,7 @@ def _process_row(
         return False, False, False
     connection.commit()
     try:
-        run_dir = _item_run_dir(row, profile, output_dir)
+        run_dir = _item_run_dir(row, profile, output_dir, uniq_output_dir)
         final = handler(profile, row, run_dir)
         completed = _finish_row(connection, ops, row, moment, final)
         connection.commit()
@@ -328,15 +349,20 @@ def _process_row(
     return True, True, False
 
 
-def _item_run_dir(row: QueueItem, profile: _Profile, output_dir: Path) -> Path:
+def _item_run_dir(
+    row: QueueItem,
+    profile: _Profile,
+    output_dir: Path,
+    uniq_output_dir: Path | None,
+) -> Path:
     """Ensure the source is present and return the run directory of an item."""
     ensure_source(row)
-    return profile_run_dir(
-        output_dir,
-        profile.language,
-        profile_slug(profile),
-        row.run_id,
+    root = (
+        uniq_output_dir
+        if uniq_output_dir is not None and row.run_kind == RUN_KIND_UNIQ
+        else output_dir
     )
+    return profile_run_dir(root, profile.language, profile_slug(profile), row.run_id)
 
 
 def _finish_row(
@@ -434,9 +460,13 @@ def ensure_source(row: QueueItem) -> None:
 
 
 def load_step_profile(profile_id: str, data_dir: Path) -> _Profile | None:
-    """Load one profile, returning ``None`` when it is missing or broken."""
+    """Load one profile by its identity, returning ``None`` when broken."""
+    root = data_dir / PROFILES_DIR
     try:
-        return load_profile(profile_id, data_dir / PROFILES_DIR)
+        identity = profile_identity(profile_id, root)
+        if identity.method is ProductionMethod.UNIQUEIZATION:
+            return load_uniq_profile(profile_id, root)
+        return load_profile(profile_id, root)
     except (GeneratorError, OSError, ValueError) as ex:
         logger.bind(
             profile_id=profile_id,

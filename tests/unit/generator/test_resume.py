@@ -819,7 +819,10 @@ def test_downloaded_photo_without_a_source_waits_for_text_and_assembly(
         tmp_path / "profiles",
         width=544,
         height=960,
-        extra={"production": [{"producer": "card", "type": "photo"}]},
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo"}],
     )
     _start_run(
         tmp_path,
@@ -849,7 +852,10 @@ def test_planned_photo_row_gets_its_background_on_resume(tmp_path: Path) -> None
         tmp_path / "profiles",
         width=544,
         height=960,
-        extra={"production": [{"producer": "card", "type": "photo"}]},
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo"}],
     )
     _start_run(
         tmp_path,
@@ -875,8 +881,11 @@ def test_planned_photo_row_gets_its_background_on_resume(tmp_path: Path) -> None
 
 
 @pytest.mark.parametrize(
-    ("producer", "file", "type", "content_type"),
-    [("script", _FILE, "video", "video"), ("card", _PHOTO, "photo", "photo")],
+    ("producer", "file", "type", "content_type", "expected_status"),
+    [
+        ("script", _FILE, "video", "video", "failed"),
+        ("card", _PHOTO, "photo", "photo", "downloaded"),
+    ],
 )
 def test_recorded_local_source_is_not_regenerated_when_the_file_is_gone(
     tmp_path: Path,
@@ -884,10 +893,20 @@ def test_recorded_local_source_is_not_regenerated_when_the_file_is_gone(
     file: str,
     type: str,
     content_type: str,
+    expected_status: str,
 ) -> None:
     make_profile(
         tmp_path / "profiles",
-        extra={"production": [{"producer": producer, "type": type}]},
+        profile_type="shorts" if producer == "script" else "posts",
+        method="programmatic",
+        pipeline=["generation", "assembly"]
+        if producer == "script"
+        else [
+            "generation",
+            "text",
+            "assembly",
+        ],
+        production=[{"producer": producer, "type": type}],
     )
     video = producer == "script"
     _start_run(
@@ -917,12 +936,19 @@ def test_recorded_local_source_is_not_regenerated_when_the_file_is_gone(
         client_factory=lambda connection: (_ for _ in ()).throw(AssertionError("no network")),
     )
 
-    assert outcomes[0].status == "done"
+    assert outcomes[0].status == ("failed" if expected_status == "failed" else "done")
     row = _item_rows(tmp_path)[0]
-    assert row.status == "downloaded"
+    assert row.status == expected_status
     assert row.source_path == str(source)
     assert not source.is_file()
     assert provider.queries == 0
+    if expected_status == "failed":
+        assert row.error is not None
+        assert str(source) in row.error
+        assert outcomes[0].failed == 1
+    else:
+        assert row.error is None
+        assert outcomes[0].failed == 0
 
 
 def test_published_legacy_photo_pair_is_completed_without_duplicates(tmp_path: Path) -> None:
@@ -930,7 +956,10 @@ def test_published_legacy_photo_pair_is_completed_without_duplicates(tmp_path: P
         tmp_path / "profiles",
         width=544,
         height=960,
-        extra={"production": [{"producer": "card", "type": "photo"}]},
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo"}],
     )
     _start_run(
         tmp_path,
@@ -982,7 +1011,10 @@ def test_photo_pair_is_completed_after_a_restart_between_publishes(
         tmp_path / "profiles",
         width=544,
         height=960,
-        extra={"production": [{"producer": "card", "type": "photo"}]},
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo"}],
     )
     _start_run(
         tmp_path,
@@ -1056,7 +1088,10 @@ def test_legacy_photo_pair_without_text_is_published_as_is(
         tmp_path / "profiles",
         width=544,
         height=960,
-        extra={"production": [{"producer": "card", "type": "photo"}]},
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo"}],
     )
     _start_run(
         tmp_path,
@@ -1106,7 +1141,10 @@ def test_legacy_photo_oserror_returns_the_item_to_the_queue(
         tmp_path / "profiles",
         width=544,
         height=960,
-        extra={"production": [{"producer": "card", "type": "photo"}]},
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo"}],
     )
     _start_run(
         tmp_path,

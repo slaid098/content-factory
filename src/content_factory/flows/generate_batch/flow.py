@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -22,14 +21,13 @@ from content_factory.db.lock import GENERATOR_LOCK, lock_path, try_acquire
 from content_factory.db.run_journal import RunJournalWriter
 from content_factory.exceptions.generator import GeneratorBusyError, ProfileError
 from content_factory.schemas.content.delivery import ContentType
-from content_factory.schemas.generator.pipeline import Layer, PipelineContext, RecipeProfile
+from content_factory.schemas.generator.pipeline import PipelineContext, RecipeProfile
 from content_factory.schemas.generator.run import RunStatus
 from content_factory.services import production
 from content_factory.services.generator import (
     VastProvider,
     choose_run_id,
-    load_profile,
-    parse_names,
+    load_generation_profiles,
     profile_slug,
     validate_count,
     write_report,
@@ -178,17 +176,7 @@ def generate_batch(
         generator_settings = load_generator_settings()
         if not dry_run:
             _resume_unfinished(settings.data_dir, generator_settings)
-        loaded = [
-            load_profile(name, settings.data_dir / PROFILES_DIR) for name in parse_names(profiles)
-        ]
-        if selected is not None:
-            loaded = [
-                replace(
-                    profile,
-                    production=_filter_recipe(profile.name, profile.production, selected),
-                )
-                for profile in loaded
-            ]
+        loaded = load_generation_profiles(profiles, settings.data_dir / PROFILES_DIR, selected)
         run_ids: list[str] = []
         generated = failed = 0
         taken: set[str] = set()
@@ -233,12 +221,3 @@ def _parse_content_type(value: str) -> ContentType:
     except ValueError as ex:
         allowed = ", ".join(item.value for item in ContentType)
         raise ProfileError(f"неизвестный content_type {value!r}: допустимы {allowed}") from ex
-
-
-def _filter_recipe(
-    name: str,
-    layers: tuple[Layer, ...],
-    selected: ContentType,
-) -> tuple[Layer, ...]:
-    """Keep the recipe layers of *selected* and reject dangling inputs."""
-    return production.filter_recipe(name, layers, selected)

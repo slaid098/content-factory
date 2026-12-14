@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from content_factory.schemas.generator.run import RunStatus
+from content_factory.schemas.profiles.registry import PipelineBlock, ProductionMethod, ProfileType
 from content_factory.schemas.steps.settings import StepMode
 
 
@@ -33,7 +34,7 @@ class LanguageOption(BaseModel):
 
 
 class ProfileResponse(BaseModel):
-    """One generator profile with its stock, step settings and card count."""
+    """One profile with its type, method, pipeline, stock and step settings."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -46,18 +47,18 @@ class ProfileResponse(BaseModel):
     title: str | None = None
     summary: str | None = None
     cards: int | None = Field(default=None, ge=0)
-    width: int
-    height: int
+    profile_type: ProfileType
+    method: ProductionMethod
+    pipeline: tuple[PipelineBlock, ...]
+    width: int | None = Field(default=None, ge=0)
+    height: int | None = Field(default=None, ge=0)
     audio: bool
     outputs: tuple[Literal["video", "photo"], ...]
     stock: int = Field(ge=0)
-    photo_stock: int = Field(ge=0)
     target: int = Field(ge=0)
     refill_at: int = Field(ge=0)
     mode: StepMode
     trip_reason: str | None = None
-    photo_target: int = Field(ge=0)
-    photo_refill_at: int = Field(ge=0)
     preview_url: str
     last_run: ProfileLastRun | None
 
@@ -129,8 +130,8 @@ class ProfileVideoSettings(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    width: int
-    height: int
+    width: int | None
+    height: int | None
     frames: int
     frames_jitter: int
     fps: int
@@ -158,7 +159,7 @@ class ProfileTextSettings(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    font: str
+    font: str | None
     footer_font: str | None
     negative_prompt: str | None
     cfg: float | None
@@ -218,7 +219,7 @@ class ProfilePrompts(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    template: PromptFile
+    template: PromptFile | None
     cards: tuple[PromptCard, ...]
     photo: PromptFile | None
 
@@ -247,8 +248,7 @@ class ProfileUpdateRequest(BaseModel):
     A missing field keeps its value; an explicit ``null`` is rejected because
     every stored value is concrete. ``target = 0`` turns the refill off and
     requires ``refill_at = 0``; otherwise the threshold stays below the goal.
-    ``photo_target = 0`` turns photo refill off with a zero threshold. The
-    mode switches the step between ``manual`` and ``auto``.
+    The mode switches the step between ``manual`` and ``auto``.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -256,13 +256,11 @@ class ProfileUpdateRequest(BaseModel):
     mode: StepMode | None = None
     target: int | None = Field(default=None, ge=0, le=1000)
     refill_at: int | None = Field(default=None, ge=0, le=999)
-    photo_target: int | None = Field(default=None, ge=0, le=1000)
-    photo_refill_at: int | None = Field(default=None, ge=0, le=999)
 
     @model_validator(mode="after")
     def _check_explicit_values(self) -> ProfileUpdateRequest:
         """Reject an explicit ``null`` for fields that always hold a value."""
-        for name in ("mode", "target", "refill_at", "photo_target", "photo_refill_at"):
+        for name in ("mode", "target", "refill_at"):
             if name in self.model_fields_set and getattr(self, name) is None:
                 raise ValueError(f"{name} должен быть задан")
         return self

@@ -20,6 +20,8 @@ from tests.unit.common.profile_helpers import (
     add_profile,
     add_profile_photo,
     add_profile_video,
+    make_programmatic_profile,
+    make_uniq_profile,
     set_profile_step,
     write_run_report,
 )
@@ -155,27 +157,24 @@ def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path)
         "width": 544,
         "height": 960,
         "audio": True,
+        "profile_type": "shorts",
+        "method": "generation",
+        "pipeline": ["generation", "text", "assembly"],
         "stock": 1,
-        "photo_stock": 0,
         "target": 20,
         "refill_at": 2,
         "mode": "manual",
         "trip_reason": None,
-        "photo_target": 0,
-        "photo_refill_at": 0,
         "preview_url": "/api/v1/content/profiles/auto/profile_2/preview",
         "last_run": None,
         "outputs": ["video"],
     }
     assert second["stock"] == 2
-    assert second["photo_stock"] == 1
     assert second["audio"] is False
     assert second["target"] == 5
     assert second["refill_at"] == 1
     assert second["mode"] == "auto"
     assert second["trip_reason"] is None
-    assert second["photo_target"] == 0
-    assert second["photo_refill_at"] == 0
     assert second["last_run"] == {
         "status": "done",
         "finished_at": "2026-05-01T12:30:00Z",
@@ -243,6 +242,38 @@ def test_list_combines_language_and_niche_filters(data_dir: Path) -> None:
     body = response.json()
     assert [profile["id"] for profile in body["profiles"]] == ["dating/profile_1"]
     assert body["total"] == 3
+
+
+def test_list_filters_by_profile_type_and_method(data_dir: Path) -> None:
+    add_profile(data_dir, "dating", "profile_1")
+    make_programmatic_profile(data_dir, "script", "posts_ru", profile_type="posts")
+    make_uniq_profile(data_dir, "uniq", "shorts_ru")
+
+    catalog = _get(_client(), _PREFIX).json()
+    assert [profile["id"] for profile in catalog["profiles"]] == [
+        "dating/profile_1",
+        "script/posts_ru",
+        "uniq/shorts_ru",
+    ]
+    assert catalog["total"] == 3
+    assert catalog["niches"] == ["dating", "script", "uniq"]
+
+    for query, expected in (
+        ("profile_type=posts", ["script/posts_ru"]),
+        ("method=uniqueization", ["uniq/shorts_ru"]),
+        ("profile_type=shorts&method=uniqueization", ["uniq/shorts_ru"]),
+        ("profile_type=shorts", ["dating/profile_1", "uniq/shorts_ru"]),
+    ):
+        response = _get(_client(), f"{_PREFIX}?{query}")
+
+        assert response.status_code == 200
+        body = response.json()
+        assert [profile["id"] for profile in body["profiles"]] == expected
+        assert body["total"] == catalog["total"]
+        assert body["niches"] == catalog["niches"]
+        assert body["languages"] == catalog["languages"]
+
+    assert _get(_client(), _PREFIX).json() == catalog
 
 
 def test_list_without_matching_profiles_keeps_total_and_catalog(data_dir: Path) -> None:
@@ -372,7 +403,6 @@ def test_list_survives_broken_stock_database(data_dir: Path) -> None:
 
     assert response.status_code == 200
     assert response.json()["profiles"][0]["stock"] == 0
-    assert response.json()["profiles"][0]["photo_stock"] == 0
     assert response.json()["profiles"][0]["target"] == 20
 
 
@@ -412,15 +442,12 @@ def test_get_returns_one_profile(data_dir: Path) -> None:
         "dating_profile_1_run_001",
         "Название профиля",
     )
-    add_profile_photo(data_dir, "dating", "profile_1")
-
     response = _get(_client(), f"{_PREFIX}/dating/profile_1")
 
     assert response.status_code == 200
     body = response.json()
     assert body["id"] == "dating/profile_1"
     assert body["stock"] == 1
-    assert body["photo_stock"] == 1
     assert body["preview_url"] == _PREFIX + "/dating/profile_1/preview"
 
 
@@ -512,62 +539,6 @@ def test_patch_rejects_refill_at_not_less_than_target(data_dir: Path) -> None:
     assert valid.status_code == 200
     assert valid.json()["target"] == 1
     assert valid.json()["refill_at"] == 0
-
-
-def test_patch_stores_photo_target_and_threshold(data_dir: Path) -> None:
-    _full_profile(data_dir)
-    client = _client()
-    path = f"{_PREFIX}/dating/profile_1"
-
-    response = _patch(client, path, {"photo_target": 10, "photo_refill_at": 4})
-
-    assert response.status_code == 200
-    assert response.json()["photo_target"] == 10
-    assert response.json()["photo_refill_at"] == 4
-    stored = _get(client, path).json()
-    assert stored["photo_target"] == 10
-    assert stored["photo_refill_at"] == 4
-    assert stored["target"] == 20
-    assert stored["refill_at"] == 2
-
-
-def test_patch_disables_photo_refill_with_a_zero_pair(data_dir: Path) -> None:
-    add_profile(data_dir, "dating", "profile_1")
-    client = _client()
-    path = f"{_PREFIX}/dating/profile_1"
-    assert _patch(client, path, {"photo_target": 10, "photo_refill_at": 4}).status_code == 200
-
-    rejected = _patch(client, path, {"photo_target": 0})
-
-    assert rejected.status_code == 422
-    disabled = _patch(client, path, {"photo_target": 0, "photo_refill_at": 0})
-    assert disabled.status_code == 200
-    assert disabled.json()["photo_target"] == 0
-    assert disabled.json()["photo_refill_at"] == 0
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {"photo_target": 0, "photo_refill_at": 1},
-        {"photo_target": 5, "photo_refill_at": 5},
-        {"photo_target": 5, "photo_refill_at": 6},
-        {"photo_target": -1},
-        {"photo_target": 1001},
-        {"photo_refill_at": 1000},
-        {"photo_target": None},
-        {"photo_refill_at": None},
-    ],
-)
-def test_patch_rejects_invalid_photo_settings(
-    data_dir: Path,
-    payload: dict[str, object],
-) -> None:
-    add_profile(data_dir, "dating", "profile_1")
-
-    response = _patch(_client(), f"{_PREFIX}/dating/profile_1", payload)
-
-    assert response.status_code == 422
 
 
 @pytest.mark.parametrize(
@@ -846,7 +817,6 @@ def test_get_detail_returns_outputs_recipe_and_safe_settings(data_dir: Path) -> 
             "image": "video-gen:test",
             "production": [
                 {"producer": "vast", "type": "video", "qa": ["clef"]},
-                {"producer": "card", "type": "photo", "qa": ["image"]},
             ],
         },
     )
@@ -857,17 +827,12 @@ def test_get_detail_returns_outputs_recipe_and_safe_settings(data_dir: Path) -> 
     body = response.json()
     assert body["id"] == "dating/profile_1"
     assert body["cards"] == 3
-    assert body["outputs"] == ["video", "photo"]
+    assert body["outputs"] == ["video"]
     assert body["production"] == [
         {
             "producer": "vast",
             "type": "video",
             "checks": [{"name": "clef", "stage": "source"}],
-        },
-        {
-            "producer": "card",
-            "type": "photo",
-            "checks": [{"name": "image", "stage": "final"}],
         },
     ]
     settings = body["settings"]
@@ -905,27 +870,27 @@ def test_get_detail_returns_outputs_recipe_and_safe_settings(data_dir: Path) -> 
     assert _TOKEN not in response.text
 
 
-def test_get_detail_uses_the_registry_recipe_order(data_dir: Path) -> None:
+def test_get_detail_uses_the_registry_recipe_of_a_posts_profile(
+    data_dir: Path,
+) -> None:
     _full_profile(
         data_dir,
-        extra={
-            "production": [
-                {"producer": "card", "type": "photo", "qa": ["image"]},
-                {"producer": "vast", "type": "video", "qa": ["clef"]},
-            ]
-        },
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
     )
 
     body = _get(_client(), f"{_PREFIX}/dating/profile_1").json()
 
-    assert body["outputs"] == ["video", "photo"]
-    assert [step["producer"] for step in body["production"]] == ["card", "vast"]
+    assert body["outputs"] == ["photo"]
+    assert [step["producer"] for step in body["production"]] == ["card"]
 
 
-def test_prompts_are_stable_and_have_no_photo_without_a_photo_layer(
+def test_prompts_are_stable_and_have_no_text_without_a_text_block(
     data_dir: Path,
 ) -> None:
-    _full_profile(data_dir)
+    _full_profile(data_dir, pipeline=["generation", "assembly"])
     client = _client()
     path = f"{_PREFIX}/dating/profile_1/prompts"
 
@@ -944,16 +909,8 @@ def test_prompts_are_stable_and_have_no_photo_without_a_photo_layer(
     assert body["photo"] is None
 
 
-def test_prompts_return_the_photo_text_only_with_a_photo_layer(data_dir: Path) -> None:
-    _full_profile(
-        data_dir,
-        extra={
-            "production": [
-                {"producer": "vast", "type": "video", "qa": ["clef"]},
-                {"producer": "card", "type": "photo", "qa": ["image"]},
-            ]
-        },
-    )
+def test_prompts_return_the_text_prompt_only_with_a_text_block(data_dir: Path) -> None:
+    _full_profile(data_dir)
 
     body = _get(_client(), f"{_PREFIX}/dating/profile_1/prompts").json()
 
@@ -1089,16 +1046,8 @@ def test_put_card_unknown_look_returns_404_and_writes_nothing(data_dir: Path) ->
     assert not (directory / prompts.OVERRIDES_FILENAME).exists()
 
 
-def test_put_text_writes_the_photo_prompt_and_keeps_its_mode(data_dir: Path) -> None:
-    directory = _full_profile(
-        data_dir,
-        extra={
-            "production": [
-                {"producer": "vast", "type": "video", "qa": ["clef"]},
-                {"producer": "card", "type": "photo", "qa": ["image"]},
-            ]
-        },
-    )
+def test_put_text_writes_the_text_prompt_and_keeps_its_mode(data_dir: Path) -> None:
+    directory = _full_profile(data_dir)
     path = directory / "text_prompt.txt"
     path.chmod(0o640)
 
@@ -1117,8 +1066,8 @@ def test_put_text_writes_the_photo_prompt_and_keeps_its_mode(data_dir: Path) -> 
     assert stat.S_IMODE(path.stat().st_mode) == 0o640
 
 
-def test_put_text_is_missing_for_a_video_only_profile(data_dir: Path) -> None:
-    _full_profile(data_dir)
+def test_put_text_is_missing_without_a_text_block(data_dir: Path) -> None:
+    _full_profile(data_dir, pipeline=["generation", "assembly"])
 
     response = _put(
         _client(),
@@ -1131,15 +1080,7 @@ def test_put_text_is_missing_for_a_video_only_profile(data_dir: Path) -> None:
 
 @pytest.mark.parametrize("text", ["", "  ", "x" * 20_001])
 def test_put_text_rejects_invalid_text(data_dir: Path, text: str) -> None:
-    _full_profile(
-        data_dir,
-        extra={
-            "production": [
-                {"producer": "vast", "type": "video", "qa": ["clef"]},
-                {"producer": "card", "type": "photo", "qa": ["image"]},
-            ]
-        },
-    )
+    _full_profile(data_dir)
 
     response = _put(
         _client(),

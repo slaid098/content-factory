@@ -30,13 +30,13 @@ const PROFILE = {
   width: 544,
   height: 960,
   audio: true,
-  outputs: ["video", "photo"],
+  profile_type: "shorts",
+  method: "generation",
+  pipeline: ["generation", "text", "assembly"],
+  outputs: ["video"],
   stock: 8,
-  photo_stock: 14,
   target: 20,
   refill_at: 5,
-  photo_target: 30,
-  photo_refill_at: 5,
   mode: "manual",
   trip_reason: null,
   preview_url: "/api/v1/content/profiles/dating/profile_1/preview.png",
@@ -71,7 +71,6 @@ const PROFILE_DETAIL = {
         { name: "mp4", stage: "final" },
       ],
     },
-    { producer: "card", type: "photo", checks: [{ name: "image", stage: "final" }] },
   ],
   settings: {
     video: {
@@ -160,20 +159,22 @@ const PREVIEW_PNG = Buffer.from(
 );
 
 async function mockProfileDetail(page: Page): Promise<void> {
-  await page.route(/\/api\/v1\/content\/profiles\/dating\/profile_1$/, (route) => {
-    const request = route.request();
-    if (request.method() === "PATCH") {
-      const patch = request.postDataJSON() as Record<string, unknown>;
-      return route.fulfill({ json: { ...PROFILE, ...patch } });
-    }
-    return route.fulfill({ json: PROFILE_DETAIL });
-  });
+  await page.route(/\/api\/v1\/content\/profiles\/dating\/profile_1$/, (route) =>
+    route.fulfill({ json: PROFILE_DETAIL }),
+  );
   await page.route(/\/api\/v1\/content\/profiles\/dating\/profile_1\/prompts$/, (route) =>
     route.fulfill({ json: PROMPTS }),
   );
   await page.route(/\/api\/v1\/content\/profiles\/dating\/profile_1\/preview\.png$/, (route) =>
     route.fulfill({ contentType: "image/png", body: PREVIEW_PNG }),
   );
+}
+
+async function mockProfileMode(page: Page): Promise<void> {
+  await page.route(/\/api\/v1\/production\/profiles\/.+\/mode$/, (route) => {
+    const body = route.request().postDataJSON() as { mode?: string };
+    route.fulfill({ json: { steps: [{ mode: body.mode === "auto" ? "auto" : "manual" }] } });
+  });
 }
 
 async function mockSettings(page: Page): Promise<void> {
@@ -504,10 +505,10 @@ test.describe("profiles", () => {
     await expect(page.locator("#profile-view-name")).toHaveText("Знакомства");
     await expect(page.locator("#profile-view-summary")).toHaveText("Профиль для знакомств");
     await expect(page.locator("#profile-view-meta")).toHaveText(
-      "Русский · dating · 544×960 · видео/фото",
+      "шортсы · генерация · Русский · dating · 544×960 · видео",
     );
     await expect(page.locator("#profile-tab-video")).toHaveText("Видео · 8");
-    await expect(page.locator("#profile-tab-photo")).toHaveText("Фото · 14");
+    await expect(page.locator("#profile-tab-photo")).toBeHidden();
 
     const box = await page.locator(".profile-preview-box").boundingBox();
     expect(box?.width).toBe(112);
@@ -518,10 +519,6 @@ test.describe("profiles", () => {
       "проверка кадров",
       "текст + музыка",
       "проверка mp4",
-      "сток",
-      "card",
-      "рендер",
-      "проверка фото",
       "сток",
     ]);
     await expect(page.locator("#profile-video .prompt-card-values")).toContainText("возраст: 30");
@@ -551,6 +548,7 @@ test.describe("profiles", () => {
     await mockStock(page);
     await mockProfiles(page);
     await mockProfileDetail(page);
+    await mockProfileMode(page);
     await page.goto("/");
 
     await page.getByRole("tab", { name: "Профили" }).click();
@@ -561,7 +559,7 @@ test.describe("profiles", () => {
     ).toBeVisible();
   });
 
-  test("shows the photo prompt and read-only settings tabs", async ({ page }) => {
+  test("shows the text prompt and read-only settings tabs", async ({ page }) => {
     await mockStock(page);
     await mockProfiles(page);
     await mockProfileDetail(page);
@@ -570,10 +568,15 @@ test.describe("profiles", () => {
     await page.getByRole("tab", { name: "Профили" }).click();
     await page.getByRole("button", { name: "Открыть профиль dating/profile_1" }).click();
 
-    await page.locator("#profile-tab-photo").click();
-    await expect(page.locator("#profile-photo textarea")).toHaveValue("Голос: спокойный");
+    await expect(page.locator("#profile-video .prompt-photo textarea")).toHaveValue(
+      "Голос: спокойный",
+    );
 
     await page.locator("#profile-tab-settings").click();
+    await expect(page.locator("#profile-settings-composition")).toContainText("шортсы");
+    await expect(page.locator("#profile-settings-composition")).toContainText(
+      "генерация → текст → сборка",
+    );
     await expect(page.locator("#profile-settings-video")).toContainText("544");
     await expect(page.locator("#profile-settings-rent")).toContainText("RTX 4090");
     await expect(page.locator("#profile-settings-text")).toContainText("arialbd.ttf");

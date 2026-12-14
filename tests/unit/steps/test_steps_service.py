@@ -10,12 +10,12 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from tests.unit.common.profile_helpers import add_profile, set_profile_step
+from tests.unit.common.profile_helpers import add_profile, make_uniq_profile, set_profile_step
 
 from content_factory.db.connection import connect
 from content_factory.db.errors import OperationalError
 from content_factory.db.steps import get_settings, get_state, upsert_settings, upsert_state
-from content_factory.exceptions.errors import ConfigError
+from content_factory.exceptions.errors import ConfigError, ProfileStorageError
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.database.port import Connection
@@ -38,8 +38,6 @@ _SETTINGS = StepSettings(
     mode=StepMode.AUTO,
     target=20,
     refill_at=2,
-    photo_target=0,
-    photo_refill_at=0,
     limit=1,
     max_errors=3,
     max_idle_ticks=6,
@@ -51,6 +49,25 @@ def connection(tmp_path: Path) -> Iterator[Connection]:
     connection = connect(tmp_path / "db" / "db.sqlite3")
     yield connection
     connection.close()
+
+
+def _persist_step(
+    data_dir: Path,
+    profile_id: str,
+    step: StepName,
+    mode: StepMode,
+) -> None:
+    """Persist one step settings row outside the service under test."""
+    connection = connect(data_dir / "db" / "db.sqlite3")
+    try:
+        upsert_settings(
+            connection,
+            replace(_SETTINGS, profile_id=profile_id, step=step, mode=mode),
+            _NOW.isoformat(),
+        )
+        connection.commit()
+    finally:
+        connection.close()
 
 
 @pytest.fixture
@@ -333,6 +350,181 @@ def test_reset_step_returns_the_reset_view(tmp_path: Path) -> None:
     assert view.trip_reason is None
 
 
+def test_update_profile_mode_switches_every_pipeline_step(tmp_path: Path) -> None:
+    add_profile(tmp_path)
+
+    views = service.update_profile_mode(
+        tmp_path,
+        "dating/profile_1",
+        StepMode.AUTO,
+        config=_CONFIG,
+        now=_NOW,
+    )
+
+    assert [view.step for view in views] == [
+        StepName.GENERATION,
+        StepName.TEXT,
+        StepName.ASSEMBLY,
+    ]
+    assert all(view.mode is StepMode.AUTO for view in views)
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        for step in (StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY):
+            assert get_settings(connection, "dating/profile_1", step, _CONFIG).mode is StepMode.AUTO
+    finally:
+        connection.close()
+
+
+def test_update_profile_mode_keeps_steps_outside_the_pipeline(tmp_path: Path) -> None:
+    add_profile(tmp_path)
+    _persist_step(tmp_path, "dating/profile_1", StepName.UNIQ, StepMode.AUTO)
+
+    service.update_profile_mode(
+        tmp_path,
+        "dating/profile_1",
+        StepMode.MANUAL,
+        config=_CONFIG,
+        now=_NOW,
+    )
+
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        assert (
+            get_settings(connection, "dating/profile_1", StepName.UNIQ, _CONFIG).mode
+            is StepMode.AUTO
+        )
+        for step in (StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY):
+            assert (
+                get_settings(connection, "dating/profile_1", step, _CONFIG).mode is StepMode.MANUAL
+            )
+    finally:
+        connection.close()
+
+
+def test_update_profile_mode_rolls_back_a_failed_later_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_profile(tmp_path)
+    original = service.upsert_settings
+    written: list[StepName] = []
+
+    def failing(connection: Connection, settings: StepSettings, moment: str) -> None:
+        written.append(settings.step)
+        if len(written) == 2:
+            raise OperationalError("disk is full")
+        original(connection, settings, moment)
+
+    monkeypatch.setattr(service, "upsert_settings", failing)
+
+    with pytest.raises(ProfileStorageError):
+        service.update_profile_mode(
+            tmp_path,
+            "dating/profile_1",
+            StepMode.AUTO,
+            config=_CONFIG,
+            now=_NOW,
+        )
+
+    assert written == [StepName.GENERATION, StepName.TEXT]
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        assert (
+            get_settings(connection, "dating/profile_1", StepName.GENERATION, _CONFIG).mode
+            is StepMode.MANUAL
+        )
+        assert (
+            get_settings(connection, "dating/profile_1", StepName.TEXT, _CONFIG).mode
+            is StepMode.AUTO
+        )
+        assert (
+            get_settings(connection, "dating/profile_1", StepName.ASSEMBLY, _CONFIG).mode
+            is StepMode.AUTO
+        )
+    finally:
+        connection.close()
+
+
+def test_reset_profile_clears_every_pipeline_step(tmp_path: Path) -> None:
+    add_profile(tmp_path)
+    for step in (StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY):
+        _persist_step(tmp_path, "dating/profile_1", step, StepMode.MANUAL)
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        for step in (StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY):
+            upsert_state(
+                connection,
+                "dating/profile_1",
+                step,
+                StepState(3, 6, _NOW.isoformat(), None, None, _NOW.isoformat(), "стоп"),
+                _NOW.isoformat(),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    views = service.reset_profile(
+        tmp_path,
+        "dating/profile_1",
+        config=_CONFIG,
+        now=_NOW,
+    )
+
+    assert [view.step for view in views] == [
+        StepName.GENERATION,
+        StepName.TEXT,
+        StepName.ASSEMBLY,
+    ]
+    assert all(view.mode is StepMode.AUTO for view in views)
+    assert all(view.trip_reason is None for view in views)
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        for step in (StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY):
+            assert get_state(connection, "dating/profile_1", step) == EMPTY_STATE
+    finally:
+        connection.close()
+
+
+def test_reset_profile_clears_uniq_qc_and_assembly(tmp_path: Path) -> None:
+    make_uniq_profile(tmp_path, "uniq", "shorts_ru")
+    for step in (StepName.UNIQ, StepName.UNIQ_QC, StepName.ASSEMBLY):
+        _persist_step(tmp_path, "uniq/shorts_ru", step, StepMode.AUTO)
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        upsert_state(
+            connection,
+            "uniq/shorts_ru",
+            StepName.UNIQ_QC,
+            StepState(3, 6, _NOW.isoformat(), None, None, _NOW.isoformat(), "QC упал"),
+            _NOW.isoformat(),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    views = service.reset_profile(
+        tmp_path,
+        "uniq/shorts_ru",
+        config=_CONFIG,
+        now=_NOW,
+    )
+
+    assert [view.step for view in views] == [
+        StepName.ASSEMBLY,
+        StepName.UNIQ,
+        StepName.UNIQ_QC,
+    ]
+    modes = {view.step: view.mode for view in views}
+    assert modes[StepName.UNIQ] is StepMode.MANUAL
+    assert modes[StepName.UNIQ_QC] is StepMode.AUTO
+    assert modes[StepName.ASSEMBLY] is StepMode.AUTO
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        assert get_state(connection, "uniq/shorts_ru", StepName.UNIQ_QC) == EMPTY_STATE
+    finally:
+        connection.close()
+
+
 def test_update_step_mode_rejects_a_missing_profile(tmp_path: Path) -> None:
     with pytest.raises(ProfileError):
         service.update_step_mode(
@@ -372,8 +564,8 @@ def test_queue_steps_start_auto_with_their_own_limit(tmp_path: Path) -> None:
     assert views[StepName.TEXT].limit == 5
     assert views[StepName.ASSEMBLY].limit == 5
     assert views[StepName.GENERATION].mode is StepMode.MANUAL
-    assert views[StepName.UNIQ].mode is StepMode.MANUAL
-    assert views[StepName.UNIQ].limit == 1
+    assert StepName.UNIQ not in views
+    assert StepName.UNIQ_QC not in views
 
 
 def test_pause_moves_the_step_to_manual_with_its_reason(

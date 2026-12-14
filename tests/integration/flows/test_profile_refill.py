@@ -43,25 +43,50 @@ def _make_profile(
     category: str = "dating",
     name: str = "profile_2",
     *,
-    production: list[dict[str, str]] | None = None,
+    profile_type: str = "shorts",
+    method: str = "generation",
+    pipeline: list[str] | None = None,
+    production: list[dict[str, Any]] | None = None,
     delivery: dict[str, Any] | None = None,
 ) -> None:
     directory = root / "profiles" / category / name
     directory.mkdir(parents=True)
     data: dict[str, Any] = {
+        "profile_type": profile_type,
+        "method": method,
+        "pipeline": pipeline or ["generation", "text", "assembly"],
         "language": "ru",
         "niche": category,
-        "width": 512,
-        "height": 896,
-        "audio": True,
     }
-    if production is not None:
-        data["production"] = production
+    if method == "uniqueization":
+        data["engine_profile"] = f"{category}_{name}"
+    else:
+        data["width"] = 512
+        data["height"] = 896
+        data["audio"] = True
+        data["production"] = production or [
+            {"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}
+        ]
     if delivery is not None:
         data["delivery"] = delivery
     (directory / "profile.yaml").write_text(
         yaml.safe_dump(data, allow_unicode=True),
         encoding="utf-8",
+    )
+
+
+def _make_uniq_profile(
+    root: Path,
+    category: str = "uniq",
+    name: str = "shorts_ru",
+) -> None:
+    _make_profile(
+        root,
+        category,
+        name,
+        profile_type="shorts",
+        method="uniqueization",
+        pipeline=["uniq", "qc", "assembly"],
     )
 
 
@@ -73,8 +98,6 @@ def _set_step(
     mode: StepMode = StepMode.AUTO,
     target: int = 20,
     refill_at: int = 2,
-    photo_target: int = 0,
-    photo_refill_at: int = 0,
 ) -> None:
     connection = connect(root / "db" / "db.sqlite3")
     try:
@@ -86,8 +109,6 @@ def _set_step(
                 mode=mode,
                 target=target,
                 refill_at=refill_at,
-                photo_target=photo_target,
-                photo_refill_at=photo_refill_at,
                 limit=1,
                 max_errors=3,
                 max_idle_ticks=6,
@@ -102,7 +123,7 @@ def _set_step(
 def _seed_source(root: Path, name: str = "clip_01.mp4") -> None:
     """Create one source row the uniq canary can draw from."""
     content = name.encode()
-    path = root / SOURCES_DIR / "ru" / "dating_profile_2" / name
+    path = root / SOURCES_DIR / "ru" / "uniq_shorts_ru" / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(content)
     connection = connect(root / "db" / "db.sqlite3")
@@ -112,7 +133,7 @@ def _seed_source(root: Path, name: str = "clip_01.mp4") -> None:
             SourceCandidate(
                 path=path.relative_to(root).as_posix(),
                 language="ru",
-                profile_id="dating/profile_2",
+                profile_id="uniq/shorts_ru",
                 sha256=hashlib.sha256(content).hexdigest(),
                 size=len(content),
                 duration=5.0,
@@ -146,13 +167,18 @@ def _touch_stock(
         add_title(db_path, filename[: -len(".mp4")], f"Название {category} {index}")
 
 
-def _touch_photos(root: Path, counts: int, category: str = "dating") -> None:
+def _touch_photos(
+    root: Path,
+    counts: int,
+    category: str = "dating",
+    name: str = "profile_2",
+) -> None:
     for index in range(counts):
         add_profile_photo(
             root,
             category,
-            "profile_2",
-            filename=f"dating_profile_2_run_{index:03}.jpg",
+            name,
+            filename=f"{category}_{name}_run_{index:03}.jpg",
         )
 
 
@@ -184,7 +210,7 @@ def _mode(root: Path, profile_id: str = "dating/profile_2") -> StepMode:
         connection.close()
 
 
-def _uniq_state(root: Path, profile_id: str = "dating/profile_2") -> Any:
+def _uniq_state(root: Path, profile_id: str = "uniq/shorts_ru") -> Any:
     connection = connect(root / "db" / "db.sqlite3")
     try:
         return get_state(connection, profile_id, StepName.UNIQ)
@@ -192,7 +218,7 @@ def _uniq_state(root: Path, profile_id: str = "dating/profile_2") -> Any:
         connection.close()
 
 
-def _uniq_mode(root: Path, profile_id: str = "dating/profile_2") -> StepMode:
+def _uniq_mode(root: Path, profile_id: str = "uniq/shorts_ru") -> StepMode:
     connection = connect(root / "db" / "db.sqlite3")
     try:
         return get_settings(
@@ -368,9 +394,11 @@ def test_zero_target_profile_is_not_started(tmp_path: Path) -> None:
 def test_photo_deficit_starts_a_photo_batch(tmp_path: Path) -> None:
     _make_profile(
         tmp_path,
+        profile_type="posts",
+        method="programmatic",
         production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
     )
-    _set_step(tmp_path, "dating/profile_2", photo_target=10, photo_refill_at=4)
+    _set_step(tmp_path, "dating/profile_2", target=10, refill_at=4)
     _touch_photos(tmp_path, 4)
     calls: list[tuple[str, int, str]] = []
 
@@ -380,83 +408,50 @@ def test_photo_deficit_starts_a_photo_batch(tmp_path: Path) -> None:
     assert calls == [("dating/profile_2", 6, "photo")]
 
 
-def test_mixed_profile_fills_video_before_photo(tmp_path: Path) -> None:
+def test_posts_profile_is_not_blocked_by_video_stock_of_another(
+    tmp_path: Path,
+) -> None:
     _make_profile(
         tmp_path,
-        production=[
-            {"producer": "vast", "type": "video", "qa": ["mp4", "clef"]},
-            {"producer": "card", "type": "photo", "qa": ["image"]},
-        ],
-    )
-    _set_step(tmp_path, "dating/profile_2", photo_target=10, photo_refill_at=1)
-    calls: list[tuple[str, int, str]] = []
-
-    outcome = profile_refill.fn(starter=_recorder(calls))
-
-    assert outcome == "started:dating/profile_2"
-    assert calls == [("dating/profile_2", 20, "video")]
-
-
-def test_mixed_profile_with_full_video_fills_photo(tmp_path: Path) -> None:
-    _make_profile(
-        tmp_path,
-        production=[
-            {"producer": "vast", "type": "video", "qa": ["mp4", "clef"]},
-            {"producer": "card", "type": "photo", "qa": ["image"]},
-        ],
-    )
-    _set_step(tmp_path, "dating/profile_2", photo_target=10, photo_refill_at=4)
-    _touch_stock(tmp_path, 20)
-    _touch_photos(tmp_path, 4)
-    calls: list[tuple[str, int, str]] = []
-
-    outcome = profile_refill.fn(starter=_recorder(calls))
-
-    assert outcome == "started:dating/profile_2"
-    assert calls == [("dating/profile_2", 6, "photo")]
-
-
-def test_photo_of_first_profile_is_not_blocked_by_video_of_second(tmp_path: Path) -> None:
-    mixed = [
-        {"producer": "vast", "type": "video", "qa": ["mp4", "clef"]},
-        {"producer": "card", "type": "photo", "qa": ["image"]},
-    ]
-    _make_profile(tmp_path, "a", "profile_1", production=mixed)
-    _make_profile(
-        tmp_path,
-        "b",
+        "a",
         "profile_1",
-        production=[{"producer": "vast", "type": "video", "qa": ["mp4", "clef"]}],
+        profile_type="posts",
+        method="programmatic",
+        production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
     )
-    _set_step(tmp_path, "a/profile_1", photo_target=10, photo_refill_at=0)
-    _set_step(tmp_path, "b/profile_1")
+    _make_profile(tmp_path, "b", "profile_1")
+    _set_step(tmp_path, "a/profile_1", target=20, refill_at=0)
+    _set_step(tmp_path, "b/profile_1", target=20, refill_at=0)
+    _touch_stock(tmp_path, 20, "b", "profile_1")
     calls: list[tuple[str, int, str]] = []
 
     first = profile_refill.fn(starter=_recorder(calls))
 
     assert first == "started:a/profile_1"
-    assert calls == [("a/profile_1", 20, "video")]
+    assert calls == [("a/profile_1", 20, "photo")]
 
-    _touch_stock(tmp_path, 20, "a", "profile_1")
+    _touch_photos(tmp_path, 20, "a", "profile_1")
     calls.clear()
 
     second = profile_refill.fn(starter=_recorder(calls))
 
-    assert second == "started:a/profile_1"
-    assert calls == [("a/profile_1", 10, "photo")]
+    assert second == "idle"
+    assert calls == []
 
 
-def test_photo_refill_with_zero_target_is_idle(tmp_path: Path) -> None:
+def test_posts_profile_with_zero_target_is_disabled(tmp_path: Path) -> None:
     _make_profile(
         tmp_path,
+        profile_type="posts",
+        method="programmatic",
         production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
     )
-    _set_step(tmp_path, "dating/profile_2", photo_target=0, photo_refill_at=0)
+    _set_step(tmp_path, "dating/profile_2", target=0, refill_at=0)
     calls: list[tuple[str, int, str]] = []
 
     outcome = profile_refill.fn(starter=_recorder(calls))
 
-    assert outcome == "idle"
+    assert outcome == "disabled"
     assert calls == []
 
 
@@ -612,8 +607,9 @@ def test_new_stock_since_the_last_sync_counts_as_success(tmp_path: Path) -> None
 
 def test_uniq_manual_profile_is_never_started(tmp_path: Path) -> None:
     _make_profile(tmp_path)
+    _make_uniq_profile(tmp_path)
     _set_step(tmp_path, "dating/profile_2", target=2, refill_at=0)
-    _set_step(tmp_path, "dating/profile_2", step=StepName.UNIQ, mode=StepMode.MANUAL)
+    _set_step(tmp_path, "uniq/shorts_ru", step=StepName.UNIQ, mode=StepMode.MANUAL)
     _seed_source(tmp_path)
     calls: list[tuple[str, int, str]] = []
     uniq_calls: list[tuple[str, int]] = []
@@ -629,8 +625,8 @@ def test_uniq_manual_profile_is_never_started(tmp_path: Path) -> None:
 
 
 def test_uniq_auto_starts_the_canary_without_generation(tmp_path: Path) -> None:
-    _make_profile(tmp_path)
-    _set_step(tmp_path, "dating/profile_2", step=StepName.UNIQ, target=3, refill_at=1)
+    _make_uniq_profile(tmp_path)
+    _set_step(tmp_path, "uniq/shorts_ru", step=StepName.UNIQ, target=3, refill_at=1)
     _seed_source(tmp_path)
     calls: list[tuple[str, int, str]] = []
     uniq_calls: list[tuple[str, int]] = []
@@ -640,16 +636,17 @@ def test_uniq_auto_starts_the_canary_without_generation(tmp_path: Path) -> None:
         uniq_starter=_uniq_recorder(uniq_calls),
     )
 
-    assert outcome == "uniq_started:dating/profile_2"
+    assert outcome == "uniq_started:uniq/shorts_ru"
     assert calls == []
-    assert uniq_calls == [("dating/profile_2", 3)]
+    assert uniq_calls == [("uniq/shorts_ru", 3)]
     assert _uniq_state(tmp_path).last_success_at is not None
 
 
 def test_uniq_and_generation_start_independently(tmp_path: Path) -> None:
     _make_profile(tmp_path)
+    _make_uniq_profile(tmp_path)
     _set_step(tmp_path, "dating/profile_2", target=2, refill_at=0)
-    _set_step(tmp_path, "dating/profile_2", step=StepName.UNIQ, target=3, refill_at=1)
+    _set_step(tmp_path, "uniq/shorts_ru", step=StepName.UNIQ, target=3, refill_at=1)
     _seed_source(tmp_path)
     calls: list[tuple[str, int, str]] = []
     uniq_calls: list[tuple[str, int]] = []
@@ -659,27 +656,27 @@ def test_uniq_and_generation_start_independently(tmp_path: Path) -> None:
         uniq_starter=_uniq_recorder(uniq_calls),
     )
 
-    assert outcome == "started:dating/profile_2|uniq_started:dating/profile_2"
+    assert outcome == "started:dating/profile_2|uniq_started:uniq/shorts_ru"
     assert calls == [("dating/profile_2", 2, "video")]
-    assert uniq_calls == [("dating/profile_2", 3)]
+    assert uniq_calls == [("uniq/shorts_ru", 3)]
 
 
 def test_uniq_auto_without_sources_leaves_an_explicit_reason(tmp_path: Path) -> None:
-    _make_profile(tmp_path)
-    _set_step(tmp_path, "dating/profile_2", step=StepName.UNIQ, target=3, refill_at=1)
+    _make_uniq_profile(tmp_path)
+    _set_step(tmp_path, "uniq/shorts_ru", step=StepName.UNIQ, target=3, refill_at=1)
     uniq_calls: list[tuple[str, int]] = []
 
     outcome = profile_refill.fn(uniq_starter=_uniq_recorder(uniq_calls))
 
-    assert outcome == "uniq_no_sources:dating/profile_2"
+    assert outcome == "uniq_no_sources:uniq/shorts_ru"
     assert uniq_calls == []
     assert _uniq_state(tmp_path).idle_ticks == 1
 
 
 def test_uniq_auto_at_target_is_idle(tmp_path: Path) -> None:
-    _make_profile(tmp_path)
-    _set_step(tmp_path, "dating/profile_2", step=StepName.UNIQ, target=3, refill_at=2)
-    _touch_stock(tmp_path, 3)
+    _make_uniq_profile(tmp_path)
+    _set_step(tmp_path, "uniq/shorts_ru", step=StepName.UNIQ, target=3, refill_at=2)
+    _touch_stock(tmp_path, 3, "uniq", "shorts_ru")
     uniq_calls: list[tuple[str, int]] = []
 
     outcome = profile_refill.fn(uniq_starter=_uniq_recorder(uniq_calls))
@@ -690,8 +687,8 @@ def test_uniq_auto_at_target_is_idle(tmp_path: Path) -> None:
 
 
 def test_busy_uniq_lock_defers_the_canary(tmp_path: Path) -> None:
-    _make_profile(tmp_path)
-    _set_step(tmp_path, "dating/profile_2", step=StepName.UNIQ, target=2, refill_at=0)
+    _make_uniq_profile(tmp_path)
+    _set_step(tmp_path, "uniq/shorts_ru", step=StepName.UNIQ, target=2, refill_at=0)
     _seed_source(tmp_path)
     lock = try_acquire(lock_path(tmp_path / "db", UNIQ_LOCK))
     assert lock is not None
@@ -708,8 +705,8 @@ def test_busy_uniq_lock_defers_the_canary(tmp_path: Path) -> None:
 
 
 def test_repeated_uniq_start_failures_trip_the_step(tmp_path: Path) -> None:
-    _make_profile(tmp_path)
-    _set_step(tmp_path, "dating/profile_2", step=StepName.UNIQ, target=2, refill_at=0)
+    _make_uniq_profile(tmp_path)
+    _set_step(tmp_path, "uniq/shorts_ru", step=StepName.UNIQ, target=2, refill_at=0)
     _seed_source(tmp_path)
 
     def failing(profile_id: str, count: int) -> None:
@@ -729,9 +726,8 @@ def test_repeated_uniq_start_failures_trip_the_step(tmp_path: Path) -> None:
 def test_reset_after_uniq_trip_keeps_manual_and_does_not_restart_the_canary(
     tmp_path: Path,
 ) -> None:
-    _make_profile(tmp_path)
-    _set_step(tmp_path, "dating/profile_2", mode=StepMode.MANUAL)
-    _set_step(tmp_path, "dating/profile_2", step=StepName.UNIQ, target=2, refill_at=0)
+    _make_uniq_profile(tmp_path)
+    _set_step(tmp_path, "uniq/shorts_ru", step=StepName.UNIQ, target=2, refill_at=0)
     _seed_source(tmp_path)
 
     def failing(profile_id: str, count: int) -> None:
@@ -743,7 +739,7 @@ def test_reset_after_uniq_trip_keeps_manual_and_does_not_restart_the_canary(
 
     reset_step(
         tmp_path,
-        "dating/profile_2",
+        "uniq/shorts_ru",
         StepName.UNIQ,
         config=_config(),
     )

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from collections.abc import Mapping
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -21,41 +22,101 @@ from content_factory.schemas.profiles.api import (
     ProfileTextSettings,
     ProfileVideoSettings,
 )
-from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.profiles.registry import (
+    ProductionMethod,
+    ProfileInfo,
+    ProfileType,
+)
 from content_factory.schemas.steps.settings import (
     EMPTY_STATE,
+    StepMode,
     StepName,
     StepSettings,
     StepState,
     default_settings,
+    is_applicable,
 )
 from content_factory.services import production
 from content_factory.services.profiles.reports import latest_run
+
+
+def _settings_step(profile: ProfileInfo) -> StepName:
+    """Return the step that owns the goal of a profile."""
+    return (
+        StepName.UNIQ if profile.method is ProductionMethod.UNIQUEIZATION else StepName.GENERATION
+    )
+
+
+def profile_steps(profile: ProfileInfo) -> tuple[StepName, ...]:
+    """Return every production step the declared pipeline runs."""
+    return tuple(step for step in StepName if is_applicable(step, profile.pipeline))
+
+
+def aggregate_settings(
+    profile: ProfileInfo,
+    by_step: Mapping[StepName, StepSettings],
+) -> StepSettings:
+    """Join the settings of every pipeline step into the profile view.
+
+    The goal and thresholds belong to the step that owns the profile goal,
+    while the mode belongs to the profile as a whole: it is ``auto`` only when
+    every applicable step is automatic. Callers pass every applicable step,
+    filling a missing stored row with its effective defaults.
+    """
+    goal = by_step[_settings_step(profile)]
+    modes = tuple(by_step[step].mode for step in profile_steps(profile) if step in by_step)
+    mode = (
+        StepMode.AUTO if modes and all(item is StepMode.AUTO for item in modes) else StepMode.MANUAL
+    )
+    return replace(goal, mode=mode)
+
+
+def aggregate_state(states: Mapping[StepName, StepState]) -> StepState:
+    """Return the latest trip of any pipeline step, or an empty state."""
+    tripped = [state for state in states.values() if state.trip_reason is not None]
+    if not tripped:
+        return EMPTY_STATE
+    return max(tripped, key=lambda state: state.tripped_at or "")
+
+
+def default_profile_settings(
+    profile: ProfileInfo,
+    global_config: GeneratorConfig,
+) -> StepSettings:
+    """Return the aggregate defaults of a profile without stored rows."""
+    by_step = {
+        step: default_settings(profile.id, step, global_config) for step in profile_steps(profile)
+    }
+    return aggregate_settings(profile, by_step)
 
 
 def select_profiles(
     profiles: tuple[ProfileInfo, ...],
     language: str | None,
     niche: str | None,
+    profile_type: ProfileType | None = None,
+    method: ProductionMethod | None = None,
 ) -> tuple[ProfileInfo, ...]:
-    """Return the profiles that match both filters, in id order."""
+    """Return the profiles that match every filter, in id order."""
     return tuple(
         profile
         for profile in profiles
         if (language is None or profile.language == language)
         and (niche is None or profile.niche == niche)
+        and (profile_type is None or profile.profile_type is profile_type)
+        and (method is None or profile.method is method)
     )
 
 
 def _views(
     profiles: tuple[ProfileInfo, ...],
     stock: dict[str, int],
-    photo_stock: dict[str, int],
     settings: dict[str, StepSettings],
     states: dict[str, StepState],
     cards: dict[str, int | None],
     *,
     output_dir: Path,
+    uniq_output_dir: Path,
     global_config: GeneratorConfig,
 ) -> tuple[ProfileResponse, ...]:
     """Build API responses for the selected profiles, in id order."""
@@ -63,14 +124,11 @@ def _views(
         _view(
             profile,
             stock.get(profile.id, 0),
-            photo_stock.get(profile.id, 0),
-            settings.get(
-                profile.id,
-                default_settings(profile.id, StepName.GENERATION, global_config),
-            ),
+            settings.get(profile.id, default_profile_settings(profile, global_config)),
             states.get(profile.id, EMPTY_STATE),
             cards.get(profile.id),
             output_dir,
+            uniq_output_dir,
         )
         for profile in profiles
     )
@@ -92,11 +150,11 @@ def _language_options(
 def _view(
     profile: ProfileInfo,
     stock: int,
-    photo_stock: int,
     settings: StepSettings,
     state: StepState,
     cards: int | None,
     output_dir: Path,
+    uniq_output_dir: Path,
 ) -> ProfileResponse:
     """Build the API response of one profile."""
     return ProfileResponse(
@@ -109,6 +167,9 @@ def _view(
         title=profile.title,
         summary=profile.summary,
         cards=cards,
+        profile_type=profile.profile_type,
+        method=profile.method,
+        pipeline=profile.pipeline,
         width=profile.width,
         height=profile.height,
         audio=profile.audio,
@@ -118,15 +179,12 @@ def _view(
             if content_type in profile.outputs
         ),
         stock=stock,
-        photo_stock=photo_stock,
         target=settings.target,
         refill_at=settings.refill_at,
         mode=settings.mode,
         trip_reason=state.trip_reason,
-        photo_target=settings.photo_target,
-        photo_refill_at=settings.photo_refill_at,
         preview_url=f"/api/v1/content/profiles/{profile.category}/{profile.name}/preview",
-        last_run=latest_run(output_dir, profile),
+        last_run=latest_run(output_dir, profile, uniq_output_dir),
     )
 
 
@@ -175,7 +233,7 @@ def _settings(profile: Any, info: ProfileInfo) -> ProfileSettings:
             inet_down_cost=profile.rent.inet_down_cost,
         ),
         text=ProfileTextSettings(
-            font=profile.font.name,
+            font=profile.font.name if profile.font is not None else None,
             footer_font=profile.footer_font.name if profile.footer_font else None,
             negative_prompt=profile.negative_prompt,
             cfg=profile.cfg,

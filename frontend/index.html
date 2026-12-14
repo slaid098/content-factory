@@ -211,7 +211,7 @@
               <button type="button" class="button ghost" id="profiles-refresh">Обновить</button>
             </div>
             <p class="hint" id="profiles-hint">
-              Строка профиля открывает настройки добора и промты.
+              Каталог разделён по типу профиля; строка открывает состав и промты.
             </p>
             <div class="panel-tools profiles-tools">
               <div class="field">
@@ -227,7 +227,16 @@
             <p class="status" id="profiles-loading" role="status" aria-live="polite" hidden></p>
             <p class="message is-error" id="profiles-message"
                role="status" aria-live="polite" hidden></p>
-            <ul class="profile-list" id="profiles-list"></ul>
+            <div id="profiles-list">
+              <section class="profile-group" aria-labelledby="profiles-shorts-title">
+                <h3 class="hint" id="profiles-shorts-title">Шортсы</h3>
+                <ul class="profile-list" id="profiles-shorts"></ul>
+              </section>
+              <section class="profile-group" aria-labelledby="profiles-posts-title">
+                <h3 class="hint" id="profiles-posts-title">Посты</h3>
+                <ul class="profile-list" id="profiles-posts"></ul>
+              </section>
+            </div>
             <p class="empty" id="profiles-empty" hidden>Профилей пока нет.</p>
           </section>
         </div>
@@ -281,51 +290,22 @@
                 </div>
 
                 <div class="profile-tab-panel" id="profile-panel-settings" hidden>
-                  <form class="profile-settings-form" id="profile-settings-form" novalidate>
-                    <h3>Добор</h3>
-                    <div class="settings-grid">
-                      <div class="field">
-                        <label class="field-label" for="profile-target">Цель видео</label>
-                        <input id="profile-target" type="number" inputmode="numeric"
-                               min="0" max="1000" step="1">
-                      </div>
-                      <div class="field">
-                        <label class="field-label" for="profile-refill-at">Порог добора видео</label>
-                        <input id="profile-refill-at" type="number" inputmode="numeric"
-                               min="0" max="999" step="1">
-                      </div>
-                      <div class="field">
-                        <label class="field-label" for="profile-photo-target">Цель фото</label>
-                        <input id="profile-photo-target" type="number" inputmode="numeric"
-                               min="0" max="1000" step="1">
-                      </div>
-                      <div class="field">
-                        <label class="field-label" for="profile-photo-refill-at">Порог добора фото</label>
-                        <input id="profile-photo-refill-at" type="number" inputmode="numeric"
-                               min="0" max="999" step="1">
-                      </div>
-                    </div>
-                    <div class="field">
-                      <span class="field-label" id="profile-mode-label">Режим шага</span>
-                      <div class="settings-language-toggle">
-                        <input type="checkbox" id="profile-step-mode"
-                               aria-labelledby="profile-mode-label">
-                        <span id="profile-step-mode-label">Пауза</span>
-                      </div>
-                    </div>
-                    <p class="status" id="profile-settings-status"
-                       role="status" aria-live="polite"></p>
-                  </form>
+                  <p class="status" id="profile-settings-status"
+                     role="status" aria-live="polite"></p>
 
-                  <div class="settings-group">
+                  <div class="settings-group" id="profile-settings-composition-group">
+                    <h3>Состав</h3>
+                    <dl class="settings-list" id="profile-settings-composition"></dl>
+                  </div>
+                  <div class="settings-group" id="profile-settings-video-group">
                     <h3>Видео</h3>
                     <dl class="settings-list" id="profile-settings-video"></dl>
                   </div>
-                  <div class="settings-group">
+                  <div class="settings-group" id="profile-settings-rent-group">
                     <h3>Аренда</h3>
                     <dl class="settings-list" id="profile-settings-rent"></dl>
                   </div>
-                  <div class="settings-group">
+                  <div class="settings-group" id="profile-settings-text-group">
                     <h3>Текст</h3>
                     <dl class="settings-list" id="profile-settings-text"></dl>
                   </div>

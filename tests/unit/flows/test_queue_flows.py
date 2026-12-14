@@ -47,7 +47,12 @@ def _patch_common(monkeypatch: pytest.MonkeyPatch, *, scheduled: bool) -> dict[s
     monkeypatch.setattr(
         text_module,
         "load_generator_settings",
-        lambda: SimpleNamespace(output_dir=Path("/tmp/generated"), model="m", judge_model="j"),
+        lambda: SimpleNamespace(
+            output_dir=Path("/tmp/generated"),
+            uniq_output_dir=Path("/tmp/uniq"),
+            model="m",
+            judge_model="j",
+        ),
     )
 
     def make_handler(settings: Any, *, record: Any = None) -> str:
@@ -174,7 +179,12 @@ def test_assembly_flow_runs_one_assembly_tick(
     monkeypatch.setattr(
         assembly_module,
         "load_generator_settings",
-        lambda: SimpleNamespace(output_dir=Path("/tmp/generated"), model="m", judge_model="j"),
+        lambda: SimpleNamespace(
+            output_dir=Path("/tmp/generated"),
+            uniq_output_dir=Path("/tmp/uniq"),
+            model="m",
+            judge_model="j",
+        ),
     )
     monkeypatch.setattr(assembly_module, "connect", lambda path: seen["connection"])
     monkeypatch.setattr(assembly_module, "scheduled_run", lambda: False)

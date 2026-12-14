@@ -83,6 +83,8 @@ class RunJournalWriter(JournalWriter):
         file: str,
         source: str,
         frames: int | None = None,
+        *,
+        text_ready: bool = False,
     ) -> None:
         """Record the source path and, when measured, its frame count."""
         with self._write() as connection:
@@ -94,6 +96,7 @@ class RunJournalWriter(JournalWriter):
                 source_path=source,
                 frames=frames,
                 now=self._now(),
+                text_ready=text_ready,
             )
 
     def postprocessing(

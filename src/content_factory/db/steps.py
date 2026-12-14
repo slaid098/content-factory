@@ -21,31 +21,27 @@ from content_factory.schemas.steps.settings import (
 )
 
 _SELECT_SETTINGS = """
-SELECT mode, target, refill_at, photo_target, photo_refill_at, "limit",
-       max_errors, max_idle_ticks
+SELECT mode, target, refill_at, "limit", max_errors, max_idle_ticks
 FROM step_settings
 WHERE profile_id = ? AND step = ?
 """
 
 _SELECT_STEP_SETTINGS = """
-SELECT profile_id, mode, target, refill_at, photo_target, photo_refill_at, "limit",
-       max_errors, max_idle_ticks
+SELECT profile_id, mode, target, refill_at, "limit", max_errors, max_idle_ticks
 FROM step_settings
 WHERE step = ?
 """
 
 _UPSERT_SETTINGS = """
 INSERT INTO step_settings (
-    profile_id, step, mode, target, refill_at, photo_target, photo_refill_at,
-    "limit", max_errors, max_idle_ticks, updated_at
+    profile_id, step, mode, target, refill_at, "limit", max_errors,
+    max_idle_ticks, updated_at
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(profile_id, step) DO UPDATE SET
     mode = excluded.mode,
     target = excluded.target,
     refill_at = excluded.refill_at,
-    photo_target = excluded.photo_target,
-    photo_refill_at = excluded.photo_refill_at,
     "limit" = excluded."limit",
     max_errors = excluded.max_errors,
     max_idle_ticks = excluded.max_idle_ticks,
@@ -105,11 +101,9 @@ def get_settings(
         mode=StepMode(row[0]),
         target=int(row[1]),
         refill_at=int(row[2]),
-        photo_target=int(row[3]),
-        photo_refill_at=int(row[4]),
-        limit=int(row[5]),
-        max_errors=int(row[6]),
-        max_idle_ticks=int(row[7]),
+        limit=int(row[3]),
+        max_errors=int(row[4]),
+        max_idle_ticks=int(row[5]),
     )
 
 
@@ -138,11 +132,9 @@ def list_settings(
             mode=StepMode(row[1]),
             target=int(row[2]),
             refill_at=int(row[3]),
-            photo_target=int(row[4]),
-            photo_refill_at=int(row[5]),
-            limit=int(row[6]),
-            max_errors=int(row[7]),
-            max_idle_ticks=int(row[8]),
+            limit=int(row[4]),
+            max_errors=int(row[5]),
+            max_idle_ticks=int(row[6]),
         )
         for row in rows
     }
@@ -168,8 +160,6 @@ def upsert_settings(connection: Connection, settings: StepSettings, now: str) ->
             settings.mode.value,
             settings.target,
             settings.refill_at,
-            settings.photo_target,
-            settings.photo_refill_at,
             settings.limit,
             settings.max_errors,
             settings.max_idle_ticks,

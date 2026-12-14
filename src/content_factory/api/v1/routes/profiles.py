@@ -42,6 +42,7 @@ from content_factory.schemas.profiles.api import (
     PromptFile,
     PromptTextRequest,
 )
+from content_factory.schemas.profiles.registry import ProductionMethod, ProfileType
 from content_factory.services.profiles import (
     list_profiles_response,
     preview_for_profile,
@@ -76,15 +77,20 @@ def list_profiles(
     settings: Annotated[Settings, Depends(require_delivery_token)],
     language: Annotated[str | None, Query(pattern=LANGUAGE_CODE_RE.pattern)] = None,
     niche: Annotated[str | None, Query(pattern=NICHE_CODE_RE.pattern)] = None,
+    profile_type: Annotated[ProfileType | None, Query()] = None,
+    method: Annotated[ProductionMethod | None, Query()] = None,
 ) -> ProfilesResponse:
     """Return the filtered profiles with their stock, refill and filter catalog."""
-    output_dir, global_config = _context(settings)
+    output_dir, uniq_output_dir, global_config = _context(settings)
     return list_profiles_response(
         settings.data_dir,
         output_dir=output_dir,
+        uniq_output_dir=uniq_output_dir,
         global_config=global_config,
         language=language,
         niche=niche,
+        profile_type=profile_type,
+        method=method,
     )
 
 
@@ -104,12 +110,13 @@ def get_profile(
 ) -> ProfileDetailResponse:
     """Return one profile with its recipe and safe settings."""
     profile_id = _profile_id(category, name)
-    output_dir, global_config = _context(settings)
+    output_dir, uniq_output_dir, global_config = _context(settings)
     try:
         return get_profile_detail(
             settings.data_dir,
             profile_id,
             output_dir=output_dir,
+            uniq_output_dir=uniq_output_dir,
             global_config=global_config,
         )
     except ProfileError as ex:
@@ -136,13 +143,14 @@ def update_profile(
 ) -> ProfileResponse:
     """Apply a partial update of the per-profile refill settings."""
     profile_id = _profile_id(category, name)
-    output_dir, global_config = _context(settings)
+    output_dir, uniq_output_dir, global_config = _context(settings)
     try:
         return update_profile_settings(
             settings.data_dir,
             profile_id,
             payload,
             output_dir=output_dir,
+            uniq_output_dir=uniq_output_dir,
             global_config=global_config,
         )
     except ProfileError as ex:
@@ -336,8 +344,8 @@ def _profile_id(category: str, name: str) -> str:
     return profile_id
 
 
-def _context(settings: Settings) -> tuple[Path, GeneratorConfig]:
-    """Read the generator output directory and global refill settings."""
+def _context(settings: Settings) -> tuple[Path, Path, GeneratorConfig]:
+    """Read the generator output directories and global refill settings."""
     try:
         generator = load_generator_settings()
         runtime = load_runtime_config(
@@ -352,4 +360,4 @@ def _context(settings: Settings) -> tuple[Path, GeneratorConfig]:
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="profiles unavailable",
         ) from ex
-    return generator.output_dir, runtime.generator
+    return generator.output_dir, generator.uniq_output_dir, runtime.generator

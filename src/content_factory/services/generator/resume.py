@@ -41,6 +41,7 @@ from content_factory.schemas.generator.run import (
     RunTotals,
 )
 from content_factory.schemas.generator.server import ServerConnection, ServerInfo
+from content_factory.schemas.profiles.registry import PipelineBlock
 from content_factory.services import production
 from content_factory.services.generator import comfy, rotation, safety
 from content_factory.services.generator.plan import (
@@ -244,6 +245,7 @@ def _resume_content(
             terminal_statuses=generator_runs.TERMINAL_ITEM_STATUSES,
             done_statuses=generator_runs.GENERATION_DONE_STATUSES,
             postprocessing_status=generator_runs.POSTPROCESSING,
+            downloaded_status=generator_runs.DOWNLOADED,
         )
         _resume_videos(
             connection,
@@ -331,13 +333,30 @@ def _video_results(
         source = _source(row)
         if row.status in generator_runs.GENERATION_DONE_STATUSES:
             if source is not None:
+                if (
+                    row.status == generator_runs.DOWNLOADED
+                    and PipelineBlock.TEXT not in profile.pipeline
+                ):
+                    journal.downloaded(
+                        run_id,
+                        profile.name,
+                        row.file,
+                        str(source),
+                        text_ready=True,
+                    )
                 _advance_cursor(profile, output_dir, run_id, row.look_id)
                 continue
             journal.requeue(run_id, profile.name, row.file)
             pending.append(row)
             continue
         if source is not None:
-            journal.downloaded(run_id, profile.name, row.file, str(source))
+            journal.downloaded(
+                run_id,
+                profile.name,
+                row.file,
+                str(source),
+                text_ready=PipelineBlock.TEXT not in profile.pipeline,
+            )
             _advance_cursor(profile, output_dir, run_id, row.look_id)
             continue
         pending.append(row)
@@ -461,7 +480,11 @@ def _generate_on_servers(
                 settings=settings,
                 verify=verifier,
                 on_submit=_submit_hook(journal, run.run_id),
-                on_download=_download_hook(journal, run.run_id),
+                on_download=_download_hook(
+                    journal,
+                    run.run_id,
+                    text_ready=PipelineBlock.TEXT not in profile.pipeline,
+                ),
                 initial=adopted,
                 start_attempts=attempts,
             )
@@ -544,7 +567,11 @@ def _rent_and_generate(
             settings=settings,
             verify=_verifier(checker),
             on_submit=_submit_hook(journal, run.run_id),
-            on_download=_download_hook(journal, run.run_id),
+            on_download=_download_hook(
+                journal,
+                run.run_id,
+                text_ready=PipelineBlock.TEXT not in profile.pipeline,
+            ),
             start_attempts=attempts,
         )
     except GeneratorError as ex:
@@ -583,11 +610,19 @@ def _submit_hook(
 def _download_hook(
     journal: RunJournalWriter,
     run_id: str,
+    *,
+    text_ready: bool,
 ) -> Callable[[_PlannedItem, Path], None]:
     """Journal a downloaded source immediately after it is stored."""
 
     def downloaded(item: _PlannedItem, source: Path) -> None:
-        journal.downloaded(run_id, item.profile, item.filename, str(source))
+        journal.downloaded(
+            run_id,
+            item.profile,
+            item.filename,
+            str(source),
+            text_ready=text_ready,
+        )
 
     return downloaded
 

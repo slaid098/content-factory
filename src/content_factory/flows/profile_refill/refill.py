@@ -25,22 +25,28 @@ from content_factory.flows.profile_refill.uniq import run_uniq, uniq_candidates
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.database.port import Connection
-from content_factory.schemas.profiles.registry import ProfileInfo
-from content_factory.schemas.steps.settings import StepName, TickOutcome
+from content_factory.schemas.profiles.registry import (
+    PipelineBlock,
+    ProductionMethod,
+    ProfileInfo,
+)
+from content_factory.schemas.steps.settings import StepName, StepSettings, TickOutcome
 from content_factory.services.profiles import decide_refill
 from content_factory.services.stock import sync_stock
 
 
-def run_tick(
+def _tick_inputs(
     connection: Connection,
-    settings: Settings,
-    profiles: Iterable[ProfileInfo],
+    profiles: tuple[ProfileInfo, ...],
     config: GeneratorConfig,
-    starter: Callable[[str, int, ContentType], None] | None,
-    uniq_starter: Callable[[str, int], None] | None,
-) -> str:
-    """Run one refill tick and return the combined outcome code."""
-    profiles = tuple(profiles)
+) -> tuple[
+    dict[str, StepSettings],
+    dict[str, StepSettings],
+    tuple[ProfileInfo, ...],
+    tuple[StepSettings, ...],
+    tuple[StepSettings, ...],
+]:
+    """Load the settings and select the generation and uniq participants."""
     step_settings = list_settings(
         connection,
         (profile.id for profile in profiles),
@@ -53,18 +59,49 @@ def run_tick(
         StepName.UNIQ,
         config,
     )
-    gen_participants = participants(profiles, step_settings)
-    canaries = uniq_candidates(profiles, uniq_settings)
+    generation = tuple(
+        profile
+        for profile in profiles
+        if profile.method in (ProductionMethod.GENERATION, ProductionMethod.PROGRAMMATIC)
+        and PipelineBlock.GENERATION in profile.pipeline
+    )
+    return (
+        step_settings,
+        uniq_settings,
+        generation,
+        participants(generation, step_settings),
+        uniq_candidates(profiles, uniq_settings),
+    )
+
+
+def run_tick(
+    connection: Connection,
+    settings: Settings,
+    profiles: Iterable[ProfileInfo],
+    config: GeneratorConfig,
+    starter: Callable[[str, int, ContentType], None] | None,
+    uniq_starter: Callable[[str, int], None] | None,
+) -> str:
+    """Run one refill tick and return the combined outcome code."""
+    profiles = tuple(profiles)
+    step_settings, uniq_settings, generation, gen_participants, canaries = _tick_inputs(
+        connection, profiles, config
+    )
     now = datetime.now(UTC)
     if not gen_participants and not canaries:
-        record_all(connection, step_settings.values(), TickOutcome.SKIPPED, now)
+        record_all(
+            connection,
+            (step_settings[profile.id] for profile in generation),
+            TickOutcome.SKIPPED,
+            now,
+        )
         logger.bind().info("Добор профилей выключен: нет профилей в режиме auto; исход disabled")
         return "disabled"
     db_path = settings.data_dir / DB_DIR / DB_FILENAME
     before = counts(connection, profiles, db_path)
     sync_stock(settings.data_dir)
     after = counts(connection, profiles, db_path)
-    decision = decide_refill(profiles, step_settings, after[0], after[1])
+    decision = decide_refill(profiles, step_settings, after)
     gen_code = _generation_code(
         connection,
         settings.data_dir,

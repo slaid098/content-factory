@@ -42,6 +42,10 @@ def make_profile(
     root: Path,
     name: str = "dating/profile_2",
     *,
+    profile_type: str = "shorts",
+    method: str = "generation",
+    pipeline: list[str] | None = None,
+    production: list[dict[str, Any]] | None = None,
     looks: int = 3,
     width: int = 512,
     height: int = 896,
@@ -54,7 +58,7 @@ def make_profile(
     max_text_width: float | str | None = None,
     extra: dict[str, Any] | None = None,
 ) -> Path:
-    """Create a small profile under *root* and return its directory."""
+    """Create a small generation profile under *root* and return its directory."""
     directory = root / name
     directory.mkdir(parents=True)
     (directory / "prompt_template.txt").write_text(
@@ -82,6 +86,12 @@ def make_profile(
         encoding="utf-8",
     )
     data: dict[str, Any] = {
+        "profile_type": profile_type,
+        "method": method,
+        "pipeline": pipeline or ["generation", "text", "assembly"],
+        "production": production
+        if production is not None
+        else [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}],
         "count": 20,
         "width": width,
         "height": height,
@@ -137,8 +147,94 @@ def make_profile(
 
 def fixture_profile(root: Path, **kwargs: Any) -> _Profile:
     """Create and load a fixture profile."""
-    make_profile(root, **kwargs)
-    return load_profile("dating/profile_2", root)
+    name = kwargs.pop("name", "dating/profile_2")
+    make_profile(root, name, **kwargs)
+    return load_profile(name, root)
+
+
+def make_typed_profile(
+    root: Path,
+    name: str = "dating/profile_2",
+    *,
+    profile_type: str = "shorts",
+    method: str = "generation",
+    pipeline: list[str] | None = None,
+    production: list[dict[str, Any]] | None = None,
+    **kwargs: Any,
+) -> Path:
+    """Create a profile with an explicit type, method, pipeline and recipe."""
+    return make_profile(
+        root,
+        name,
+        profile_type=profile_type,
+        method=method,
+        pipeline=pipeline,
+        production=production,
+        **kwargs,
+    )
+
+
+def make_uniq_profile(
+    root: Path,
+    name: str = "uniq/shorts_ru",
+    *,
+    pipeline: list[str] | None = None,
+    text: bool = False,
+    engine_profile: str = "shorts_ru",
+    extra: dict[str, Any] | None = None,
+) -> Path:
+    """Create a minimal uniqueization profile and its optional text asset."""
+    directory = root / name
+    directory.mkdir(parents=True)
+    data: dict[str, Any] = {
+        "profile_type": "shorts",
+        "method": "uniqueization",
+        "pipeline": pipeline
+        or (["uniq", "qc", "text", "assembly"] if text else ["uniq", "qc", "assembly"]),
+        "language": "ru",
+        "niche": "dating",
+        "engine_profile": engine_profile,
+    }
+    if text:
+        (directory / "text_prompt.txt").write_text("Сгенерируй текст карточки.", encoding="utf-8")
+        data["font"] = "arialbd.ttf"
+        fonts = root / "_shared" / "fonts"
+        fonts.mkdir(parents=True, exist_ok=True)
+        (fonts / "arialbd.ttf").write_bytes(b"font")
+    if extra:
+        data.update(extra)
+    (directory / "profile.yaml").write_text(
+        yaml.safe_dump(data, allow_unicode=True),
+        encoding="utf-8",
+    )
+    return directory
+
+
+def make_programmatic_profile(
+    root: Path,
+    name: str = "script/shorts_ru",
+    *,
+    profile_type: str = "shorts",
+    pipeline: list[str] | None = None,
+    production: list[dict[str, Any]] | None = None,
+    **kwargs: Any,
+) -> Path:
+    """Create a programmatic profile with its producer recipe."""
+    if profile_type == "posts":
+        default_pipeline = ["generation", "text", "assembly"]
+        default_production = [{"producer": "card", "type": "photo", "qa": ["image"]}]
+    else:
+        default_pipeline = ["generation", "assembly"]
+        default_production = [{"producer": "script", "type": "video", "qa": ["mp4"]}]
+    return make_profile(
+        root,
+        name,
+        profile_type=profile_type,
+        method="programmatic",
+        pipeline=pipeline or default_pipeline,
+        production=production or default_production,
+        **kwargs,
+    )
 
 
 OVERLAY_GRAPH: dict[str, Any] = {
@@ -186,6 +282,10 @@ def make_overlay_profile(
     (directory / "backgrounds.txt").write_text("\n".join(prompts) + "\n", encoding="utf-8")
     (directory / "video_prompt.txt").write_text("{background}\n", encoding="utf-8")
     data: dict[str, Any] = {
+        "profile_type": "shorts",
+        "method": "generation",
+        "pipeline": ["generation", "assembly"],
+        "production": [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}],
         "count": count,
         "width": 384,
         "height": 672,

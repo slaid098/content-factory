@@ -13,16 +13,20 @@ from tests.unit.common.profile_helpers import (
     add_profile,
     add_profile_photo,
     add_profile_video,
+    make_uniq_profile,
     set_profile_step,
 )
 
 from content_factory.constants import DB_DIR, DB_FILENAME, LANGUAGE_LABELS
+from content_factory.db.connection import connect
 from content_factory.db.errors import OperationalError
+from content_factory.db.steps import upsert_settings, upsert_state
 from content_factory.exceptions.errors import (
     ProfileStorageError,
     ProfileValidationError,
 )
 from content_factory.schemas.config.runtime import GeneratorConfig
+from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.profiles.api import (
     LanguageOption,
@@ -30,7 +34,12 @@ from content_factory.schemas.profiles.api import (
     ProfileUpdateRequest,
 )
 from content_factory.schemas.profiles.preview import ProfilePreview
-from content_factory.schemas.steps.settings import StepMode, StepName
+from content_factory.schemas.steps.settings import (
+    StepMode,
+    StepName,
+    StepSettings,
+    StepState,
+)
 from content_factory.services.profiles import service as profiles_service
 from content_factory.services.profiles import settings as profile_settings
 from content_factory.services.profiles.registry import get_profile
@@ -57,6 +66,65 @@ def _write_looks(directory: Path, payload: object) -> None:
     (directory / "looks.yaml").write_text(
         yaml.safe_dump(payload, allow_unicode=True),
         encoding="utf-8",
+    )
+
+
+def _set_step(
+    data_dir: Path,
+    profile_id: str,
+    step: StepName,
+    mode: StepMode,
+) -> None:
+    """Persist one step row with project defaults and the requested mode."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        upsert_settings(
+            connection,
+            StepSettings(
+                profile_id=profile_id,
+                step=step,
+                mode=mode,
+                target=20,
+                refill_at=2,
+                limit=1,
+                max_errors=3,
+                max_idle_ticks=6,
+            ),
+            _MOMENT.isoformat(),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _trip_step(
+    data_dir: Path,
+    profile_id: str,
+    step: StepName,
+    reason: str,
+    *,
+    tripped_at: str = _MOMENT.isoformat(),
+) -> None:
+    """Persist a tripped guard state of one step."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        upsert_state(
+            connection,
+            profile_id,
+            step,
+            StepState(3, 6, tripped_at, None, None, tripped_at, reason),
+            tripped_at,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _views(data_dir: Path) -> tuple[ProfileResponse, ...]:
+    return profiles_service.list_profile_views(
+        data_dir,
+        output_dir=data_dir / "generated",
+        global_config=_GLOBAL,
     )
 
 
@@ -394,7 +462,6 @@ def test_counters_fall_back_when_connect_fails(
     )
 
     assert views[0].stock == 0
-    assert views[0].photo_stock == 0
     assert views[0].target == 20
     assert views[0].mode is StepMode.MANUAL
     assert views[0].trip_reason is None
@@ -423,7 +490,58 @@ def test_counters_fall_back_when_read_fails(
     )
 
     assert views[0].stock == 0
-    assert views[0].photo_stock == 0
+
+
+def test_profile_mode_requires_every_pipeline_step_to_be_auto(tmp_path: Path) -> None:
+    add_profile(tmp_path)
+
+    assert _views(tmp_path)[0].mode is StepMode.MANUAL
+
+    _set_step(tmp_path, "dating/profile_1", StepName.GENERATION, StepMode.AUTO)
+    assert _views(tmp_path)[0].mode is StepMode.AUTO
+
+    _set_step(tmp_path, "dating/profile_1", StepName.TEXT, StepMode.MANUAL)
+    assert _views(tmp_path)[0].mode is StepMode.MANUAL
+
+
+def test_uniq_profile_mode_aggregates_uniq_qc_and_assembly(tmp_path: Path) -> None:
+    make_uniq_profile(tmp_path, "uniq", "shorts_ru")
+
+    view = _views(tmp_path)[0]
+    assert view.mode is StepMode.MANUAL
+
+    for step in (StepName.UNIQ, StepName.UNIQ_QC, StepName.ASSEMBLY):
+        _set_step(tmp_path, "uniq/shorts_ru", step, StepMode.AUTO)
+    assert _views(tmp_path)[0].mode is StepMode.AUTO
+
+    _set_step(tmp_path, "uniq/shorts_ru", StepName.UNIQ_QC, StepMode.MANUAL)
+    assert _views(tmp_path)[0].mode is StepMode.MANUAL
+
+
+def test_profile_trip_reason_comes_from_any_pipeline_step(tmp_path: Path) -> None:
+    add_profile(tmp_path)
+    _set_step(tmp_path, "dating/profile_1", StepName.GENERATION, StepMode.AUTO)
+    _set_step(tmp_path, "dating/profile_1", StepName.TEXT, StepMode.AUTO)
+    _set_step(tmp_path, "dating/profile_1", StepName.ASSEMBLY, StepMode.MANUAL)
+    _trip_step(
+        tmp_path,
+        "dating/profile_1",
+        StepName.TEXT,
+        "текст упал",
+        tripped_at="2026-05-01T12:00:00+00:00",
+    )
+    _trip_step(
+        tmp_path,
+        "dating/profile_1",
+        StepName.ASSEMBLY,
+        "сборка упала",
+        tripped_at="2026-05-01T13:00:00+00:00",
+    )
+
+    view = _views(tmp_path)[0]
+
+    assert view.mode is StepMode.MANUAL
+    assert view.trip_reason == "сборка упала"
 
 
 def test_preview_for_profile_delegates_to_preview_module(
@@ -444,22 +562,14 @@ def test_preview_for_profile_delegates_to_preview_module(
     assert seen == [str(get_profile(tmp_path, "dating/profile_1"))]
 
 
-def test_get_profile_view_counts_video_and_photo_stock(tmp_path: Path) -> None:
+def test_get_profile_view_counts_video_stock(tmp_path: Path) -> None:
     add_profile(tmp_path)
     add_profile_video(tmp_path, filename="dating_profile_1_001.mp4")
     add_profile_video(tmp_path, filename="dating_profile_1_002.mp4")
     db_path = tmp_path / DB_DIR / DB_FILENAME
     add_title(db_path, "dating_profile_1_001", "Первое название")
     add_title(db_path, "dating_profile_1_002", "Второе название")
-    add_profile_photo(tmp_path)
-    set_profile_step(
-        tmp_path,
-        "dating/profile_1",
-        target=7,
-        refill_at=3,
-        photo_target=9,
-        photo_refill_at=4,
-    )
+    set_profile_step(tmp_path, "dating/profile_1", target=7, refill_at=3)
 
     view = profiles_service.get_profile_view(
         tmp_path,
@@ -469,38 +579,41 @@ def test_get_profile_view_counts_video_and_photo_stock(tmp_path: Path) -> None:
     )
 
     assert view.stock == 2
-    assert view.photo_stock == 1
+    assert view.profile_type == "shorts"
+    assert view.outputs == (ContentType.VIDEO,)
     assert view.target == 7
     assert view.refill_at == 3
-    assert view.photo_target == 9
-    assert view.photo_refill_at == 4
     assert view.mode is StepMode.AUTO
 
 
-def test_update_stores_the_photo_pair(tmp_path: Path) -> None:
+def test_get_profile_view_counts_photo_stock_of_a_posts_profile(tmp_path: Path) -> None:
+    add_profile(
+        tmp_path,
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
+    )
+    add_profile_photo(tmp_path)
+    set_profile_step(tmp_path, "dating/profile_1", target=7, refill_at=3)
+
+    view = profiles_service.get_profile_view(
+        tmp_path,
+        "dating/profile_1",
+        output_dir=tmp_path / "generated",
+        global_config=_GLOBAL,
+    )
+
+    assert view.stock == 1
+    assert view.profile_type == "posts"
+    assert view.outputs == (ContentType.PHOTO,)
+    assert view.target == 7
+
+
+def test_update_stores_the_step_pair(tmp_path: Path) -> None:
     add_profile(tmp_path)
 
-    view = _update(tmp_path, ProfileUpdateRequest(photo_target=10, photo_refill_at=4))
+    view = _update(tmp_path, ProfileUpdateRequest(target=10, refill_at=4))
 
-    assert view.photo_target == 10
-    assert view.photo_refill_at == 4
-    assert view.target == 20
-    assert view.refill_at == 2
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        ProfileUpdateRequest(photo_target=0, photo_refill_at=1),
-        ProfileUpdateRequest(photo_target=5, photo_refill_at=5),
-        ProfileUpdateRequest(photo_target=5, photo_refill_at=6),
-    ],
-)
-def test_update_rejects_an_invalid_photo_pair(
-    tmp_path: Path,
-    payload: ProfileUpdateRequest,
-) -> None:
-    add_profile(tmp_path)
-
-    with pytest.raises(ProfileValidationError, match="photo_"):
-        _update(tmp_path, payload)
+    assert view.target == 10
+    assert view.refill_at == 4

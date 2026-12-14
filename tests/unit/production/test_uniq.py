@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from tests.unit.generator.helpers import make_profile
+from tests.unit.generator.helpers import make_uniq_profile
 from tests.unit.production import uniq_fake
 
 from content_factory.config.settings import GeneratorSettings, get_settings
@@ -48,8 +48,8 @@ from content_factory.services.production.reports import build_report
 from content_factory.services.production.uniq import UniqProducer
 from content_factory.services.production.uniq_engine import sha256_file
 
-_PROFILE = "dating/profile_2"
-_SLUG = "dating_profile_2"
+_PROFILE = "uniq/shorts_ru"
+_SLUG = "uniq_shorts_ru"
 _LANGUAGE = "ru"
 _RUN_ID = "20260101T000000Z"
 _RUN_START = datetime(2026, 1, 1, tzinfo=UTC)
@@ -72,6 +72,8 @@ class _Journal:
         file: str,
         source: str,
         frames: int | None = None,
+        *,
+        text_ready: bool = False,
     ) -> None:
         """Record one valid source and its measured frame count."""
         self.sources.append((profile, file, source))
@@ -104,7 +106,7 @@ def _measured_frames(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def data_dir(tmp_path: Path) -> Path:
     """Create the profile and return an isolated data directory."""
-    make_profile(tmp_path / PROFILES_DIR)
+    make_uniq_profile(tmp_path / PROFILES_DIR, "uniq/shorts_ru")
     return tmp_path
 
 
@@ -157,7 +159,7 @@ def _ensure_profile(data_dir: Path) -> None:
     """Create the test profile only when the data directory has none yet."""
     if (data_dir / PROFILES_DIR / _PROFILE / "profile.yaml").is_file():
         return
-    make_profile(data_dir / PROFILES_DIR)
+    make_uniq_profile(data_dir / PROFILES_DIR, _PROFILE)
 
 
 def _seed_sources(data_dir: Path, count: int = 2) -> list[Path]:
@@ -300,7 +302,7 @@ def test_success_publishes_only_after_validation_and_journal(
     argv = _argv(log)
     assert argv[:2] == ["render", "--input"]
     assert str(source) in argv
-    assert argv[argv.index("--profile") + 1] == _PROFILE
+    assert argv[argv.index("--profile") + 1] == "shorts_ru"
     assert argv[argv.index("--copy-index") + 1] == "1"
     assert argv[argv.index("--attempt") + 1] == "1"
     assert argv[argv.index("--output") + 1].endswith("attempt-1/output.mp4")
@@ -966,10 +968,21 @@ def test_contract_keeps_unknown_fields_and_rejects_incomplete_results() -> None:
 
 
 def test_recipe_rejects_uniq_and_engine_owned_keys(tmp_path: Path) -> None:
+    identity = {
+        "profile_type": "shorts",
+        "method": "generation",
+        "pipeline": ["generation", "assembly"],
+    }
     with pytest.raises(ProfileError, match="независимый шаг"):
-        read_recipe({"production": [{"producer": "uniq", "type": "video"}]}, _PROFILE)
+        read_recipe(
+            {
+                **identity,
+                "production": [{"producer": "uniq", "type": "video"}],
+            },
+            _PROFILE,
+        )
     with pytest.raises(ProfileError, match="ключи движка uniq"):
-        read_recipe({"seed": 7}, _PROFILE)
+        read_recipe({**identity, "seed": 7}, _PROFILE)
 
 
 def test_reports_mark_retry_non_terminal(tmp_path: Path) -> None:

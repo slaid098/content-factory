@@ -20,7 +20,13 @@ from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.steps.api import StepModeRequest, StepsResponse, StepView
 from content_factory.schemas.steps.settings import StepName
-from content_factory.services.steps import list_step_views, reset_step, update_step_mode
+from content_factory.services.steps import (
+    list_step_views,
+    reset_profile,
+    reset_step,
+    update_profile_mode,
+    update_step_mode,
+)
 from content_factory.utils.storage import log_storage_failure
 
 steps_router = APIRouter()
@@ -51,6 +57,80 @@ def list_steps(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="steps unavailable",
+        ) from ex
+
+
+@steps_router.put(
+    "/production/profiles/{category}/{name}/mode",
+    response_model=StepsResponse,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {
+            "description": "Unsafe id, missing profile or invalid mode"
+        },
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The modes cannot be written"},
+    },
+)
+def put_profile_mode(
+    category: Annotated[str, PathParam(min_length=1, max_length=100)],
+    name: Annotated[str, PathParam(min_length=1, max_length=100)],
+    payload: StepModeRequest,
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> StepsResponse:
+    """Switch every pipeline step of one profile between ``manual`` and ``auto``."""
+    profile_id = _profile_id(category, name)
+    global_config = _context(settings)
+    try:
+        return StepsResponse(
+            steps=update_profile_mode(
+                settings.data_dir,
+                profile_id,
+                payload.mode,
+                config=global_config,
+            )
+        )
+    except ProfileError as ex:
+        raise _missing_profile(ex, profile_id) from ex
+    except ProfileStorageError as ex:
+        log_storage_failure(ex, "сохранить", subject="режим профиля")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="profile mode write failed",
+        ) from ex
+
+
+@steps_router.post(
+    "/production/profiles/{category}/{name}/reset",
+    response_model=StepsResponse,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Unsafe id or missing profile"},
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The steps cannot be reset"},
+    },
+)
+def post_profile_reset(
+    category: Annotated[str, PathParam(min_length=1, max_length=100)],
+    name: Annotated[str, PathParam(min_length=1, max_length=100)],
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> StepsResponse:
+    """Clear the guard of every pipeline step of one profile."""
+    profile_id = _profile_id(category, name)
+    global_config = _context(settings)
+    try:
+        return StepsResponse(
+            steps=reset_profile(
+                settings.data_dir,
+                profile_id,
+                config=global_config,
+            )
+        )
+    except ProfileError as ex:
+        raise _missing_profile(ex, profile_id) from ex
+    except ProfileStorageError as ex:
+        log_storage_failure(ex, "сбросить", subject="режим профиля")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="profile reset failed",
         ) from ex
 
 

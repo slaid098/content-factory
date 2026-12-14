@@ -24,6 +24,7 @@ from content_factory.schemas.generator.run import (
     RunStep,
 )
 from content_factory.schemas.generator.server import ServerInfo
+from content_factory.schemas.profiles.registry import PipelineBlock
 from content_factory.services.generator import comfy, profiles, rotation, safety
 from content_factory.services.generator.comfy import (
     _ClientFactory,
@@ -218,7 +219,13 @@ def _remote(
     build = workflow_builder(profile, rng)
     verify = _remote_verifier(checker)
     on_submit = _submit_hook(journal, report.run_id, profile.name)
-    on_download = _download_hook(journal, report.run_id, profile.name, downloaded)
+    on_download = _download_hook(
+        journal,
+        report.run_id,
+        profile.name,
+        downloaded,
+        text_ready=PipelineBlock.TEXT not in profile.pipeline,
+    )
     if comfy.server_count(len(items), settings) > 1:
         return _remote_many(
             profile,
@@ -267,13 +274,21 @@ def _download_hook(
     run_id: str,
     profile_name: str,
     downloaded: set[str],
+    *,
+    text_ready: bool,
 ) -> Callable[[_PlannedItem, Path], None]:
     """Build the journal callback for one downloaded source."""
     lock = threading.Lock()
 
     def on_download(item: _PlannedItem, source: Path) -> None:
         if journal is not None:
-            journal.downloaded(run_id, profile_name, item.filename, str(source))
+            journal.downloaded(
+                run_id,
+                profile_name,
+                item.filename,
+                str(source),
+                text_ready=text_ready,
+            )
         with lock:
             downloaded.add(item.filename)
 

@@ -20,7 +20,11 @@ from tests.unit.common.delivery_helpers import (
     touch_mp4,
     touch_photo,
 )
-from tests.unit.common.profile_helpers import add_profile, add_profile_video
+from tests.unit.common.profile_helpers import (
+    add_profile,
+    add_profile_video,
+    make_programmatic_profile,
+)
 
 from content_factory.api.app import create_app
 from content_factory.constants import ARCHIVE_DIR, CONFIG_DIR, CONTENT_DIR
@@ -1270,7 +1274,7 @@ def test_delivery_defaults_to_video_type(data_dir: Path) -> None:
 
 
 def test_delivery_of_photo_with_profile_returns_photo_archive(data_dir: Path) -> None:
-    add_profile(data_dir, "dating", "profile_1")
+    make_programmatic_profile(data_dir, "dating", "profile_1", profile_type="posts")
     photo = touch_photo(
         data_dir / CONTENT_DIR / "dating" / "ru" / "dating_profile_1_post_001.jpg",
         b"photo",
@@ -1291,6 +1295,53 @@ def test_delivery_of_photo_with_profile_returns_photo_archive(data_dir: Path) ->
         }
     assert not photo.exists()
     assert not photo.with_suffix(".json").exists()
+
+
+def test_delivery_of_post_profile_defaults_to_photo(data_dir: Path) -> None:
+    make_programmatic_profile(data_dir, "dating", "profile_1", profile_type="posts")
+    photo = touch_photo(
+        data_dir / CONTENT_DIR / "dating" / "ru" / "dating_profile_1_post_002.jpg",
+        b"photo",
+        text="Текст поста",
+    )
+
+    response = _post(_client(), profile="dating/profile_1")
+
+    assert response.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert archive.namelist() == ["001.jpg", "001.json"]
+        assert archive.read("001.jpg") == b"photo"
+        assert json.loads(archive.read("001.json")) == {
+            "type": "photo",
+            "language": "ru",
+            "profile_id": "dating/profile_1",
+            "text": "Текст поста",
+        }
+    assert not photo.exists()
+    assert not photo.with_suffix(".json").exists()
+
+
+@pytest.mark.parametrize(
+    ("profile_type", "requested_type"),
+    [("posts", "video"), ("shorts", "photo")],
+)
+def test_delivery_rejects_type_mismatch_with_profile(
+    data_dir: Path,
+    profile_type: str,
+    requested_type: str,
+) -> None:
+    make_programmatic_profile(
+        data_dir,
+        "dating",
+        "profile_1",
+        profile_type=profile_type,
+    )
+
+    response = _post(_client(), profile="dating/profile_1", type=requested_type)
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": "type does not match profile type"}
+    assert not (data_dir / ARCHIVE_DIR).exists()
 
 
 def test_delivery_rejects_photo_without_profile(data_dir: Path) -> None:

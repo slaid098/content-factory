@@ -21,7 +21,13 @@ from content_factory.flows.profile_refill.outcome import record, success_outcome
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.profiles.decision import RefillDecision
-from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.profiles.registry import (
+    PipelineBlock,
+    ProductionMethod,
+    ProfileInfo,
+    ProfileType,
+    content_type_of,
+)
 from content_factory.schemas.steps.settings import (
     StepMode,
     StepSettings,
@@ -29,7 +35,7 @@ from content_factory.schemas.steps.settings import (
 )
 from content_factory.services.profiles import title_policy
 
-_Stock = tuple[dict[str, int], dict[str, int]]
+_Stock = dict[str, int]
 
 
 def _generation_code(
@@ -66,7 +72,12 @@ def participants(
     """Return the generation settings that may start automatically."""
     return tuple(
         settings
-        for settings in (step_settings.get(profile.id) for profile in profiles)
+        for settings in (
+            step_settings.get(profile.id)
+            for profile in profiles
+            if profile.method in (ProductionMethod.GENERATION, ProductionMethod.PROGRAMMATIC)
+            and PipelineBlock.GENERATION in profile.pipeline
+        )
         if settings is not None and settings.mode is StepMode.AUTO and settings.target > 0
     )
 
@@ -76,29 +87,20 @@ def counts(
     profiles: Iterable[ProfileInfo],
     db_path: Path,
 ) -> _Stock:
-    """Return the ready video and photo stock of every profile."""
-    profile_list = tuple(profiles)
-    return (
-        {
-            profile.id: count_ready(
-                connection,
-                db_path,
-                profile.id,
-                needs_title=title_policy(profile.delivery.title).needs_generation,
-            )
-            for profile in profile_list
-        },
-        {
-            profile.id: count_ready(
-                connection,
-                db_path,
-                profile.id,
-                needs_title=False,
-                content_type=ContentType.PHOTO,
-            )
-            for profile in profile_list
-        },
-    )
+    """Return the ready stock of every profile by its own content type."""
+    return {
+        profile.id: count_ready(
+            connection,
+            db_path,
+            profile.id,
+            needs_title=(
+                profile.profile_type is ProfileType.SHORTS
+                and title_policy(profile.delivery.title).needs_generation
+            ),
+            content_type=content_type_of(profile.profile_type),
+        )
+        for profile in profiles
+    }
 
 
 def record_all(
@@ -207,9 +209,8 @@ def _log_started(decision: RefillDecision) -> None:
 
 
 def _stock_grew(decision: RefillDecision, before: _Stock, after: _Stock) -> bool:
-    """Return whether the chosen content type gained stock since the last tick."""
-    index = 0 if decision.content_type is ContentType.VIDEO else 1
-    return after[index].get(decision.profile_id, 0) > before[index].get(decision.profile_id, 0)
+    """Return whether the chosen profile gained stock since the last tick."""
+    return after.get(decision.profile_id, 0) > before.get(decision.profile_id, 0)
 
 
 def _start_deployment(

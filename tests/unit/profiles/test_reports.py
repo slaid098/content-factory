@@ -10,7 +10,12 @@ import pytest
 from tests.unit.common.profile_helpers import write_run_report
 
 from content_factory.schemas.generator.run import RunStatus
-from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.profiles.registry import (
+    PipelineBlock,
+    ProductionMethod,
+    ProfileInfo,
+    ProfileType,
+)
 from content_factory.services.profiles.reports import latest_run
 
 
@@ -25,6 +30,9 @@ def _profile(tmp_path: Path) -> ProfileInfo:
         height=960,
         audio=True,
         dir=tmp_path / "profiles" / "dating" / "profile_1",
+        profile_type=ProfileType.SHORTS,
+        method=ProductionMethod.GENERATION,
+        pipeline=(PipelineBlock.GENERATION, PipelineBlock.ASSEMBLY),
     )
 
 

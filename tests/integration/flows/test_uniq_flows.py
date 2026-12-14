@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from tests.unit.generator.helpers import make_profile
+from tests.unit.generator.helpers import make_uniq_profile
 from tests.unit.production import uniq_fake
 
 from content_factory.config.settings import get_settings
@@ -49,8 +49,8 @@ from content_factory.services.production import uniq as uniq_production
 from content_factory.services.steps import service
 from content_factory.services.stock import sync_stock
 
-_PROFILE = "dating/profile_2"
-_SLUG = "dating_profile_2"
+_PROFILE = "uniq/shorts_ru"
+_SLUG = "uniq_shorts_ru"
 _NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC).isoformat()
 _CONFIG = GeneratorConfig(target=20, refill_at=2)
 
@@ -125,8 +125,6 @@ def _set_step(
                 mode=mode,
                 target=target,
                 refill_at=refill_at,
-                photo_target=0,
-                photo_refill_at=0,
                 limit=1,
                 max_errors=3,
                 max_idle_ticks=6,
@@ -203,7 +201,7 @@ def test_batch_renders_only_auto_profiles_into_its_own_root(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    make_profile(tmp_path / PROFILES_DIR)
+    make_uniq_profile(tmp_path / PROFILES_DIR)
     _set_step(tmp_path)
     source = _seed_source(tmp_path)
     _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
@@ -239,7 +237,7 @@ def test_canary_copy_gets_frames_and_reaches_stock_after_text_and_assembly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A successful uniq copy keeps its frame count and reaches profile stock."""
-    make_profile(tmp_path / PROFILES_DIR)
+    make_uniq_profile(tmp_path / PROFILES_DIR, text=True)
     _set_step(tmp_path)
     _seed_source(tmp_path)
     _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
@@ -262,8 +260,16 @@ def test_canary_copy_gets_frames_and_reaches_stock_after_text_and_assembly(
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('{"blocks": [{"lines": ["Текст копии"]}]}\n', encoding="utf-8")
 
-    def mix(profile: Any, overlay: Any, source: Path, output: Path, audio: Path | None) -> None:
-        del profile, overlay, audio
+    def mix(
+        profile: Any,
+        overlay: Any,
+        source: Path,
+        output: Path,
+        audio: Path | None,
+        *,
+        keep_audio: bool = False,
+    ) -> None:
+        del profile, overlay, audio, keep_audio
         output.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, output)
 
@@ -273,6 +279,11 @@ def test_canary_copy_gets_frames_and_reaches_stock_after_text_and_assembly(
 
     monkeypatch.setattr(text_module, "make_text_handler", lambda *args, **kwargs: write_card)
     monkeypatch.setattr(postprocess.overlay, "mix", mix)
+    monkeypatch.setattr(
+        postprocess.media,
+        "probe",
+        lambda path: SimpleNamespace(width=1080, height=1920, duration=119 / 24, has_audio=True),
+    )
     monkeypatch.setattr(postprocess.qa, "check_video", check)
 
     assert text_batch.fn(scheduled_tick=False) == "done:1"
@@ -296,16 +307,71 @@ def test_canary_copy_gets_frames_and_reaches_stock_after_text_and_assembly(
     finally:
         connection.close()
     assert done.status == generator_runs.ITEM_DONE
-    assert done.final_path == str(
-        tmp_path / "generated" / "ru" / _SLUG / run_id / "final" / item.file
+    assert done.final_path == str(tmp_path / "uniq" / "ru" / _SLUG / run_id / "final" / item.file)
+
+
+def test_canary_copy_without_text_reaches_stock_after_assembly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A uniq pipeline without ``text`` sends its copy straight to assembly."""
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    result = uniq_batch.fn(_PROFILE, 1)
+    outcome = _outcome(result)
+    assert outcome["status"] == "done"
+    run_id = outcome["run"]
+
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        item = generator_runs.list_items(connection, run_id)[0]
+    finally:
+        connection.close()
+    assert item.frames == 119
+    assert item.status == generator_runs.TEXT_READY
+
+    def check(path: Path, expected: float, expect_audio: bool = False) -> Any:
+        del expected, expect_audio
+        return SimpleNamespace(duration=119 / 24, path=path)
+
+    monkeypatch.setattr(
+        postprocess.media,
+        "probe",
+        lambda path: SimpleNamespace(width=1080, height=1920, duration=119 / 24, has_audio=True),
     )
+    monkeypatch.setattr(postprocess.qa, "check_video", check)
+
+    assert assembly_batch.fn(scheduled_tick=False) == "done:1"
+
+    published = tmp_path / CONTENT_DIR / "dating" / "ru" / item.file
+    assert published.is_file()
+    sync_stock(tmp_path)
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        assert (
+            count_ready(
+                connection,
+                tmp_path / DB_DIR / DB_FILENAME,
+                _PROFILE,
+                needs_title=False,
+            )
+            == 1
+        )
+        done = generator_runs.list_items(connection, run_id)[0]
+    finally:
+        connection.close()
+    assert done.status == generator_runs.ITEM_DONE
+    assert done.final_path == str(tmp_path / "uniq" / "ru" / _SLUG / run_id / "final" / item.file)
 
 
 def test_batch_does_not_start_a_manual_profile(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    make_profile(tmp_path / PROFILES_DIR)
+    make_uniq_profile(tmp_path / PROFILES_DIR)
     _set_step(tmp_path, mode=StepMode.MANUAL)
     _seed_source(tmp_path)
     _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
@@ -323,7 +389,7 @@ def test_batch_reports_an_empty_source_queue_without_a_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    make_profile(tmp_path / PROFILES_DIR)
+    make_uniq_profile(tmp_path / PROFILES_DIR)
     _set_step(tmp_path)
     _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
 
@@ -340,7 +406,7 @@ def test_batch_preflight_pauses_an_old_engine(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    make_profile(tmp_path / PROFILES_DIR)
+    make_uniq_profile(tmp_path / PROFILES_DIR)
     _set_step(tmp_path)
     _seed_source(tmp_path)
     _configure(
@@ -363,7 +429,7 @@ def test_batch_preflight_pauses_a_missing_engine(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    make_profile(tmp_path / PROFILES_DIR)
+    make_uniq_profile(tmp_path / PROFILES_DIR)
     _set_step(tmp_path)
     _seed_source(tmp_path)
     _configure(monkeypatch, tmp_path, None)
@@ -380,7 +446,7 @@ def test_shadow_writes_only_to_its_root(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    make_profile(tmp_path / PROFILES_DIR)
+    make_uniq_profile(tmp_path / PROFILES_DIR)
     _set_step(tmp_path, mode=StepMode.MANUAL)
     source = _seed_source(tmp_path)
     _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
@@ -413,7 +479,7 @@ def test_shadow_relative_root_passes_absolute_paths_and_downloads(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    make_profile(tmp_path / PROFILES_DIR)
+    make_uniq_profile(tmp_path / PROFILES_DIR)
     _set_step(tmp_path, mode=StepMode.MANUAL)
     _seed_source(tmp_path)
     _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
@@ -444,7 +510,7 @@ def test_shadow_preflight_failure_keeps_the_manual_mode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    make_profile(tmp_path / PROFILES_DIR)
+    make_uniq_profile(tmp_path / PROFILES_DIR)
     _set_step(tmp_path, mode=StepMode.MANUAL)
     _seed_source(tmp_path)
     _configure(
@@ -466,7 +532,7 @@ def test_shadow_reports_an_empty_source_queue(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    make_profile(tmp_path / PROFILES_DIR)
+    make_uniq_profile(tmp_path / PROFILES_DIR)
     _set_step(tmp_path, mode=StepMode.MANUAL)
     _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
 
@@ -478,7 +544,7 @@ def test_batch_keeps_a_retryable_engine_error_for_the_next_tick(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    make_profile(tmp_path / PROFILES_DIR)
+    make_uniq_profile(tmp_path / PROFILES_DIR)
     _set_step(tmp_path)
     _seed_source(tmp_path)
     _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py", scenario="failed")
@@ -494,7 +560,7 @@ def test_batch_pauses_on_a_permanent_engine_contract_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    make_profile(tmp_path / PROFILES_DIR)
+    make_uniq_profile(tmp_path / PROFILES_DIR)
     _set_step(tmp_path)
     _seed_source(tmp_path)
     _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py", scenario="permanent")
@@ -511,7 +577,7 @@ def test_shadow_keeps_a_permanent_engine_error_local(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    make_profile(tmp_path / PROFILES_DIR)
+    make_uniq_profile(tmp_path / PROFILES_DIR)
     _set_step(tmp_path, mode=StepMode.MANUAL)
     _seed_source(tmp_path)
     _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py", scenario="permanent")
@@ -538,7 +604,7 @@ def test_shadow_leaves_a_retryable_engine_error_local(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    make_profile(tmp_path / PROFILES_DIR)
+    make_uniq_profile(tmp_path / PROFILES_DIR)
     _set_step(tmp_path, mode=StepMode.MANUAL)
     _seed_source(tmp_path)
     _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py", scenario="failed")
@@ -554,7 +620,7 @@ def test_batch_does_not_share_the_generation_lock(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    make_profile(tmp_path / PROFILES_DIR)
+    make_uniq_profile(tmp_path / PROFILES_DIR)
     _set_step(tmp_path)
     _seed_source(tmp_path)
     _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
@@ -573,7 +639,7 @@ def test_manual_switch_keeps_created_files_and_stops_new_runs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    make_profile(tmp_path / PROFILES_DIR)
+    make_uniq_profile(tmp_path / PROFILES_DIR)
     _set_step(tmp_path)
     _seed_source(tmp_path)
     _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
@@ -611,7 +677,7 @@ def test_recovery_does_not_resume_an_active_uniq_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    make_profile(tmp_path / PROFILES_DIR)
+    make_uniq_profile(tmp_path / PROFILES_DIR)
     _set_step(tmp_path)
     _seed_source(tmp_path)
     _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")

@@ -37,6 +37,11 @@ class QueueItem(Protocol):
     @property
     def source_path(self) -> str | None: ...
 
+    @property
+    def run_kind(self) -> str:
+        """Kind of the run that owns the row."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class TickReport:

@@ -70,8 +70,14 @@ class RunJournal(Protocol):
         file: str,
         source: str,
         frames: int | None = None,
+        *,
+        text_ready: bool = False,
     ) -> None:
-        """Record the source path and, when measured, its frame count."""
+        """Record the source path and, when measured, its frame count.
+
+        ``text_ready`` moves a pipeline without a ``text`` block straight to
+        the assembly queue instead of leaving it downloaded forever.
+        """
         ...
 
     def postprocessing(

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from content_factory.schemas.config.runtime import GeneratorConfig
+from content_factory.schemas.profiles.registry import PipelineBlock
 
 DEFAULT_LIMIT = 1
 DEFAULT_QUEUE_LIMIT = 5
@@ -30,9 +31,28 @@ class StepName(StrEnum):
     TEXT = "text"
     ASSEMBLY = "assembly"
     UNIQ = "uniq"
+    UNIQ_QC = "uniq_qc"
 
 
 _QUEUE_STEPS = frozenset({StepName.TEXT, StepName.ASSEMBLY})
+
+_STEP_BLOCKS = {
+    StepName.GENERATION: PipelineBlock.GENERATION,
+    StepName.UNIQ: PipelineBlock.UNIQ,
+    StepName.UNIQ_QC: PipelineBlock.QC,
+    StepName.TEXT: PipelineBlock.TEXT,
+    StepName.ASSEMBLY: PipelineBlock.ASSEMBLY,
+}
+
+
+def block_of(step: StepName) -> PipelineBlock:
+    """Return the pipeline block a production step belongs to."""
+    return _STEP_BLOCKS[step]
+
+
+def is_applicable(step: StepName, pipeline: tuple[PipelineBlock, ...]) -> bool:
+    """Return whether the profile pipeline declares the block of a step."""
+    return block_of(step) in pipeline
 
 
 class StepMode(StrEnum):
@@ -59,8 +79,8 @@ class StepSettings:
 
     ``target = 0`` disables the step for this profile while the mode stays as
     the user set it. ``refill_at`` is the low-stock threshold; it is always
-    below ``target`` when the target is positive. ``photo_target`` and
-    ``photo_refill_at`` are the separate pair of photo posts.
+    below ``target`` when the target is positive. A typed profile has exactly
+    one goal pair, whichever content type it produces.
     """
 
     profile_id: str
@@ -68,8 +88,6 @@ class StepSettings:
     mode: StepMode
     target: int
     refill_at: int
-    photo_target: int
-    photo_refill_at: int
     limit: int
     max_errors: int
     max_idle_ticks: int
@@ -107,8 +125,8 @@ def default_settings(
 
     The generation and uniq steps start paused. Text and assembly are local
     queue ticks: they start automatically and take a small batch. Every step
-    follows the global generator goal and threshold and keeps photo refill
-    off. The guard limits are the project defaults.
+    follows the global generator goal and threshold. The guard limits are the
+    project defaults.
 
     Args:
         profile_id: Profile identifier such as ``dating/profile_2``.
@@ -122,8 +140,6 @@ def default_settings(
         mode=StepMode.AUTO if queued else StepMode.MANUAL,
         target=config.target,
         refill_at=config.refill_at,
-        photo_target=0,
-        photo_refill_at=0,
         limit=DEFAULT_QUEUE_LIMIT if queued else DEFAULT_LIMIT,
         max_errors=DEFAULT_MAX_ERRORS,
         max_idle_ticks=DEFAULT_MAX_IDLE_TICKS,
@@ -142,5 +158,7 @@ __all__ = [
     "StepState",
     "TickOutcome",
     "TripVerdict",
+    "block_of",
     "default_settings",
+    "is_applicable",
 ]

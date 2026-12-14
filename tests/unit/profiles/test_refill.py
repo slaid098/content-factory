@@ -1,4 +1,4 @@
-"""Pure profile refill decision: modes, targets and edge cases."""
+"""Pure profile refill decision: modes, targets and lane filters."""
 
 from __future__ import annotations
 
@@ -7,18 +7,25 @@ from typing import Any
 
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.profiles.decision import RefillDecision
-from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.profiles.registry import (
+    PipelineBlock,
+    ProductionMethod,
+    ProfileInfo,
+    ProfileType,
+)
 from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings
 from content_factory.services.profiles.refill import decide_refill
 
-_VIDEO = frozenset({ContentType.VIDEO})
-_PHOTO = frozenset({ContentType.PHOTO})
-_BOTH = frozenset({ContentType.VIDEO, ContentType.PHOTO})
+_GENERATION = (PipelineBlock.GENERATION, PipelineBlock.TEXT, PipelineBlock.ASSEMBLY)
+_UNIQ = (PipelineBlock.UNIQ, PipelineBlock.QC, PipelineBlock.ASSEMBLY)
 
 
 def _profile(
     profile_id: str,
-    outputs: frozenset[ContentType] = _VIDEO,
+    *,
+    profile_type: ProfileType = ProfileType.SHORTS,
+    method: ProductionMethod = ProductionMethod.GENERATION,
+    pipeline: tuple[PipelineBlock, ...] = _GENERATION,
 ) -> ProfileInfo:
     category, name = profile_id.split("/", 1)
     return ProfileInfo(
@@ -27,11 +34,13 @@ def _profile(
         name=name,
         language="ru",
         niche=category,
+        dir=Path("/profiles") / category / name,
+        profile_type=profile_type,
+        method=method,
+        pipeline=pipeline,
         width=512,
         height=896,
         audio=True,
-        dir=Path("/profiles") / category / name,
-        outputs=outputs,
     )
 
 
@@ -41,8 +50,6 @@ def _settings(
     mode: StepMode = StepMode.AUTO,
     target: int = 20,
     refill_at: int = 2,
-    photo_target: int = 0,
-    photo_refill_at: int = 0,
 ) -> StepSettings:
     return StepSettings(
         profile_id=profile_id,
@@ -50,8 +57,6 @@ def _settings(
         mode=mode,
         target=target,
         refill_at=refill_at,
-        photo_target=photo_target,
-        photo_refill_at=photo_refill_at,
         limit=1,
         max_errors=3,
         max_idle_ticks=6,
@@ -61,7 +66,7 @@ def _settings(
 def test_profile_without_settings_is_not_chosen() -> None:
     profile = _profile("dating/profile_2")
 
-    assert decide_refill([profile], {}, {"dating/profile_2": 0}, {}) is None
+    assert decide_refill([profile], {}, {}) is None
 
 
 def test_manual_profile_is_not_chosen() -> None:
@@ -71,7 +76,6 @@ def test_manual_profile_is_not_chosen() -> None:
         [profile],
         {"dating/profile_2": _settings("dating/profile_2", mode=StepMode.MANUAL)},
         {"dating/profile_2": 0},
-        {},
     )
 
     assert decision is None
@@ -84,7 +88,6 @@ def test_auto_profile_with_zero_target_is_not_chosen() -> None:
         [profile],
         {"dating/profile_2": _settings("dating/profile_2", target=0, refill_at=0)},
         {"dating/profile_2": 0},
-        {},
     )
 
     assert decision is None
@@ -97,7 +100,6 @@ def test_enough_stock_is_idle() -> None:
         [profile],
         {"dating/profile_2": _settings("dating/profile_2")},
         {"dating/profile_2": 3},
-        {},
     )
 
     assert decision is None
@@ -110,7 +112,6 @@ def test_stock_at_target_is_idle() -> None:
         [profile],
         {"dating/profile_2": _settings("dating/profile_2")},
         {"dating/profile_2": 20},
-        {},
     )
 
     assert decision is None
@@ -123,7 +124,6 @@ def test_target_below_stock_is_idle() -> None:
         [profile],
         {"dating/profile_2": _settings("dating/profile_2", target=3, refill_at=1)},
         {"dating/profile_2": 5},
-        {},
     )
 
     assert decision is None
@@ -135,7 +135,6 @@ def test_zero_stock_refills_to_the_stored_target() -> None:
     decision = decide_refill(
         [profile],
         {"dating/profile_2": _settings("dating/profile_2")},
-        {},
         {},
     )
 
@@ -155,7 +154,6 @@ def test_stock_at_threshold_refills_the_deficit() -> None:
         [profile],
         {"dating/profile_2": _settings("dating/profile_2")},
         {"dating/profile_2": 2},
-        {},
     )
 
     assert decision is not None
@@ -169,7 +167,6 @@ def test_stored_target_and_threshold_are_used() -> None:
         [profile],
         {"dating/profile_2": _settings("dating/profile_2", target=5, refill_at=0)},
         {"dating/profile_2": 0},
-        {},
     )
 
     assert decision == RefillDecision(
@@ -189,7 +186,7 @@ def test_first_profile_by_id_is_chosen() -> None:
         "a/profile_1": _settings("a/profile_1", target=3, refill_at=0),
     }
 
-    decision = decide_refill(profiles, settings, {}, {})
+    decision = decide_refill(profiles, settings, {})
 
     assert decision is not None
     assert decision.profile_id == "a/profile_1"
@@ -205,7 +202,7 @@ def test_profile_with_invalid_settings_is_skipped(
         "b/profile_1": _settings("b/profile_1", target=4, refill_at=1),
     }
 
-    decision = decide_refill(profiles, settings, {}, {})
+    decision = decide_refill(profiles, settings, {})
 
     assert decision is not None
     assert decision.profile_id == "b/profile_1"
@@ -222,20 +219,18 @@ def test_auto_profile_without_stock_entry_counts_as_zero() -> None:
         [profile],
         {"dating/profile_2": _settings("dating/profile_2", target=2, refill_at=1)},
         {"other/profile_1": 100},
-        {},
     )
 
     assert decision is not None
     assert decision.count == 2
 
 
-def test_photo_deficit_is_filled_when_video_stock_is_full() -> None:
-    profile = _profile("dating/profile_2", _BOTH)
+def test_posts_profile_refills_photo_stock() -> None:
+    profile = _profile("dating/profile_2", profile_type=ProfileType.POSTS)
 
     decision = decide_refill(
         [profile],
-        {"dating/profile_2": _settings("dating/profile_2", photo_target=10, photo_refill_at=4)},
-        {"dating/profile_2": 20},
+        {"dating/profile_2": _settings("dating/profile_2", target=10, refill_at=4)},
         {"dating/profile_2": 4},
     )
 
@@ -248,161 +243,60 @@ def test_photo_deficit_is_filled_when_video_stock_is_full() -> None:
     )
 
 
-def test_video_is_chosen_before_photo_when_both_are_low() -> None:
-    profile = _profile("dating/profile_2", _BOTH)
-
-    decision = decide_refill(
-        [profile],
-        {"dating/profile_2": _settings("dating/profile_2", photo_target=10, photo_refill_at=0)},
-        {"dating/profile_2": 0},
-        {"dating/profile_2": 0},
+def test_uniq_profile_never_takes_part_in_generation_refill() -> None:
+    profile = _profile(
+        "uniq/shorts_ru",
+        method=ProductionMethod.UNIQUEIZATION,
+        pipeline=_UNIQ,
     )
 
-    assert decision is not None
-    assert decision.content_type is ContentType.VIDEO
-    assert decision.count == 20
-
-
-def test_photo_only_profile_never_gets_a_video_batch() -> None:
-    profile = _profile("dating/profile_2", _PHOTO)
-
     decision = decide_refill(
         [profile],
-        {
-            "dating/profile_2": _settings(
-                "dating/profile_2",
-                target=5,
-                refill_at=0,
-                photo_target=10,
-                photo_refill_at=0,
-            )
-        },
-        {"dating/profile_2": 0},
-        {"dating/profile_2": 0},
-    )
-
-    assert decision is not None
-    assert decision.content_type is ContentType.PHOTO
-    assert decision.count == 10
-
-
-def test_video_only_profile_never_gets_a_photo_batch() -> None:
-    profile = _profile("dating/profile_2", _VIDEO)
-
-    decision = decide_refill(
-        [profile],
-        {"dating/profile_2": _settings("dating/profile_2", photo_target=10, photo_refill_at=0)},
-        {"dating/profile_2": 20},
-        {"dating/profile_2": 0},
+        {"uniq/shorts_ru": _settings("uniq/shorts_ru", target=10, refill_at=4)},
+        {"uniq/shorts_ru": 0},
     )
 
     assert decision is None
 
 
-def test_zero_photo_target_disables_photo_refill() -> None:
-    profile = _profile("dating/profile_2", _PHOTO)
+def test_profile_without_generation_block_is_skipped() -> None:
+    profile = _profile(
+        "dating/profile_2",
+        pipeline=(PipelineBlock.GENERATION, PipelineBlock.ASSEMBLY),
+    )
+    profile = ProfileInfo(
+        id=profile.id,
+        category=profile.category,
+        name=profile.name,
+        language=profile.language,
+        niche=profile.niche,
+        dir=profile.dir,
+        profile_type=profile.profile_type,
+        method=profile.method,
+        pipeline=(PipelineBlock.ASSEMBLY,),
+    )
 
     decision = decide_refill(
         [profile],
         {"dating/profile_2": _settings("dating/profile_2")},
-        {},
         {"dating/profile_2": 0},
     )
 
     assert decision is None
 
 
-def test_photo_stock_above_threshold_is_idle() -> None:
-    profile = _profile("dating/profile_2", _PHOTO)
+def test_programmatic_profile_takes_part_in_refill() -> None:
+    profile = _profile(
+        "script/shorts_ru",
+        method=ProductionMethod.PROGRAMMATIC,
+        pipeline=(PipelineBlock.GENERATION, PipelineBlock.ASSEMBLY),
+    )
 
     decision = decide_refill(
         [profile],
-        {"dating/profile_2": _settings("dating/profile_2", photo_target=10, photo_refill_at=4)},
+        {"script/shorts_ru": _settings("script/shorts_ru", target=3, refill_at=0)},
         {},
-        {"dating/profile_2": 5},
     )
-
-    assert decision is None
-
-
-def test_photo_threshold_not_below_target_is_skipped(
-    log_records: list[dict[str, Any]],
-) -> None:
-    profile = _profile("dating/profile_2", _PHOTO)
-
-    decision = decide_refill(
-        [profile],
-        {"dating/profile_2": _settings("dating/profile_2", photo_target=5, photo_refill_at=5)},
-        {},
-        {"dating/profile_2": 0},
-    )
-
-    assert decision is None
-    assert any(
-        record["level"].name == "WARNING" and "dating/profile_2" in record["message"]
-        for record in log_records
-    )
-
-
-def test_zero_photo_target_with_nonzero_threshold_is_logged(
-    log_records: list[dict[str, Any]],
-) -> None:
-    profile = _profile("dating/profile_2", _PHOTO)
-
-    decision = decide_refill(
-        [profile],
-        {"dating/profile_2": _settings("dating/profile_2", photo_target=0, photo_refill_at=3)},
-        {},
-        {"dating/profile_2": 0},
-    )
-
-    assert decision is None
-    assert any(
-        record["level"].name == "WARNING" and "photo" in record["message"] for record in log_records
-    )
-
-
-def test_photo_candidates_follow_profile_id_order() -> None:
-    profiles = [_profile("z/profile_1", _PHOTO), _profile("a/profile_1", _PHOTO)]
-    settings = {
-        "z/profile_1": _settings("z/profile_1", photo_target=10, photo_refill_at=0),
-        "a/profile_1": _settings("a/profile_1", photo_target=4, photo_refill_at=0),
-    }
-
-    decision = decide_refill(profiles, settings, {}, {})
 
     assert decision is not None
-    assert decision.profile_id == "a/profile_1"
-    assert decision.content_type is ContentType.PHOTO
-    assert decision.count == 4
-
-
-def test_photo_is_not_starved_by_video_shortage_of_another_profile() -> None:
-    profiles = [_profile("b/profile_1", _BOTH), _profile("a/profile_1", _BOTH)]
-    settings = {
-        "a/profile_1": _settings("a/profile_1", photo_target=10, photo_refill_at=0),
-        "b/profile_1": _settings("b/profile_1", photo_target=10, photo_refill_at=0),
-    }
-    video = {"a/profile_1": 0, "b/profile_1": 0}
-    photo = {"a/profile_1": 0, "b/profile_1": 0}
-
-    first = decide_refill(profiles, settings, video, photo)
-
-    assert first == RefillDecision(
-        profile_id="a/profile_1",
-        count=20,
-        target=20,
-        refill_at=2,
-        content_type=ContentType.VIDEO,
-    )
-
-    filled_video = {"a/profile_1": 20, "b/profile_1": 0}
-    second = decide_refill(profiles, settings, filled_video, photo)
-
-    assert second == RefillDecision(
-        profile_id="a/profile_1",
-        count=10,
-        target=10,
-        refill_at=0,
-        content_type=ContentType.PHOTO,
-    )
+    assert decision.content_type is ContentType.VIDEO

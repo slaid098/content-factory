@@ -6,20 +6,30 @@ import { formatCount, languageName } from "./lib/format";
 import { ApiError, requestJson } from "./lib/http";
 
 const PROFILES_URL = "/api/v1/content/profiles";
-const STEPS_URL = "/api/v1/production/steps";
-const STEP_NAME = "generation";
 const AUTOSAVE_MS = 500;
-const TARGET_MIN = 0;
-const TARGET_MAX = 1000;
-const REFILL_MIN = 0;
-const PHOTO_REFILL_MAX = 999;
 
 type ContentType = "video" | "photo";
 type ProfileTab = ContentType | "settings";
 type StepMode = "manual" | "auto";
 type CheckStage = "source" | "final";
+type ProfileType = "shorts" | "posts";
+type ProductionMethod = "generation" | "programmatic" | "uniqueization";
+type PipelineBlock = "generation" | "uniq" | "qc" | "text" | "assembly";
 
 const OUTPUT_ORDER: readonly ContentType[] = ["video", "photo"];
+const PROFILE_TYPES: readonly ProfileType[] = ["shorts", "posts"];
+const METHOD_LABELS: Record<ProductionMethod, string> = {
+  generation: "генерация",
+  programmatic: "программная",
+  uniqueization: "уникализация",
+};
+const BLOCK_LABELS: Record<PipelineBlock, string> = {
+  generation: "генерация",
+  uniq: "уникализация",
+  qc: "QC",
+  text: "текст",
+  assembly: "сборка",
+};
 const INTERNAL_CHIPS: Record<string, string> = {
   card: "рендер",
   vast: "текст + музыка",
@@ -66,16 +76,16 @@ interface ProfileSummary {
   niche: string;
   title: string;
   summary: string;
-  width: number;
-  height: number;
+  profileType: ProfileType;
+  method: ProductionMethod;
+  pipeline: PipelineBlock[];
+  width: number | null;
+  height: number | null;
   audio: boolean;
   outputs: ContentType[];
   stock: number;
-  photoStock: number;
   target: number;
   refillAt: number;
-  photoTarget: number;
-  photoRefillAt: number;
   mode: StepMode;
   tripReason: string;
   previewUrl: string;
@@ -131,6 +141,8 @@ function profilesUi() {
   return {
     listView: byId("profiles-list-view"),
     list: byId("profiles-list"),
+    shorts: byId("profiles-shorts"),
+    posts: byId("profiles-posts"),
     empty: byId("profiles-empty"),
     message: byId("profiles-message"),
     loading: byId("profiles-loading"),
@@ -164,15 +176,13 @@ function profilesUi() {
     panelSettings: byId("profile-panel-settings"),
     video: byId("profile-video"),
     photo: byId("profile-photo"),
-    form: byId<HTMLFormElement>("profile-settings-form"),
-    stepMode: byId<HTMLInputElement>("profile-step-mode"),
-    stepModeLabel: byId("profile-step-mode-label"),
-    target: byId<HTMLInputElement>("profile-target"),
-    refillAt: byId<HTMLInputElement>("profile-refill-at"),
-    photoTarget: byId<HTMLInputElement>("profile-photo-target"),
-    photoRefillAt: byId<HTMLInputElement>("profile-photo-refill-at"),
     settingsStatus: byId("profile-settings-status"),
+    settingsComposition: byId("profile-settings-composition"),
+    settingsCompositionGroup: byId("profile-settings-composition-group"),
     settingsVideo: byId("profile-settings-video"),
+    settingsVideoGroup: byId("profile-settings-video-group"),
+    settingsRentGroup: byId("profile-settings-rent-group"),
+    settingsTextGroup: byId("profile-settings-text-group"),
     settingsRent: byId("profile-settings-rent"),
     settingsText: byId("profile-settings-text"),
     settingsDelivery: byId("profile-settings-delivery"),
@@ -194,7 +204,6 @@ export function createProfilesView(): ProfilesView {
   let lightboxTrigger: HTMLElement | null = null;
   let viewToken = 0;
   let loading = false;
-  let savingSettings = false;
   let filterLanguage = "";
   let filterNiche = "";
 
@@ -205,7 +214,8 @@ export function createProfilesView(): ProfilesView {
     loading = true;
     ui.refresh.disabled = true;
     setFiltersBusy(true);
-    ui.list.setAttribute("aria-busy", "true");
+    ui.shorts.setAttribute("aria-busy", "true");
+    ui.posts.setAttribute("aria-busy", "true");
     setText(ui.loading, "Загружаем профили…");
     toggle(ui.loading, true);
     setMessage(ui.message, "");
@@ -232,7 +242,8 @@ export function createProfilesView(): ProfilesView {
       loading = false;
       ui.refresh.disabled = false;
       setFiltersBusy(false);
-      ui.list.removeAttribute("aria-busy");
+      ui.shorts.removeAttribute("aria-busy");
+      ui.posts.removeAttribute("aria-busy");
       toggle(ui.loading, false);
     }
   }
@@ -284,14 +295,17 @@ export function createProfilesView(): ProfilesView {
 
   function renderList(): void {
     rows.clear();
-    const nodes = profiles.map((profile) => {
+    const groups: Record<ProfileType, HTMLLIElement[]> = { shorts: [], posts: [] };
+    for (const profile of profiles) {
       const controller = buildRow(profile);
       rows.set(profile.id, controller);
-      return controller.node;
-    });
-    ui.list.replaceChildren(...nodes);
-    toggle(ui.list, nodes.length !== 0);
-    toggle(ui.empty, nodes.length === 0);
+      groups[profile.profileType].push(controller.node);
+    }
+    ui.shorts.replaceChildren(...groups.shorts);
+    ui.posts.replaceChildren(...groups.posts);
+    const empty = profiles.length === 0;
+    toggle(ui.list, !empty);
+    toggle(ui.empty, empty);
   }
 
   function buildRow(profile: ProfileSummary): RowController {
@@ -324,6 +338,16 @@ export function createProfilesView(): ProfilesView {
 
     function update(): void {
       badges.replaceChildren(
+        el(
+          "span",
+          "badge",
+          PROFILE_TYPES.includes(profile.profileType)
+            ? profile.profileType === "shorts"
+              ? "шортсы"
+              : "посты"
+            : profile.profileType,
+        ),
+        el("span", "badge", METHOD_LABELS[profile.method] ?? profile.method),
         el("span", "badge", profile.languageLabel || languageName(profile.language)),
         el("span", "badge", profile.niche || "без ниши"),
       );
@@ -339,9 +363,8 @@ export function createProfilesView(): ProfilesView {
         summary = null;
       }
       flags.replaceChildren(...flagsFor(profile));
-      const primary = primaryCounter(profile);
-      counts.textContent = `${formatCount(primary.stock)} / ${formatCount(primary.target)}`;
-      counts.title = primary.photo ? "Фото" : "Видео";
+      counts.textContent = `${formatCount(profile.stock)} / ${formatCount(profile.target)}`;
+      counts.title = profile.outputs.includes("photo") ? "Фото" : "Видео";
       refill.replaceChildren(icon(profile.mode === "auto" ? "pause" : "play"));
       refill.setAttribute("aria-label", modeAction(profile));
       refill.setAttribute("aria-pressed", String(profile.mode === "auto"));
@@ -360,7 +383,7 @@ export function createProfilesView(): ProfilesView {
     };
 
     refill.addEventListener("click", () => {
-      void toggleRefill(profile, controller);
+      void toggleMode(profile, controller);
     });
     gear.addEventListener("click", () => {
       void openProfile(profile.id, gear);
@@ -370,7 +393,7 @@ export function createProfilesView(): ProfilesView {
     return controller;
   }
 
-  async function toggleRefill(profile: ProfileSummary, row: RowController): Promise<void> {
+  async function toggleMode(profile: ProfileSummary, row: RowController): Promise<void> {
     if (pending.has(profile.id)) {
       return;
     }
@@ -378,12 +401,14 @@ export function createProfilesView(): ProfilesView {
     row.setBusy(true);
     row.setStatus("Сохраняем…", false);
     try {
-      const updated = await patchProfile(profile.id, {
-        mode: profile.mode === "auto" ? "manual" : "auto",
-      });
-      applySummary(profile, updated);
+      const mode = await putProfileMode(profile.id, profile.mode === "auto" ? "manual" : "auto");
+      profile.mode = mode;
       row.update();
-      syncView(profile.id, updated);
+      syncMode(profile.id, mode, profile.tripReason);
+      if (viewProfile !== null && viewProfile.id === profile.id) {
+        viewProfile.mode = mode;
+        renderViewRefill(viewProfile);
+      }
       row.setStatus("Сохранено.", false);
     } catch (error) {
       row.setStatus(errorMessage(error), true);
@@ -443,25 +468,26 @@ export function createProfilesView(): ProfilesView {
     const types = profile.outputs.map(typeName).join("/") || "—";
     setText(
       ui.meta,
-      `${profile.languageLabel || languageName(profile.language)} · ` +
-        `${profile.niche || "без ниши"} · ${profile.width}×${profile.height} · ${types}`,
+      `${profile.profileType === "posts" ? "посты" : "шортсы"} · ` +
+        `${METHOD_LABELS[profile.method] ?? profile.method} · ` +
+        `${profile.languageLabel || languageName(profile.language)} · ` +
+        `${profile.niche || "без ниши"} · ${dimensions(profile)} · ${types}`,
     );
     renderPreview(profile);
     renderViewRefill(profile);
     renderTrip(profile);
-    fillRefillForm(profile);
     renderReadonlySettings(profile);
     renderTabs(profile);
     selectTab(currentTab);
   }
 
   function renderTabs(profile: ProfileDetail): void {
-    const video = profile.outputs.includes("video");
-    const photo = profile.outputs.includes("photo");
+    const video = profile.profileType === "shorts";
+    const photo = profile.profileType === "posts";
     ui.tabVideo.hidden = !video;
     ui.tabPhoto.hidden = !photo;
     setText(ui.tabVideo, `Видео · ${formatCount(profile.stock)}`);
-    setText(ui.tabPhoto, `Фото · ${formatCount(profile.photoStock)}`);
+    setText(ui.tabPhoto, `Фото · ${formatCount(profile.stock)}`);
     setText(ui.tabSettings, "Настройки");
   }
 
@@ -516,48 +542,55 @@ export function createProfilesView(): ProfilesView {
     ui.tripReset.disabled = pending.has(profile.id);
   }
 
-  function fillRefillForm(profile: ProfileDetail): void {
-    ui.target.value = String(profile.target);
-    ui.refillAt.value = String(profile.refillAt);
-    ui.photoTarget.value = String(profile.photoTarget);
-    ui.photoRefillAt.value = String(profile.photoRefillAt);
-    ui.photoRefillAt.disabled = profile.photoTarget === 0;
-    ui.stepMode.checked = profile.mode === "auto";
-    setText(ui.stepModeLabel, modeLabel(profile.mode));
-  }
-
   function renderReadonlySettings(profile: ProfileDetail): void {
     const { video, rent, text, delivery } = profile.settings;
-    fillSettingsList(ui.settingsVideo, [
-      ["Ширина", video.width],
-      ["Высота", video.height],
-      ["Кадры", video.frames],
-      ["Разброс кадров", video.frames_jitter],
-      ["FPS", video.fps],
-      ["Рендерер", video.renderer],
-      ["Образ", video.image],
-      ["Аудиодорожки", video.audio_tracks],
+    fillSettingsList(ui.settingsComposition, [
+      ["Тип", profile.profileType === "shorts" ? "шортсы" : "посты"],
+      ["Метод", METHOD_LABELS[profile.method] ?? profile.method],
+      ["Pipeline", profile.pipeline.map((block) => BLOCK_LABELS[block] ?? block).join(" → ")],
+      ["Сток", formatCount(profile.stock)],
+      ["Цель", formatCount(profile.target)],
+      ["Порог", formatCount(profile.refillAt)],
+      ["Режим", modeLabel(profile.mode)],
     ]);
-    fillSettingsList(ui.settingsRent, [
-      ["GPU", rent.gpu],
-      ["Максимальная цена", rent.max_cost],
-      ["Диск", rent.disk_space],
-      ["Память GPU", rent.gpu_ram],
-      ["Входящий трафик", rent.inet_down],
-      ["Цена отдачи", rent.inet_up_cost],
-      ["Цена загрузки", rent.inet_down_cost],
-    ]);
-    const style = asObject(text.style);
-    const styleRows = Object.entries(style).map<[string, unknown]>(([key, value]) => [
-      `Стиль · ${key}`,
-      value,
-    ]);
-    fillSettingsList(ui.settingsText, [
-      ["Шрифт", text.font],
-      ["Негативный промт", text.negative_prompt],
-      ["CFG", text.cfg],
-      ...styleRows,
-    ]);
+    const generation = profile.method === "generation";
+    toggle(ui.settingsVideoGroup, generation);
+    toggle(ui.settingsRentGroup, generation);
+    toggle(ui.settingsTextGroup, profile.pipeline.includes("text"));
+    if (generation) {
+      fillSettingsList(ui.settingsVideo, [
+        ["Ширина", video.width],
+        ["Высота", video.height],
+        ["Кадры", video.frames],
+        ["Разброс кадров", video.frames_jitter],
+        ["FPS", video.fps],
+        ["Рендерер", video.renderer],
+        ["Образ", video.image],
+        ["Аудиодорожки", video.audio_tracks],
+      ]);
+      fillSettingsList(ui.settingsRent, [
+        ["GPU", rent.gpu],
+        ["Максимальная цена", rent.max_cost],
+        ["Диск", rent.disk_space],
+        ["Память GPU", rent.gpu_ram],
+        ["Входящий трафик", rent.inet_down],
+        ["Цена отдачи", rent.inet_up_cost],
+        ["Цена загрузки", rent.inet_down_cost],
+      ]);
+    }
+    if (profile.pipeline.includes("text")) {
+      const style = asObject(text.style);
+      const styleRows = Object.entries(style).map<[string, unknown]>(([key, value]) => [
+        `Стиль · ${key}`,
+        value,
+      ]);
+      fillSettingsList(ui.settingsText, [
+        ["Шрифт", text.font],
+        ["Негативный промт", text.negative_prompt],
+        ["CFG", text.cfg],
+        ...styleRows,
+      ]);
+    }
     fillSettingsList(ui.settingsDelivery, [
       ["Режим заголовка", delivery.title_mode],
       ["Заголовок", delivery.title],
@@ -569,7 +602,6 @@ export function createProfilesView(): ProfilesView {
     ui.video.replaceChildren();
     ui.photo.replaceChildren();
     const video = profile.outputs.includes("video");
-    const photo = profile.outputs.includes("photo");
     const cardHost = video ? ui.video : ui.photo;
     if (video && prompts.template !== null) {
       ui.video.append(buildTemplateBlock(profile, prompts.template));
@@ -577,8 +609,8 @@ export function createProfilesView(): ProfilesView {
     for (const card of prompts.cards) {
       cardHost.append(buildCardBlock(profile, card));
     }
-    if (photo) {
-      ui.photo.append(buildPhotoBlock(profile, prompts.photo));
+    if (profile.pipeline.includes("text")) {
+      cardHost.append(buildTextBlock(profile, prompts.photo));
     }
   }
 
@@ -638,21 +670,21 @@ export function createProfilesView(): ProfilesView {
     return details;
   }
 
-  function buildPhotoBlock(profile: ProfileDetail, photo: PromptFile | null): HTMLElement {
-    if (photo === null) {
+  function buildTextBlock(profile: ProfileDetail, text: PromptFile | null): HTMLElement {
+    if (text === null) {
       return el("p", "empty", "Промтов нет.");
     }
     const details = el("details", "prompt-block prompt-photo");
     details.open = true;
-    const summary = el("summary", "prompt-summary", `Фото · ${photo.filename}`);
+    const summary = el("summary", "prompt-summary", `Текст · ${text.filename}`);
     const textarea = el("textarea", "prompt-text");
-    textarea.value = photo.text;
+    textarea.value = text.text;
     textarea.rows = 8;
-    textarea.setAttribute("aria-label", "Текст фото");
+    textarea.setAttribute("aria-label", "Текст карточки");
     const status = promptStatus();
     details.append(summary, textarea, status);
-    bindAutosave(textarea, status, (text) =>
-      requestJson(`${profileUrl(profile.id)}/prompts/text`, putBody(text)),
+    bindAutosave(textarea, status, (save) =>
+      requestJson(`${profileUrl(profile.id)}/prompts/text`, putBody(save)),
     );
     return details;
   }
@@ -696,7 +728,7 @@ export function createProfilesView(): ProfilesView {
     });
   }
 
-  async function saveViewRefill(): Promise<void> {
+  async function toggleProfileMode(): Promise<void> {
     const profile = viewProfile;
     if (profile === null || pending.has(profile.id)) {
       return;
@@ -705,13 +737,11 @@ export function createProfilesView(): ProfilesView {
     renderViewRefill(profile);
     setPromptStatus(ui.settingsStatus, "Сохраняем…", false);
     try {
-      const updated = await patchProfile(profile.id, {
-        mode: profile.mode === "auto" ? "manual" : "auto",
-      });
-      applySummary(profile, updated);
+      const mode = await putProfileMode(profile.id, profile.mode === "auto" ? "manual" : "auto");
+      profile.mode = mode;
+      syncMode(profile.id, mode, profile.tripReason);
       renderViewRefill(profile);
-      fillRefillForm(profile);
-      syncRow(profile.id, updated);
+      renderReadonlySettings(profile);
       setPromptStatus(ui.settingsStatus, "Сохранено.", false);
     } catch (error) {
       setPromptStatus(ui.settingsStatus, errorMessage(error), true);
@@ -731,13 +761,13 @@ export function createProfilesView(): ProfilesView {
     renderTrip(profile);
     setPromptStatus(ui.settingsStatus, "Возвращаем в авто…", false);
     try {
-      const step = asObject(await requestJson(stepUrl(profile.id), { method: "POST" }));
-      profile.mode = step.mode === "auto" ? "auto" : "manual";
-      profile.tripReason = text(step.trip_reason);
+      const reset = await resetProfile(profile.id);
+      profile.mode = reset.mode;
+      profile.tripReason = reset.tripReason;
       syncMode(profile.id, profile.mode, profile.tripReason);
       renderViewRefill(profile);
       renderTrip(profile);
-      fillRefillForm(profile);
+      renderReadonlySettings(profile);
       setPromptStatus(ui.settingsStatus, "Сохранено.", false);
     } catch (error) {
       setPromptStatus(ui.settingsStatus, errorMessage(error), true);
@@ -748,83 +778,6 @@ export function createProfilesView(): ProfilesView {
     }
   }
 
-  async function saveRefillFields(): Promise<void> {
-    const profile = viewProfile;
-    if (profile === null || savingSettings) {
-      return;
-    }
-    const payload = refillPayload();
-    if (payload === null) {
-      return;
-    }
-    savingSettings = true;
-    setSettingsBusy(true);
-    setPromptStatus(ui.settingsStatus, "Сохраняем…", false);
-    try {
-      const updated = await patchProfile(profile.id, payload);
-      applySummary(profile, updated);
-      fillRefillForm(profile);
-      renderViewRefill(profile);
-      syncRow(profile.id, updated);
-      setPromptStatus(ui.settingsStatus, "Сохранено.", false);
-    } catch (error) {
-      setPromptStatus(ui.settingsStatus, errorMessage(error), true);
-    } finally {
-      savingSettings = false;
-      setSettingsBusy(false);
-    }
-  }
-
-  function refillPayload(): Record<string, unknown> | null {
-    const target = readRequiredInt(ui.target.value, TARGET_MIN, TARGET_MAX);
-    if (target === null) {
-      return invalidNumber("Цель видео", TARGET_MIN, TARGET_MAX);
-    }
-    const refillAt = target === 0 ? 0 : readRequiredInt(ui.refillAt.value, REFILL_MIN, TARGET_MAX);
-    if (refillAt === null) {
-      return invalidNumber("Порог добора видео", REFILL_MIN, TARGET_MAX);
-    }
-    const photoTarget = readRequiredInt(ui.photoTarget.value, 0, TARGET_MAX);
-    if (photoTarget === null) {
-      return invalidNumber("Цель фото", 0, TARGET_MAX);
-    }
-    const photoRefillAt =
-      photoTarget === 0 ? 0 : readRequiredInt(ui.photoRefillAt.value, 0, PHOTO_REFILL_MAX);
-    if (photoRefillAt === null) {
-      return invalidNumber("Порог добора фото", 0, PHOTO_REFILL_MAX);
-    }
-    return {
-      target,
-      refill_at: refillAt,
-      photo_target: photoTarget,
-      photo_refill_at: photoRefillAt,
-      mode: ui.stepMode.checked ? "auto" : "manual",
-    };
-  }
-
-  function invalidNumber(label: string, min: number, max: number): null {
-    setPromptStatus(ui.settingsStatus, `${label}: целое число от ${min} до ${max}.`, true);
-    return null;
-  }
-
-  function setSettingsBusy(busy: boolean): void {
-    for (const input of [ui.target, ui.refillAt, ui.photoTarget, ui.photoRefillAt, ui.stepMode]) {
-      input.disabled = busy;
-    }
-    if (!busy && viewProfile) {
-      ui.photoRefillAt.disabled = viewProfile.photoTarget === 0;
-    }
-  }
-
-  function syncRow(id: string, updated: ProfileSummary): void {
-    const row = rows.get(id);
-    const live = profiles.find((item) => item.id === id);
-    if (live) {
-      applySummary(live, updated);
-    }
-    row?.update();
-  }
-
   function syncMode(id: string, mode: StepMode, tripReason: string): void {
     const live = profiles.find((item) => item.id === id);
     if (live) {
@@ -832,16 +785,6 @@ export function createProfilesView(): ProfilesView {
       live.tripReason = tripReason;
     }
     rows.get(id)?.update();
-  }
-
-  function syncView(id: string, updated: ProfileSummary): void {
-    if (viewProfile === null || viewProfile.id !== id) {
-      return;
-    }
-    applySummary(viewProfile, updated);
-    renderViewRefill(viewProfile);
-    renderTrip(viewProfile);
-    fillRefillForm(viewProfile);
   }
 
   function back(): void {
@@ -943,25 +886,12 @@ export function createProfilesView(): ProfilesView {
   ui.tabSettings.addEventListener("click", () => {
     selectTab("settings");
   });
-  ui.form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    void saveRefillFields();
-  });
   ui.viewRefill.addEventListener("click", () => {
-    void saveViewRefill();
-  });
-  ui.stepMode.addEventListener("change", () => {
-    setText(ui.stepModeLabel, ui.stepMode.checked ? "Авто" : "Пауза");
-    void saveRefillFields();
+    void toggleProfileMode();
   });
   ui.tripReset.addEventListener("click", () => {
     void resetTrip();
   });
-  for (const input of [ui.target, ui.refillAt, ui.photoTarget, ui.photoRefillAt]) {
-    input.addEventListener("change", () => {
-      void saveRefillFields();
-    });
-  }
 
   renderList();
   return { load };
@@ -980,35 +910,27 @@ function icon(name: keyof typeof ICONS): SVGSVGElement {
 
 function flagsFor(profile: ProfileSummary): HTMLElement[] {
   const flags: HTMLElement[] = [];
-  if (profile.audio) {
+  if (profile.audio && profile.method === "generation") {
     flags.push(el("span", "badge", "музыка"));
   }
-  flags.push(el("span", "badge", `${profile.width}×${profile.height}`));
-  for (const type of profile.outputs) {
-    flags.push(el("span", "badge", typeName(type)));
+  const size = dimensions(profile);
+  if (size !== "—") {
+    flags.push(el("span", "badge", size));
   }
+  flags.push(
+    el("span", "badge", profile.pipeline.map((block) => BLOCK_LABELS[block] ?? block).join(" → ")),
+  );
   return flags;
 }
 
-function primaryCounter(profile: ProfileSummary): {
-  stock: number;
-  target: number;
-  photo: boolean;
-} {
-  if (!profile.outputs.includes("video") && profile.outputs.includes("photo")) {
-    return { stock: profile.photoStock, target: profile.photoTarget, photo: true };
-  }
-  return { stock: profile.stock, target: profile.target, photo: false };
+function dimensions(profile: ProfileSummary): string {
+  return profile.width !== null && profile.height !== null
+    ? `${profile.width}×${profile.height}`
+    : "—";
 }
 
 function firstTab(profile: ProfileSummary): ProfileTab {
-  if (profile.outputs.includes("video")) {
-    return "video";
-  }
-  if (profile.outputs.includes("photo")) {
-    return "photo";
-  }
-  return "settings";
+  return profile.profileType === "posts" ? "photo" : "video";
 }
 
 function typeName(type: ContentType): string {
@@ -1111,17 +1033,24 @@ function putBody(text: string): RequestInit {
   };
 }
 
-async function patchProfile(id: string, payload: Record<string, unknown>): Promise<ProfileSummary> {
-  const data = await requestJson(profileUrl(id), {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  return normalizeSummary(data);
+async function putProfileMode(id: string, mode: StepMode): Promise<StepMode> {
+  const data = asObject(
+    await requestJson(profileModeUrl(id), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode }),
+    }),
+  );
+  const steps = Array.isArray(data.steps) ? data.steps.filter(isObject) : [];
+  return steps.length > 0 && steps.every((step) => step.mode === "auto") ? "auto" : "manual";
 }
 
-function applySummary(target: ProfileSummary, updated: ProfileSummary): void {
-  Object.assign(target, updated);
+async function resetProfile(id: string): Promise<{ mode: StepMode; tripReason: string }> {
+  const data = asObject(await requestJson(profileResetUrl(id), { method: "POST" }));
+  const steps = Array.isArray(data.steps) ? data.steps.filter(isObject) : [];
+  const mode = steps.length > 0 && steps.every((step) => step.mode === "auto") ? "auto" : "manual";
+  const tripped = steps.find((step) => text(step.trip_reason) !== "");
+  return { mode, tripReason: tripped === undefined ? "" : text(tripped.trip_reason) };
 }
 
 function profileUrl(id: string): string {
@@ -1131,14 +1060,19 @@ function profileUrl(id: string): string {
   return `${PROFILES_URL}/${encodeURIComponent(category)}/${encodeURIComponent(name)}`;
 }
 
-function stepUrl(id: string): string {
+function profileModeUrl(id: string): string {
+  return `${profileProductionUrl(id)}/mode`;
+}
+
+function profileResetUrl(id: string): string {
+  return `${profileProductionUrl(id)}/reset`;
+}
+
+function profileProductionUrl(id: string): string {
   const slash = id.indexOf("/");
   const category = slash < 0 ? id : id.slice(0, slash);
   const name = slash < 0 ? "" : id.slice(slash + 1);
-  return (
-    `${STEPS_URL}/${encodeURIComponent(category)}/${encodeURIComponent(name)}` +
-    `/${STEP_NAME}/reset`
-  );
+  return `/api/v1/production/profiles/${encodeURIComponent(category)}/${encodeURIComponent(name)}`;
 }
 
 function promptError(error: unknown): string {
@@ -1146,15 +1080,6 @@ function promptError(error: unknown): string {
     return "Промты не найдены.";
   }
   return errorMessage(error);
-}
-
-function readRequiredInt(raw: string, min: number, max: number): number | null {
-  const text = raw.trim();
-  if (text === "") {
-    return null;
-  }
-  const value = Number(text);
-  return Number.isInteger(value) && value >= min && value <= max ? value : null;
 }
 
 function profileCatalog(data: Record<string, unknown>): ProfileCatalog {
@@ -1203,20 +1128,32 @@ function normalizeSummary(value: unknown): ProfileSummary {
     niche: text(body.niche),
     title: text(body.title),
     summary: text(body.summary),
-    width: numberValue(body.width),
-    height: numberValue(body.height),
+    profileType: body.profile_type === "posts" ? "posts" : "shorts",
+    method: normalizeMethod(body.method),
+    pipeline: normalizePipeline(body.pipeline),
+    width: optionalNumber(body.width),
+    height: optionalNumber(body.height),
     audio: Boolean(body.audio),
     outputs: normalizeOutputs(body.outputs),
     stock: numberValue(body.stock),
-    photoStock: numberValue(body.photo_stock),
     target: numberValue(body.target),
     refillAt: numberValue(body.refill_at),
-    photoTarget: numberValue(body.photo_target),
-    photoRefillAt: numberValue(body.photo_refill_at),
     mode: body.mode === "auto" ? "auto" : "manual",
     tripReason: text(body.trip_reason),
     previewUrl: text(body.preview_url),
   };
+}
+
+function normalizeMethod(value: unknown): ProductionMethod {
+  return value === "programmatic" || value === "uniqueization" ? value : "generation";
+}
+
+function normalizePipeline(value: unknown): PipelineBlock[] {
+  const allowed: readonly PipelineBlock[] = ["generation", "uniq", "qc", "text", "assembly"];
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.filter((item): item is PipelineBlock => allowed.includes(item as PipelineBlock));
 }
 
 function normalizeDetail(value: unknown): ProfileDetail {
@@ -1292,6 +1229,14 @@ function normalizeOutputs(value: unknown): ContentType[] {
 function numberValue(value: unknown): number {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function optionalNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") {
+    return null;
+  }
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 function text(value: unknown): string {

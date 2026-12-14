@@ -8,10 +8,12 @@ from pathlib import Path
 
 import pytest
 import yaml
+from tests.unit.common.profile_helpers import make_uniq_profile
 from tests.unit.generator.helpers import make_profile
 
 from content_factory.exceptions.errors import ProfileStorageError, ProfileValidationError
 from content_factory.exceptions.generator import ProfileError
+from content_factory.services.profiles.prompts import read_profile_prompts
 from content_factory.utils import prompts
 
 
@@ -36,6 +38,16 @@ def test_empty_template_is_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(ProfileError, match="пустой промпт"):
         prompts.read_template_file(directory)
+
+
+def test_uniq_profile_has_no_template_or_card_prompts(tmp_path: Path) -> None:
+    make_uniq_profile(tmp_path)
+
+    result = read_profile_prompts(tmp_path, "uniq/shorts_ru")
+
+    assert result.template is None
+    assert result.cards == ()
+    assert result.photo is None
 
 
 def test_missing_text_prompt_is_rejected(tmp_path: Path) -> None:

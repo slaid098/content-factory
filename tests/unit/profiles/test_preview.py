@@ -14,7 +14,12 @@ from tests.unit.common.profile_helpers import add_profile, add_profile_photo, ad
 from content_factory.constants import CONTENT_DIR, PREVIEW_DIR
 from content_factory.exceptions.errors import ProfilePreviewError
 from content_factory.schemas.profiles.preview import ProfilePreview
-from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.profiles.registry import (
+    PipelineBlock,
+    ProductionMethod,
+    ProfileInfo,
+    ProfileType,
+)
 from content_factory.services.profiles import preview
 
 
@@ -37,6 +42,9 @@ def _profile(
         height=960,
         audio=True,
         dir=tmp_path / "profiles" / category / name,
+        profile_type=ProfileType.SHORTS,
+        method=ProductionMethod.GENERATION,
+        pipeline=(PipelineBlock.GENERATION, PipelineBlock.ASSEMBLY),
     )
 
 

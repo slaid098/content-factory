@@ -12,7 +12,7 @@ import json
 import math
 import random
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -23,11 +23,20 @@ from content_factory.exceptions.generator import GeneratorError, ProfileError
 from content_factory.schemas.generator.jade import CRITERIA, FLOORS, PASS_SCORE, JadeSettings
 from content_factory.schemas.generator.pipeline import Layer, RecipeProfile
 from content_factory.schemas.generator.server import RentOptions as _RentOptions
+from content_factory.schemas.profiles.registry import (
+    PipelineBlock,
+    ProductionMethod,
+    ProfileIdentity,
+    ProfileType,
+)
 from content_factory.services import production
 from content_factory.utils.profiles import (
+    read_profile_engine_profile,
+    read_profile_identity,
     read_profile_language,
     read_profile_niche,
     read_profile_positive_int,
+    reject_uniq_generator_keys,
 )
 from content_factory.utils.prompts import (
     card_prompt,
@@ -97,28 +106,37 @@ class _OverlayStyle:
 
 @dataclass(frozen=True, slots=True)
 class _Profile:
-    """Validated generator profile, ready to plan and render a batch."""
+    """Validated profile, ready to plan and render a batch of any method.
+
+    Generator-only fields keep neutral defaults for a programmatic or uniq
+    profile that never uses them; the method-specific loader fills exactly
+    the fields its producers, text and assembly need.
+    """
 
     name: str
     language: str
     niche: str
     dir: Path
-    count: int
-    width: int
-    height: int
-    frames: int
-    frames_jitter: int
-    fps: int
-    image: str
-    gpu: str
-    max_cost: float
-    font: Path
-    footer_font: Path | None
-    renderer: str
-    looks: tuple[_Look, ...]
-    audio_tracks: tuple[Path, ...]
-    workflow: Mapping[str, Any]
-    production: tuple[Layer, ...] = production.DEFAULT_RECIPE
+    profile_type: ProfileType
+    method: ProductionMethod
+    pipeline: tuple[PipelineBlock, ...]
+    count: int = 1
+    width: int = 0
+    height: int = 0
+    frames: int = 0
+    frames_jitter: int = 0
+    fps: int = 0
+    image: str = ""
+    gpu: str = ""
+    max_cost: float = 0.0
+    font: Path | None = None
+    footer_font: Path | None = None
+    renderer: str = "default"
+    looks: tuple[_Look, ...] = ()
+    audio_tracks: tuple[Path, ...] = ()
+    workflow: Mapping[str, Any] = field(default_factory=dict)
+    production: tuple[Layer, ...] = ()
+    engine_profile: str | None = None
     jade: JadeSettings | None = None
     text_model: str | None = None
     negative_prompt: str | None = None
@@ -160,73 +178,231 @@ def profile_dir(name: str, root: Path) -> Path:
     return candidates[0]
 
 
+def _read_media_assets(
+    directory: Path,
+    root: Path,
+    data: Mapping[str, Any],
+    name: str,
+    pipeline: tuple[PipelineBlock, ...],
+    generation: bool,
+    producers: set[str],
+) -> tuple[Path | None, Path | None, int, int, bool]:
+    """Resolve the fonts, geometry and video flag of a loaded profile.
+
+    Raises:
+        ProfileError: A text font or a non-zero photo size is missing or
+            malformed.
+    """
+    wants_text = PipelineBlock.TEXT in pipeline
+    font = _resolve_font(directory, _string(data, "font", name), root) if wants_text else None
+    footer_font_name = _optional_str(data.get("footer_font"))
+    footer_font = (
+        _resolve_font(directory, footer_font_name, root)
+        if footer_font_name and wants_text
+        else None
+    )
+    width = read_profile_positive_int(data, "width", name) if "width" in data else 0
+    height = read_profile_positive_int(data, "height", name) if "height" in data else 0
+    if width and height:
+        _validate_image_size(name, width, height)
+    video_source = production.VAST_PRODUCER in producers or production.SCRIPT_PRODUCER in producers
+    return font, footer_font, width, height, video_source
+
+
 def load_profile(name: str, root: Path) -> _Profile:
-    """Read and validate a profile before any server is rented.
+    """Read and validate a generation or programmatic profile.
+
+    A uniqueization profile never passes through this loader: it declares
+    neither a ``production`` block nor generator assets and is loaded by
+    :func:`load_uniq_profile`.
 
     Args:
-        name: _Profile name, for example ``dating/profile_2``.
+        name: Profile name, for example ``dating/profile_2``.
         root: Directory of all profiles.
 
     Returns:
-        Frozen profile with resolved fonts, music and the ComfyUI graph.
+        Frozen profile with the assets its method and producers use.
 
     Raises:
-        ProfileError: A parameter, prompt, card set, font, music file or the
-            ComfyUI graph is missing or malformed. All these checks happen
-            here, so no paid server is rented for a broken profile.
+        ProfileError: A parameter, prompt, card set, font, music file or graph
+            is missing or malformed, the profile is a uniq profile, or the
+            method/type pair is unsupported. All these checks happen here, so
+            no paid server is rented for a broken profile.
     """
     directory = profile_dir(name, root)
     data = _read_yaml(directory / "profile.yaml")
-    missing = [key for key in _REQUIRED_KEYS if key not in data]
-    if missing:
-        raise ProfileError(f"в профиле {name} нет обязательных ключей: {missing}")
+    identity = read_profile_identity(data, name)
+    if identity.method is ProductionMethod.UNIQUEIZATION:
+        raise ProfileError(
+            f"профиль {name} — uniqueization: его загружает load_uniq_profile, не load_profile"
+        )
+    recipe = production.read_recipe(data, name)
+    generation = identity.method is ProductionMethod.GENERATION
+    producers = {layer.producer for layer in recipe.layers}
+    _require_method_fields(name, data, identity, generation)
+    if generation:
+        missing = [key for key in _REQUIRED_KEYS if key not in data]
+        if missing:
+            raise ProfileError(f"в профиле {name} нет обязательных ключей: {missing}")
     renderer = str(data.get("renderer") or "default").strip().lower()
     if renderer not in _SUPPORTED_RENDERERS:
         raise ProfileError(f"renderer={renderer!r} не поддержан в v0: допустим только default")
     profile_name = _profile_name(directory, root)
-    font = _resolve_font(directory, _string(data, "font", name), root)
-    footer_font_name = _optional_str(data.get("footer_font"))
-    footer_font = _resolve_font(directory, footer_font_name, root) if footer_font_name else None
-    width = read_profile_positive_int(data, "width", name)
-    height = read_profile_positive_int(data, "height", name)
-    _validate_image_size(name, width, height)
+    wants_text = PipelineBlock.TEXT in identity.pipeline
+    font, footer_font, width, height, video_source = _read_media_assets(
+        directory, root, data, name, identity.pipeline, generation, producers
+    )
     profile = _Profile(
         name=profile_name,
         language=read_profile_language(data, name),
         niche=read_profile_niche(data, name, profile_name.split("/", 1)[0]),
         dir=directory,
-        count=read_profile_positive_int(data, "count", name),
+        profile_type=identity.profile_type,
+        method=identity.method,
+        pipeline=identity.pipeline,
+        count=read_profile_positive_int(data, "count", name) if generation else 1,
         width=width,
         height=height,
-        frames=read_profile_positive_int(data, "frames", name),
-        frames_jitter=_non_negative_int(data, "frames_jitter", name),
-        fps=read_profile_positive_int(data, "fps", name),
-        image=_string(data, "image", name),
-        gpu=_string(data, "gpu", name),
-        max_cost=_positive_float(data, "max_cost", name),
+        frames=read_profile_positive_int(data, "frames", name) if video_source else 0,
+        frames_jitter=_non_negative_int(data, "frames_jitter", name, default=0),
+        fps=read_profile_positive_int(data, "fps", name) if video_source else 0,
+        image=_string(data, "image", name) if generation else "",
+        gpu=_string(data, "gpu", name) if generation else "",
+        max_cost=_positive_float(data, "max_cost", name) if generation else 0.0,
         font=font,
         footer_font=footer_font,
         renderer=renderer,
-        looks=_read_looks(directory),
-        audio_tracks=_audio_tracks(directory, data),
-        workflow=_read_workflow(directory, root),
-        production=production.read_recipe(data, name),
+        looks=_read_looks(directory) if video_source else (),
+        audio_tracks=_method_audio(directory, data, generation),
+        workflow=_read_workflow(directory, root) if production.VAST_PRODUCER in producers else {},
+        production=recipe.layers,
         jade=_read_jade(data.get("jade"), directory),
         text_model=_optional_str(data.get("text_model")),
-        negative_prompt=_optional_text(directory / "negative_prompt.txt"),
-        cfg=_optional_float(data, "cfg"),
-        rent=_RentOptions(
-            disk_space=_non_negative_int(data, "disk_space", name, default=80),
-            gpu_ram=_non_negative_int(data, "gpu_ram", name, default=30),
-            inet_down=_non_negative_int(data, "inet_down", name, default=500),
-            inet_up_cost=_non_negative_float(data, "inet_up_cost", default=0.004),
-            inet_down_cost=_non_negative_float(data, "inet_down_cost", default=0.004),
-        ),
+        negative_prompt=(_optional_text(directory / "negative_prompt.txt") if generation else None),
+        cfg=_optional_float(data, "cfg") if generation else None,
+        rent=_method_rent(data, generation, name),
         style=_overlay_style(data),
     )
-    prompt_template(profile)
-    text_prompt(profile)
+    if production.VAST_PRODUCER in producers:
+        prompt_template(profile)
+    if wants_text:
+        text_prompt(profile)
     return profile
+
+
+def load_uniq_profile(name: str, root: Path) -> _Profile:
+    """Read and validate a minimal uniqueization profile.
+
+    Such a profile declares its type, method, language, engine profile and
+    pipeline only. Geometry, a recipe, looks, a workflow, rental and audio are
+    generator-only and rejected here.
+
+    Args:
+        name: Profile name, for example ``uniq/shorts_ru``.
+        root: Directory of all profiles.
+
+    Returns:
+        Frozen profile with the engine identity, font and text settings.
+
+    Raises:
+        ProfileError: The identity is not ``shorts + uniqueization``, a
+            generator key is present, ``engine_profile`` is missing, or the
+            text block has no prompt or font.
+    """
+    directory = profile_dir(name, root)
+    data = _read_yaml(directory / "profile.yaml")
+    identity = read_profile_identity(data, name)
+    if (
+        identity.profile_type is not ProfileType.SHORTS
+        or identity.method is not ProductionMethod.UNIQUEIZATION
+    ):
+        raise ProfileError(
+            f"профиль {name} не является shorts/uniqueization: "
+            f"{identity.profile_type.value}/{identity.method.value}"
+        )
+    reject_uniq_generator_keys(data, name)
+    production.read_recipe(data, name)
+    engine_profile = read_profile_engine_profile(data, name)
+    profile_name = _profile_name(directory, root)
+    wants_text = PipelineBlock.TEXT in identity.pipeline
+    font = _resolve_font(directory, _string(data, "font", name), root) if wants_text else None
+    profile = _Profile(
+        name=profile_name,
+        language=read_profile_language(data, name),
+        niche=read_profile_niche(data, name, profile_name.split("/", 1)[0]),
+        dir=directory,
+        profile_type=identity.profile_type,
+        method=identity.method,
+        pipeline=identity.pipeline,
+        font=font,
+        engine_profile=engine_profile,
+        jade=_read_jade(data.get("jade"), directory),
+        text_model=_optional_str(data.get("text_model")),
+        style=_overlay_style(data),
+    )
+    if wants_text:
+        text_prompt(profile)
+    return profile
+
+
+def profile_identity(name: str, root: Path) -> ProfileIdentity:
+    """Return the identity of a profile before loading its method assets."""
+    directory = profile_dir(name, root)
+    data = _read_yaml(directory / "profile.yaml")
+    return read_profile_identity(data, _profile_name(directory, root))
+
+
+def _require_method_fields(
+    name: str,
+    data: Mapping[str, Any],
+    identity: ProfileIdentity,
+    generation: bool,
+) -> None:
+    """Require the fields the declared producers need and forbid a mismatch.
+
+    Raises:
+        ProfileError: A programmatic profile has no producer the matrix allows,
+            or a card profile has no geometry.
+    """
+    if generation:
+        return
+    producers = {layer.producer for layer in production.read_recipe(data, name).layers}
+    if production.SCRIPT_PRODUCER in producers:
+        missing = [key for key in ("width", "height", "frames", "fps") if key not in data]
+        if missing:
+            raise ProfileError(f"в профиле {name} нет обязательных ключей script: {missing}")
+        return
+    if production.CARD_PRODUCER in producers:
+        missing = [key for key in ("width", "height") if key not in data]
+        if missing:
+            raise ProfileError(f"в профиле {name} нет обязательных ключей card: {missing}")
+        return
+    raise ProfileError(
+        f"в профиле {name} нет producer для {identity.profile_type.value}/{identity.method.value}"
+    )
+
+
+def _method_audio(
+    directory: Path,
+    data: Mapping[str, Any],
+    generation: bool,
+) -> tuple[Path, ...]:
+    """Read profile music: generation defaults to on, programmatic only on request."""
+    enabled = bool(data.get("audio", True)) if generation else bool(data.get("audio", False))
+    return _audio_tracks(directory, {"audio": enabled})
+
+
+def _method_rent(data: Mapping[str, Any], generation: bool, name: str) -> _RentOptions:
+    """Read rental options; a programmatic profile uses the shared defaults."""
+    if not generation:
+        return _RentOptions()
+    return _RentOptions(
+        disk_space=_non_negative_int(data, "disk_space", name, default=80),
+        gpu_ram=_non_negative_int(data, "gpu_ram", name, default=30),
+        inet_down=_non_negative_int(data, "inet_down", name, default=500),
+        inet_up_cost=_non_negative_float(data, "inet_up_cost", default=0.004),
+        inet_down_cost=_non_negative_float(data, "inet_down_cost", default=0.004),
+    )
 
 
 def _validate_image_size(name: str, width: int, height: int) -> None:
@@ -787,8 +963,10 @@ __all__ = [
     "build_prompt",
     "choose_run_id",
     "load_profile",
+    "load_uniq_profile",
     "parse_names",
     "profile_dir",
+    "profile_identity",
     "profile_niche",
     "profile_slug",
     "prompt_template",

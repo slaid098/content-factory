@@ -26,8 +26,13 @@ from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, LANGUAGE_CODE
 from content_factory.exceptions.errors import DeliveryBusyError, DeliveryError
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.content.archives import ArchiveInfo
-from content_factory.schemas.content.delivery import DeliveryJobInfo, DeliveryRequest
+from content_factory.schemas.content.delivery import (
+    ContentType,
+    DeliveryJobInfo,
+    DeliveryRequest,
+)
 from content_factory.schemas.content.topics import TopicsResponse
+from content_factory.schemas.profiles.registry import content_type_of
 from content_factory.services.delivery import (
     collect_topics,
     deliver,
@@ -120,27 +125,32 @@ def profile_error(ex: ProfileError, profile_id: str | None = None) -> HTTPExcept
     )
 
 
-def _check_delivery_profile(settings: Settings, request: DeliveryRequest) -> str | None:
-    """Return the registry language of the request profile.
+def _check_delivery_profile(
+    settings: Settings,
+    request: DeliveryRequest,
+) -> tuple[str | None, ContentType]:
+    """Return the registry language and content type of the request profile.
 
-    The profile language resolves the address, so a profile request may omit
-    ``language``. When the client sends a language, it must match the profile:
-    a ``dating/en`` profile cannot be delivered through a ``ru`` address. The
-    client gets a fixed message without paths or registry details.
+    The profile language and type resolve the address, so a profile request may
+    omit ``language`` and ``type``. When the client sends them, they must match
+    the profile: a ``dating/en`` profile cannot be delivered through a ``ru``
+    address, and a posts profile cannot be delivered as video. The client gets
+    a fixed message without paths or registry details.
 
     Args:
         settings: Settings of this request.
         request: Validated delivery request.
 
     Returns:
-        Language of the profile, or ``None`` for a General request.
+        Language and content type of the profile; ``(None, video)`` for a
+        General request.
 
     Raises:
-        HTTPException: The profile is unsafe or missing, or its language does
-            not match the sent language.
+        HTTPException: The profile is unsafe or missing, or its language or
+            type does not match the sent value.
     """
     if request.profile is None:
-        return None
+        return None, ContentType.VIDEO
     require_safe_profile_id(request.profile)
     try:
         profile = get_profile(settings.data_dir, request.profile)
@@ -151,7 +161,13 @@ def _check_delivery_profile(settings: Settings, request: DeliveryRequest) -> str
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="profile language does not match language",
         )
-    return profile.language
+    content_type = content_type_of(profile.profile_type)
+    if request.type is not None and request.type is not content_type:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="type does not match profile type",
+        )
+    return profile.language, content_type
 
 
 def _check_delivery_limit(request: DeliveryRequest, settings: Settings) -> None:
@@ -187,7 +203,7 @@ def create_delivery(
 ) -> Response:
     """Return a zip with up to ``count`` videos or photos of one address."""
     _check_delivery_limit(request, settings)
-    resolved = request.resolve(_check_delivery_profile(settings, request))
+    resolved = request.resolve(*_check_delivery_profile(settings, request))
     try:
         archive = deliver(
             settings.data_dir,
@@ -238,7 +254,7 @@ def create_delivery_link(
 ) -> DeliveryJobInfo:
     """Start a background build and Filebin upload for a manual delivery."""
     _check_delivery_limit(request, settings)
-    resolved = request.resolve(_check_delivery_profile(settings, request))
+    resolved = request.resolve(*_check_delivery_profile(settings, request))
     try:
         return start_delivery_job(
             settings.data_dir,

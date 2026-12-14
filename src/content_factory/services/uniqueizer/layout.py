@@ -5,6 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 
 from content_factory.constants import BUFFER_DIR, LANGUAGE_CODE_RE, SOURCES_DIR, UNIQUE_DIR
+from content_factory.schemas.profiles.registry import (
+    PipelineBlock,
+    ProductionMethod,
+    ProfileType,
+)
 from content_factory.services.profiles import is_safe_profile_id, list_profiles
 
 
@@ -17,6 +22,12 @@ def profile_slugs(data_dir: Path) -> dict[str, str]:
     """
     groups: dict[str, list[str]] = {}
     for profile in list_profiles(data_dir):
+        if (
+            profile.profile_type is not ProfileType.SHORTS
+            or profile.method is not ProductionMethod.UNIQUEIZATION
+            or PipelineBlock.UNIQ not in profile.pipeline
+        ):
+            continue
         groups.setdefault(profile.id.replace("/", "_"), []).append(profile.id)
     return {slug: ids[0] for slug, ids in groups.items() if len(ids) == 1}
 

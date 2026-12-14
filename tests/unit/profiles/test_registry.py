@@ -11,8 +11,14 @@ import yaml
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.profiles.delivery import DeliveryInfo, TitleConfig, TitleMode
-from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.profiles.registry import (
+    PipelineBlock,
+    ProductionMethod,
+    ProfileInfo,
+    ProfileType,
+)
 from content_factory.services.profiles.registry import get_profile, list_profiles
+from content_factory.utils.profiles import read_profile_identity
 
 
 def _make_profile(
@@ -24,6 +30,10 @@ def _make_profile(
     directory = root / "profiles" / category / name
     directory.mkdir(parents=True)
     data: dict[str, Any] = {
+        "profile_type": "shorts",
+        "method": "generation",
+        "pipeline": ["generation", "assembly"],
+        "production": [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}],
         "language": "ru",
         "niche": "dating",
         "width": 512,
@@ -36,6 +46,118 @@ def _make_profile(
         encoding="utf-8",
     )
     return directory
+
+
+def _identity_data(
+    profile_type: object = "shorts",
+    method: object = "generation",
+    pipeline: object = ("generation", "assembly"),
+) -> dict[str, Any]:
+    """Build a profile.yaml mapping with an explicit identity."""
+    return {
+        "profile_type": profile_type,
+        "method": method,
+        "pipeline": list(pipeline),
+    }
+
+
+@pytest.mark.parametrize(
+    ("profile_type", "method", "pipeline"),
+    [
+        ("shorts", "generation", ["generation", "assembly"]),
+        ("shorts", "generation", ["generation", "text", "assembly"]),
+        ("shorts", "programmatic", ["generation", "assembly"]),
+        ("shorts", "programmatic", ["generation", "text", "assembly"]),
+        ("posts", "programmatic", ["generation", "text", "assembly"]),
+        ("shorts", "uniqueization", ["uniq", "qc", "assembly"]),
+        ("shorts", "uniqueization", ["uniq", "qc", "text", "assembly"]),
+    ],
+)
+def test_identity_accepts_every_allowed_pipeline(
+    profile_type: str,
+    method: str,
+    pipeline: list[str],
+) -> None:
+    identity = read_profile_identity(
+        _identity_data(profile_type, method, pipeline),
+        "dating/profile_1",
+    )
+
+    assert identity.profile_type.value == profile_type
+    assert identity.method.value == method
+    assert [block.value for block in identity.pipeline] == pipeline
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, "video", "legacy", "shorts+posts", ["shorts", "posts"]],
+)
+def test_identity_requires_an_explicit_known_profile_type(value: object) -> None:
+    data = _identity_data()
+    if value is None:
+        del data["profile_type"]
+    else:
+        data["profile_type"] = value
+
+    with pytest.raises(ProfileError, match="profile_type"):
+        read_profile_identity(data, "dating/profile_1")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, "manual", "generation+uniqueization", ["generation", "uniqueization"]],
+)
+def test_identity_requires_an_explicit_known_method(value: object) -> None:
+    data = _identity_data()
+    if value is None:
+        del data["method"]
+    else:
+        data["method"] = value
+
+    with pytest.raises(ProfileError, match="method"):
+        read_profile_identity(data, "dating/profile_1")
+
+
+@pytest.mark.parametrize(
+    ("profile_type", "method", "pipeline", "message"),
+    [
+        ("shorts", "generation", None, "pipeline"),
+        ("shorts", "generation", [], "pipeline"),
+        ("shorts", "generation", ["generation", "render", "assembly"], "неизвестный блок"),
+        ("shorts", "generation", ["generation", "generation", "assembly"], "повтор блока"),
+        ("shorts", "generation", [1, "assembly"], "должен быть строкой"),
+        ("shorts", "generation", ["assembly", "generation"], "недопустимый pipeline"),
+        ("shorts", "generation", ["generation", "uniq", "assembly"], "недопустимый pipeline"),
+        ("shorts", "generation", ["generation", "text", "assembly", "qc"], "недопустимый pipeline"),
+        ("shorts", "generation", ["generation", "text"], "недопустимый pipeline"),
+        ("shorts", "generation", ["generation", "qc", "assembly"], "недопустимый pipeline"),
+        ("shorts", "generation", ["generation", "text"], "недопустимый pipeline"),
+        (
+            "shorts",
+            "uniqueization",
+            ["uniq", "qc", "generation", "assembly"],
+            "недопустимый pipeline",
+        ),
+        ("shorts", "uniqueization", ["uniq", "assembly"], "недопустимый pipeline"),
+        ("shorts", "uniqueization", ["uniq", "qc", "text"], "недопустимый pipeline"),
+        ("posts", "generation", ["generation", "assembly"], "не поддержано"),
+        ("posts", "uniqueization", ["uniq", "qc", "assembly"], "не поддержано"),
+    ],
+)
+def test_identity_rejects_a_broken_pipeline(
+    profile_type: str,
+    method: str,
+    pipeline: object,
+    message: str,
+) -> None:
+    data = _identity_data(profile_type, method)
+    if pipeline is None:
+        del data["pipeline"]
+    else:
+        data["pipeline"] = pipeline
+
+    with pytest.raises(ProfileError, match=message):
+        read_profile_identity(data, "dating/profile_1")
 
 
 def test_lists_profiles_sorted_by_id_and_reads_fields(tmp_path: Path) -> None:
@@ -320,6 +442,9 @@ def test_profile_info_without_delivery_uses_generated_default(tmp_path: Path) ->
         height=960,
         audio=True,
         dir=tmp_path / "profiles" / "dating" / "profile_1",
+        profile_type=ProfileType.SHORTS,
+        method=ProductionMethod.GENERATION,
+        pipeline=(PipelineBlock.GENERATION, PipelineBlock.ASSEMBLY),
     )
 
     assert profile.delivery == DeliveryInfo()
@@ -362,37 +487,32 @@ def test_profile_without_description_fields_has_none(tmp_path: Path) -> None:
     assert profile.summary is None
 
 
-def test_profile_without_production_outputs_video(tmp_path: Path) -> None:
+def test_shorts_profile_outputs_video(tmp_path: Path) -> None:
     _make_profile(tmp_path, "dating", "profile_2")
 
-    assert get_profile(tmp_path, "dating/profile_2").outputs == frozenset({ContentType.VIDEO})
+    profile = get_profile(tmp_path, "dating/profile_2")
+
+    assert profile.outputs == frozenset({ContentType.VIDEO})
+    assert profile.profile_type is ProfileType.SHORTS
+    assert profile.method is ProductionMethod.GENERATION
 
 
-def test_profile_outputs_follow_the_production_block(tmp_path: Path) -> None:
+def test_posts_profile_outputs_photo(tmp_path: Path) -> None:
     _make_profile(
         tmp_path,
         "dating",
         "profile_2",
-        production=[
-            {"producer": "vast", "type": "video", "qa": ["mp4", "clef"]},
-            {"producer": "card", "type": "photo", "qa": ["image"]},
-        ],
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
     )
 
-    assert get_profile(tmp_path, "dating/profile_2").outputs == frozenset(
-        {ContentType.VIDEO, ContentType.PHOTO}
-    )
+    profile = get_profile(tmp_path, "dating/profile_2")
 
-
-def test_photo_only_profile_outputs_photo(tmp_path: Path) -> None:
-    _make_profile(
-        tmp_path,
-        "dating",
-        "profile_2",
-        production=[{"producer": "card", "type": "photo"}],
-    )
-
-    assert get_profile(tmp_path, "dating/profile_2").outputs == frozenset({ContentType.PHOTO})
+    assert profile.outputs == frozenset({ContentType.PHOTO})
+    assert profile.profile_type is ProfileType.POSTS
+    assert profile.method is ProductionMethod.PROGRAMMATIC
 
 
 def test_production_step_without_type_outputs_video(tmp_path: Path) -> None:

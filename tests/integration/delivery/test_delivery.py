@@ -1757,7 +1757,10 @@ def test_producer_photo_post_is_scanned_and_delivered_with_its_text(
         tmp_path / "profiles",
         width=544,
         height=960,
-        extra={"production": [{"producer": "card", "type": "photo"}]},
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
     )
     settings = GeneratorSettings(output_dir=tmp_path / "generated", safety_enabled=False)
     run_id = "20260101T000000Z"

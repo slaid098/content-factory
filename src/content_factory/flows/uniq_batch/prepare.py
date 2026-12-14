@@ -22,6 +22,11 @@ from content_factory.exceptions.errors import ProfileStorageError
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.generator.pipeline import Layer
+from content_factory.schemas.profiles.registry import (
+    PipelineBlock,
+    ProductionMethod,
+    ProfileType,
+)
 from content_factory.schemas.steps.settings import StepMode, StepName
 from content_factory.services.generator import parse_names, profile_slug
 from content_factory.services.profiles import list_profiles
@@ -66,7 +71,17 @@ def _resolve_profile(profiles: Sequence[ProfileInfo], name: str) -> ProfileInfo:
         raise ProfileError(f"профиль не найден: {name}")
     if len(matches) > 1:
         raise ProfileError(f"имя профиля неоднозначно, укажите категорию: {name}")
-    return matches[0]
+    profile = matches[0]
+    if (
+        profile.profile_type is not ProfileType.SHORTS
+        or profile.method is not ProductionMethod.UNIQUEIZATION
+        or PipelineBlock.UNIQ not in profile.pipeline
+    ):
+        raise ProfileError(
+            f"профиль {profile.id} не участвует в уникализации: "
+            f"{profile.profile_type.value}/{profile.method.value}"
+        )
+    return profile
 
 
 def auto_only(
