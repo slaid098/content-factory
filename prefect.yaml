@@ -107,13 +107,21 @@ deployments:
     concurrency_limit: 1
 
   - name: uniq_batch
-    description: "Canary uniq: рендер копий профиля внешним движком, без расписания"
+    description: "Плановый uniq: рендер копий профиля внешним движком"
     entrypoint: src/content_factory/flows/uniq_batch/flow.py:uniq_batch
     work_pool:
       name: content-factory
-    # Запускается только profile_refill через run_deployment. Отдельный
+    # Тик каждые 15 минут. Сам выбирает первый профиль
+    # shorts+uniqueization с блоком uniq, режимом auto и целью > 0 и запускает
+    # ровно дефицит цели с учётом готового стока и активных копий. Ручной
+    # запуск передаёт profiles явно и не зависит от режима и цели. Отдельный
     # output namespace и lock, чтобы не делить генерацию, run id и
     # rotation.json. concurrency_limit держит один run на всю систему.
+    schedules:
+      - slug: every-15-minutes
+        cron: "*/15 * * * *"
+        timezone: UTC
+        active: true
     concurrency_limit: 1
 
   - name: uniq_shadow

@@ -42,7 +42,14 @@ from content_factory.schemas.steps.settings import (
 from content_factory.services.notify.service import send_critical
 from content_factory.services.profiles import get_profile, list_profiles
 from content_factory.services.steps.guard import evaluate
-from content_factory.services.steps.pause import pause, pause_step, reset, reset_mode, set_mode
+from content_factory.services.steps.pause import (
+    pause,
+    pause_step,
+    require_auto_target,
+    reset,
+    reset_mode,
+    set_mode,
+)
 from content_factory.utils.storage import log_storage_failure
 
 
@@ -132,6 +139,7 @@ def update_step_mode(
     mode: StepMode,
     *,
     config: GeneratorConfig,
+    target: int | None = None,
     now: datetime | None = None,
 ) -> StepView:
     """Validate the profile, switch its mode and return the effective view.
@@ -142,6 +150,9 @@ def update_step_mode(
         step: Production step whose mode changes.
         mode: New mode.
         config: Global generator goal and threshold for a missing row.
+        target: New goal; ``None`` keeps the stored one. Both values are
+            written through the read-then-replace path, so the guard limits
+            and the threshold of the row survive.
         now: Moment of the change; defaults to UTC now.
 
     Returns:
@@ -149,6 +160,9 @@ def update_step_mode(
 
     Raises:
         ProfileError: The profile is missing or malformed.
+        ProfileValidationError: The uniq step would enter ``auto`` with a zero
+            target.
+        ProfileStorageError: The settings cannot be written.
     """
     moment = now or datetime.now(UTC)
     _require_applicable(data_dir, profile_id, step)
@@ -158,7 +172,15 @@ def update_step_mode(
         log_storage_failure(ex, "сохранить", subject="настройки шагов")
         raise ProfileStorageError("не удалось сохранить настройки шага") from ex
     try:
-        updated = set_mode(connection, profile_id, step, mode, config=config, now=moment)
+        updated = set_mode(
+            connection,
+            profile_id,
+            step,
+            mode,
+            config=config,
+            now=moment,
+            target=target,
+        )
         state = get_state(connection, profile_id, step)
     except DatabaseError as ex:
         log_storage_failure(ex, "сохранить", subject="настройки шагов")
@@ -174,19 +196,24 @@ def update_profile_mode(
     mode: StepMode,
     *,
     config: GeneratorConfig,
+    target: int | None = None,
     now: datetime | None = None,
 ) -> tuple[StepView, ...]:
     """Switch every pipeline step of one profile in one transaction.
 
     A profile is started or paused as a whole: either every applicable step
     takes the new mode or none does. Steps outside the declared pipeline are
-    never touched.
+    never touched. An explicit target belongs to the uniq step only; the
+    generation goal keeps its stored value. The uniq step enters ``auto`` only
+    with a positive effective target: a paid render never starts without an
+    explicit goal.
 
     Args:
         data_dir: Root of the runtime data directory, usually ``app_data``.
         profile_id: Profile identifier such as ``dating/profile_2``.
         mode: New mode of every pipeline step.
         config: Global generator goal and threshold for a missing row.
+        target: New uniq goal; ``None`` keeps the stored one.
         now: Moment of the change; defaults to UTC now.
 
     Returns:
@@ -194,6 +221,8 @@ def update_profile_mode(
 
     Raises:
         ProfileError: The profile is missing or malformed.
+        ProfileValidationError: The uniq step would enter ``auto`` without a
+            positive target.
         ProfileStorageError: The modes cannot be written.
     """
     moment = now or datetime.now(UTC)
@@ -205,10 +234,21 @@ def update_profile_mode(
         log_storage_failure(ex, "сохранить", subject="настройки шагов")
         raise ProfileStorageError("не удалось сохранить режим профиля") from ex
     try:
+        current_settings = {
+            step: step_store.get_settings(connection, profile_id, step, config) for step in steps
+        }
+        updated_settings = {
+            step: replace(
+                current,
+                mode=mode,
+                target=(target if target is not None and step is StepName.UNIQ else current.target),
+            )
+            for step, current in current_settings.items()
+        }
+        for step, updated in updated_settings.items():
+            require_auto_target(step, updated)
         views: list[StepView] = []
-        for step in steps:
-            current = step_store.get_settings(connection, profile_id, step, config)
-            updated = replace(current, mode=mode)
+        for step, updated in updated_settings.items():
             upsert_settings(connection, updated, moment.isoformat())
             views.append(_view(updated, get_state(connection, profile_id, step)))
         connection.commit()

@@ -75,6 +75,7 @@ def import_sqlite(sqlite_path: Path) -> dict[str, int]:
         destination = connect(db_path)
         try:
             counts = _copy(source, destination)
+            _normalize_uniq(destination)
             destination.commit()
         except BaseException:
             destination.rollback()
@@ -112,6 +113,20 @@ def _copy(source: sqlite3.Connection, destination: Connection) -> dict[str, int]
 def _quote(identifier: str) -> str:
     """Quote a column name that may be an SQL keyword, such as ``limit``."""
     return f'"{identifier}"'
+
+
+def _normalize_uniq(destination: Connection) -> None:
+    """Reset imported uniq rows to a paused zero goal.
+
+    The destination runs the current migrations, so migration ``0020`` has
+    already passed before the copy. A legacy source still holds ``auto`` with
+    the old inherited target, and the imported row would otherwise start a
+    paid render without an explicit goal. The copy is one transaction with
+    the normalization: a failure leaves no old row behind.
+    """
+    destination.execute(
+        "UPDATE step_settings SET mode = 'manual', target = 0, refill_at = 0 WHERE step = 'uniq'"
+    )
 
 
 def _has_source_table(source: sqlite3.Connection, table: str) -> bool:

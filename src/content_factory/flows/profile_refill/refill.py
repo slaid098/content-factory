@@ -1,8 +1,9 @@
 """Orchestration of one profile refill tick.
 
-The flow entry only opens the connection and delegates here. This module
-loads the step settings, calls the generation half, then the independent uniq
-half, and combines their outcomes.
+The flow entry only opens the connection and delegates here. This module loads
+the generation settings, calls the generation half and combines its outcome.
+Uniq is an independent step with its own scheduled flow, so this tick never
+selects or starts it.
 """
 
 from __future__ import annotations
@@ -21,7 +22,6 @@ from content_factory.flows.profile_refill.generation import (
     participants,
     record_all,
 )
-from content_factory.flows.profile_refill.uniq import run_uniq, uniq_candidates
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.database.port import Connection
@@ -35,28 +35,16 @@ from content_factory.services.profiles import decide_refill
 from content_factory.services.stock import sync_stock
 
 
-def _tick_inputs(
+def _generation_inputs(
     connection: Connection,
     profiles: tuple[ProfileInfo, ...],
     config: GeneratorConfig,
-) -> tuple[
-    dict[str, StepSettings],
-    dict[str, StepSettings],
-    tuple[ProfileInfo, ...],
-    tuple[StepSettings, ...],
-    tuple[StepSettings, ...],
-]:
-    """Load the settings and select the generation and uniq participants."""
+) -> tuple[dict[str, StepSettings], tuple[ProfileInfo, ...], tuple[StepSettings, ...]]:
+    """Load the generation settings and keep the profiles of that lane."""
     step_settings = list_settings(
         connection,
         (profile.id for profile in profiles),
         StepName.GENERATION,
-        config,
-    )
-    uniq_settings = list_settings(
-        connection,
-        (profile.id for profile in profiles),
-        StepName.UNIQ,
         config,
     )
     generation = tuple(
@@ -65,13 +53,7 @@ def _tick_inputs(
         if profile.method in (ProductionMethod.GENERATION, ProductionMethod.PROGRAMMATIC)
         and PipelineBlock.GENERATION in profile.pipeline
     )
-    return (
-        step_settings,
-        uniq_settings,
-        generation,
-        participants(generation, step_settings),
-        uniq_candidates(profiles, uniq_settings),
-    )
+    return step_settings, generation, participants(generation, step_settings)
 
 
 def run_tick(
@@ -80,15 +62,12 @@ def run_tick(
     profiles: Iterable[ProfileInfo],
     config: GeneratorConfig,
     starter: Callable[[str, int, ContentType], None] | None,
-    uniq_starter: Callable[[str, int], None] | None,
 ) -> str:
-    """Run one refill tick and return the combined outcome code."""
+    """Run one generation refill tick and return its outcome code."""
     profiles = tuple(profiles)
-    step_settings, uniq_settings, generation, gen_participants, canaries = _tick_inputs(
-        connection, profiles, config
-    )
+    step_settings, generation, gen_participants = _generation_inputs(connection, profiles, config)
     now = datetime.now(UTC)
-    if not gen_participants and not canaries:
+    if not gen_participants:
         record_all(
             connection,
             (step_settings[profile.id] for profile in generation),
@@ -102,7 +81,7 @@ def run_tick(
     sync_stock(settings.data_dir)
     after = counts(connection, profiles, db_path)
     decision = decide_refill(profiles, step_settings, after)
-    gen_code = _generation_code(
+    return _generation_code(
         connection,
         settings.data_dir,
         decision,
@@ -113,26 +92,6 @@ def run_tick(
         starter,
         now,
     )
-    uniq_code = run_uniq(
-        connection,
-        settings.data_dir,
-        profiles,
-        uniq_settings,
-        before,
-        after,
-        uniq_starter,
-        now,
-    )
-    return combine(gen_code, uniq_code, bool(gen_participants))
-
-
-def combine(gen_code: str, uniq_code: str | None, gen_participants: bool) -> str:
-    """Join the independent generation and uniq outcomes for the tick."""
-    if uniq_code is None:
-        return gen_code
-    if not gen_participants:
-        return uniq_code
-    return f"{gen_code}|{uniq_code}"
 
 
 __all__ = ["run_tick"]

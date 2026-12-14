@@ -499,3 +499,50 @@ def test_generator_run_kind_migration_adds_the_column_once(tmp_path: Path) -> No
         assert "run_kind" in connection.columns("generator_runs")
     finally:
         connection.close()
+
+
+def test_uniq_target_migration_skips_a_missing_settings_table(tmp_path: Path) -> None:
+    db_path = tmp_path / "db" / "db.sqlite3"
+    db_path.parent.mkdir(parents=True)
+    legacy = sqlite3.connect(db_path)
+    try:
+        legacy.execute(
+            "CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)"
+        )
+        legacy.executemany(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+            [(f"{version:04d}", "2026-11-24T12:00:00+00:00") for version in range(1, 20)],
+        )
+        legacy.commit()
+    finally:
+        legacy.close()
+
+    connection = connect(db_path)
+    try:
+        assert connection.has_table("step_settings") is False
+        assert "0020" in applied_versions(connection)
+    finally:
+        connection.close()
+
+
+def test_uniq_target_migration_resets_every_old_uniq_row(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        connection.execute(
+            """
+            INSERT INTO step_settings (
+                profile_id, step, mode, target, refill_at, "limit", max_errors,
+                max_idle_ticks, updated_at
+            )
+            VALUES ('uniq/shorts_ru', 'uniq', 'auto', 3, 1, 1, 3, 6, '2026-11-24')
+            """
+        )
+        migration = importlib.import_module("content_factory.db.migrations.0020_uniq_target")
+        migration.apply(connection)
+        row = connection.execute(
+            "SELECT mode, target, refill_at FROM step_settings WHERE step = 'uniq'"
+        ).fetchone()
+        assert row is not None
+        assert tuple(row) == ("manual", 0, 0)
+    finally:
+        connection.close()

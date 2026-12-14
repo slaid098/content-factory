@@ -1,8 +1,11 @@
-"""Profile selection and preparation of one automatic uniq batch.
+"""Profile selection and preparation of one uniq batch.
 
-The flow entry loads the request; this module resolves the registry names,
-keeps only profiles whose uniq step is in ``auto``, checks the engine and the
-source queue, and chooses a run id outside the generation namespace.
+The flow entry loads the request; this module resolves the registry names of a
+manual run, chooses the single scheduled candidate, keeps the identity of the
+uniq step exact and counts the deficit of its target. The scheduled candidate
+is the first ``shorts + uniqueization`` profile with a ``uniq`` block and an
+``auto`` step with a positive target; a missing settings row is ``manual`` with
+a zero target and never takes part.
 """
 
 from __future__ import annotations
@@ -15,28 +18,33 @@ from typing import TYPE_CHECKING
 from loguru import logger
 
 from content_factory.constants import DB_DIR, DB_FILENAME
-from content_factory.db import generator_runs
+from content_factory.db import generator_runs, uniq
 from content_factory.db.connection import connect
 from content_factory.db.steps import list_settings
+from content_factory.db.stock import count_ready
 from content_factory.exceptions.errors import ProfileStorageError
 from content_factory.exceptions.generator import ProfileError
 from content_factory.flows.shared.uniq import require_engine_profile
 from content_factory.schemas.config.runtime import GeneratorConfig
+from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.generator.pipeline import Layer
 from content_factory.schemas.profiles.registry import (
     PipelineBlock,
     ProductionMethod,
+    ProfileInfo,
     ProfileType,
 )
-from content_factory.schemas.steps.settings import StepMode, StepName
+from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings
 from content_factory.services.generator import parse_names, profile_slug
-from content_factory.services.profiles import list_profiles
+from content_factory.services.profiles import list_profiles, title_policy
 from content_factory.services.steps import pause_step
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from content_factory.schemas.profiles.registry import ProfileInfo
+    from content_factory.schemas.database.port import Connection
+
+_CONTENT_TYPE = ContentType.VIDEO
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,15 +61,127 @@ class _UniqProfile:
         return ()
 
 
+@dataclass(frozen=True, slots=True)
+class ScheduledUniq:
+    """Candidate of the automatic tick and its remaining target.
+
+    ``count`` is zero when the ready stock and the active copies already cover
+    the target; the tick then has nothing to start. ``active_claims`` and
+    ``in_flight`` are kept for the log of the decision.
+    """
+
+    profile: _UniqProfile
+    settings: StepSettings
+    stock: int
+    active_claims: int
+    in_flight: int
+    count: int
+
+
+def is_uniq_profile(profile: ProfileInfo) -> bool:
+    """Return whether a registry profile belongs to the uniq lane.
+
+    The identity is exact: only a shorts uniqueization profile with the
+    ``uniq`` block of its pipeline may render copies. A generation profile
+    with a leftover uniq settings row is never selected.
+    """
+    return (
+        profile.profile_type is ProfileType.SHORTS
+        and profile.method is ProductionMethod.UNIQUEIZATION
+        and PipelineBlock.UNIQ in profile.pipeline
+    )
+
+
 def load_profiles(data_dir: Path, value: str) -> tuple[_UniqProfile, ...]:
     """Resolve flow names against the registry and reject broken ids."""
     names = parse_names(value)
     profiles = list_profiles(data_dir)
     resolved: list[_UniqProfile] = []
     for name in names:
-        info = _resolve_profile(profiles, name)
-        resolved.append(_UniqProfile(info.id, info.language, require_engine_profile(info)))
+        resolved.append(_adapt(_resolve_profile(profiles, name)))
     return tuple(resolved)
+
+
+def scheduled_uniq(
+    data_dir: Path,
+    config: GeneratorConfig,
+    now: datetime,
+) -> ScheduledUniq | None:
+    """Return the scheduled candidate of one tick and its deficit.
+
+    Only a profile whose identity matches the uniq lane, whose ``uniq`` step
+    is ``auto`` and whose target is positive takes part. The first profile in
+    id order wins; several candidates are logged as a warning. No candidate is
+    not an error: the tick has nothing to start.
+
+    The deficit is ``max(0, target - stock - active_claims - in_flight)``. Only
+    ready stock counts, and a claim and its journal item are counted once.
+    ``refill_at`` of the uniq step is stored for compatibility and never takes
+    part in the decision.
+
+    Args:
+        data_dir: Root of the runtime data directory, usually ``app_data``.
+        config: Global generator goal and threshold for missing rows.
+        now: Current aware UTC time used for the claim leases.
+
+    Returns:
+        The candidate with its numbers, or ``None`` when no profile takes part.
+    """
+    profiles = tuple(profile for profile in list_profiles(data_dir) if is_uniq_profile(profile))
+    if not profiles:
+        return None
+    db_path = data_dir / DB_DIR / DB_FILENAME
+    connection = connect(db_path)
+    try:
+        settings = list_settings(
+            connection,
+            (profile.id for profile in profiles),
+            StepName.UNIQ,
+            config,
+        )
+        candidates = tuple(
+            profile
+            for profile in profiles
+            if settings[profile.id].mode is StepMode.AUTO and settings[profile.id].target > 0
+        )
+        if not candidates:
+            return None
+        if len(candidates) > 1:
+            logger.bind(profiles=[profile.id for profile in candidates]).warning(
+                "Uniq: в режиме auto больше одного профиля; участвует первый"
+            )
+        chosen = candidates[0]
+        current = settings[chosen.id]
+        stock = _ready_stock(connection, db_path, chosen)
+        active_claims = uniq.count_active_claims(connection, chosen.id, now)
+        in_flight = generator_runs.count_in_flight_items(connection, chosen.id)
+    finally:
+        connection.close()
+    count = max(0, current.target - stock - active_claims - in_flight)
+    return ScheduledUniq(
+        profile=_adapt(chosen),
+        settings=current,
+        stock=stock,
+        active_claims=active_claims,
+        in_flight=in_flight,
+        count=count,
+    )
+
+
+def _ready_stock(connection: Connection, db_path: Path, profile: ProfileInfo) -> int:
+    """Return the ready stock of one uniq profile by its delivery policy."""
+    return count_ready(
+        connection,
+        db_path,
+        profile.id,
+        needs_title=title_policy(profile.delivery.title).needs_generation,
+        content_type=_CONTENT_TYPE,
+    )
+
+
+def _adapt(profile: ProfileInfo) -> _UniqProfile:
+    """Adapt a registry profile to the recipe protocol of the pipeline."""
+    return _UniqProfile(profile.id, profile.language, require_engine_profile(profile))
 
 
 def _resolve_profile(profiles: Sequence[ProfileInfo], name: str) -> ProfileInfo:
@@ -74,46 +194,12 @@ def _resolve_profile(profiles: Sequence[ProfileInfo], name: str) -> ProfileInfo:
     if len(matches) > 1:
         raise ProfileError(f"имя профиля неоднозначно, укажите категорию: {name}")
     profile = matches[0]
-    if (
-        profile.profile_type is not ProfileType.SHORTS
-        or profile.method is not ProductionMethod.UNIQUEIZATION
-        or PipelineBlock.UNIQ not in profile.pipeline
-    ):
+    if not is_uniq_profile(profile):
         raise ProfileError(
             f"профиль {profile.id} не участвует в уникализации: "
             f"{profile.profile_type.value}/{profile.method.value}"
         )
     return profile
-
-
-def auto_only(
-    data_dir: Path,
-    profiles: Sequence[_UniqProfile],
-    config: GeneratorConfig,
-) -> tuple[_UniqProfile, ...]:
-    """Keep only profiles whose uniq step is in ``auto``.
-
-    A manual flow run may name any profile; the automatic canary still never
-    renders a profile the user has not switched to ``auto``. Profiles left out
-    are named in the log, so a no-op run has an explicit reason.
-    """
-    connection = connect(data_dir / DB_DIR / DB_FILENAME)
-    try:
-        settings = list_settings(
-            connection,
-            (profile.name for profile in profiles),
-            StepName.UNIQ,
-            config,
-        )
-    finally:
-        connection.close()
-    auto = tuple(profile for profile in profiles if settings[profile.name].mode is StepMode.AUTO)
-    skipped = [profile.name for profile in profiles if profile not in auto]
-    if skipped:
-        logger.bind(flow="uniq_batch", profiles=skipped).info(
-            "Uniq пропускает профили не в auto: {}", ", ".join(skipped)
-        )
-    return auto
 
 
 def pause_all(
@@ -172,4 +258,11 @@ def choose_run_id(
     raise ProfileError("не удалось подобрать свободный run_id uniq")
 
 
-__all__ = ["auto_only", "choose_run_id", "load_profiles", "pause_all"]
+__all__ = [
+    "ScheduledUniq",
+    "choose_run_id",
+    "is_uniq_profile",
+    "load_profiles",
+    "pause_all",
+    "scheduled_uniq",
+]

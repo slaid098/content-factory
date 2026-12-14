@@ -131,6 +131,22 @@ SELECT {columns} FROM uniq_claims
 WHERE profile_id = ? AND source_path = ? AND copy_index = ?
 """
 
+_ACTIVE_CLAIMS = """
+SELECT COUNT(*) FROM uniq_claims c
+WHERE c.profile_id = ?
+  AND (
+    c.status = ?
+    OR (c.status = ? AND c.lease_until >= ?)
+    OR (
+      c.status = ? AND c.journaled = 0 AND NOT EXISTS (
+        SELECT 1 FROM generator_items i
+        WHERE i.run_id = c.run_id AND i.profile = c.profile_id AND i.file = c.item
+          AND i.status IN ({statuses})
+      )
+    )
+  )
+""".format(statuses=", ".join("?" for _ in generator_runs.IN_FLIGHT_ITEM_STATUSES))
+
 _INSERT_CURSOR = """
 INSERT INTO uniq_cursors (language, profile_id, last_path, updated_at)
 VALUES (?, ?, ?, ?)
@@ -558,6 +574,39 @@ def _close_claim(
     connection.commit()
 
 
+def count_active_claims(connection: Connection, profile_id: str, now: datetime) -> int:
+    """Return the claims that still hold a slot of the profile target.
+
+    A retry claim waits for the next attempt, a running claim owns a live
+    lease, and a completed claim waits for its journal entry. An expired
+    running claim is resumable but does not block the target: the next tick
+    takes it over instead of planning another copy. A completed claim whose
+    item already waits in the text or assembly queue is counted once through
+    that item, so the crash window between ``journal.downloaded`` and
+    ``mark_journaled`` does not double the deficit.
+
+    Args:
+        connection: Open connection to the operational database.
+        profile_id: Profile identifier such as ``uniq/shorts_ru``.
+        now: Current aware UTC time used for the lease comparison.
+
+    Returns:
+        Number of active claims of the profile.
+    """
+    row = connection.execute(
+        _ACTIVE_CLAIMS,
+        (
+            profile_id,
+            RETRY,
+            RUNNING,
+            _stamp(now),
+            COMPLETED,
+            *generator_runs.IN_FLIGHT_ITEM_STATUSES,
+        ),
+    ).fetchone()
+    return 0 if row is None else int(row[0])
+
+
 def read_claim(
     connection: Connection,
     profile_id: str,
@@ -980,6 +1029,7 @@ __all__ = [
     "UniqClaim",
     "claim_next",
     "complete_claim",
+    "count_active_claims",
     "fail_claim",
     "get_uniq_cursor",
     "invalidate_claim",

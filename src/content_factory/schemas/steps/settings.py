@@ -78,9 +78,12 @@ class StepSettings:
     """Stored or effective settings of one profile and step.
 
     ``target = 0`` disables the step for this profile while the mode stays as
-    the user set it. ``refill_at`` is the low-stock threshold; it is always
-    below ``target`` when the target is positive. A typed profile has exactly
-    one goal pair, whichever content type it produces.
+    the user set it. ``refill_at`` is the low-stock threshold of a generation
+    step; it is always below ``target`` when the target is positive and is
+    stored for the compatibility of old rows. The uniq step is complete at
+    ``stock >= target`` only, so its ``refill_at`` never takes part in the
+    decision. A typed profile has exactly one goal pair, whichever content
+    type it produces.
     """
 
     profile_id: str
@@ -137,10 +140,12 @@ def default_settings(
 ) -> StepSettings:
     """Return the settings of a profile without a stored row.
 
-    The generation and uniq steps start paused. Text and assembly are local
-    queue ticks: they start automatically and take a small batch. Every step
-    follows the global generator goal and threshold. The guard limits are the
-    project defaults.
+    Generation and uniq start paused. Text and assembly are local queue ticks:
+    they start automatically and take a small batch. Generation follows the
+    global generator goal and threshold. The uniq step starts with its own
+    zero goal and threshold: a paid render never inherits the generation goal
+    and must be enabled for a profile with an explicit positive target. The
+    guard limits are the project defaults.
 
     Args:
         profile_id: Profile identifier such as ``dating/profile_2``.
@@ -148,12 +153,13 @@ def default_settings(
         config: Global generator goal and refill threshold.
     """
     queued = step in _QUEUE_STEPS
+    uniq = step is StepName.UNIQ
     return StepSettings(
         profile_id=profile_id,
         step=step,
         mode=StepMode.AUTO if queued else StepMode.MANUAL,
-        target=config.target,
-        refill_at=config.refill_at,
+        target=0 if uniq else config.target,
+        refill_at=0 if uniq else config.refill_at,
         limit=DEFAULT_QUEUE_LIMIT if queued else DEFAULT_LIMIT,
         max_errors=DEFAULT_MAX_ERRORS,
         max_idle_ticks=DEFAULT_MAX_IDLE_TICKS,

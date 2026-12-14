@@ -18,20 +18,19 @@ from content_factory.services.profiles import list_profiles
 @flow(name="profile_refill")
 def profile_refill(
     starter: Callable[[str, int, ContentType], None] | None = None,
-    uniq_starter: Callable[[str, int], None] | None = None,
 ) -> str:
     """Выполнить один тик добора профилей и вернуть код исхода.
 
-    Участвуют профили с режимом ``auto`` и положительной целью. Для
-    генерации профили перебираются по id и проверяются по остатку видео и
-    фото: первый профиль, у которого остаток не выше порога, запускает
-    ``generate_batch`` на нехватку до цели ровно для одного типа контента.
-    Внутри профиля видео проверяется раньше фото.
+    Участвуют профили генерации и программатики в режиме ``auto`` с
+    положительной целью и блоком ``generation`` в ``pipeline``. Профили
+    перебираются по id и проверяются по остатку видео и фото: первый профиль,
+    у которого остаток не выше порога, запускает ``generate_batch`` на
+    нехватку до цели ровно для одного типа контента. Внутри профиля видео
+    проверяется раньше фото.
 
-    Независимо от решения генерации canary-профиль с ``uniq`` в ``auto``,
-    остатком не выше порога и доступными source запускает ``uniq_batch``;
-    решение генерации этим не подменяется. Общий тик остаётся один, а у
-    uniq свой lock и свой output namespace.
+    Уникализация в этом тике не участвует: у неё свой ``uniq_batch`` с
+    собственным расписанием, целью и lock, поэтому решение генерации и
+    canary не делят один запуск.
 
     Каждый исход записывается в guard шага: запуск — успех, пустой тик —
     прогресс, занятый шаг — нейтральный тик, ошибка запуска — провал,
@@ -44,8 +43,6 @@ def profile_refill(
         starter: Запуск партии ``starter(profile_id, count, content_type)``;
             по умолчанию создаёт flow run ``generate_batch`` и не ждёт его
             конца.
-        uniq_starter: Запуск canary ``uniq_starter(profile_id, count)``; по
-            умолчанию создаёт flow run ``uniq_batch``.
     """
     settings = get_settings()
     prepare_data_dirs(settings)
@@ -59,7 +56,6 @@ def profile_refill(
             profiles,
             runtime.generator,
             starter,
-            uniq_starter,
         )
     finally:
         connection.close()

@@ -2,7 +2,8 @@
 
 Every operation is one SQL statement with ``?`` placeholders, so SQLite and
 PostgreSQL share the same code. A missing settings row means project defaults
-built from the global generator goal; a missing state row means zero counters.
+built from the global generator goal; the uniq step has its own zero goal.
+A missing state row means zero counters.
 """
 
 from __future__ import annotations

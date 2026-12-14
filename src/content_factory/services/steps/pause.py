@@ -20,7 +20,7 @@ from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
 from content_factory.db.steps import get_settings as read_settings
 from content_factory.db.steps import get_state, reset_state, upsert_settings, upsert_state
-from content_factory.exceptions.errors import ProfileStorageError
+from content_factory.exceptions.errors import ProfileStorageError, ProfileValidationError
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.database.port import Connection
@@ -143,8 +143,14 @@ def set_mode(
     *,
     config: GeneratorConfig,
     now: datetime,
+    target: int | None = None,
 ) -> StepSettings:
     """Switch the mode of one profile and step and keep its other settings.
+
+    The current row is read first and every other field is written back,
+    because ``upsert_settings`` replaces the whole row. A uniq step may enter
+    ``auto`` only with an effective positive target: without it the scheduler
+    has nothing to refill, and a paid render must never start without a goal.
 
     Args:
         connection: Open connection to the operational database.
@@ -153,15 +159,31 @@ def set_mode(
         mode: New mode.
         config: Global generator goal and threshold for a missing row.
         now: Moment of the change.
+        target: New goal; ``None`` keeps the stored one.
 
     Returns:
         The effective settings after the change.
+
+    Raises:
+        ProfileValidationError: The uniq step would enter ``auto`` with a zero
+            target.
     """
     current = read_settings(connection, profile_id, step, config)
-    updated = replace(current, mode=mode)
+    updated = replace(
+        current,
+        mode=mode,
+        target=current.target if target is None else target,
+    )
+    require_auto_target(step, updated)
     upsert_settings(connection, updated, now.isoformat())
     connection.commit()
     return updated
+
+
+def require_auto_target(step: StepName, settings: StepSettings) -> None:
+    """Reject the automatic mode of a uniq step without a positive target."""
+    if step is StepName.UNIQ and settings.mode is StepMode.AUTO and settings.target <= 0:
+        raise ProfileValidationError("шаг uniq нельзя перевести в auto без цели больше нуля")
 
 
 def reset(
@@ -201,4 +223,11 @@ def reset_mode(step: StepName) -> StepMode:
     return StepMode.MANUAL if step is StepName.UNIQ else StepMode.AUTO
 
 
-__all__ = ["pause", "pause_step", "reset", "reset_mode", "set_mode"]
+__all__ = [
+    "pause",
+    "pause_step",
+    "require_auto_target",
+    "reset",
+    "reset_mode",
+    "set_mode",
+]

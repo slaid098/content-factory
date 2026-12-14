@@ -1,4 +1,4 @@
-"""Execution of one automatic uniq batch under the uniq lock."""
+"""Execution of one uniq batch under the uniq lock."""
 
 from __future__ import annotations
 
@@ -21,9 +21,7 @@ from content_factory.flows.shared.uniq import (
 )
 from content_factory.flows.uniq_batch.prepare import (
     _UniqProfile,
-    auto_only,
     choose_run_id,
-    load_profiles,
     pause_all,
 )
 from content_factory.schemas.config.runtime import GeneratorConfig
@@ -55,15 +53,15 @@ def run_batch(
     loaded: tuple[_UniqProfile, ...],
     count: int,
 ) -> str:
-    """Run one uniq batch while the uniq lock is held."""
+    """Run one uniq batch while the uniq lock is held.
+
+    The caller has already chosen the profiles: a manual run names them
+    explicitly and ignores the step mode and target, while the scheduled run
+    passes the single candidate of its target gate. The batch itself checks
+    the engine, the source queue and writes ``run_kind = uniq`` rows.
+    """
     runtime = load_runtime_config(data_dir / CONFIG_DIR / CONFIG_FILENAME)
     now = datetime.now(UTC)
-    loaded = auto_only(data_dir, loaded, runtime.generator)
-    if not loaded:
-        logger.bind(flow="uniq_batch").info(
-            "Uniq не запущен: ни у одного профиля шаг не в auto; исход not_auto"
-        )
-        return "not_auto"
     reason = preflight_reason(settings, [profile.engine_profile for profile in loaded])
     if reason is not None:
         pause_all(data_dir, loaded, reason, runtime.generator, now)
@@ -220,4 +218,4 @@ def _failed_artifact(artifact: Artifact) -> bool:
     return artifact.meta.get("status") == "failed"
 
 
-__all__ = ["load_profiles", "run_batch"]
+__all__ = ["run_batch"]

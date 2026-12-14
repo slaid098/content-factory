@@ -1,64 +1,140 @@
-"""Automatic uniq canary: render profile sources into their own run namespace."""
+"""Scheduled uniq: render profile sources into their own run namespace."""
 
 from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
 
 from loguru import logger
 from prefect import flow
 
+from content_factory.config.runtime import load_runtime_config
 from content_factory.config.settings import (
+    GeneratorSettings,
+    Settings,
     get_settings,
     load_generator_settings,
     prepare_data_dirs,
 )
-from content_factory.constants import DB_DIR
+from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, DB_DIR
 from content_factory.db.lock import (
     SOURCE_IMPORT_LOCK,
     UNIQ_LOCK,
     lock_path,
     try_acquire,
 )
-from content_factory.flows.uniq_batch.batch import load_profiles, run_batch
+from content_factory.flows.schedule.flow import scheduled_run
+from content_factory.flows.uniq_batch.batch import run_batch
+from content_factory.flows.uniq_batch.prepare import (
+    ScheduledUniq,
+    _UniqProfile,
+    load_profiles,
+    scheduled_uniq,
+)
 from content_factory.services.generator import validate_count
+from content_factory.services.stock import sync_stock
 
 
 @flow(name="uniq_batch")
-def uniq_batch(profiles: str = "", count: int = 1) -> str:
-    """Render one automatic uniq batch for the requested profiles.
+def uniq_batch(
+    profiles: str = "",
+    count: int = 1,
+    scheduled_tick: bool | None = None,
+) -> str:
+    """Render one uniq batch and return its outcome code.
 
-    The flow is started only by ``profile_refill`` and has no schedule of its
-    own. It uses the separate uniq output root and lock, so a concurrent
-    generation batch neither shares its run ids nor its ``rotation.json``.
-    The source lock is taken after the uniq lock, so the source set cannot
-    change during missing-source checks, claims or rendering; a busy source
-    lock ends the tick with ``source_busy`` and no claim.
-    The external engine is checked before the first claim; an incompatible
-    engine pauses the uniq step with a reason instead of producing a series of
-    terminal item failures. An empty source queue ends the tick with an
-    explicit reason and no empty run.
+    Two starts share the flow. A scheduled tick chooses the first
+    ``shorts + uniqueization`` profile with an ``auto`` uniq step and a
+    positive target, and renders exactly the deficit of that target:
+    ``max(0, target - stock - active_claims - in_flight)``. It never starts a
+    manual profile or a zero target, and an empty request is not an error. A
+    manual run names its profiles explicitly and ignores the mode and target;
+    ``count`` is its explicit parameter.
+
+    Both starts hold the uniq lock and write ``run_kind = uniq`` rows, so a
+    concurrent generation batch neither shares the lock, the run ids nor
+    ``rotation.json``. The source lock is taken after the uniq lock, so the
+    source set cannot change during missing-source checks, claims or rendering;
+    a busy source lock ends the tick with ``source_busy`` and no claim.
+    The external engine is checked before the first claim;
+    an incompatible engine pauses the uniq step with a reason instead of
+    producing a series of terminal item failures. An empty source queue ends
+    the tick with an explicit reason and no empty run.
 
     Args:
-        profiles: Comma-separated profile ids, usually the canary profile.
-        count: How many unique copies to render for every profile.
+        profiles: Comma-separated profile ids of a manual run.
+        count: How many unique copies a manual run renders for every profile.
+        scheduled_tick: Explicit schedule flag for tests; ``None`` — detect
+            the current Prefect flow run with :func:`scheduled_run`.
 
     Returns:
-        A short outcome code for the refill log and the Prefect run.
+        A short outcome code for the Prefect run.
     """
     settings = get_settings()
     prepare_data_dirs(settings)
+    generator_settings = load_generator_settings()
+    scheduled = scheduled_run() if scheduled_tick is None else scheduled_tick
+    if scheduled:
+        return _scheduled(settings, generator_settings)
     validate_count(count)
     loaded = load_profiles(settings.data_dir, profiles)
-    generator_settings = load_generator_settings()
-    lock = try_acquire(lock_path(settings.data_dir / DB_DIR, UNIQ_LOCK))
+    return _start(settings.data_dir, generator_settings, loaded, count)
+
+
+def _scheduled(settings: Settings, generator_settings: GeneratorSettings) -> str:
+    """Choose the target deficit of the tick and start one uniq batch."""
+    runtime = load_runtime_config(settings.data_dir / CONFIG_DIR / CONFIG_FILENAME)
+    sync_stock(settings.data_dir)
+    tick = scheduled_uniq(settings.data_dir, runtime.generator, datetime.now(UTC))
+    if tick is None:
+        logger.bind(flow="uniq_batch").info(
+            "Uniq не запущен: нет auto-профиля shorts+uniqueization с целью; исход uniq_idle"
+        )
+        return "uniq_idle"
+    if tick.count <= 0:
+        _log_covered(tick)
+        return "uniq_idle"
+    return _start(settings.data_dir, generator_settings, (tick.profile,), tick.count)
+
+
+def _log_covered(tick: ScheduledUniq) -> None:
+    """Leave the target arithmetic of an idle scheduled tick in the log."""
+    logger.bind(
+        flow="uniq_batch",
+        profile_id=tick.profile.name,
+        stock=tick.stock,
+        target=tick.settings.target,
+        active_claims=tick.active_claims,
+        in_flight=tick.in_flight,
+    ).info(
+        "Uniq профиля {} не нужен: остаток {}, цель {}, активные копии {}, в работе {}; "
+        "исход uniq_idle",
+        tick.profile.name,
+        tick.stock,
+        tick.settings.target,
+        tick.active_claims,
+        tick.in_flight,
+    )
+
+
+def _start(
+    data_dir: Path,
+    settings: GeneratorSettings,
+    loaded: tuple[_UniqProfile, ...],
+    count: int,
+) -> str:
+    """Run the batch while the uniq lock is held."""
+    lock = try_acquire(lock_path(data_dir / DB_DIR, UNIQ_LOCK))
     if lock is None:
         logger.bind(flow="uniq_batch").info("Uniq уже запущен; исход uniq_busy")
         return "uniq_busy"
     try:
-        source_lock = try_acquire(lock_path(settings.data_dir / DB_DIR, SOURCE_IMPORT_LOCK))
+        source_lock = try_acquire(lock_path(data_dir / DB_DIR, SOURCE_IMPORT_LOCK))
         if source_lock is None:
             logger.bind(flow="uniq_batch").info("Приём источников уже идёт; исход source_busy")
             return "source_busy"
         try:
-            return run_batch(settings.data_dir, generator_settings, loaded, count)
+            return run_batch(data_dir, settings, loaded, count)
         finally:
             source_lock.release()
     finally:

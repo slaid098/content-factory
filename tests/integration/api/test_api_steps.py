@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -12,14 +11,12 @@ from fastapi.testclient import TestClient
 from tests.unit.common.profile_helpers import add_profile, make_uniq_profile, set_profile_step
 
 from content_factory.api.app import create_app
-from content_factory.constants import DB_DIR, DB_FILENAME, SOURCES_DIR
+from content_factory.constants import DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
 from content_factory.db.errors import OperationalError
-from content_factory.db.sources import upsert_source
 from content_factory.db.steps import get_settings, get_state, upsert_settings, upsert_state
 from content_factory.flows.profile_refill.flow import profile_refill
 from content_factory.schemas.config.runtime import GeneratorConfig
-from content_factory.schemas.generator.uniqueizer import SourceCandidate
 from content_factory.schemas.steps.settings import (
     EMPTY_STATE,
     StepMode,
@@ -101,15 +98,6 @@ def _queue_view(profile_id: str, step: str) -> dict[str, Any]:
     }
 
 
-def _uniq_view(profile_id: str) -> dict[str, Any]:
-    return {
-        **_view(profile_id),
-        "step": "uniq",
-        "mode": "manual",
-        "limit": 1,
-    }
-
-
 def _set_uniq_step(
     data_dir: Path,
     profile_id: str = "dating/profile_1",
@@ -132,31 +120,6 @@ def _set_uniq_step(
                 limit=1,
                 max_errors=3,
                 max_idle_ticks=6,
-            ),
-            _NOW,
-        )
-        connection.commit()
-    finally:
-        connection.close()
-
-
-def _seed_uniq_source(data_dir: Path, profile_id: str = "dating/profile_1") -> None:
-    """Create one source row so a canary would have work under the old reset."""
-    content = b"uniq-source"
-    path = data_dir / SOURCES_DIR / "ru" / profile_id.replace("/", "_") / "clip_01.mp4"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(content)
-    connection = connect(data_dir / DB_DIR / DB_FILENAME)
-    try:
-        upsert_source(
-            connection,
-            SourceCandidate(
-                path=path.relative_to(data_dir).as_posix(),
-                language="ru",
-                profile_id=profile_id,
-                sha256=hashlib.sha256(content).hexdigest(),
-                size=len(content),
-                duration=5.0,
             ),
             _NOW,
         )
@@ -214,7 +177,7 @@ def test_put_switches_only_the_selected_uniq_profile(data_dir: Path) -> None:
     response = _put(
         _client(),
         f"{_PREFIX}/uniq/shorts_ru/uniq",
-        {"mode": "auto"},
+        {"mode": "auto", "target": 3},
     )
 
     assert response.status_code == 200
@@ -225,6 +188,73 @@ def test_put_switches_only_the_selected_uniq_profile(data_dir: Path) -> None:
     }
     assert modes["uniq/shorts_ru", "uniq"] == "auto"
     assert modes["uniq/shorts_en", "uniq"] == "manual"
+
+
+def test_put_uniq_auto_requires_a_positive_effective_target(data_dir: Path) -> None:
+    make_uniq_profile(data_dir, "uniq", "shorts_ru")
+
+    response = _put(
+        _client(),
+        f"{_PREFIX}/uniq/shorts_ru/uniq",
+        {"mode": "auto"},
+    )
+
+    assert response.status_code == 422
+    assert "цели больше нуля" in response.json()["detail"]
+
+
+def test_put_uniq_auto_accepts_a_stored_target(data_dir: Path) -> None:
+    make_uniq_profile(data_dir, "uniq", "shorts_ru")
+    _set_uniq_step(data_dir, "uniq/shorts_ru", mode=StepMode.MANUAL, target=4)
+
+    response = _put(
+        _client(),
+        f"{_PREFIX}/uniq/shorts_ru/uniq",
+        {"mode": "auto"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["mode"] == "auto"
+    assert response.json()["target"] == 4
+
+
+def test_put_uniq_target_keeps_the_other_stored_fields(data_dir: Path) -> None:
+    make_uniq_profile(data_dir, "uniq", "shorts_ru")
+    _set_uniq_step(data_dir, "uniq/shorts_ru", mode=StepMode.MANUAL, target=1, refill_at=1)
+
+    response = _put(
+        _client(),
+        f"{_PREFIX}/uniq/shorts_ru/uniq",
+        {"mode": "manual", "target": 7},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["mode"] == "manual"
+    assert body["target"] == 7
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        stored = get_settings(connection, "uniq/shorts_ru", StepName.UNIQ, _CONFIG)
+    finally:
+        connection.close()
+    assert stored.target == 7
+    assert stored.refill_at == 1
+    assert stored.limit == 1
+    assert stored.max_errors == 3
+    assert stored.max_idle_ticks == 6
+
+
+@pytest.mark.parametrize("target", [-1])
+def test_put_rejects_a_negative_target(data_dir: Path, target: int) -> None:
+    make_uniq_profile(data_dir, "uniq", "shorts_ru")
+
+    response = _put(
+        _client(),
+        f"{_PREFIX}/uniq/shorts_ru/uniq",
+        {"mode": "manual", "target": target},
+    )
+
+    assert response.status_code == 422
 
 
 def test_put_profile_mode_switches_every_pipeline_step(data_dir: Path) -> None:
@@ -254,6 +284,34 @@ def test_put_profile_mode_switches_every_pipeline_step(data_dir: Path) -> None:
     assert modes["dating/profile_1", "generation"] == "auto"
     assert modes["dating/profile_1", "text"] == "auto"
     assert modes["dating/profile_1", "assembly"] == "auto"
+
+
+def test_put_profile_mode_auto_for_uniq_requires_a_positive_target(data_dir: Path) -> None:
+    make_uniq_profile(data_dir, "uniq", "shorts_ru")
+
+    response = _put(
+        _client(),
+        "/api/v1/production/profiles/uniq/shorts_ru/mode",
+        {"mode": "auto"},
+    )
+
+    assert response.status_code == 422
+    assert "цели больше нуля" in response.json()["detail"]
+
+
+def test_put_profile_mode_auto_for_uniq_accepts_a_target(data_dir: Path) -> None:
+    make_uniq_profile(data_dir, "uniq", "shorts_ru")
+
+    response = _put(
+        _client(),
+        "/api/v1/production/profiles/uniq/shorts_ru/mode",
+        {"mode": "auto", "target": 2},
+    )
+
+    assert response.status_code == 200
+    uniq = next(item for item in response.json()["steps"] if item["step"] == "uniq")
+    assert uniq["mode"] == "auto"
+    assert uniq["target"] == 2
 
 
 def test_put_profile_mode_keeps_a_step_outside_the_pipeline(data_dir: Path) -> None:
@@ -457,7 +515,6 @@ def test_reset_returns_the_step_to_auto_and_clears_the_guard(data_dir: Path) -> 
 def test_reset_uniq_returns_manual_and_clears_the_guard(data_dir: Path) -> None:
     make_uniq_profile(data_dir, "uniq", "shorts_ru")
     _set_uniq_step(data_dir, "uniq/shorts_ru", mode=StepMode.MANUAL)
-    _seed_uniq_source(data_dir, "uniq/shorts_ru")
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
         upsert_state(
@@ -487,8 +544,8 @@ def test_reset_uniq_returns_manual_and_clears_the_guard(data_dir: Path) -> None:
     finally:
         connection.close()
 
-    calls: list[tuple[str, int]] = []
-    outcome = profile_refill.fn(uniq_starter=lambda profile, count: calls.append((profile, count)))
+    calls: list[tuple[str, int | str]] = []
+    outcome = profile_refill.fn()
 
     assert outcome == "disabled"
     assert calls == []

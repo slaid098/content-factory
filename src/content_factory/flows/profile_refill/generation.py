@@ -1,8 +1,9 @@
 """Generation half of one profile refill tick.
 
-The flow entry and the uniq half delegate here for the chosen generation
-batch: the module starts the deployment, records the guard outcome and logs
-the decision.
+The flow entry delegates here for the chosen generation batch: the module
+starts the deployment, records the guard outcome and logs the decision. The
+uniq step is an independent flow with its own schedule and never passes
+through this tick.
 """
 
 from __future__ import annotations

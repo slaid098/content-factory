@@ -12,6 +12,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from loguru import logger
+from tests.unit.common.delivery_helpers import add_title
 from tests.unit.generator.helpers import make_uniq_profile
 from tests.unit.production import uniq_fake
 
@@ -118,6 +120,7 @@ def _configure(
 def _set_step(
     data_dir: Path,
     *,
+    profile_id: str = _PROFILE,
     mode: StepMode = StepMode.AUTO,
     target: int = 2,
     refill_at: int = 0,
@@ -127,7 +130,7 @@ def _set_step(
         upsert_settings(
             connection,
             StepSettings(
-                profile_id=_PROFILE,
+                profile_id=profile_id,
                 step=StepName.UNIQ,
                 mode=mode,
                 target=target,
@@ -143,10 +146,16 @@ def _set_step(
         connection.close()
 
 
-def _seed_source(data_dir: Path, name: str = "clip_01.mp4") -> Path:
+def _seed_source(
+    data_dir: Path,
+    name: str = "clip_01.mp4",
+    *,
+    profile_id: str = _PROFILE,
+) -> Path:
     """Create one source file and its row."""
     content = name.encode()
-    path = data_dir / SOURCES_DIR / "ru" / _SLUG / name
+    slug = profile_id.replace("/", "_")
+    path = data_dir / SOURCES_DIR / "ru" / slug / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(content)
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
@@ -156,7 +165,7 @@ def _seed_source(data_dir: Path, name: str = "clip_01.mp4") -> Path:
             SourceCandidate(
                 path=path.relative_to(data_dir).as_posix(),
                 language="ru",
-                profile_id=_PROFILE,
+                profile_id=profile_id,
                 sha256=hashlib.sha256(content).hexdigest(),
                 size=len(content),
                 duration=5.0,
@@ -167,6 +176,58 @@ def _seed_source(data_dir: Path, name: str = "clip_01.mp4") -> Path:
     finally:
         connection.close()
     return path
+
+
+def _stock(data_dir: Path, count: int, *, profile_id: str = _PROFILE) -> None:
+    """Create *count* ready stock files of a uniq profile with their titles."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        for index in range(count):
+            stem = f"stock_{index}"
+            relative = f"{CONTENT_DIR}/uniq/ru/{stem}.mp4"
+            file = data_dir / relative
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b"video")
+            connection.execute(
+                """
+                INSERT INTO stock_items (
+                    path, language, niche, content_type, profile_id, size, created_at
+                ) VALUES (?, 'ru', 'uniq', 'video', ?, 5, ?)
+                """,
+                (relative, profile_id, _NOW),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+    for index in range(count):
+        add_title(data_dir / DB_DIR / DB_FILENAME, f"stock_{index}", f"Название {index}")
+
+
+def _claim(
+    data_dir: Path,
+    *,
+    status: str = uniq.RUNNING,
+    lease_until: str = "2099-01-01T00:00:00+00:00",
+    journaled: int = 0,
+    copy_index: int = 1,
+) -> None:
+    """Insert one uniq claim without its journal item."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        connection.execute(
+            """
+            INSERT INTO uniq_claims (
+                language, profile_id, source_path, copy_index, source_sha256,
+                attempt, status, item, run_id, owner, lease_until, journaled,
+                created_at, updated_at
+            ) VALUES ('ru', ?, 'sources/ru/uniq_shorts_ru/clip_01.mp4', ?, 'hash',
+                      1, ?, 'item.mp4', 'run', 'owner', ?, ?, ?, ?)
+            """,
+            (_PROFILE, copy_index, status, lease_until, journaled, _NOW, _NOW),
+        )
+        connection.commit()
+    finally:
+        connection.close()
 
 
 def _outcome(result: str) -> dict[str, str]:
@@ -393,7 +454,7 @@ def test_canary_copy_without_text_reaches_stock_after_assembly(
     assert done.final_path == str(tmp_path / "uniq" / "ru" / _SLUG / run_id / "final" / item.file)
 
 
-def test_batch_does_not_start_a_manual_profile(
+def test_scheduled_tick_does_not_start_a_manual_profile(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -402,13 +463,221 @@ def test_batch_does_not_start_a_manual_profile(
     _seed_source(tmp_path)
     _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
 
-    assert uniq_batch.fn(_PROFILE, 1) == "not_auto"
+    assert uniq_batch.fn(scheduled_tick=True) == "uniq_idle"
     assert not (tmp_path / "uniq").exists()
     connection = connect(tmp_path / DB_DIR / DB_FILENAME)
     try:
         assert generator_runs.list_unfinished_runs(connection) == []
     finally:
         connection.close()
+
+
+def test_manual_run_ignores_the_mode_and_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A manual run is an explicit request, not a scheduled tick."""
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, mode=StepMode.MANUAL, target=0)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    result = uniq_batch.fn(_PROFILE, 1)
+
+    outcome = _outcome(result)
+    assert outcome["status"] == "done"
+    assert outcome["generated"] == "1"
+    assert (tmp_path / "uniq" / "ru" / _SLUG / outcome["run"]).is_dir()
+
+
+def test_scheduled_tick_renders_the_target_deficit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, target=2)
+    _seed_source(tmp_path, "clip_01.mp4")
+    _seed_source(tmp_path, "clip_02.mp4")
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    result = uniq_batch.fn(scheduled_tick=True)
+
+    outcome = _outcome(result)
+    assert outcome["status"] == "done"
+    assert outcome["generated"] == "2"
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        run = generator_runs.get_run(connection, outcome["run"])
+    finally:
+        connection.close()
+    assert run is not None
+    assert run.count == 2
+    assert run.profiles == (_PROFILE,)
+
+
+def test_scheduled_tick_subtracts_stock_and_live_claims_from_the_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, target=3)
+    _seed_source(tmp_path)
+    _stock(tmp_path, 1)
+    _claim(tmp_path, status=uniq.RUNNING)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    result = uniq_batch.fn(scheduled_tick=True)
+
+    outcome = _outcome(result)
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        run = generator_runs.get_run(connection, outcome["run"])
+    finally:
+        connection.close()
+    assert run is not None
+    assert run.count == 1
+
+
+def test_scheduled_tick_ignores_an_expired_claim_lease(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, target=2)
+    _seed_source(tmp_path)
+    _claim(tmp_path, status=uniq.RUNNING, lease_until="2020-01-01T00:00:00+00:00")
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    result = uniq_batch.fn(scheduled_tick=True)
+
+    outcome = _outcome(result)
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        run = generator_runs.get_run(connection, outcome["run"])
+        claims = uniq.list_claims(connection, _PROFILE)
+    finally:
+        connection.close()
+    assert run is not None
+    assert run.count == 2
+    assert [claim.status for claim in claims] == [uniq.COMPLETED]
+
+
+def test_scheduled_tick_counts_a_journaled_item_instead_of_its_claim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, target=3)
+    _seed_source(tmp_path, "clip_01.mp4")
+    _seed_source(tmp_path, "clip_02.mp4")
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    first = _outcome(uniq_batch.fn(_PROFILE, 1))
+    assert first["generated"] == "1"
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        connection.execute("UPDATE uniq_claims SET journaled = 0")
+        connection.commit()
+    finally:
+        connection.close()
+
+    result = uniq_batch.fn(scheduled_tick=True)
+
+    outcome = _outcome(result)
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        run = generator_runs.get_run(connection, outcome["run"])
+    finally:
+        connection.close()
+    assert run is not None
+    # The crash window claim and its DOWNLOADED item hold one slot together.
+    assert run.count == 2
+
+
+def test_scheduled_tick_uses_the_target_not_the_refill_threshold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, target=3, refill_at=2)
+    _stock(tmp_path, 2)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    result = uniq_batch.fn(scheduled_tick=True)
+
+    outcome = _outcome(result)
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        run = generator_runs.get_run(connection, outcome["run"])
+    finally:
+        connection.close()
+    assert run is not None
+    assert run.count == 1
+
+
+def test_scheduled_tick_is_idle_when_stock_reaches_the_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, target=2)
+    _stock(tmp_path, 2)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    assert uniq_batch.fn(scheduled_tick=True) == "uniq_idle"
+    assert not (tmp_path / "uniq").exists()
+
+
+def test_scheduled_tick_skips_auto_with_a_zero_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, target=0)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    assert uniq_batch.fn(scheduled_tick=True) == "uniq_idle"
+    assert not (tmp_path / "uniq").exists()
+
+
+def test_scheduled_tick_without_profiles_is_idle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    assert uniq_batch.fn(scheduled_tick=True) == "uniq_idle"
+    assert not (tmp_path / "uniq").exists()
+
+
+def test_scheduled_tick_takes_the_first_auto_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR, "a/shorts_ru")
+    make_uniq_profile(tmp_path / PROFILES_DIR, "b/shorts_ru")
+    _set_step(tmp_path, profile_id="a/shorts_ru")
+    _set_step(tmp_path, profile_id="b/shorts_ru")
+    _seed_source(tmp_path, profile_id="a/shorts_ru")
+    _seed_source(tmp_path, profile_id="b/shorts_ru")
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        result = uniq_batch.fn(scheduled_tick=True)
+    finally:
+        logger.remove(sink)
+
+    outcome = _outcome(result)
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        run = generator_runs.get_run(connection, outcome["run"])
+    finally:
+        connection.close()
+    assert run is not None
+    assert run.profiles == ("a/shorts_ru",)
+    assert any("больше одного профиля" in message for message in messages)
 
 
 def test_batch_reports_an_empty_source_queue_without_a_run(
@@ -721,8 +990,10 @@ def test_manual_switch_keeps_created_files_and_stops_new_runs(
 
     _set_step(tmp_path, mode=StepMode.MANUAL)
 
-    assert uniq_batch.fn(_PROFILE, 1) == "not_auto"
+    assert uniq_batch.fn(scheduled_tick=True) == "uniq_idle"
     assert all(path.is_file() for path in created)
+    second = _outcome(uniq_batch.fn(_PROFILE, 1))
+    assert second["status"] == "done"
 
 
 def test_batch_returns_source_busy_without_a_claim(
