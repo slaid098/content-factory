@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime, timedelta
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from tests.unit.generator.helpers import fixture_profile
 
 from content_factory.db.connection import connect
+from content_factory.db.manifest import ORIGIN_GENERATION, ORIGIN_UNIQUEIZATION
 from content_factory.db.stock import get_uniqueization, load_uniqueization
 from content_factory.exceptions.generator import GeneratorError
 from content_factory.schemas.stock.uniqueization import Uniqueization, copy_id_for
@@ -138,6 +141,103 @@ def _stock_db(tmp_path: Path) -> Path:
     return tmp_path / "db" / "db.sqlite3"
 
 
+def _manifest(tmp_path: Path, path: str) -> dict[str, object]:
+    connection = connect(_stock_db(tmp_path))
+    try:
+        row = connection.execute(
+            """
+            SELECT content_id, asset_sha256, profile_id, profile_type, method, theme,
+                   language, content_type, origin, created_at, expires_at, data
+            FROM content_manifest WHERE path = ?
+            """,
+            (path,),
+        ).fetchone()
+        assert row is not None
+        return {
+            "content_id": str(row["content_id"]),
+            "asset_sha256": str(row["asset_sha256"]),
+            "profile_id": row["profile_id"],
+            "profile_type": row["profile_type"],
+            "method": row["method"],
+            "theme": str(row["theme"]),
+            "language": str(row["language"]),
+            "content_type": str(row["content_type"]),
+            "origin": str(row["origin"]),
+            "created_at": str(row["created_at"]),
+            "expires_at": str(row["expires_at"]),
+            "data": str(row["data"]),
+        }
+    finally:
+        connection.close()
+
+
+def test_generation_publication_writes_a_manifest(tmp_path: Path) -> None:
+    profile, final = _video(tmp_path)
+    path = f"content/dating/ru/{_NAME}.mp4"
+
+    publish.publish_stock(profile, final, tmp_path)
+
+    manifest = _manifest(tmp_path, path)
+    assert UUID(str(manifest["content_id"])).version == 4
+    assert manifest["asset_sha256"] == hashlib.sha256(b"final-video").hexdigest()
+    assert manifest["profile_id"] == "dating/profile_2"
+    assert manifest["profile_type"] == "shorts"
+    assert manifest["method"] == "generation"
+    assert manifest["theme"] == "dating"
+    assert manifest["language"] == "ru"
+    assert manifest["content_type"] == "video"
+    assert manifest["origin"] == ORIGIN_GENERATION
+    assert manifest["data"] == '{"file":"' + f"{_NAME}.mp4" + '"}'
+    created = datetime.fromisoformat(str(manifest["created_at"]))
+    expires = datetime.fromisoformat(str(manifest["expires_at"]))
+    assert expires - created == timedelta(days=180)
+
+
+def test_repeated_generation_publication_keeps_the_manifest_identity(
+    tmp_path: Path,
+) -> None:
+    profile, final = _video(tmp_path)
+    path = f"content/dating/ru/{_NAME}.mp4"
+
+    publish.publish_stock(profile, final, tmp_path)
+    first = _manifest(tmp_path, path)
+    publish.publish_stock(profile, final, tmp_path)
+    second = _manifest(tmp_path, path)
+
+    assert second["content_id"] == first["content_id"]
+    assert second["created_at"] == first["created_at"]
+    assert second["expires_at"] == first["expires_at"]
+
+
+def test_photo_publication_hashes_the_sidecar_and_stores_parameters(
+    tmp_path: Path,
+) -> None:
+    profile = fixture_profile(
+        tmp_path / "profiles",
+        profile_type="posts",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
+    )
+    final = tmp_path / "generated" / "final" / f"{_NAME}.jpg"
+    final.parent.mkdir(parents=True)
+    final.write_bytes(b"jpeg")
+    sidecar = final.with_suffix(".json")
+    sidecar.write_text('{"text": "Текст"}', encoding="utf-8")
+
+    publish.publish_photo(profile, final, tmp_path)
+
+    manifest = _manifest(tmp_path, f"content/dating/ru/{_NAME}.jpg")
+    assert manifest["content_type"] == "photo"
+    assert manifest["origin"] == ORIGIN_GENERATION
+    assert manifest["asset_sha256"] == hashlib.sha256(b"jpeg").hexdigest()
+    assert manifest["data"] == (
+        '{"file":"' + f"{_NAME}.jpg" + '",'
+        f'"height":896,"sidecar_sha256":"{hashlib.sha256(sidecar.read_bytes()).hexdigest()}",'
+        '"width":512}'
+    )
+
+
 def test_publish_stock_records_uniqueization_metadata(tmp_path: Path) -> None:
     profile, final = _video(tmp_path)
     path = f"content/dating/ru/{_NAME}.mp4"
@@ -150,6 +250,7 @@ def test_publish_stock_records_uniqueization_metadata(tmp_path: Path) -> None:
     )
 
     stored = load_uniqueization(_stock_db(tmp_path), [path])
+    manifest = _manifest(tmp_path, path)
     assert destination == _stock(tmp_path, f"{_NAME}.mp4")
     assert stored[path].copy_id == _COPY_ID
     assert stored[path].source_sha256 == "b" * 64
@@ -157,6 +258,13 @@ def test_publish_stock_records_uniqueization_metadata(tmp_path: Path) -> None:
     assert stored[path].copy_sha256 == hashlib.sha256(b"final-video").hexdigest()
     assert stored[path].effects == [{"name": "grain", "opacity": 0.1}]
     assert stored[path].qc == {"passed": True, "checks": {"frames": 12}}
+    assert manifest["origin"] == ORIGIN_UNIQUEIZATION
+    assert manifest["asset_sha256"] == hashlib.sha256(b"final-video").hexdigest()
+    assert '"copy_id":"' + _COPY_ID + '"' in str(manifest["data"])
+    assert '"copy_index":1' in str(manifest["data"])
+    assert '"engine_version":"0.2.0"' in str(manifest["data"])
+    assert '"recipe_version":"recipe-1"' in str(manifest["data"])
+    assert '"seed":17' in str(manifest["data"])
 
 
 def test_repeated_publication_keeps_one_metadata_row_and_the_same_copy_id(
@@ -204,7 +312,7 @@ def test_failed_publication_leaves_no_metadata_for_a_new_stock_path(
         connection.close()
 
 
-def test_legacy_publication_writes_no_metadata(tmp_path: Path) -> None:
+def test_generation_publication_writes_no_uniqueization_metadata(tmp_path: Path) -> None:
     profile, final = _video(tmp_path)
 
     publish.publish_stock(profile, final, tmp_path)
@@ -216,6 +324,7 @@ def test_legacy_publication_writes_no_metadata(tmp_path: Path) -> None:
         connection.close()
 
     assert count is not None and count[0] == 0
+    assert _manifest(tmp_path, f"content/dating/ru/{_NAME}.mp4")["origin"] == ORIGIN_GENERATION
 
 
 def test_copy_id_is_stable_and_distinguishes_profile_source_and_copy() -> None:

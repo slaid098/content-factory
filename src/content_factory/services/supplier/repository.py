@@ -9,6 +9,7 @@ from pathlib import Path
 
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
+from content_factory.db.manifest import ORIGIN_GENERAL, ensure_content
 from content_factory.db.supplier_lease import claim_batch, release_batch
 from content_factory.exceptions.errors import SupplierError
 from content_factory.schemas.database.port import Connection, Row
@@ -106,15 +107,17 @@ def _write_download(
     conn: Connection,
     item: DownloadedVideo,
     *,
+    data_dir: Path,
     now: str,
     owner: str | None,
     where: str,
     where_params: list[object],
 ) -> None:
-    """Write the download row, its status and the same-author rejections.
+    """Write the download row, its manifest, status and sibling rejections.
 
-    All three statements run on one connection: a partial state would leave a
-    download without its video status or a second author in the queue.
+    All statements run on one connection: a partial state would leave a
+    download without its video status, a manifest without its download or a
+    second author in the queue.
     """
     cursor = conn.execute(
         f"""
@@ -133,6 +136,7 @@ def _write_download(
         """
         INSERT INTO downloads (video_id, sha256, path, size, downloaded_at)
         VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(video_id) DO NOTHING
         """,
         (
             item.video.video_id,
@@ -142,6 +146,7 @@ def _write_download(
             now,
         ),
     )
+    _write_general_manifest(conn, item, data_dir, now)
     sibling_lease, sibling_params = _sibling_lease(owner, now)
     conn.execute(
         f"""
@@ -161,6 +166,54 @@ def _write_download(
             *sibling_params,
         ),
     )
+
+
+def _write_general_manifest(
+    conn: Connection,
+    item: DownloadedVideo,
+    data_dir: Path,
+    now: str,
+) -> None:
+    """Write the General manifest of one downloaded video."""
+    ensure_content(
+        conn,
+        _manifest_path(item.path, data_dir),
+        asset_sha256=item.sha256,
+        theme="general",
+        language=item.video.language,
+        content_type="video",
+        origin=ORIGIN_GENERAL,
+        data=_general_data(conn, item),
+        created_at=now,
+    )
+
+
+def _manifest_path(path: str, data_dir: Path) -> str:
+    """Return the stock-relative manifest path of a downloaded file."""
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        return candidate.as_posix()
+    try:
+        return candidate.resolve().relative_to(data_dir.resolve()).as_posix()
+    except ValueError:
+        return candidate.as_posix()
+
+
+def _general_data(conn: Connection, item: DownloadedVideo) -> dict[str, object]:
+    """Build the General provenance that the download row actually has."""
+    row = conn.execute(
+        "SELECT is_aigc FROM videos WHERE video_id = ?",
+        (item.video.video_id,),
+    ).fetchone()
+    is_aigc = False if row is None else bool(int(row["is_aigc"]))
+    return {
+        "video_id": item.video.video_id,
+        "url": item.video.url,
+        "author": item.video.author,
+        "query": item.video.query,
+        "is_aigc": is_aigc,
+        "download_sha256": item.sha256,
+    }
 
 
 class Repository:
@@ -397,6 +450,7 @@ class Repository:
                 _write_download(
                     conn,
                     item,
+                    data_dir=self._db_path.parent.parent,
                     now=now,
                     owner=owner,
                     where=where,

@@ -66,7 +66,8 @@ def upsert_item(
 
     The delivery history is never overwritten: ``delivered_at`` and
     ``request_id`` keep their values, and an unknown profile id of a new scan
-    does not erase a known one.
+    does not erase a known one. An existing logical ``content_id`` also keeps
+    its value; a fresh row takes the identity of its manifest when one exists.
 
     Args:
         connection: Open connection to the operational database.
@@ -74,7 +75,9 @@ def upsert_item(
         size: File size in bytes.
         created_at: ISO 8601 creation moment of the stored row.
     """
-    connection.execute(_UPSERT, _params(item, size, created_at))
+    params = _params(item, size, created_at)
+    connection.execute(_UPSERT, params)
+    _link_content_ids(connection, (params[0],))
 
 
 def upsert_items(
@@ -87,7 +90,55 @@ def upsert_items(
         connection: Open connection to the operational database.
         items: ``(file, size, created_at)`` rows of one synchronization pass.
     """
-    connection.executemany(_UPSERT, [_params(*row) for row in items])
+    params = [_params(*row) for row in items]
+    connection.executemany(_UPSERT, params)
+    _link_content_ids(connection, (row[0] for row in params))
+
+
+def content_ids(connection: Connection, paths: Iterable[str]) -> dict[str, str]:
+    """Return the logical identities already stored for *paths*.
+
+    Paths without an identity are absent from the result. The read is batched
+    so a large synchronization pass stays within the SQLite parameter limit.
+    """
+    unique = list(dict.fromkeys(paths))
+    found: dict[str, str] = {}
+    for start in range(0, len(unique), _BATCH_SIZE):
+        batch = unique[start : start + _BATCH_SIZE]
+        placeholders = ", ".join("?" for _ in batch)
+        rows = connection.execute(
+            f"""
+            SELECT path, content_id FROM stock_items
+            WHERE content_id IS NOT NULL AND path IN ({placeholders})
+            """,
+            batch,
+        ).fetchall()
+        found.update({str(row["path"]): str(row["content_id"]) for row in rows})
+    return found
+
+
+def _link_content_ids(connection: Connection, paths: Iterable[str]) -> None:
+    """Fill a missing stock identity from the manifest of its path.
+
+    The update only touches rows whose ``content_id`` is still empty, so a
+    repeated index pass and a publication never replace a known identity.
+    """
+    unique = list(dict.fromkeys(paths))
+    for start in range(0, len(unique), _BATCH_SIZE):
+        batch = unique[start : start + _BATCH_SIZE]
+        placeholders = ", ".join("?" for _ in batch)
+        connection.execute(
+            f"""
+            UPDATE stock_items
+            SET content_id = (
+                SELECT content_manifest.content_id
+                FROM content_manifest
+                WHERE content_manifest.path = stock_items.path
+            )
+            WHERE content_id IS NULL AND path IN ({placeholders})
+            """,
+            batch,
+        )
 
 
 def prune_missing(
@@ -468,12 +519,13 @@ def move_profile_stock_row(
     new_path: str,
     profile_id: str,
 ) -> None:
-    """Move one stock row and its uniqueization metadata to another path.
+    """Move one stock row and its metadata to another path.
 
     The logical identity of a uniqueization copy is its ``copy_id``: only the
     path follows the file, so a split never reattributes or recomputes the
-    copy. Missing rows are tolerated, because metadata and stock are indexed
-    separately.
+    copy. The ``content_id`` of the stock row and of its manifest also stay
+    unchanged; only ``content_manifest.path`` moves with the file. Missing
+    rows are tolerated, because metadata and stock are indexed separately.
 
     Args:
         connection: Open connection to the operational database.
@@ -488,6 +540,11 @@ def move_profile_stock_row(
     if connection.has_table("stock_uniqueization"):
         connection.execute(
             "UPDATE stock_uniqueization SET path = ? WHERE path = ?",
+            (new_path, path),
+        )
+    if connection.has_table("content_manifest"):
+        connection.execute(
+            "UPDATE content_manifest SET path = ? WHERE path = ?",
             (new_path, path),
         )
 
@@ -508,6 +565,7 @@ def _params(
 
 
 __all__ = [
+    "content_ids",
     "count_ready",
     "delete_uniqueization",
     "get_uniqueization",

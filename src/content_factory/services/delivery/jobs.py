@@ -11,7 +11,9 @@ from uuid import UUID
 
 from loguru import logger
 
-from content_factory.constants import ARCHIVE_DIR, DB_DIR
+from content_factory.constants import ARCHIVE_DIR, DB_DIR, DB_FILENAME
+from content_factory.db.connection import connect, db_exists
+from content_factory.db.errors import DatabaseError
 from content_factory.db.lock import (
     DELIVERY_BUILD_LOCK,
     DELIVERY_START_LOCK,
@@ -19,6 +21,7 @@ from content_factory.db.lock import (
     locked,
     try_acquire,
 )
+from content_factory.db.manifest import purge_expired
 from content_factory.exceptions.errors import (
     ArchiveTooLargeError,
     DeliveryBusyError,
@@ -215,6 +218,42 @@ def mark_interrupted_jobs(data_dir: Path) -> int:
             interrupted,
         )
     return interrupted
+
+
+def cleanup_expired_manifests(
+    data_dir: Path,
+    *,
+    now: datetime | None = None,
+) -> int:
+    """Delete content manifests older than their retention deadline.
+
+    Cleanup is best effort: a missing database, a busy lock or a read error is
+    logged and never stops the API.
+
+    Args:
+        data_dir: Root of the runtime data directory.
+        now: Moment used for the comparison; defaults to UTC now.
+
+    Returns:
+        Number of removed manifest rows.
+    """
+    db_path = data_dir / DB_DIR / DB_FILENAME
+    if not db_exists(db_path):
+        return 0
+    try:
+        connection = connect(db_path)
+        try:
+            removed = purge_expired(connection, now=now)
+            connection.commit()
+        finally:
+            connection.close()
+    except (OSError, DatabaseError) as ex:
+        logger.bind(error=ex, error_type=type(ex).__name__).warning(
+            "Не удалось очистить манифесты контента"
+        )
+        return 0
+    logger.bind(removed=removed).info("Очистка манифестов контента: удалено {}", removed)
+    return removed
 
 
 def _acquire_slot(data_dir: Path) -> FileLock | None:

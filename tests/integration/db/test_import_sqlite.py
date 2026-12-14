@@ -281,6 +281,7 @@ def test_import_between_sqlite_files_is_idempotent(
     assert counts == {
         "stock_items": 1,
         "stock_uniqueization": 1,
+        "content_manifest": 0,
         "titles": 1,
         "step_settings": 2,
         "step_state": 1,
@@ -342,6 +343,7 @@ def test_import_preserves_delivered_at_into_postgres(pg: Path, tmp_path: Path) -
     assert counts == {
         "stock_items": 1,
         "stock_uniqueization": 1,
+        "content_manifest": 0,
         "titles": 1,
         "step_settings": 2,
         "step_state": 1,
