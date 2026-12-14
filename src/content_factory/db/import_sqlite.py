@@ -6,9 +6,9 @@ Usage::
 
 The source is opened read-only; the destination is the database selected by
 ``CONTENT_FACTORY_DATABASE_URL`` (PostgreSQL) or the default SQLite file. The
-copy covers the nine operational tables, including the uniqueization metadata
-of published stock, and runs in one transaction, so a failure leaves the
-destination untouched. Every insert uses
+copy covers the operational tables, including the uniqueization metadata and
+the production manifest of published stock, and runs in one transaction, so a
+failure leaves the destination untouched. Every insert uses
 ``ON CONFLICT DO NOTHING``, which makes a repeated import harmless and keeps
 the delivery history of rows that already exist.
 """
@@ -35,6 +35,7 @@ from content_factory.exceptions.errors import ConfigError
 TABLES = (
     "stock_items",
     "stock_uniqueization",
+    "content_manifest",
     "titles",
     "step_settings",
     "step_state",
@@ -43,6 +44,11 @@ TABLES = (
     "videos",
     "downloads",
 )
+
+# A source created before migration 0023 has no manifest table yet; the
+# destination runs the current migrations and receives the legacy rows on the
+# next stock synchronization.
+_OPTIONAL_TABLES = frozenset({"content_manifest"})
 
 _BATCH_SIZE = 500
 
@@ -69,7 +75,11 @@ def import_sqlite(sqlite_path: Path) -> dict[str, int]:
     source = sqlite3.connect(f"{sqlite_path.resolve().as_uri()}?mode=ro", uri=True)
     source.row_factory = sqlite3.Row
     try:
-        missing = [table for table in TABLES if not _has_source_table(source, table)]
+        missing = [
+            table
+            for table in TABLES
+            if table not in _OPTIONAL_TABLES and not _has_source_table(source, table)
+        ]
         if missing:
             raise ValueError(f"в источнике нет таблиц: {', '.join(missing)}")
         destination = connect(db_path)

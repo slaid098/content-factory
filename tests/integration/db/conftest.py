@@ -25,6 +25,7 @@ from content_factory.db.connection import connect
 # Parent tables first: downloads references videos.
 ALL_TABLES = (
     "stock_items",
+    "content_manifest",
     "titles",
     "title_failures",
     "step_settings",

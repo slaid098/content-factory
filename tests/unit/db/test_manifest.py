@@ -1,0 +1,126 @@
+"""Logical content identity and the production manifest of stock assets."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+
+from content_factory.db.connection import connect
+from content_factory.db.manifest import (
+    MANIFEST_TTL_DAYS,
+    ORIGIN_GENERAL,
+    ORIGIN_GENERATION,
+    ORIGIN_LEGACY,
+    ContentManifest,
+    ensure_content,
+    existing_paths,
+    purge_expired,
+)
+from content_factory.schemas.database.port import Connection
+
+_NOW = "2026-05-01T12:00:00+00:00"
+_PATH = "content/dating/ru/a.mp4"
+_OTHER = "content/dating/ru/b.mp4"
+
+
+@pytest.fixture
+def connection(tmp_path: Path) -> Iterator[Connection]:
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    yield connection
+    connection.close()
+
+
+def _ensure(connection: Connection, path: str = _PATH, **kwargs: object) -> ContentManifest:
+    values: dict[str, object] = {
+        "asset_sha256": "a" * 64,
+        "profile_id": "dating/profile_1",
+        "profile_type": "shorts",
+        "method": "generation",
+        "theme": "dating",
+        "language": "ru",
+        "content_type": "video",
+        "origin": ORIGIN_GENERATION,
+        "data": {"run_id": "run-1"},
+        "created_at": _NOW,
+    }
+    values.update(kwargs)
+    return ensure_content(connection, path, **values)
+
+
+def test_ensure_content_creates_a_uuid4_identity_once_per_path(
+    connection: Connection,
+) -> None:
+    first = _ensure(connection)
+    second = _ensure(
+        connection,
+        asset_sha256="b" * 64,
+        origin=ORIGIN_LEGACY,
+        data={"legacy": True},
+        created_at="2026-06-01T00:00:00+00:00",
+    )
+
+    assert UUID(first.content_id).version == 4
+    assert second.content_id == first.content_id
+    assert second.created_at == _NOW
+    assert second.asset_sha256 == "a" * 64
+    assert second.origin == ORIGIN_GENERATION
+    assert second.data == {"run_id": "run-1"}
+
+
+def test_ensure_content_gives_identical_bytes_on_two_paths_different_ids(
+    connection: Connection,
+) -> None:
+    first = _ensure(connection, data={"video_id": "1"})
+    second = _ensure(connection, _OTHER, data={"video_id": "1"})
+
+    assert first.asset_sha256 == second.asset_sha256
+    assert first.content_id != second.content_id
+    assert first.content_id != first.asset_sha256
+
+
+def test_ensure_content_stores_the_retention_deadline_and_data(
+    connection: Connection,
+) -> None:
+    manifest = _ensure(connection, data={"video_id": "1", "is_aigc": False})
+
+    created = datetime.fromisoformat(manifest.created_at)
+    expires = datetime.fromisoformat(manifest.expires_at)
+    assert expires - created == timedelta(days=MANIFEST_TTL_DAYS)
+    assert manifest.theme == "dating"
+    assert manifest.language == "ru"
+    assert manifest.content_type == "video"
+    assert manifest.profile_id == "dating/profile_1"
+    assert manifest.profile_type == "shorts"
+    assert manifest.method == "generation"
+    assert manifest.path == _PATH
+    assert manifest.data == {"video_id": "1", "is_aigc": False}
+
+
+def test_existing_paths_reports_only_stored_paths(connection: Connection) -> None:
+    _ensure(connection, _OTHER, theme="general", origin=ORIGIN_GENERAL)
+
+    assert existing_paths(connection, [_PATH, _OTHER]) == {_OTHER}
+    assert existing_paths(connection, []) == set()
+
+
+def test_purge_expired_removes_only_manifests_past_the_deadline(
+    connection: Connection,
+) -> None:
+    old = (datetime.now(UTC) - timedelta(days=MANIFEST_TTL_DAYS + 1)).isoformat()
+    _ensure(connection, _PATH, created_at=old)
+    fresh = _ensure(connection, _OTHER, created_at=datetime.now(UTC).isoformat())
+
+    removed = purge_expired(connection)
+
+    assert removed == 1
+    assert existing_paths(connection, [_PATH, _OTHER]) == {_OTHER}
+    assert purge_expired(connection) == 0
+    assert existing_paths(connection, [_PATH, _OTHER]) == {_OTHER}
+    assert fresh.content_id in {
+        str(row["content_id"])
+        for row in connection.execute("SELECT content_id FROM content_manifest").fetchall()
+    }

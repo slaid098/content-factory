@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import importlib
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 
@@ -589,5 +590,136 @@ def test_uniq_target_migration_resets_every_old_uniq_row(tmp_path: Path) -> None
         ).fetchone()
         assert row is not None
         assert tuple(row) == ("manual", 0, 0)
+    finally:
+        connection.close()
+
+
+def test_content_manifest_migration_creates_the_table_and_indexes(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        assert "0023" in applied_versions(connection)
+        assert connection.has_table("content_manifest") is True
+        assert connection.columns("content_manifest") == {
+            "content_id",
+            "path",
+            "asset_sha256",
+            "profile_id",
+            "profile_type",
+            "method",
+            "theme",
+            "language",
+            "content_type",
+            "origin",
+            "created_at",
+            "expires_at",
+            "data",
+        }
+        assert "content_id" in connection.columns("stock_items")
+        indexes = {
+            str(row["name"])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            ).fetchall()
+        }
+    finally:
+        connection.close()
+
+    assert {
+        "idx_stock_items_content_id",
+        "idx_content_manifest_asset_sha256",
+        "idx_content_manifest_profile_id",
+        "idx_content_manifest_created_at",
+        "idx_content_manifest_expires_at",
+    } <= indexes
+
+
+def test_content_manifest_migration_backfills_legacy_stock_once(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        connection.execute(
+            """
+            INSERT INTO stock_items (
+                path, language, niche, profile_id, size, created_at, content_type
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("content/general/ru/a.mp4", "ru", "general", None, 10, "2026-05-01", "video"),
+        )
+        migration = importlib.import_module("content_factory.db.migrations.0023_content_manifest")
+        migration.apply(connection)
+
+        stock = connection.execute(
+            "SELECT content_id FROM stock_items WHERE path = ?",
+            ("content/general/ru/a.mp4",),
+        ).fetchone()
+        manifest = connection.execute(
+            """
+            SELECT content_id, asset_sha256, profile_id, theme, language, content_type,
+                   origin, created_at, expires_at, data
+            FROM content_manifest WHERE path = ?
+            """,
+            ("content/general/ru/a.mp4",),
+        ).fetchone()
+        assert stock is not None and manifest is not None
+        content_id = str(stock["content_id"])
+        assert str(manifest["content_id"]) == content_id
+        assert UUID(content_id).version == 4
+        assert manifest["asset_sha256"] == ""
+        assert manifest["profile_id"] is None
+        assert (manifest["theme"], manifest["language"], manifest["content_type"]) == (
+            "general",
+            "ru",
+            "video",
+        )
+        assert manifest["origin"] == "legacy"
+        assert manifest["data"] == '{"legacy":true}'
+        created = datetime.fromisoformat(str(manifest["created_at"]))
+        expires = datetime.fromisoformat(str(manifest["expires_at"]))
+        assert expires - created == timedelta(days=180)
+
+        migration.apply(connection)
+
+        assert (
+            connection.execute(
+                "SELECT content_id FROM stock_items WHERE path = ?",
+                ("content/general/ru/a.mp4",),
+            ).fetchone()["content_id"]
+            == content_id
+        )
+        assert connection.execute("SELECT COUNT(*) FROM content_manifest").fetchone()[0] == 1
+    finally:
+        connection.close()
+
+
+def test_content_id_is_unique_across_stock_rows(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        connection.execute(
+            """
+            INSERT INTO stock_items (
+                path, language, niche, profile_id, size, created_at, content_type
+            )
+            VALUES (?, ?, ?, NULL, 1, ?, 'video')
+            """,
+            ("content/general/ru/a.mp4", "ru", "general", "2026-05-01"),
+        )
+        connection.execute(
+            """
+            INSERT INTO stock_items (
+                path, language, niche, profile_id, size, created_at, content_type
+            )
+            VALUES (?, ?, ?, NULL, 1, ?, 'video')
+            """,
+            ("content/general/ru/b.mp4", "ru", "general", "2026-05-01"),
+        )
+        connection.execute(
+            "UPDATE stock_items SET content_id = ? WHERE path = ?",
+            ("11111111-1111-4111-8111-111111111111", "content/general/ru/a.mp4"),
+        )
+        with pytest.raises(IntegrityError):
+            connection.execute(
+                "UPDATE stock_items SET content_id = ? WHERE path = ?",
+                ("11111111-1111-4111-8111-111111111111", "content/general/ru/b.mp4"),
+            )
     finally:
         connection.close()

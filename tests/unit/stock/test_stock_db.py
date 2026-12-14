@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from content_factory.db.connection import connect
+from content_factory.db.manifest import ORIGIN_GENERATION, ORIGIN_LEGACY, ensure_content
 from content_factory.db.stock import (
     count_ready,
     delete_uniqueization,
@@ -17,6 +18,7 @@ from content_factory.db.stock import (
     list_available,
     load_uniqueization,
     mark_delivered,
+    move_profile_stock_row,
     prune_missing,
     upsert_item,
     upsert_items,
@@ -78,6 +80,28 @@ def _row(connection: Connection, path: str) -> tuple[object, ...]:
     ).fetchone()
     assert row is not None
     return tuple(row)
+
+
+def _content_id(connection: Connection, path: str) -> str | None:
+    row = connection.execute(
+        "SELECT content_id FROM stock_items WHERE path = ?",
+        (path,),
+    ).fetchone()
+    assert row is not None
+    value = row["content_id"]
+    return None if value is None else str(value)
+
+
+def _manifest(connection: Connection, path: str) -> tuple[object, ...] | None:
+    row = connection.execute(
+        """
+        SELECT content_id, asset_sha256, profile_id, profile_type, method, theme,
+               language, content_type, origin, created_at, expires_at, data
+        FROM content_manifest WHERE path = ?
+        """,
+        (path,),
+    ).fetchone()
+    return None if row is None else tuple(row)
 
 
 def test_upsert_item_inserts_a_row_with_relative_path(connection: Connection) -> None:
@@ -656,5 +680,118 @@ def test_prune_keeps_metadata_of_a_file_the_scan_missed(
         connection.commit()
 
         assert get_uniqueization(connection, path) is not None
+    finally:
+        connection.close()
+
+
+def test_upsert_item_links_the_manifest_identity_once(connection: Connection) -> None:
+    path = "content/dating/ru/manifest.mp4"
+    try:
+        manifest = ensure_content(
+            connection,
+            path,
+            asset_sha256="d" * 64,
+            profile_id="dating/profile_1",
+            profile_type="shorts",
+            method="generation",
+            theme="dating",
+            language="ru",
+            content_type="video",
+            origin=ORIGIN_GENERATION,
+            data={"run_id": "run-1"},
+            created_at=_NOW,
+        )
+
+        upsert_item(connection, _item(path), 42, _NOW)
+        assert _content_id(connection, path) == manifest.content_id
+
+        upsert_item(connection, _item(path, profile_id=None), 43, "2026-06-01T00:00:00+00:00")
+        assert _content_id(connection, path) == manifest.content_id
+    finally:
+        connection.close()
+
+
+def test_upsert_item_never_replaces_a_stored_content_id(connection: Connection) -> None:
+    path = "content/dating/ru/stored.mp4"
+    stored = "11111111-1111-4111-8111-111111111111"
+    try:
+        upsert_item(connection, _item(path), 1, _NOW)
+        connection.execute(
+            "UPDATE stock_items SET content_id = ? WHERE path = ?",
+            (stored, path),
+        )
+        ensure_content(
+            connection,
+            path,
+            asset_sha256="e" * 64,
+            theme="dating",
+            language="ru",
+            content_type="video",
+            origin=ORIGIN_LEGACY,
+            data={"legacy": True},
+            created_at=_NOW,
+        )
+
+        upsert_item(connection, _item(path), 2, "2026-06-01T00:00:00+00:00")
+
+        assert _content_id(connection, path) == stored
+    finally:
+        connection.close()
+
+
+def test_move_profile_stock_row_moves_the_manifest_path_and_keeps_the_id(
+    connection: Connection,
+) -> None:
+    old = "content/dating/ru/a.mp4"
+    new = "content/general/ru/a.mp4"
+    try:
+        manifest = ensure_content(
+            connection,
+            old,
+            asset_sha256="f" * 64,
+            profile_id="dating/profile_1",
+            profile_type="shorts",
+            method="generation",
+            theme="dating",
+            language="ru",
+            content_type="video",
+            origin=ORIGIN_GENERATION,
+            data={"run_id": "run-1"},
+            created_at=_NOW,
+        )
+        upsert_item(connection, _item(old), 1, _NOW)
+
+        move_profile_stock_row(connection, old, new, "general/profile_1")
+
+        assert _content_id(connection, new) == manifest.content_id
+        moved = _manifest(connection, new)
+        assert moved is not None
+        assert moved[0] == manifest.content_id
+        assert _manifest(connection, old) is None
+    finally:
+        connection.close()
+
+
+def test_prune_missing_does_not_delete_manifests(connection: Connection) -> None:
+    path = "content/dating/ru/gone.mp4"
+    try:
+        manifest = ensure_content(
+            connection,
+            path,
+            asset_sha256="g" * 64,
+            theme="dating",
+            language="ru",
+            content_type="video",
+            origin=ORIGIN_LEGACY,
+            data={"legacy": True},
+            created_at=_NOW,
+        )
+        upsert_item(connection, _item(path), 1, _NOW)
+
+        assert prune_missing(connection, set()) == 1
+
+        stored = _manifest(connection, path)
+        assert stored is not None
+        assert stored[0] == manifest.content_id
     finally:
         connection.close()

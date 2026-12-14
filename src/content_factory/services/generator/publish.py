@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import filecmp
 import hashlib
+import json
 import os
 import shutil
 import tempfile
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -24,7 +25,13 @@ from content_factory.constants import (
 )
 from content_factory.db.connection import connect, connect_readonly
 from content_factory.db.errors import DatabaseError
+from content_factory.db.generator_texts import load_text
 from content_factory.db.lock import DELIVERY_LOCK, lock_path, locked
+from content_factory.db.manifest import (
+    ORIGIN_GENERATION,
+    ORIGIN_UNIQUEIZATION,
+    ensure_content,
+)
 from content_factory.db.stock import upsert_uniqueization
 from content_factory.db.uniq import COMPLETED, read_claim_by_item
 from content_factory.db.uniq_qc import PASSED as QC_PASSED
@@ -33,6 +40,7 @@ from content_factory.exceptions.errors import LockError
 from content_factory.exceptions.generator import GeneratorError
 from content_factory.schemas.generator.queue import QueueItem
 from content_factory.schemas.generator.uniq import UniqResult, supports_schema_version
+from content_factory.schemas.profiles.registry import content_type_of
 from content_factory.schemas.stock.uniqueization import (
     StockUniqueization,
     Uniqueization,
@@ -43,6 +51,7 @@ from content_factory.services.generator.profiles import _Profile, profile_niche
 if TYPE_CHECKING:
     from content_factory.db.uniq import UniqClaim
     from content_factory.db.uniq_qc import UniqQc
+    from content_factory.schemas.database.port import Connection, Row
 
 _STOCK_FILE_MODE = 0o644
 _UNIQ_PRODUCER = "uniq"
@@ -62,12 +71,20 @@ def publish_copy(profile: _Profile, item: QueueItem, final: Path, data_root: Pat
     A uniq item keeps the validated result of its claim in the operational
     database. The media link and the metadata row are committed under the
     delivery lock, so a concurrent delivery either sees both or neither. Items
-    of other producers keep the previous publication path unchanged.
+    of other producers keep the previous publication path unchanged. Every
+    item gets a manifest after its final file appears; the generation row
+    names the run, the card and the accepted text when they are known.
     """
     if item.producer != _UNIQ_PRODUCER:
-        return publish_stock(profile, final, data_root)
+        return publish_stock(profile, final, data_root, item=item)
     uniqueization = _claim_uniqueization(item, data_root)
-    return publish_stock(profile, final, data_root, uniqueization=uniqueization)
+    return publish_stock(
+        profile,
+        final,
+        data_root,
+        uniqueization=uniqueization,
+        item=item,
+    )
 
 
 def publish_stock(
@@ -76,6 +93,7 @@ def publish_stock(
     data_root: Path,
     *,
     uniqueization: Uniqueization | None = None,
+    item: QueueItem | None = None,
 ) -> Path:
     """Publish one final video into ``content/<niche>/<language>/``.
 
@@ -91,18 +109,19 @@ def publish_stock(
     destination must stay inside the stock root, so a malformed profile cannot
     write anywhere else.
 
-    With *uniqueization* the media link and the metadata row of the stock path
-    are committed while the delivery lock is held. The row keeps the first
-    ``created_at`` and the deterministic ``copy_id`` of the logical copy, so a
-    repeated publication of the same content changes nothing.
+    With *uniqueization* the media link, the metadata row and the manifest of
+    the stock path are committed while the delivery lock is held. The row keeps
+    the first ``created_at`` and the deterministic ``copy_id`` of the logical
+    copy, so a repeated publication of the same content changes nothing.
 
     Args:
         profile: Profile that produced the video; an empty niche falls back
             to the profile category.
         final: Finished mp4 inside the run ``final`` directory.
         data_root: Root ``app_data`` directory.
-        uniqueization: Engine identity of a uniq copy, or ``None`` for legacy
-            stock that gets no metadata and no sidecar block.
+        uniqueization: Engine identity of a uniq copy, or ``None`` for stock
+            that gets its generation provenance.
+        item: Journal row of the published item when the caller has one.
 
     Returns:
         Path of the published stock file.
@@ -111,13 +130,19 @@ def publish_stock(
         GeneratorError: The niche or language is invalid, the destination
             escapes the stock root, the stock file has different content, the
             destination cannot be created, neither linking nor copying
-            succeeded, or the uniqueization metadata cannot be stored.
+            succeeded, or the manifest cannot be stored.
     """
     destination = _stock_path(profile, final.name, data_root)
-    if uniqueization is None:
-        _place(final, destination)
+    if uniqueization is not None:
+        _publish_with_metadata(profile, final, destination, data_root, uniqueization)
         return destination
-    _publish_with_metadata(final, destination, data_root, uniqueization)
+    placed = _place(final, destination)
+    try:
+        _record_generation(profile, final, destination, data_root, item)
+    except GeneratorError:
+        if placed.created:
+            _remove_if_same(destination, placed.stat)
+        raise
     return destination
 
 
@@ -135,6 +160,9 @@ def publish_photo(profile: _Profile, final: Path, data_root: Path) -> Path:
     while it is still the inode this call created, so a file replaced by
     someone else is never deleted. The source files stay in ``generated/``.
 
+    After both files appear, the photo gets a manifest with the hash of its
+    text sidecar and the generation parameters that are actually available.
+
     Args:
         profile: Profile that produced the photo.
         final: Finished JPEG inside the run ``final`` directory.
@@ -146,7 +174,8 @@ def publish_photo(profile: _Profile, final: Path, data_root: Path) -> Path:
     Raises:
         GeneratorError: The sidecar is missing, the niche or language is
             invalid, a destination escapes the stock root or holds different
-            content, or either file cannot be linked or copied.
+            content, either file cannot be linked or copied, or the manifest
+            cannot be stored.
     """
     sidecar = final.with_suffix(".json")
     if not sidecar.is_file():
@@ -155,8 +184,16 @@ def publish_photo(profile: _Profile, final: Path, data_root: Path) -> Path:
     sidecar_destination = _stock_path(profile, sidecar.name, data_root)
     sidecar_placed = _place(sidecar, sidecar_destination)
     try:
-        _place(final, destination)
+        photo_placed = _place(final, destination)
     except GeneratorError:
+        if sidecar_placed.created:
+            _remove_if_same(sidecar_destination, sidecar_placed.stat)
+        raise
+    try:
+        _record_photo(profile, final, destination, data_root)
+    except GeneratorError:
+        if photo_placed.created:
+            _remove_if_same(destination, photo_placed.stat)
         if sidecar_placed.created:
             _remove_if_same(sidecar_destination, sidecar_placed.stat)
         raise
@@ -164,25 +201,28 @@ def publish_photo(profile: _Profile, final: Path, data_root: Path) -> Path:
 
 
 def _publish_with_metadata(
+    profile: _Profile,
     final: Path,
     destination: Path,
     data_root: Path,
     uniqueization: Uniqueization,
 ) -> None:
-    """Place the media and commit its metadata under the delivery lock."""
+    """Place the media and commit its metadata and manifest under the lock."""
     relative = _relative_stock_path(destination, data_root)
+    created_at = datetime.now(UTC).isoformat()
+    copy_sha256 = _sha256_file(final)
     record = StockUniqueization(
         path=relative,
         copy_id=uniqueization.copy_id,
         source_sha256=uniqueization.source_sha256,
         copy_index=uniqueization.copy_index,
-        copy_sha256=_sha256_file(final),
+        copy_sha256=copy_sha256,
         engine_version=uniqueization.engine_version,
         recipe_version=uniqueization.recipe_version,
         seed=uniqueization.seed,
         effects=uniqueization.effects,
         qc=uniqueization.qc,
-        created_at=datetime.now(UTC).isoformat(),
+        created_at=created_at,
     )
     try:
         with locked(lock_path(data_root / DB_DIR, DELIVERY_LOCK)):
@@ -191,15 +231,225 @@ def _publish_with_metadata(
                 connection = connect(data_root / DB_DIR / DB_FILENAME)
                 try:
                     upsert_uniqueization(connection, record)
+                    ensure_content(
+                        connection,
+                        relative,
+                        asset_sha256=copy_sha256,
+                        profile_id=profile.name,
+                        profile_type=profile.profile_type.value,
+                        method=profile.method.value,
+                        theme=profile_niche(profile),
+                        language=profile.language,
+                        content_type=content_type_of(profile.profile_type).value,
+                        origin=ORIGIN_UNIQUEIZATION,
+                        data=_uniqueization_data(profile, uniqueization, copy_sha256),
+                        created_at=created_at,
+                    )
                     connection.commit()
                 finally:
                     connection.close()
             except (DatabaseError, OSError) as ex:
                 if placed.created:
                     _remove_if_same(destination, placed.stat)
-                raise GeneratorError(_metadata_error(destination)) from ex
+                raise GeneratorError(_manifest_error(destination)) from ex
     except LockError as ex:
-        raise GeneratorError(_metadata_error(destination)) from ex
+        raise GeneratorError(_manifest_error(destination)) from ex
+
+
+def _record_generation(
+    profile: _Profile,
+    final: Path,
+    destination: Path,
+    data_root: Path,
+    item: QueueItem | None,
+) -> None:
+    """Write the generation manifest of a published final file."""
+    relative = _relative_stock_path(destination, data_root)
+    try:
+        connection = connect(data_root / DB_DIR / DB_FILENAME)
+        try:
+            data = _generation_data(connection, final, item)
+            ensure_content(
+                connection,
+                relative,
+                asset_sha256=_sha256_file(destination),
+                profile_id=profile.name,
+                profile_type=profile.profile_type.value,
+                method=profile.method.value,
+                theme=profile_niche(profile),
+                language=profile.language,
+                content_type=content_type_of(profile.profile_type).value,
+                origin=ORIGIN_GENERATION,
+                data=data,
+                created_at=datetime.now(UTC).isoformat(),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+    except (DatabaseError, OSError) as ex:
+        raise GeneratorError(_manifest_error(destination)) from ex
+
+
+def _record_photo(
+    profile: _Profile,
+    final: Path,
+    destination: Path,
+    data_root: Path,
+) -> None:
+    """Write the photo manifest with its sidecar hash and known parameters."""
+    relative = _relative_stock_path(destination, data_root)
+    sidecar = destination.with_suffix(".json")
+    try:
+        sidecar_sha256 = _sha256_file(sidecar)
+        connection = connect(data_root / DB_DIR / DB_FILENAME)
+        try:
+            data = _generation_data(connection, final, None)
+            data["sidecar_sha256"] = sidecar_sha256
+            if profile.width > 0:
+                data["width"] = profile.width
+            if profile.height > 0:
+                data["height"] = profile.height
+            ensure_content(
+                connection,
+                relative,
+                asset_sha256=_sha256_file(destination),
+                profile_id=profile.name,
+                profile_type=profile.profile_type.value,
+                method=profile.method.value,
+                theme=profile_niche(profile),
+                language=profile.language,
+                content_type=content_type_of(profile.profile_type).value,
+                origin=ORIGIN_GENERATION,
+                data=data,
+                created_at=datetime.now(UTC).isoformat(),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+    except (DatabaseError, OSError) as ex:
+        raise GeneratorError(_manifest_error(destination)) from ex
+
+
+def _uniqueization_data(
+    profile: _Profile,
+    uniqueization: Uniqueization,
+    copy_sha256: str,
+) -> dict[str, object]:
+    """Build the provenance document of a published uniq copy."""
+    return {
+        "copy_id": uniqueization.copy_id,
+        "copy_index": uniqueization.copy_index,
+        "source_sha256": uniqueization.source_sha256,
+        "copy_sha256": copy_sha256,
+        "engine_profile": profile.engine_profile,
+        "engine_version": uniqueization.engine_version,
+        "recipe_version": uniqueization.recipe_version,
+        "seed": uniqueization.seed,
+        "effects": uniqueization.effects,
+        "qc": uniqueization.qc,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class _RunRef:
+    """Run, profile and file that produced a final media file."""
+
+    run_id: str | None
+    profile: str | None
+    file: str
+
+
+def _generation_data(
+    connection: Connection,
+    final: Path,
+    item: QueueItem | None,
+) -> dict[str, object]:
+    """Build the generation provenance that is actually available.
+
+    The journal row and the accepted text row are added when the item or the
+    run meta sidecar identifies them. Missing values are omitted instead of
+    invented: a direct publication without a run still gets a manifest with
+    its file name.
+    """
+    meta = _run_meta(final)
+    ref = _run_ref(item, meta, final)
+    data: dict[str, object] = {"file": ref.file}
+    if ref.run_id is not None:
+        data["run_id"] = ref.run_id
+    row = _journal_row(connection, ref)
+    if row is not None:
+        if row["look_id"] is not None:
+            data["look_id"] = str(row["look_id"])
+        if row["seed"] is not None:
+            data["seed"] = int(row["seed"])
+        if row["prompt_id"] is not None:
+            data["prompt_id"] = str(row["prompt_id"])
+    provenance = _text_provenance(connection, ref)
+    if provenance is None and meta is not None:
+        provenance = meta
+    if provenance is not None:
+        data["text_provenance"] = provenance
+    return data
+
+
+def _journal_row(connection: Connection, ref: _RunRef) -> Row | None:
+    """Read the journal identity of a run item when all its keys are known."""
+    if ref.run_id is None or ref.profile is None:
+        return None
+    return connection.execute(
+        """
+        SELECT look_id, seed, prompt_id FROM generator_items
+        WHERE run_id = ? AND profile = ? AND file = ?
+        """,
+        (ref.run_id, ref.profile, ref.file),
+    ).fetchone()
+
+
+def _text_provenance(connection: Connection, ref: _RunRef) -> dict[str, object] | None:
+    """Read the accepted text row of a run item when it exists."""
+    if ref.run_id is None or ref.profile is None:
+        return None
+    stored = load_text(connection, ref.run_id, ref.profile, ref.file)
+    return None if stored is None else dict(asdict(stored))
+
+
+def _run_ref(
+    item: QueueItem | None,
+    meta: dict[str, object] | None,
+    final: Path,
+) -> _RunRef:
+    """Resolve the run identity from the journal item or the meta sidecar."""
+    if item is not None:
+        return _RunRef(item.run_id, item.profile, item.file)
+    if meta is None:
+        return _RunRef(None, None, final.name)
+    run_id = meta.get("run_id")
+    profile = meta.get("profile")
+    file = meta.get("file")
+    return _RunRef(
+        None if run_id is None else str(run_id),
+        None if profile is None else str(profile),
+        final.name if file is None else str(file),
+    )
+
+
+def _run_meta(final: Path) -> dict[str, object] | None:
+    """Read the text provenance sidecar of a final file when it exists."""
+    if final.parent.name != "final":
+        return None
+    path = final.parent.parent / "text" / f"{final.stem}.meta.json"
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return {str(key): value for key, value in parsed.items()}
+
+
+def _manifest_error(destination: Path) -> str:
+    """Return the user-facing text of a failed manifest write."""
+    return f"не удалось записать манифест контента: {destination}"
 
 
 def _withdraw_qc_pass(db_path: Path, claim: UniqClaim, reason: str) -> GeneratorError:

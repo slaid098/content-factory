@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import pytest
 from tests.unit.common.delivery_helpers import touch_mp4, touch_photo
 
 from content_factory.constants import CONTENT_DIR
+from content_factory.db.connection import connect
+from content_factory.db.manifest import ORIGIN_GENERATION, ensure_content
 from content_factory.services.stock import sync_stock
 
 
@@ -42,6 +47,26 @@ def _stock_types(data_dir: Path) -> list[tuple[str, str]]:
             "SELECT path, content_type FROM stock_items ORDER BY path"
         ).fetchall()
     return [(str(row[0]), str(row[1])) for row in rows]
+
+
+def _content_ids(data_dir: Path) -> dict[str, str | None]:
+    with sqlite3.connect(data_dir / "db" / "db.sqlite3") as connection:
+        rows = connection.execute(
+            "SELECT path, content_id FROM stock_items ORDER BY path"
+        ).fetchall()
+    return {str(row[0]): None if row[1] is None else str(row[1]) for row in rows}
+
+
+def _manifests(data_dir: Path) -> dict[str, tuple[object, ...]]:
+    with sqlite3.connect(data_dir / "db" / "db.sqlite3") as connection:
+        rows = connection.execute(
+            """
+            SELECT path, content_id, asset_sha256, profile_id, theme, language,
+                   content_type, origin, created_at, expires_at, data
+            FROM content_manifest ORDER BY path
+            """
+        ).fetchall()
+    return {str(row[0]): tuple(row[1:]) for row in rows}
 
 
 def test_sync_stock_stores_relative_paths_and_is_idempotent(tmp_path: Path) -> None:
@@ -161,3 +186,71 @@ def test_sync_stock_skips_a_photo_with_a_broken_sidecar(
     assert [record["level"].name for record in records] == ["WARNING"]
     assert records[0]["extra"]["path"] == str(sidecar)
     assert "{not json" not in records[0]["message"]
+
+
+def test_sync_stock_creates_one_stable_legacy_manifest_per_file(tmp_path: Path) -> None:
+    first = touch_mp4(tmp_path / CONTENT_DIR / "general" / "ru" / "a.mp4", b"same")
+    second = touch_mp4(tmp_path / CONTENT_DIR / "general" / "ru" / "b.mp4", b"same")
+    touch_photo(tmp_path / CONTENT_DIR / "dating" / "ru" / "photo.jpg", b"photo", text="Текст")
+
+    assert sync_stock(tmp_path) == 3
+    ids = _content_ids(tmp_path)
+    manifests = _manifests(tmp_path)
+
+    assert ids == {path: manifest[0] for path, manifest in manifests.items()}
+    assert ids["content/general/ru/a.mp4"] != ids["content/general/ru/b.mp4"]
+    assert UUID(str(ids["content/general/ru/a.mp4"])).version == 4
+
+    video = manifests["content/general/ru/a.mp4"]
+    assert video[1] == hashlib.sha256(b"same").hexdigest()
+    assert video[2] is None
+    assert (video[3], video[4], video[5], video[6]) == (
+        "general",
+        "ru",
+        "video",
+        "legacy",
+    )
+    created = datetime.fromisoformat(str(video[7]))
+    expires = datetime.fromisoformat(str(video[8]))
+    assert expires - created == timedelta(days=180)
+    assert video[9] == '{"legacy":true}'
+
+    photo = manifests["content/dating/ru/photo.jpg"]
+    assert (photo[3], photo[4], photo[5]) == ("dating", "ru", "photo")
+    assert first.is_file() and second.is_file()
+
+    assert sync_stock(tmp_path) == 3
+    assert _content_ids(tmp_path) == ids
+    assert _manifests(tmp_path) == manifests
+
+
+def test_sync_stock_keeps_a_published_manifest_and_its_identity(tmp_path: Path) -> None:
+    relative = "content/dating/ru/a.mp4"
+    touch_mp4(tmp_path / CONTENT_DIR / "dating" / "ru" / "a.mp4", b"video")
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        manifest = ensure_content(
+            connection,
+            relative,
+            asset_sha256=hashlib.sha256(b"video").hexdigest(),
+            profile_id="dating/profile_1",
+            profile_type="shorts",
+            method="generation",
+            theme="dating",
+            language="ru",
+            content_type="video",
+            origin=ORIGIN_GENERATION,
+            data={"run_id": "run-1"},
+            created_at="2026-05-01T12:00:00+00:00",
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    assert sync_stock(tmp_path) == 1
+
+    assert _content_ids(tmp_path)[relative] == manifest.content_id
+    stored = _manifests(tmp_path)[relative]
+    assert stored[0] == manifest.content_id
+    assert stored[6] == "generation"
+    assert stored[9] == '{"run_id":"run-1"}'
