@@ -535,6 +535,22 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/generator/resume.py"
 reason = "адаптер восстановления: читает журнал через db-репозитории, ORM-моделей нет"
 
+# queue_lane.py — деталь входа service.py: он связывает переходы
+# generator_runs и настройки шага в один тик. Это функции-репозитории, а не
+# ORM-модели; перенос в db/ привязал бы линию к одному шагу.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/generator/queue_lane.py"
+reason = "композиция линии для входа service.py: generator_runs и настройки шага через порт, ORM-моделей нет"
+
+# resume_report.py собирает run.json восстановленного рана из строк журнала.
+# Он выделен из resume.py ради лимита файла; доступ к базе — то же чтение
+# журнала, ORM-моделей нет.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/generator/resume_report.py"
+reason = "сборка run.json из строк журнала, выделена из resume.py; db-порт, ORM-моделей нет"
+
 # text_report.py — чистый слой отчёта: БД читает операторский CLI
 # scripts/text_report.py. Граф достижимости намеренно не считает CLI входом
 # капсулы, поэтому модуль выглядит недостижимым, хотя он не мёртв и покрыт
