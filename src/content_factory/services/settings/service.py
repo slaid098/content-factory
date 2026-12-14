@@ -27,9 +27,12 @@ from content_factory.services.settings.document import (
     dump_document,
     load_document,
     read_bytes,
-    settings_path,
     write_with_backup,
 )
+
+# Explicit re-export for the capsule door: the profiles backfill resolves the
+# runtime settings path through this public entry instead of an inner module.
+from content_factory.services.settings.document import settings_path as settings_path
 from content_factory.services.settings.slice import (
     apply_payload,
     editable_keys_missing,

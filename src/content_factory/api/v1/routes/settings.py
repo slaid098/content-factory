@@ -12,13 +12,13 @@ from loguru import logger
 from content_factory.api.v1.routes.content import require_delivery_token
 from content_factory.config.settings import Settings, load_generator_settings
 from content_factory.constants import LANGUAGE_CODE_RE, NICHE_CODE_RE
-from content_factory.db.errors import DatabaseError
 from content_factory.exceptions.errors import (
     CatalogConflictError,
     CatalogError,
     CatalogNotFoundError,
     CatalogValidationError,
     ConfigError,
+    DatabaseError,
     SettingsValidationError,
     SettingsWriteError,
 )

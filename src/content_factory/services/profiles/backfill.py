@@ -17,7 +17,6 @@ refreshes profile rows.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 
 from content_factory.config.runtime import load_runtime_config
@@ -25,31 +24,10 @@ from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR, languag
 from content_factory.db.connection import connect
 from content_factory.db.profiles import insert_language
 from content_factory.exceptions.generator import ProfileError
+from content_factory.schemas.profiles.backfill import BackfillResult, BackfillSkip
 from content_factory.schemas.profiles.registry import LanguageEntry
 from content_factory.services.profiles.registry import index_profile
-from content_factory.services.settings.document import settings_path
-
-
-@dataclass(frozen=True, slots=True)
-class BackfillSkip:
-    """One profile that stayed out of the registry and the reason why."""
-
-    profile_id: str
-    reason: str
-
-
-@dataclass(frozen=True, slots=True)
-class BackfillResult:
-    """What one backfill run changed or refused to index."""
-
-    indexed: tuple[str, ...]
-    skipped: tuple[BackfillSkip, ...]
-    added_languages: tuple[str, ...]
-
-    @property
-    def changed(self) -> bool:
-        """Return whether the run wrote at least one row."""
-        return bool(self.indexed or self.added_languages)
+from content_factory.services.settings import settings_path
 
 
 def backfill_registry(data_dir: Path) -> BackfillResult:
@@ -121,4 +99,4 @@ def _yaml_profile_ids(data_dir: Path) -> tuple[str, ...]:
     return tuple(ids)
 
 
-__all__ = ["BackfillResult", "BackfillSkip", "backfill_registry"]
+__all__ = ["backfill_registry"]

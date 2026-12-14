@@ -24,9 +24,9 @@ import yaml
 from loguru import logger
 
 from content_factory.constants import PROFILES_DIR
-from content_factory.db.errors import DatabaseError
 from content_factory.exceptions.errors import (
     CatalogValidationError,
+    DatabaseError,
     ProfileExistsError,
     ProfileStorageError,
     ProfileValidationError,

@@ -369,6 +369,11 @@ check_id = "dead_module"
 path = "src/content_factory/db/migrations/0025_asset_id.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
 
+[[tool.audit.ignore]]
+check_id = "dead_module"
+path = "src/content_factory/db/migrations/0026_profile_registry.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
 # Producer теневого прогона — адаптер внешнего движка, как и UniqProducer:
 # источники и публикация идут через db-порт (connection/sources), ORM-моделей
 # в капсуле нет. Вынести доступ в отдельный repository ради проверки значило
@@ -385,6 +390,23 @@ reason = "адаптер shadow-прогона: чтение sources и connecti
 check_id = "orm_in_core"
 path = "src/content_factory/services/steps/pause.py"
 reason = "адаптер паузы шага: settings/state через db-порт, ORM-моделей нет"
+
+# registry.py — адаптер реестра профилей: YAML и контракт читает капсула, а
+# строки реестра и каталогов пишет через db.profiles и единую фабрику
+# db.connection. ORM-моделей и обхода слоя здесь нет; оркестратор капсулы —
+# service.py, он же вызывает этот адаптер.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/profiles/registry.py"
+reason = "адаптер реестра: db.profiles и db.connection — порт БД, ORM-моделей нет"
+
+# backfill.py — разовый перенос legacy-настроек и YAML в реестр: читает
+# runtime-конфиг и пишет строки каталога через db.profiles. Это адаптер
+# миграции, а не доменное ядро с ORM-моделями.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/profiles/backfill.py"
+reason = "разовый backfill каталога через db.profiles, ORM-моделей нет"
 
 # TextOutcome и WrittenText — результаты текстового шага, а не DTO схемы:
 # они держат приватную разобранную карточку _Overlay и вердикт Jade. Перенос
