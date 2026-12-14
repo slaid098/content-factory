@@ -26,12 +26,13 @@ from content_factory.db.lock import (
     try_acquire,
 )
 from content_factory.flows.schedule.flow import scheduled_run
-from content_factory.flows.uniq_batch.batch import run_batch, supersede_retry_runs
+from content_factory.flows.uniq_batch.batch import run_batch
 from content_factory.flows.uniq_batch.prepare import (
     _UniqProfile,
     load_profiles,
     scheduled_uniq,
 )
+from content_factory.flows.uniq_batch.retry_sweep import supersede_retry_runs
 from content_factory.schemas.generator.uniq_batch import BatchKind, UniqBatchOutcome
 from content_factory.schemas.steps.settings import StepSettings, TickOutcome
 from content_factory.services.generator import validate_count

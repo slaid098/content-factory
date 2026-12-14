@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -21,8 +22,13 @@ from content_factory.db.lock import GENERATOR_LOCK, lock_path, try_acquire
 from content_factory.db.run_journal import RunJournalWriter
 from content_factory.exceptions.generator import GeneratorBusyError, ProfileError
 from content_factory.schemas.content.delivery import ContentType
-from content_factory.schemas.generator.pipeline import PipelineContext, RecipeProfile
-from content_factory.schemas.generator.run import RunStatus
+from content_factory.schemas.generator.pipeline import (
+    Layer,
+    PipelineContext,
+    PipelineResult,
+    RecipeProfile,
+)
+from content_factory.schemas.generator.run import RunStatus, final_status
 from content_factory.services import production
 from content_factory.services.generator import (
     VastProvider,
@@ -106,6 +112,31 @@ def _run_group(
         if journal is not None:
             journal.finish_run(run_id, "failed", str(ex))
         raise
+    generated, failed, retry = _write_group_reports(
+        profiles,
+        layers,
+        context,
+        result,
+        settings,
+        run_id,
+    )
+    if journal is not None:
+        journal.finish_run(
+            run_id,
+            final_status(failed=bool(failed), retry=bool(retry)).value,
+        )
+    return run_id, generated, failed, retry
+
+
+def _write_group_reports(
+    profiles: tuple[RecipeProfile, ...],
+    layers: Sequence[Layer],
+    context: PipelineContext,
+    result: PipelineResult,
+    settings: GeneratorSettings,
+    run_id: str,
+) -> tuple[int, int, int]:
+    """Write one report per profile and count its item outcomes."""
     generated = failed = retry = 0
     for profile in profiles:
         report = production.build_report(profile, layers, context, result)
@@ -119,16 +150,7 @@ def _run_group(
         generated += report.totals.generated
         failed += report.totals.failed
         retry += sum(1 for item in report.items if item.status is RunStatus.RETRY)
-    if journal is not None:
-        status = (
-            generator_runs.FAILED
-            if failed
-            else generator_runs.RETRY
-            if retry
-            else generator_runs.DONE
-        )
-        journal.finish_run(run_id, status)
-    return run_id, generated, failed, retry
+    return generated, failed, retry
 
 
 @flow(name="generate_batch")

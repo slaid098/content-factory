@@ -11,7 +11,6 @@ from __future__ import annotations
 import random
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -31,15 +30,7 @@ from content_factory.exceptions.generator import (
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.generator.journal import JournalPlanItem
 from content_factory.schemas.generator.pipeline import Layer, PipelineContext
-from content_factory.schemas.generator.run import (
-    RunItem,
-    RunOutcome,
-    RunReport,
-    RunServer,
-    RunStatus,
-    RunStep,
-    RunTotals,
-)
+from content_factory.schemas.generator.run import RunOutcome, final_status
 from content_factory.schemas.generator.server import ServerConnection, ServerInfo
 from content_factory.schemas.profiles.registry import PipelineBlock
 from content_factory.services import production
@@ -54,8 +45,8 @@ from content_factory.services.generator.profiles import (
     load_profile,
     profile_slug,
 )
-from content_factory.services.generator.report import _write_report
 from content_factory.services.generator.resume_local import resume_local
+from content_factory.services.generator.resume_report import _write_reports
 from content_factory.services.generator.vast import (
     VastSession,
     destroy_verified,
@@ -186,7 +177,10 @@ def _resume_one(
         )
         rows = generator_runs.list_items(connection, run.run_id)
         _write_reports(connection, run, loaded, rows, settings)
-        status = _status(rows)
+        status = final_status(
+            failed=any(row.status == generator_runs.ITEM_FAILED for row in rows),
+            retry=any(row.status == generator_runs.RETRY for row in rows),
+        ).value
         journal.finish_run(run.run_id, status)
         logger.bind(run_id=run.run_id, status=status, items=len(rows)).info(
             "Ран генератора восстановлен"
@@ -822,141 +816,6 @@ def _destroy_run_servers(
             continue
         generator_servers.mark_destroyed(connection, row.id, now_iso())
         connection.commit()
-
-
-def _write_reports(
-    connection: Connection,
-    run: generator_runs.GeneratorRunRow,
-    loaded: Sequence[_Profile],
-    rows: Sequence[generator_runs.GeneratorItemRow],
-    settings: GeneratorSettings,
-    force_failed: bool = False,
-) -> None:
-    """Rebuild ``run.json`` of every profile from the journal rows."""
-    for profile in loaded:
-        own = [row for row in rows if row.profile == profile.name]
-        run_dir = profile_run_dir(
-            settings.output_dir, profile.language, profile_slug(profile), run.run_id
-        )
-        server = _server_block(connection, run, profile.name)
-        report = _report(run, profile, own, server, profile.production, run_dir, force_failed)
-        _write_report(run_dir, report)
-
-
-def _report(
-    run: generator_runs.GeneratorRunRow,
-    profile: _Profile,
-    rows: Sequence[generator_runs.GeneratorItemRow],
-    server: RunServer | None,
-    recipe: Sequence[Layer],
-    run_dir: Path,
-    force_failed: bool = False,
-) -> RunReport:
-    """Build the generation report of one profile from journal rows."""
-    items = [_run_item(profile, row, recipe) for row in rows]
-    done = [row for row in rows if row.status in generator_runs.GENERATION_DONE_STATUSES]
-    failed = [row for row in rows if row.status == generator_runs.ITEM_FAILED]
-    retry = [row for row in rows if row.status == generator_runs.RETRY]
-    source_dir = run_dir / _SOURCE_DIR
-    size = sum(path.stat().st_size for row in done if (path := source_dir / row.file).is_file())
-    if force_failed or failed:
-        status = RunStatus.FAILED
-    elif retry:
-        status = RunStatus.RETRY
-    else:
-        status = RunStatus.DONE
-    return RunReport(
-        run_id=run.run_id,
-        started_at=start_moment(run.started_at),
-        finished_at=datetime.now(UTC),
-        status=status,
-        profiles=[profile.name],
-        count=run.count,
-        production=[
-            RunStep(
-                producer=layer.producer,
-                type=ContentType(layer.output.value),
-                qa=list(layer.checks),
-            )
-            for layer in recipe
-        ],
-        server=server,
-        items=items,
-        totals=RunTotals(generated=len(done), failed=len(failed), bytes=size),
-    )
-
-
-def _run_item(
-    profile: _Profile,
-    row: generator_runs.GeneratorItemRow,
-    recipe: Sequence[Layer],
-) -> RunItem:
-    """Build one report item from its journal row."""
-    layer = next(
-        (
-            entry
-            for entry in recipe
-            if entry.producer == row.producer and entry.output.value == row.type
-        ),
-        None,
-    )
-    return RunItem(
-        file=row.file,
-        profile=profile.name,
-        look_id=row.look_id,
-        seed=row.seed,
-        frames=row.frames,
-        status=_item_status(row.status, row.producer),
-        error=row.error,
-        producer=row.producer,
-        type=ContentType(row.type),
-        qa=list(layer.checks) if layer is not None else [],
-    )
-
-
-def _server_block(
-    connection: Connection,
-    run: generator_runs.GeneratorRunRow,
-    profile: str,
-) -> RunServer | None:
-    """Return the server block of the profile's first row that names a contract."""
-    for row in generator_servers.list_for_run(connection, run.run_id):
-        if row.profile != profile or row.contract_id is None:
-            continue
-        return RunServer(
-            contract_id=row.contract_id,
-            ip=row.ip,
-            gpu=row.gpu,
-            image=row.image,
-            cost_per_hour=row.cost_per_hour,
-        )
-    return None
-
-
-def _item_status(status: str, producer: str) -> RunStatus:
-    """Map a journal item status to the generation report status."""
-    if status == generator_runs.DOWNLOADED and producer in ("script", "card"):
-        return RunStatus.DOWNLOADED
-    if status in generator_runs.GENERATION_DONE_STATUSES:
-        return RunStatus.DONE
-    if status == generator_runs.ITEM_FAILED:
-        return RunStatus.FAILED
-    if status == generator_runs.RETRY:
-        return RunStatus.RETRY
-    return RunStatus.RUNNING
-
-
-def _status(rows: Sequence[generator_runs.GeneratorItemRow]) -> str:
-    """Return the run status implied by its items.
-
-    A retry item is unfinished work, not a failure: the next tick resumes it.
-    Only a real failure closes the run as ``failed``.
-    """
-    if any(row.status == generator_runs.ITEM_FAILED for row in rows):
-        return generator_runs.FAILED
-    if any(row.status == generator_runs.RETRY for row in rows):
-        return generator_runs.RETRY
-    return generator_runs.DONE
 
 
 def _outcome(

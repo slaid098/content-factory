@@ -34,6 +34,19 @@ class RunStatus(StrEnum):
     DRY_RUN = "dry_run"
 
 
+def final_status(*, failed: bool, retry: bool) -> RunStatus:
+    """Return the terminal status of a non-dry run.
+
+    A real failure wins over a retry, and a retry wins over done: an item that
+    waits for the next tick keeps the run unfinished, not successful.
+    """
+    if failed:
+        return RunStatus.FAILED
+    if retry:
+        return RunStatus.RETRY
+    return RunStatus.DONE
+
+
 @dataclass(frozen=True, slots=True)
 class RunOutcome:
     """Result of resuming one run from its journal."""
