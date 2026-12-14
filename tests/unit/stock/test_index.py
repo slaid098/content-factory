@@ -17,7 +17,7 @@ from content_factory.constants import CONTENT_DIR
 from content_factory.db.connection import connect
 from content_factory.db.manifest import (
     ORIGIN_GENERATION,
-    ensure_content,
+    ensure_asset,
     purge_expired,
 )
 from content_factory.services.stock import sync_stock
@@ -53,11 +53,9 @@ def _stock_types(data_dir: Path) -> list[tuple[str, str]]:
     return [(str(row[0]), str(row[1])) for row in rows]
 
 
-def _content_ids(data_dir: Path) -> dict[str, str | None]:
+def _asset_ids(data_dir: Path) -> dict[str, str | None]:
     with sqlite3.connect(data_dir / "db" / "db.sqlite3") as connection:
-        rows = connection.execute(
-            "SELECT path, content_id FROM stock_items ORDER BY path"
-        ).fetchall()
+        rows = connection.execute("SELECT path, asset_id FROM stock_items ORDER BY path").fetchall()
     return {str(row[0]): None if row[1] is None else str(row[1]) for row in rows}
 
 
@@ -65,7 +63,7 @@ def _manifests(data_dir: Path) -> dict[str, tuple[object, ...]]:
     with sqlite3.connect(data_dir / "db" / "db.sqlite3") as connection:
         rows = connection.execute(
             """
-            SELECT path, content_id, asset_sha256, profile_id, theme, language,
+            SELECT path, asset_id, asset_sha256, profile_id, theme, language,
                    content_type, origin, created_at, expires_at, data
             FROM content_manifest ORDER BY path
             """
@@ -198,7 +196,7 @@ def test_sync_stock_creates_one_stable_legacy_manifest_per_file(tmp_path: Path) 
     touch_photo(tmp_path / CONTENT_DIR / "dating" / "ru" / "photo.jpg", b"photo", text="Текст")
 
     assert sync_stock(tmp_path) == 3
-    ids = _content_ids(tmp_path)
+    ids = _asset_ids(tmp_path)
     manifests = _manifests(tmp_path)
 
     assert ids == {path: manifest[0] for path, manifest in manifests.items()}
@@ -224,7 +222,7 @@ def test_sync_stock_creates_one_stable_legacy_manifest_per_file(tmp_path: Path) 
     assert first.is_file() and second.is_file()
 
     assert sync_stock(tmp_path) == 3
-    assert _content_ids(tmp_path) == ids
+    assert _asset_ids(tmp_path) == ids
     assert _manifests(tmp_path) == manifests
 
 
@@ -233,7 +231,7 @@ def test_sync_stock_keeps_a_published_manifest_and_its_identity(tmp_path: Path) 
     touch_mp4(tmp_path / CONTENT_DIR / "dating" / "ru" / "a.mp4", b"video")
     connection = connect(tmp_path / "db" / "db.sqlite3")
     try:
-        manifest = ensure_content(
+        manifest = ensure_asset(
             connection,
             relative,
             asset_sha256=hashlib.sha256(b"video").hexdigest(),
@@ -253,9 +251,9 @@ def test_sync_stock_keeps_a_published_manifest_and_its_identity(tmp_path: Path) 
 
     assert sync_stock(tmp_path) == 1
 
-    assert _content_ids(tmp_path)[relative] == manifest.content_id
+    assert _asset_ids(tmp_path)[relative] == manifest.asset_id
     stored = _manifests(tmp_path)[relative]
-    assert stored[0] == manifest.content_id
+    assert stored[0] == manifest.asset_id
     assert stored[6] == "generation"
     assert stored[9] == '{"run_id":"run-1"}'
 
@@ -271,7 +269,7 @@ def test_sync_stock_keeps_the_stock_identity_after_a_manifest_purge(
 
     assert sync_stock(tmp_path) == 1
 
-    stock_id = _content_ids(tmp_path)[relative]
+    stock_id = _asset_ids(tmp_path)[relative]
     manifest = _manifests(tmp_path)[relative]
     assert stock_id == manifest[0]
     created = datetime.fromisoformat(str(manifest[7]))
@@ -292,7 +290,7 @@ def test_sync_stock_keeps_the_stock_identity_after_a_manifest_purge(
 
     assert sync_stock(tmp_path) == 1
 
-    assert _content_ids(tmp_path)[relative] == stock_id
+    assert _asset_ids(tmp_path)[relative] == stock_id
     recreated = _manifests(tmp_path)[relative]
     assert recreated[0] == stock_id
     recreated_at = datetime.fromisoformat(str(recreated[7]))
@@ -312,7 +310,7 @@ def test_sync_stock_reuses_the_identity_of_an_expired_migrated_manifest(
         connection.execute(
             """
             INSERT INTO stock_items (
-                path, language, niche, content_type, size, created_at, content_id
+                path, language, niche, content_type, size, created_at, asset_id
             ) VALUES (?, 'ru', 'general', 'video', 8, ?, ?)
             """,
             (relative, old, stock_id),
@@ -320,7 +318,7 @@ def test_sync_stock_reuses_the_identity_of_an_expired_migrated_manifest(
         connection.execute(
             """
             INSERT INTO content_manifest (
-                content_id, path, asset_sha256, theme, language, content_type,
+                asset_id, path, asset_sha256, theme, language, content_type,
                 origin, created_at, expires_at, data
             ) VALUES (?, ?, '', 'general', 'ru', 'video', 'legacy', ?, ?, '{"legacy":true}')
             """,
@@ -336,7 +334,7 @@ def test_sync_stock_reuses_the_identity_of_an_expired_migrated_manifest(
 
     assert sync_stock(tmp_path) == 1
 
-    assert _content_ids(tmp_path)[relative] == stock_id
+    assert _asset_ids(tmp_path)[relative] == stock_id
     manifest = _manifests(tmp_path)[relative]
     assert manifest[0] == stock_id
     created = datetime.fromisoformat(str(manifest[7]))

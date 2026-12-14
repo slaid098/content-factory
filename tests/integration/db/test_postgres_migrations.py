@@ -89,6 +89,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0022",
             "0023",
             "0024",
+            "0025",
         )
     finally:
         first.close()
@@ -121,6 +122,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0022",
             "0023",
             "0024",
+            "0025",
         )
     finally:
         second.close()
@@ -130,7 +132,7 @@ def test_adapter_reports_columns_and_tables(pg: Path) -> None:
     connection = connect(pg)
     try:
         assert "content_type" in connection.columns("stock_items")
-        assert "content_id" in connection.columns("stock_items")
+        assert "asset_id" in connection.columns("stock_items")
         assert "language" in connection.columns("videos")
         assert {"cycle_id", "lease_until", "lease_owner"} <= connection.columns("videos")
         assert connection.has_table("downloads") is True

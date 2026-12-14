@@ -105,12 +105,60 @@ _DELIVERED_AT = "2026-05-02T12:00:00+00:00"
 _UNIQ_PATH = "content/dating/ru/a.mp4"
 _COPY_ID = "b" * 64
 _COPY_SHA = "c" * 64
+_IDENTITY = "11111111-1111-4111-8111-111111111111"
+
+_CONTENT_MANIFEST_SCHEMA = """
+CREATE TABLE content_manifest (
+    {identity} TEXT PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    asset_sha256 TEXT NOT NULL,
+    profile_id TEXT,
+    profile_type TEXT,
+    method TEXT,
+    theme TEXT NOT NULL,
+    language TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    data TEXT NOT NULL
+)
+"""
+
+_DELIVERY_MANIFEST_SCHEMA = """
+CREATE TABLE delivery_manifest (
+    request_id TEXT NOT NULL,
+    {identity} TEXT NOT NULL,
+    entry INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    asset_sha256 TEXT NOT NULL,
+    language TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    profile_id TEXT,
+    title TEXT,
+    hashtags TEXT NOT NULL,
+    text TEXT,
+    uniqueization TEXT,
+    delivered_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    PRIMARY KEY (request_id, {identity}),
+    UNIQUE (request_id, entry)
+)
+"""
 
 
-def _make_source(path: Path) -> None:
-    """Create a legacy SQLite file missing content_type and language columns."""
+def _make_source(path: Path, *, identity: str = "content_id") -> None:
+    """Create a legacy SQLite file missing content_type and language columns.
+
+    *identity* names the logical-id column of the source: ``content_id`` for a
+    database before migration 0025, ``asset_id`` for the current name, and
+    ``both`` for the ambiguous schema the import must reject.
+    """
+    names = ("content_id", "asset_id") if identity == "both" else (identity,)
     with sqlite3.connect(path) as connection:
         connection.executescript(_LEGACY_SCHEMA)
+        for name in names:
+            connection.execute(f"ALTER TABLE stock_items ADD COLUMN {name} TEXT")
         connection.execute(
             """
             INSERT INTO stock_items (path, language, niche, profile_id, size, created_at,
@@ -119,6 +167,8 @@ def _make_source(path: Path) -> None:
             """,
             ("content/general/ru/a.mp4", "ru", "general", "2026-05-01", _DELIVERED_AT, "req-1"),
         )
+        for name in names:
+            connection.execute(f"UPDATE stock_items SET {name} = ?", (_IDENTITY,))
         connection.execute(
             """
             INSERT INTO stock_uniqueization (
@@ -197,6 +247,36 @@ def _make_source(path: Path) -> None:
         )
 
 
+def _make_manifest_source(path: Path, *, identity: str) -> None:
+    """Create a source that also holds the production and delivery manifests."""
+    _make_source(path, identity=identity)
+    with sqlite3.connect(path) as connection:
+        connection.execute(_CONTENT_MANIFEST_SCHEMA.format(identity=identity))
+        connection.execute(_DELIVERY_MANIFEST_SCHEMA.format(identity=identity))
+        connection.execute(
+            f"""
+            INSERT INTO content_manifest (
+                {identity}, path, asset_sha256, theme, language, content_type,
+                origin, created_at, expires_at, data
+            )
+            VALUES (?, 'content/general/ru/a.mp4', '', 'general', 'ru', 'video',
+                    'legacy', '2026-05-01', '2026-10-28', '{{"legacy":true}}')
+            """,
+            (_IDENTITY,),
+        )
+        connection.execute(
+            f"""
+            INSERT INTO delivery_manifest (
+                request_id, {identity}, entry, path, asset_sha256, language,
+                content_type, title, hashtags, text, delivered_at, expires_at
+            )
+            VALUES ('req-1', ?, 1, 'content/general/ru/a.mp4', '', 'ru', 'video',
+                    NULL, '[]', NULL, ?, '2026-10-29')
+            """,
+            (_IDENTITY, _DELIVERED_AT),
+        )
+
+
 def _assert_uniqueization_row(db_path: Path) -> None:
     connection = connect(db_path)
     try:
@@ -240,14 +320,21 @@ def _assert_target_rows(db_path: Path) -> None:
     connection = connect(db_path)
     try:
         stock = connection.execute(
-            "SELECT content_type, delivered_at, request_id FROM stock_items WHERE path = ?",
+            "SELECT content_type, delivered_at, request_id, asset_id "
+            "FROM stock_items WHERE path = ?",
             ("content/general/ru/a.mp4",),
         ).fetchone()
         assert stock is not None
-        assert (stock["content_type"], stock["delivered_at"], stock["request_id"]) == (
+        assert (
+            stock["content_type"],
+            stock["delivered_at"],
+            stock["request_id"],
+            stock["asset_id"],
+        ) == (
             "video",
             _DELIVERED_AT,
             "req-1",
+            _IDENTITY,
         )
         video = connection.execute(
             "SELECT language, status FROM videos WHERE video_id = ?", ("video-1",)
@@ -297,6 +384,69 @@ def test_import_between_sqlite_files_is_idempotent(
 
     assert import_sqlite(source) == dict.fromkeys(counts, 0)
     _assert_target_rows(target)
+
+
+def test_import_keeps_an_asset_id_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CONTENT_FACTORY_DATA_DIR", str(tmp_path / "target"))
+    source = tmp_path / "source.sqlite3"
+    _make_source(source, identity="asset_id")
+
+    assert import_sqlite(source)["stock_items"] == 1
+
+    target = connect(tmp_path / "target" / "db" / "db.sqlite3")
+    try:
+        row = target.execute("SELECT asset_id FROM stock_items").fetchone()
+    finally:
+        target.close()
+    assert row is not None
+    assert row["asset_id"] == _IDENTITY
+
+
+@pytest.mark.parametrize("identity", ["content_id", "asset_id"])
+def test_import_maps_the_manifest_identity_columns(
+    identity: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CONTENT_FACTORY_DATA_DIR", str(tmp_path / "target"))
+    source = tmp_path / "source.sqlite3"
+    _make_manifest_source(source, identity=identity)
+
+    counts = import_sqlite(source)
+
+    assert (counts["stock_items"], counts["content_manifest"], counts["delivery_manifest"]) == (
+        1,
+        1,
+        1,
+    )
+    target = connect(tmp_path / "target" / "db" / "db.sqlite3")
+    try:
+        stock = target.execute("SELECT asset_id FROM stock_items").fetchone()
+        manifest = target.execute("SELECT asset_id FROM content_manifest").fetchone()
+        delivery = target.execute("SELECT asset_id FROM delivery_manifest").fetchone()
+    finally:
+        target.close()
+    assert stock is not None and manifest is not None and delivery is not None
+    assert (stock["asset_id"], manifest["asset_id"], delivery["asset_id"]) == (
+        _IDENTITY,
+        _IDENTITY,
+        _IDENTITY,
+    )
+
+
+def test_import_rejects_a_source_with_both_identity_columns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CONTENT_FACTORY_DATA_DIR", str(tmp_path / "target"))
+    source = tmp_path / "source.sqlite3"
+    _make_source(source, identity="both")
+
+    with pytest.raises(ValueError, match="content_id.*asset_id"):
+        import_sqlite(source)
 
 
 def test_reimport_keeps_a_configured_uniq_step(
@@ -391,7 +541,7 @@ def test_import_copies_delivery_snapshots(
         connection.execute(
             """
             INSERT INTO delivery_manifest (
-                request_id, content_id, entry, path, asset_sha256, language,
+                request_id, asset_id, entry, path, asset_sha256, language,
                 content_type, profile_id, title, hashtags, text, uniqueization,
                 delivered_at, expires_at
             )
@@ -417,12 +567,12 @@ def test_import_copies_delivery_snapshots(
     target = connect(tmp_path / "target" / "db" / "db.sqlite3")
     try:
         row = target.execute(
-            "SELECT content_id, hashtags, delivered_at FROM delivery_manifest"
+            "SELECT asset_id, hashtags, delivered_at FROM delivery_manifest"
         ).fetchone()
     finally:
         target.close()
     assert row is not None
-    assert (row["content_id"], row["hashtags"], row["delivered_at"]) == (
+    assert (row["asset_id"], row["hashtags"], row["delivered_at"]) == (
         _SHA,
         '["#dating"]',
         _DELIVERED_AT,

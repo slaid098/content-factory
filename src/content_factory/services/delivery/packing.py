@@ -37,7 +37,7 @@ def build_archive(archive_path: Path, assets: Sequence[DeliveryAsset]) -> None:
     """Write the archive next to its final name and atomically replace it.
 
     The media entry keeps its source extension; ``NNN.json`` carries only the
-    values YouTube Kit needs: the logical ``content_id`` and the video title
+    values YouTube Kit needs: the logical ``asset_id`` and the video title
     with hashtags, or the photo text. Service fields of the delivery request
     and the production manifest never reach the archive. Any failure removes
     the staging file before the exception is re-raised, so a failed build never
@@ -76,9 +76,9 @@ def remove_sources(
 def _entry_sidecar(asset: DeliveryAsset) -> dict[str, object]:
     """Build the minimal YouTube Kit sidecar of one archive entry."""
     if asset.content_type is ContentType.PHOTO:
-        return {"content_id": asset.content_id, "text": asset.text or ""}
+        return {"asset_id": asset.asset_id, "text": asset.text or ""}
     return {
-        "content_id": asset.content_id,
+        "asset_id": asset.asset_id,
         "title": asset.title,
         "hashtags": list(asset.hashtags),
     }

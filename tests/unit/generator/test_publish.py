@@ -146,7 +146,7 @@ def _manifest(tmp_path: Path, path: str) -> dict[str, object]:
     try:
         row = connection.execute(
             """
-            SELECT content_id, asset_sha256, profile_id, profile_type, method, theme,
+            SELECT asset_id, asset_sha256, profile_id, profile_type, method, theme,
                    language, content_type, origin, created_at, expires_at, data
             FROM content_manifest WHERE path = ?
             """,
@@ -154,7 +154,7 @@ def _manifest(tmp_path: Path, path: str) -> dict[str, object]:
         ).fetchone()
         assert row is not None
         return {
-            "content_id": str(row["content_id"]),
+            "asset_id": str(row["asset_id"]),
             "asset_sha256": str(row["asset_sha256"]),
             "profile_id": row["profile_id"],
             "profile_type": row["profile_type"],
@@ -178,7 +178,7 @@ def test_generation_publication_writes_a_manifest(tmp_path: Path) -> None:
     publish.publish_stock(profile, final, tmp_path)
 
     manifest = _manifest(tmp_path, path)
-    assert UUID(str(manifest["content_id"])).version == 4
+    assert UUID(str(manifest["asset_id"])).version == 4
     assert manifest["asset_sha256"] == hashlib.sha256(b"final-video").hexdigest()
     assert manifest["profile_id"] == "dating/profile_2"
     assert manifest["profile_type"] == "shorts"
@@ -204,7 +204,7 @@ def test_repeated_generation_publication_keeps_the_manifest_identity(
     publish.publish_stock(profile, final, tmp_path)
     second = _manifest(tmp_path, path)
 
-    assert second["content_id"] == first["content_id"]
+    assert second["asset_id"] == first["asset_id"]
     assert second["created_at"] == first["created_at"]
     assert second["expires_at"] == first["expires_at"]
 

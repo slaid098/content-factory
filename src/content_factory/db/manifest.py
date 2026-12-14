@@ -2,7 +2,7 @@
 
 ``content_manifest`` keeps the provenance that survives deletion of the stock
 row, its archive and the media file itself. Its primary key is the logical
-``content_id``, not a hash of the bytes: two files with identical content get
+``asset_id``, not a hash of the bytes: two files with identical content get
 different identities, while a repeated write of the same path keeps the first
 one. ``asset_sha256`` stays a separate integrity field and still links a
 General download to ``titles.sha256``.
@@ -41,7 +41,7 @@ ORIGIN_LEGACY = "legacy"
 _BATCH_SIZE = 500
 
 _MANIFEST_COLUMNS = """
-    content_id, path, asset_sha256, profile_id, profile_type, method, theme,
+    asset_id, path, asset_sha256, profile_id, profile_type, method, theme,
     language, content_type, origin, created_at, expires_at, data
 """
 
@@ -58,7 +58,7 @@ WHERE path = ?
 
 _INSERT_DELIVERY = """
 INSERT INTO delivery_manifest (
-    request_id, content_id, entry, path, asset_sha256, language, content_type,
+    request_id, asset_id, entry, path, asset_sha256, language, content_type,
     profile_id, title, hashtags, text, uniqueization, delivered_at, expires_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT DO NOTHING
@@ -71,7 +71,7 @@ WHERE path = ?
 """
 
 _DELIVERY_SIGNATURE = """
-SELECT content_id, entry, path, asset_sha256, language, content_type,
+SELECT asset_id, entry, path, asset_sha256, language, content_type,
        profile_id, title, hashtags, text, uniqueization
 FROM delivery_manifest
 WHERE request_id = ?
@@ -89,7 +89,7 @@ _PURGE_DELIVERY = "DELETE FROM delivery_manifest WHERE expires_at < ?"
 class ContentManifest:
     """One stored production manifest of a stock asset."""
 
-    content_id: str
+    asset_id: str
     path: str
     asset_sha256: str
     profile_id: str | None
@@ -104,11 +104,11 @@ class ContentManifest:
     data: Mapping[str, object]
 
 
-def ensure_content(
+def ensure_asset(
     connection: Connection,
     path: str,
     *,
-    content_id: str | None = None,
+    asset_id: str | None = None,
     asset_sha256: str = "",
     profile_id: str | None = None,
     profile_type: str | None = None,
@@ -123,14 +123,14 @@ def ensure_content(
     """Create the manifest of one path once and return the stored row.
 
     The identity is generated only when the path is new. A repeated call for
-    the same path returns the first ``content_id``, ``created_at`` and data, so
+    the same path returns the first ``asset_id``, ``created_at`` and data, so
     publication, download and synchronization are idempotent. Different paths
     always receive different identities, even when their bytes are identical.
 
     Args:
         connection: Open connection to the operational database.
         path: Relative POSIX stock path of the asset.
-        content_id: Existing logical identity to reuse when the path has no
+        asset_id: Existing logical identity to reuse when the path has no
             manifest yet; defaults to a fresh UUID4.
         asset_sha256: SHA-256 of the media bytes, empty when unknown.
         profile_id: Profile identifier, ``None`` for General and legacy rows.
@@ -151,7 +151,7 @@ def ensure_content(
     connection.execute(
         _INSERT,
         (
-            content_id or str(uuid4()),
+            asset_id or str(uuid4()),
             path,
             asset_sha256,
             profile_id,
@@ -229,7 +229,7 @@ def _load_manifests_batch(
         f"SELECT {_MANIFEST_COLUMNS} FROM content_manifest WHERE path IN ({placeholders})",
         list(paths),
     ).fetchall()
-    return {str(row["path"]): _row(row) for row in rows if str(row["content_id"] or "").strip()}
+    return {str(row["path"]): _row(row) for row in rows if str(row["asset_id"] or "").strip()}
 
 
 def save_delivery(
@@ -262,7 +262,7 @@ def save_delivery(
     rows = [
         (
             request_id,
-            asset.content_id,
+            asset.asset_id,
             entry,
             asset.relative,
             asset.asset_sha256,
@@ -282,7 +282,7 @@ def save_delivery(
         return 0
     existing = [
         (
-            row["content_id"],
+            row["asset_id"],
             row["entry"],
             row["path"],
             row["asset_sha256"],
@@ -344,7 +344,7 @@ def purge_expired(connection: Connection, *, now: datetime | None = None) -> int
 def _row(row: Row) -> ContentManifest:
     """Build one manifest from a selected row."""
     return ContentManifest(
-        content_id=str(row["content_id"]),
+        asset_id=str(row["asset_id"]),
         path=str(row["path"]),
         asset_sha256=str(row["asset_sha256"]),
         profile_id=None if row["profile_id"] is None else str(row["profile_id"]),
@@ -380,7 +380,7 @@ __all__ = [
     "ORIGIN_LEGACY",
     "ORIGIN_UNIQUEIZATION",
     "ContentManifest",
-    "ensure_content",
+    "ensure_asset",
     "existing_paths",
     "expires_at",
     "load_manifests",

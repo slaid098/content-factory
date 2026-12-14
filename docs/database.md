@@ -50,14 +50,18 @@ SQL во всём сервисе пишется с плейсхолдерами 
 
 ## Схема
 
-Операционных таблиц одиннадцать: `stock_items`, `stock_uniqueization`,
-`titles`, `step_settings`, `step_state`, `runtime_state`, `alert_cooldowns`,
-`videos`, `downloads`, `source_items`, `source_cursors`. Схема описана
-миграциями от `db/migrations/0001_initial.py` до
-`db/migrations/0018_stock_uniqueization.py` и включает:
+Схема описана миграциями от `db/migrations/0001_initial.py` до
+`db/migrations/0025_asset_id.py` и включает:
 
 - `stock_items.content_type` (`video`/`photo`) и индекс по языку, типу и
-  выдаче;
+  выдаче; `stock_items.asset_id` — nullable логический UUID производства с
+  UNIQUE-индексом `idx_stock_items_asset_id`;
+- `content_manifest` — production-манифест опубликованного стока: PK
+  `asset_id`, UNIQUE `path`, отдельный `asset_sha256`, происхождение и
+  `expires_at`; строка переживает удаление стока и медиа;
+- `delivery_manifest` — снимок фактически выданных значений: PK
+  `(request_id, asset_id)`, UNIQUE `(request_id, entry)`, `title`, `hashtags`,
+  `text`, `uniqueization` и `expires_at`;
 - `stock_uniqueization` — metadata уникализации опубликованного стока:
   `copy_id`, исходный и итоговый SHA-256, индекс копии, версии движка и
   рецепта, seed, effects и QC; PK — путь файла стока;
@@ -69,6 +73,11 @@ SQL во всём сервисе пишется с плейсхолдерами 
   `use_count`; UNIQUE `(language, profile_id, sha256)`;
 - `source_cursors` — последний обработанный `last_path` профиля, PK
   `(language, profile_id)`.
+
+`asset_id` — непрозрачный логический идентификатор производственного
+результата, а не хэш содержимого: повторная запись того же результата
+сохраняет его, новый результат получает новый UUID. Имя `content_id`
+зарезервировано под будущий Content ID и в текущей схеме не используется.
 
 Служебная `schema_migrations(version TEXT PRIMARY KEY, applied_at TEXT NOT
 NULL)` создаётся раннером и в число операционных таблиц не входит.
@@ -95,7 +104,7 @@ python -m content_factory.db.migrate
 ```
 
 Команда идемпотентна и печатает применённые версии. Новая миграция — модуль
-`0003_<имя>.py` с `VERSION` и `apply(connection)`, добавленный в
+`NNNN_<имя>.py` с `VERSION` и `apply(connection)`, добавленный в
 `MIGRATION_MODULES`; менять уже применённую миграцию нельзя.
 
 ## Импорт SQLite → PostgreSQL

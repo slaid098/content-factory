@@ -9,7 +9,7 @@ from pathlib import Path
 
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
-from content_factory.db.manifest import ORIGIN_GENERAL, ensure_content
+from content_factory.db.manifest import ORIGIN_GENERAL, ensure_asset
 from content_factory.db.supplier_lease import claim_batch, release_batch
 from content_factory.exceptions.errors import SupplierError
 from content_factory.schemas.database.port import Connection, Row
@@ -175,7 +175,7 @@ def _write_general_manifest(
     now: str,
 ) -> None:
     """Write the General manifest of one downloaded video."""
-    ensure_content(
+    ensure_asset(
         conn,
         _manifest_path(item.path, data_dir),
         asset_sha256=item.sha256,

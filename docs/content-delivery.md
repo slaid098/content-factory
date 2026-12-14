@@ -335,44 +335,32 @@ GET /api/v1/content/topics?language=ru
 001.json
 ```
 
-`NNN.json` для видео:
+`NNN.json` для видео (Shorts):
 
 ```json
 {
-  "type": "video",
-  "language": "ru",
-  "profile_id": null,
-  "title": "Заголовок видео"
-}
-```
-
-Если у профиля заданы хэштеги, они добавляются отдельным полем; пустой список
-не пишется:
-
-```json
-{
-  "type": "video",
-  "language": "ru",
-  "profile_id": "dating/profile_1",
+  "asset_id": "3f1c1b0e-6f1a-4f6e-9d2e-0f6a7b8c9d10",
   "title": "Давай знакомиться, ищу счастье ✨",
   "hashtags": ["#знакомиться", "#познакомимся"]
 }
 ```
 
-`NNN.json` для фото:
+`NNN.json` для фото (Posts):
 
 ```json
 {
-  "type": "photo",
-  "language": "ru",
-  "profile_id": "dating/profile_1",
+  "asset_id": "3f1c1b0e-6f1a-4f6e-9d2e-0f6a7b8c9d10",
   "text": "Текст поста"
 }
 ```
 
-`type` — единственный тип архива: видео и фото в одном архиве не смешиваются.
-`profile_id` — `null` для General. `made_for_kids` не пишется. Фото без текста
-даёт `"text": ""`.
+`asset_id` — непрозрачный логический идентификатор производственного
+результата. Повторная выдача того же результата сохраняет его, новый
+результат получает новый; из медиа он не вычисляется. Это не `asset_sha256`,
+не `copy_id`, не `video_id` и не `post_id`. Sidecar содержит только поля
+выше: `type`, `language`, `profile_id`, `made_for_kids` и служебные поля
+выдачи в него не пишутся. У Shorts без названия `title` равен `null`, список
+хэштегов пишется всегда, пустой — как `[]`. Фото без текста даёт `"text": ""`.
 
 ### Заголовок видео
 
