@@ -10,6 +10,9 @@ import pytest
 import yaml
 from tests.unit.common.profile_helpers import seed_catalog
 
+from content_factory.constants import DB_DIR, DB_FILENAME
+from content_factory.db.connection import connect
+from content_factory.db.profiles import list_registry_profiles
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.profiles.api import ProfileCreateRequest
@@ -680,3 +683,9 @@ def test_created_profile_is_registered_with_theme_as_niche(tmp_path: Path) -> No
     assert [profile.id for profile in listed] == ["uniq/shorts_ru"]
     assert listed[0].niche == "psychology"
     assert get_profile(tmp_path, "uniq/shorts_ru").engine_profile == "uniq/segment-speed-v1"
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        rows = list_registry_profiles(connection)
+    finally:
+        connection.close()
+    assert rows[0].deliverable is False

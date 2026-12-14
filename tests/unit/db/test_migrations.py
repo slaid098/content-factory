@@ -883,3 +883,70 @@ def test_asset_id_is_unique_across_stock_rows(tmp_path: Path) -> None:
             )
     finally:
         connection.close()
+
+
+def test_profile_registry_migration_creates_catalogs_and_indexes(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        migration = importlib.import_module("content_factory.db.migrations.0026_profile_registry")
+        migration.apply(connection)
+        migration.apply(connection)
+
+        tables = {
+            str(row["name"])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        assert {"languages", "profiles", "themes"} <= tables
+        assert {
+            "profile_id",
+            "name",
+            "language",
+            "theme",
+            "profile_type",
+            "method",
+            "pipeline",
+            "deliverable",
+        } <= set(connection.columns("profiles"))
+        indexes = {
+            str(row["name"])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            ).fetchall()
+        }
+        assert {
+            "idx_profiles_deliverable_language",
+            "idx_profiles_deliverable_theme",
+        } <= indexes
+
+        now = "2026-05-01T12:00:00+00:00"
+        connection.execute(
+            "INSERT INTO languages (code, title, stock_target, created_at, updated_at)"
+            " VALUES ('ru', 'Русский', 10, ?, ?)",
+            (now, now),
+        )
+        connection.execute(
+            "INSERT INTO themes (code, title, created_at, updated_at)"
+            " VALUES ('psychology', 'Психология', ?, ?)",
+            (now, now),
+        )
+        connection.execute(
+            "INSERT INTO profiles ("
+            " profile_id, name, language, theme, profile_type, method, pipeline,"
+            " deliverable, created_at, updated_at"
+            ") VALUES ('psychology/profile_1', 'profile_1', 'ru', 'psychology',"
+            " 'shorts', 'generation', 'generation,text,assembly', 1, ?, ?)",
+            (now, now),
+        )
+        with pytest.raises(IntegrityError):
+            connection.execute(
+                "INSERT INTO profiles ("
+                " profile_id, name, language, theme, profile_type, method, pipeline,"
+                " deliverable, created_at, updated_at"
+                ") VALUES ('psychology/profile_2', 'profile_2', 'ru', 'missing',"
+                " 'shorts', 'generation', 'generation,text,assembly', 1, ?, ?)",
+                (now, now),
+            )
+    finally:
+        connection.close()
