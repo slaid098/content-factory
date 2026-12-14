@@ -28,7 +28,14 @@ from content_factory.constants import (
 )
 from content_factory.db import generator_runs, uniq
 from content_factory.db.connection import connect
-from content_factory.db.lock import GENERATOR_LOCK, lock_path, try_acquire
+from content_factory.db.lock import (
+    GENERATOR_LOCK,
+    SOURCE_IMPORT_LOCK,
+    UNIQ_LOCK,
+    UNIQ_SHADOW_LOCK,
+    lock_path,
+    try_acquire,
+)
 from content_factory.db.sources import get_source, upsert_source
 from content_factory.db.steps import get_settings as read_step_settings
 from content_factory.db.steps import get_state, upsert_settings
@@ -652,6 +659,121 @@ def test_manual_switch_keeps_created_files_and_stops_new_runs(
 
     assert uniq_batch.fn(_PROFILE, 1) == "not_auto"
     assert all(path.is_file() for path in created)
+
+
+def test_batch_returns_source_busy_without_a_claim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    source = _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    lock = try_acquire(lock_path(tmp_path / DB_DIR, SOURCE_IMPORT_LOCK))
+    assert lock is not None
+    try:
+        assert uniq_batch.fn(_PROFILE, 1) == "source_busy"
+    finally:
+        lock.release()
+
+    assert not (tmp_path / "uniq").exists()
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        assert generator_runs.list_unfinished_runs(connection) == []
+        assert uniq.list_claims(connection, _PROFILE) == []
+        assert uniq.get_uniq_cursor(connection, "ru", _PROFILE) is None
+        source_row = get_source(connection, source.relative_to(tmp_path).as_posix())
+    finally:
+        connection.close()
+    assert source_row is not None and source_row.use_count == 0
+
+
+def test_shadow_returns_source_busy_without_a_render(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, mode=StepMode.MANUAL)
+    source = _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    lock = try_acquire(lock_path(tmp_path / DB_DIR, SOURCE_IMPORT_LOCK))
+    assert lock is not None
+    try:
+        assert uniq_shadow.fn(_PROFILE, 1) == "source_busy"
+    finally:
+        lock.release()
+
+    assert not (tmp_path / "shadow").exists()
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        assert uniq.list_claims(connection, _PROFILE) == []
+        source_row = get_source(connection, source.relative_to(tmp_path).as_posix())
+    finally:
+        connection.close()
+    assert source_row is not None and source_row.use_count == 0
+
+
+def test_batch_does_not_take_the_source_lock_when_uniq_is_busy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    own = try_acquire(lock_path(tmp_path / DB_DIR, UNIQ_LOCK))
+    assert own is not None
+    try:
+        assert uniq_batch.fn(_PROFILE, 1) == "uniq_busy"
+        source = try_acquire(lock_path(tmp_path / DB_DIR, SOURCE_IMPORT_LOCK))
+        assert source is not None
+        source.release()
+    finally:
+        own.release()
+
+
+def test_shadow_does_not_take_the_source_lock_when_shadow_is_busy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path, mode=StepMode.MANUAL)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    own = try_acquire(lock_path(tmp_path / DB_DIR, UNIQ_SHADOW_LOCK))
+    assert own is not None
+    try:
+        assert uniq_shadow.fn(_PROFILE, 1) == "shadow_busy"
+        source = try_acquire(lock_path(tmp_path / DB_DIR, SOURCE_IMPORT_LOCK))
+        assert source is not None
+        source.release()
+    finally:
+        own.release()
+
+
+def test_batch_holds_the_source_lock_before_reading_sources(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    seen = []
+
+    def check(data_dir: Path, profiles: Any) -> list[str]:
+        source = try_acquire(lock_path(data_dir / DB_DIR, SOURCE_IMPORT_LOCK))
+        seen.append(source is None)
+        if source is not None:
+            source.release()
+        return []
+
+    monkeypatch.setattr(batch_module, "missing_sources", check)
+
+    result = uniq_batch.fn(_PROFILE, 1)
+
+    assert seen == [True]
+    assert "status=done" in result
 
 
 class _RecoveryProvider:
