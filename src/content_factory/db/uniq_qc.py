@@ -95,6 +95,13 @@ WHERE profile_id = ? AND source_path = ? AND copy_index = ?
   AND status = 'running' AND owner = ?
 """
 
+_CHECKED_CLAIM = """
+UPDATE uniq_claims
+SET journaled = 1, updated_at = ?
+WHERE profile_id = ? AND source_path = ? AND copy_index = ?
+  AND status = ? AND run_id = ? AND item = ?
+"""
+
 _RETRY = """
 UPDATE uniq_qc
 SET status = 'retry', owner = ?, lease_until = ?, reason = ?, checked_at = ?,
@@ -353,6 +360,66 @@ def _release_item(
     )
 
 
+def _complete_check(
+    connection: Connection,
+    qc: UniqQc,
+    *,
+    owner: str,
+    output_sha256: str,
+    result_sha256: str,
+    stamp: str,
+) -> bool:
+    """Move the leased QC row to ``passed`` with the checked hashes."""
+    changed = connection.execute(
+        _PASS,
+        (
+            owner,
+            stamp,
+            output_sha256,
+            result_sha256,
+            stamp,
+            stamp,
+            qc.profile_id,
+            qc.source_path,
+            qc.copy_index,
+            owner,
+        ),
+    ).rowcount
+    return changed > 0
+
+
+def _journal_checked_claim(
+    connection: Connection,
+    qc: UniqQc,
+    *,
+    run_id: str,
+    file: str,
+    stamp: str,
+) -> bool:
+    """Mark the checked claim journaled unless a producer adopted another item.
+
+    A crash between the claim completion and its journal leaves the claim
+    completed with ``journaled = 0``. A producer tick may adopt it and move the
+    row to a new ``run_id``/``item`` while QC still checks the old one. Releasing
+    the stale item would leave the adopted ``qc_pending`` item unreachable, so
+    the conditional update refuses that change and the check is retried against
+    the current journal item.
+    """
+    changed = connection.execute(
+        _CHECKED_CLAIM,
+        (
+            stamp,
+            qc.profile_id,
+            qc.source_path,
+            qc.copy_index,
+            COMPLETED,
+            run_id,
+            file,
+        ),
+    ).rowcount
+    return changed > 0
+
+
 def pass_qc(
     connection: Connection,
     qc: UniqQc,
@@ -372,27 +439,34 @@ def pass_qc(
 
     The item is created idempotently when the producer crashed before writing
     the journal row. An item that is already downstream keeps its state, so a
-    repeated pass never rewinds the workflow.
+    repeated pass never rewinds the workflow. The transaction also marks the
+    checked claim journaled: adoption can no longer move the claim to another
+    item after the QC pass, which would strand the new ``qc_pending`` row.
+
+    Returns:
+        ``False`` when another worker owns the row, the checked claim moved to
+        an adopted item, or the release failed. The caller requeues the check.
     """
     stamp = _stamp(now)
     connection.begin()
     try:
-        changed = connection.execute(
-            _PASS,
-            (
-                owner,
-                stamp,
-                output_sha256,
-                result_sha256,
-                stamp,
-                stamp,
-                qc.profile_id,
-                qc.source_path,
-                qc.copy_index,
-                owner,
-            ),
-        ).rowcount
-        if changed == 0:
+        if not _complete_check(
+            connection,
+            qc,
+            owner=owner,
+            output_sha256=output_sha256,
+            result_sha256=result_sha256,
+            stamp=stamp,
+        ):
+            connection.rollback()
+            return False
+        if not _journal_checked_claim(
+            connection,
+            qc,
+            run_id=run_id,
+            file=file,
+            stamp=stamp,
+        ):
             connection.rollback()
             return False
         if not _release_item(

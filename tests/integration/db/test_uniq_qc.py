@@ -268,6 +268,101 @@ def test_pass_qc_creates_a_missing_item_idempotently(tmp_path: Path) -> None:
     assert _item_status(tmp_path) == generator_runs.TEXT_READY
 
 
+def test_pass_qc_refuses_a_stale_item_after_the_producer_adopts_the_claim(
+    tmp_path: Path,
+) -> None:
+    """A producer adoption between QC read and pass must not strand its item."""
+    _seed(tmp_path)
+    connection = _connect(tmp_path)
+    try:
+        connection.execute(
+            "DELETE FROM generator_items WHERE run_id = ? AND file = ?",
+            (_RUN_ID, _ITEM),
+        )
+        connection.execute(
+            "UPDATE uniq_claims SET journaled = 0, lease_until = ? "
+            "WHERE profile_id = ? AND source_path = ? AND copy_index = 1",
+            ("2025-12-31T00:00:00+00:00", _PROFILE, _SOURCE),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    qc = _claim(tmp_path)
+    assert qc is not None
+
+    adopted_run = "20260101T000100Z"
+    adopted_item = "clip_01_20260101T000100Z_001_uniq.mp4"
+    connection = _connect(tmp_path)
+    try:
+        connection.execute(
+            "UPDATE uniq_claims SET run_id = ?, item = ?, updated_at = ? "
+            "WHERE profile_id = ? AND source_path = ? AND copy_index = 1",
+            (adopted_run, adopted_item, _NOW.isoformat(), _PROFILE, _SOURCE),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    assert not _release(tmp_path, qc)
+    assert _qc(tmp_path).status == uniq_qc.RUNNING
+    connection = _connect(tmp_path)
+    try:
+        assert generator_runs.list_items(connection, _RUN_ID) == []
+        adopted = uniq.read_claim(connection, _PROFILE, _SOURCE, 1)
+    finally:
+        connection.close()
+    assert adopted is not None
+    assert adopted.run_id == adopted_run and adopted.item == adopted_item
+    assert adopted.journaled is False
+
+    connection = _connect(tmp_path)
+    try:
+        assert uniq_qc.retry_check(
+            connection,
+            qc,
+            owner=qc.owner,
+            reason="claim uniq сменил item во время QC",
+            now=_NOW,
+        )
+        generator_runs.mark_qc_pending(
+            connection,
+            run_id=adopted_run,
+            profile=_PROFILE,
+            file=adopted_item,
+            source_path=_PUBLISHED,
+            frames=119,
+            now=_NOW.isoformat(),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    next_qc = _claim(tmp_path, "qc-2", offset=120)
+    assert next_qc is not None
+    connection = _connect(tmp_path)
+    try:
+        assert uniq_qc.pass_qc(
+            connection,
+            next_qc,
+            owner=next_qc.owner,
+            output_sha256=_OUTPUT_SHA,
+            result_sha256=_RESULT_SHA,
+            run_id=adopted_run,
+            profile=_PROFILE,
+            file=adopted_item,
+            source_path=_PUBLISHED,
+            release_status=generator_runs.DOWNLOADED,
+            frames=119,
+            now=_NOW + timedelta(seconds=120),
+        )
+        released = generator_runs.list_items(connection, adopted_run)[0]
+        claim = uniq.read_claim(connection, _PROFILE, _SOURCE, 1)
+    finally:
+        connection.close()
+    assert released.status == generator_runs.DOWNLOADED
+    assert claim is not None and claim.journaled is True
+
+
 def test_retry_check_keeps_the_item_at_qc_pending(tmp_path: Path) -> None:
     _seed(tmp_path)
     qc = _claim(tmp_path)
