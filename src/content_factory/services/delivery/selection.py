@@ -144,11 +144,11 @@ def _with_manifest(
     for path, title in candidates:
         name = relative.get(path)
         manifest = None if name is None else manifests.get(name)
-        if manifest is None or not manifest.content_id.strip():
+        if manifest is None or not manifest.asset_id.strip():
             logger.bind(
                 path=name or str(path),
                 error_type="MissingManifest",
-            ).error("У записи выдачи нет content_id или манифеста, она пропущена: {}", path)
+            ).error("У записи выдачи нет asset_id или манифеста, она пропущена: {}", path)
             continue
         picked.append((path, title, manifest))
         if len(picked) >= count:
@@ -195,7 +195,7 @@ def _asset(
     return DeliveryAsset(
         path=path,
         relative=relative,
-        content_id=manifest.content_id,
+        asset_id=manifest.asset_id,
         asset_sha256=manifest.asset_sha256,
         language=language,
         content_type=content_type,

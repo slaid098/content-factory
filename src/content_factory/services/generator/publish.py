@@ -30,7 +30,7 @@ from content_factory.db.lock import DELIVERY_LOCK, lock_path, locked
 from content_factory.db.manifest import (
     ORIGIN_GENERATION,
     ORIGIN_UNIQUEIZATION,
-    ensure_content,
+    ensure_asset,
 )
 from content_factory.db.stock import upsert_uniqueization
 from content_factory.db.uniq import COMPLETED, read_claim_by_item
@@ -231,7 +231,7 @@ def _publish_with_metadata(
                 connection = connect(data_root / DB_DIR / DB_FILENAME)
                 try:
                     upsert_uniqueization(connection, record)
-                    ensure_content(
+                    ensure_asset(
                         connection,
                         relative,
                         asset_sha256=copy_sha256,
@@ -269,7 +269,7 @@ def _record_generation(
         connection = connect(data_root / DB_DIR / DB_FILENAME)
         try:
             data = _generation_data(connection, final, item)
-            ensure_content(
+            ensure_asset(
                 connection,
                 relative,
                 asset_sha256=_sha256_file(destination),
@@ -309,7 +309,7 @@ def _record_photo(
                 data["width"] = profile.width
             if profile.height > 0:
                 data["height"] = profile.height
-            ensure_content(
+            ensure_asset(
                 connection,
                 relative,
                 asset_sha256=_sha256_file(destination),

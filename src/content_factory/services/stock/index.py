@@ -10,8 +10,8 @@ from loguru import logger
 
 from content_factory.constants import CONTENT_DIR, DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
-from content_factory.db.manifest import ORIGIN_LEGACY, ensure_content, existing_paths
-from content_factory.db.stock import content_ids, prune_missing, upsert_items
+from content_factory.db.manifest import ORIGIN_LEGACY, ensure_asset, existing_paths
+from content_factory.db.stock import asset_ids, prune_missing, upsert_items
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.stock.layout import StockFile
 from content_factory.services.stock.layout import stock_files
@@ -25,7 +25,7 @@ def sync_stock(data_dir: Path) -> int:
     The scan is one pass over ``content``; paths are stored relative to
     ``data_dir`` in POSIX form. A repeated call is idempotent: delivered rows
     keep their delivery history, no duplicate path appears and the logical
-    ``content_id`` of a file stays the same. A file without a manifest is
+    ``asset_id`` of a file stays the same. A file without a manifest is
     legacy stock: it gets an identity and the ``{"legacy": true}`` provenance
     without invented titles or production details.
 
@@ -55,21 +55,21 @@ def _ensure_legacy_manifests(
     """Create a legacy manifest for every scanned path that has none.
 
     A path whose stock row already has a logical identity reuses it, so a
-    manifest dropped by retention never changes ``content_id``. The manifest is
+    manifest dropped by retention never changes ``asset_id``. The manifest is
     stamped with the moment of the write, not the file mtime, so it receives
     the full retention window instead of expiring immediately.
     """
     paths = [item.path.as_posix() for item, _, _ in rows]
     known = existing_paths(connection, paths)
-    identities = content_ids(connection, paths)
+    identities = asset_ids(connection, paths)
     for item, _, _ in rows:
         path = item.path.as_posix()
         if path in known:
             continue
-        ensure_content(
+        ensure_asset(
             connection,
             path,
-            content_id=identities.get(path),
+            asset_id=identities.get(path),
             asset_sha256=_sha256_file(data_dir / item.path),
             profile_id=item.profile_id,
             theme=item.niche,

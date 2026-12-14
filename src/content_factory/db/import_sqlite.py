@@ -52,6 +52,16 @@ TABLES = (
 # synchronization.
 _OPTIONAL_TABLES = frozenset({"content_manifest", "delivery_manifest"})
 
+# The destination always names the logical production identity ``asset_id``
+# (migration 0025). A source made before that rename still holds the old
+# ``content_id``; the import maps it instead of dropping the identity. Both
+# names in one source are ambiguous, so the copy stops with an error.
+_IDENTITY_ALIASES: dict[str, tuple[str, str]] = {
+    "stock_items": ("content_id", "asset_id"),
+    "content_manifest": ("content_id", "asset_id"),
+    "delivery_manifest": ("content_id", "asset_id"),
+}
+
 _BATCH_SIZE = 500
 
 
@@ -102,15 +112,19 @@ def _copy(source: sqlite3.Connection, destination: Connection) -> dict[str, int]
     """Insert every row of the known tables in batches, skipping duplicates."""
     counts: dict[str, int] = {}
     for table in TABLES:
-        columns = _source_columns(source, table) & destination.columns(table)
-        if not columns:
+        pairs = _source_pairs(source, destination, table)
+        if not pairs:
             counts[table] = 0
             continue
-        names = ", ".join(_quote(column) for column in sorted(columns))
-        ordered = tuple(sorted(columns))
+        names = ", ".join(_quote(target) for _source, target in pairs)
+        ordered = tuple(target for _source, target in pairs)
+        select = ", ".join(
+            _quote(origin) if origin == target else f"{_quote(origin)} AS {_quote(target)}"
+            for origin, target in pairs
+        )
         placeholders = ", ".join("?" for _ in ordered)
         statement = f"INSERT INTO {table} ({names}) VALUES ({placeholders}) ON CONFLICT DO NOTHING"
-        cursor = source.execute(f"SELECT {names} FROM {table}")
+        cursor = source.execute(f"SELECT {select} FROM {table}")
         inserted = 0
         while True:
             rows = cursor.fetchmany(_BATCH_SIZE)
@@ -164,6 +178,41 @@ def _source_columns(source: sqlite3.Connection, table: str) -> set[str]:
     """Return the column names of one source table."""
     rows = source.execute(f"PRAGMA table_info({table})").fetchall()
     return {str(row[1]) for row in rows}
+
+
+def _source_pairs(
+    source: sqlite3.Connection,
+    destination: Connection,
+    table: str,
+) -> tuple[tuple[str, str], ...]:
+    """Return source and destination columns after the identity alias.
+
+    The alias is applied before the intersection with the destination, so a
+    source that holds only ``asset_id`` keeps it and a source that holds only
+    the pre-0025 ``content_id`` transfers it to ``asset_id``. A source with
+    both names cannot choose an identity and is rejected.
+    """
+    source_columns = _source_columns(source, table)
+    targets = set(source_columns)
+    origin = _IDENTITY_ALIASES.get(table)
+    renamed_from: str | None = None
+    new_name: str | None = None
+    if origin is not None:
+        old, new_name = origin
+        if old in source_columns and new_name in source_columns:
+            raise ValueError(
+                f"в источнике таблицы {table} есть и {old}, и {new_name}: "
+                "нельзя выбрать логическую идентичность"
+            )
+        if old in source_columns:
+            targets.remove(old)
+            targets.add(new_name)
+            renamed_from = old
+    pairs: list[tuple[str, str]] = []
+    for target in sorted(targets & destination.columns(table)):
+        source_name = renamed_from if renamed_from is not None and target == new_name else target
+        pairs.append((source_name, target))
+    return tuple(pairs)
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:

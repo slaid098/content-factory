@@ -229,7 +229,7 @@ def _manifest(repo: Repository, path: str) -> dict[str, object]:
     try:
         row = connection.execute(
             """
-            SELECT content_id, asset_sha256, profile_id, profile_type, method, theme,
+            SELECT asset_id, asset_sha256, profile_id, profile_type, method, theme,
                    language, content_type, origin, created_at, expires_at, data
             FROM content_manifest WHERE path = ?
             """,
@@ -237,7 +237,7 @@ def _manifest(repo: Repository, path: str) -> dict[str, object]:
         ).fetchone()
         assert row is not None
         return {
-            "content_id": str(row["content_id"]),
+            "asset_id": str(row["asset_id"]),
             "asset_sha256": str(row["asset_sha256"]),
             "profile_id": row["profile_id"],
             "profile_type": row["profile_type"],
@@ -310,5 +310,5 @@ def test_repeated_save_download_keeps_the_manifest_identity(tmp_path: Path) -> N
     second = _manifest(repo, "content/1.mp4")
 
     assert _downloads(repo) == 1
-    assert second["content_id"] == first["content_id"]
+    assert second["asset_id"] == first["asset_id"]
     assert second["created_at"] == first["created_at"]

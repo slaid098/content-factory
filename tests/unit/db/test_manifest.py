@@ -16,7 +16,7 @@ from content_factory.db.manifest import (
     ORIGIN_GENERATION,
     ORIGIN_LEGACY,
     ContentManifest,
-    ensure_content,
+    ensure_asset,
     existing_paths,
     expires_at,
     purge_expired,
@@ -51,10 +51,10 @@ def _ensure(connection: Connection, path: str = _PATH, **kwargs: object) -> Cont
         "created_at": _NOW,
     }
     values.update(kwargs)
-    return ensure_content(connection, path, **values)
+    return ensure_asset(connection, path, **values)
 
 
-def test_ensure_content_creates_a_uuid4_identity_once_per_path(
+def test_ensure_asset_creates_a_uuid4_identity_once_per_path(
     connection: Connection,
 ) -> None:
     first = _ensure(connection)
@@ -66,35 +66,35 @@ def test_ensure_content_creates_a_uuid4_identity_once_per_path(
         created_at="2026-06-01T00:00:00+00:00",
     )
 
-    assert UUID(first.content_id).version == 4
-    assert second.content_id == first.content_id
+    assert UUID(first.asset_id).version == 4
+    assert second.asset_id == first.asset_id
     assert second.created_at == _NOW
     assert second.asset_sha256 == "a" * 64
     assert second.origin == ORIGIN_GENERATION
     assert second.data == {"run_id": "run-1"}
 
 
-def test_ensure_content_reuses_a_provided_identity(connection: Connection) -> None:
+def test_ensure_asset_reuses_a_provided_identity(connection: Connection) -> None:
     fixed = "11111111-1111-4111-8111-111111111111"
-    first = _ensure(connection, content_id=fixed)
-    second = _ensure(connection, content_id="22222222-2222-4222-8222-222222222222")
+    first = _ensure(connection, asset_id=fixed)
+    second = _ensure(connection, asset_id="22222222-2222-4222-8222-222222222222")
 
-    assert first.content_id == fixed
-    assert second.content_id == fixed
+    assert first.asset_id == fixed
+    assert second.asset_id == fixed
 
 
-def test_ensure_content_gives_identical_bytes_on_two_paths_different_ids(
+def test_ensure_asset_gives_identical_bytes_on_two_paths_different_ids(
     connection: Connection,
 ) -> None:
     first = _ensure(connection, data={"video_id": "1"})
     second = _ensure(connection, _OTHER, data={"video_id": "1"})
 
     assert first.asset_sha256 == second.asset_sha256
-    assert first.content_id != second.content_id
-    assert first.content_id != first.asset_sha256
+    assert first.asset_id != second.asset_id
+    assert first.asset_id != first.asset_sha256
 
 
-def test_ensure_content_stores_the_retention_deadline_and_data(
+def test_ensure_asset_stores_the_retention_deadline_and_data(
     connection: Connection,
 ) -> None:
     manifest = _ensure(connection, data={"video_id": "1", "is_aigc": False})
@@ -132,9 +132,9 @@ def test_purge_expired_removes_only_manifests_past_the_deadline(
     assert existing_paths(connection, [_PATH, _OTHER]) == {_OTHER}
     assert purge_expired(connection) == 0
     assert existing_paths(connection, [_PATH, _OTHER]) == {_OTHER}
-    assert fresh.content_id in {
-        str(row["content_id"])
-        for row in connection.execute("SELECT content_id FROM content_manifest").fetchall()
+    assert fresh.asset_id in {
+        str(row["asset_id"])
+        for row in connection.execute("SELECT asset_id FROM content_manifest").fetchall()
     }
 
 
@@ -143,7 +143,7 @@ def _asset(manifest: ContentManifest, relative: str, *, title: str | None) -> De
     return DeliveryAsset(
         path=Path("/unused") / relative,
         relative=relative,
-        content_id=manifest.content_id,
+        asset_id=manifest.asset_id,
         asset_sha256=manifest.asset_sha256,
         language=manifest.language,
         content_type=ContentType.VIDEO,

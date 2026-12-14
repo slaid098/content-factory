@@ -17,6 +17,7 @@ from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError, IntegrityError
 from content_factory.db.migrations import runner
 from content_factory.db.migrations.runner import applied_versions
+from content_factory.schemas.database.port import Connection
 
 
 class _EmptyCursor:
@@ -600,7 +601,7 @@ def test_content_manifest_migration_creates_the_table_and_indexes(tmp_path: Path
         assert "0023" in applied_versions(connection)
         assert connection.has_table("content_manifest") is True
         assert connection.columns("content_manifest") == {
-            "content_id",
+            "asset_id",
             "path",
             "asset_sha256",
             "profile_id",
@@ -614,7 +615,7 @@ def test_content_manifest_migration_creates_the_table_and_indexes(tmp_path: Path
             "expires_at",
             "data",
         }
-        assert "content_id" in connection.columns("stock_items")
+        assert "asset_id" in connection.columns("stock_items")
         indexes = {
             str(row["name"])
             for row in connection.execute(
@@ -625,7 +626,7 @@ def test_content_manifest_migration_creates_the_table_and_indexes(tmp_path: Path
         connection.close()
 
     assert {
-        "idx_stock_items_content_id",
+        "idx_stock_items_asset_id",
         "idx_content_manifest_asset_sha256",
         "idx_content_manifest_profile_id",
         "idx_content_manifest_created_at",
@@ -640,7 +641,7 @@ def test_delivery_manifest_migration_creates_the_table_and_index(tmp_path: Path)
         assert connection.has_table("delivery_manifest") is True
         assert connection.columns("delivery_manifest") == {
             "request_id",
-            "content_id",
+            "asset_id",
             "entry",
             "path",
             "asset_sha256",
@@ -666,9 +667,30 @@ def test_delivery_manifest_migration_creates_the_table_and_index(tmp_path: Path)
     assert "idx_delivery_manifest_expires_at" in indexes
 
 
-def test_content_manifest_migration_backfills_legacy_stock_once(tmp_path: Path) -> None:
+def _downgrade_to_0024(connection: Connection) -> None:
+    """Rename the identity columns back to the pre-0025 ``content_id``."""
+    connection.execute("DROP INDEX IF EXISTS idx_stock_items_asset_id")
+    connection.execute("ALTER TABLE stock_items RENAME COLUMN asset_id TO content_id")
+    connection.execute("CREATE UNIQUE INDEX idx_stock_items_content_id ON stock_items(content_id)")
+    connection.execute("ALTER TABLE content_manifest RENAME COLUMN asset_id TO content_id")
+    connection.execute("ALTER TABLE delivery_manifest RENAME COLUMN asset_id TO content_id")
+
+
+def _primary_key(connection: Connection, table: str) -> tuple[str, ...]:
+    """Return the primary key columns of one SQLite table in key order."""
+    rows = connection.execute(f"PRAGMA table_info({table})").fetchall()
+    keyed = sorted((int(row["pk"]), str(row["name"])) for row in rows if int(row["pk"]) > 0)
+    return tuple(name for _position, name in keyed)
+
+
+def test_content_manifest_migration_backfills_legacy_stock_before_the_rename(
+    tmp_path: Path,
+) -> None:
     connection = connect(tmp_path / "db" / "db.sqlite3")
     try:
+        connection.execute("DROP TABLE content_manifest")
+        connection.execute("DROP INDEX IF EXISTS idx_stock_items_asset_id")
+        connection.execute("ALTER TABLE stock_items DROP COLUMN asset_id")
         connection.execute(
             """
             INSERT INTO stock_items (
@@ -678,8 +700,10 @@ def test_content_manifest_migration_backfills_legacy_stock_once(tmp_path: Path) 
             """,
             ("content/general/ru/a.mp4", "ru", "general", None, 10, "2026-05-01", "video"),
         )
-        migration = importlib.import_module("content_factory.db.migrations.0023_content_manifest")
-        migration.apply(connection)
+        manifest_migration = importlib.import_module(
+            "content_factory.db.migrations.0023_content_manifest"
+        )
+        manifest_migration.apply(connection)
 
         stock = connection.execute(
             "SELECT content_id FROM stock_items WHERE path = ?",
@@ -710,21 +734,124 @@ def test_content_manifest_migration_backfills_legacy_stock_once(tmp_path: Path) 
         expires = datetime.fromisoformat(str(manifest["expires_at"]))
         assert expires - created == timedelta(days=180)
 
-        migration.apply(connection)
+        asset_migration = importlib.import_module("content_factory.db.migrations.0025_asset_id")
+        asset_migration.apply(connection)
 
-        assert (
-            connection.execute(
-                "SELECT content_id FROM stock_items WHERE path = ?",
-                ("content/general/ru/a.mp4",),
-            ).fetchone()["content_id"]
-            == content_id
+        renamed_stock = connection.execute("SELECT asset_id FROM stock_items").fetchone()
+        renamed_manifest = connection.execute("SELECT asset_id FROM content_manifest").fetchone()
+        assert renamed_stock is not None and renamed_manifest is not None
+        assert (renamed_stock["asset_id"], renamed_manifest["asset_id"]) == (
+            content_id,
+            content_id,
         )
+        assert "content_id" not in connection.columns("stock_items")
+        assert "content_id" not in connection.columns("content_manifest")
+
+        asset_migration.apply(connection)
+
         assert connection.execute("SELECT COUNT(*) FROM content_manifest").fetchone()[0] == 1
     finally:
         connection.close()
 
 
-def test_content_id_is_unique_across_stock_rows(tmp_path: Path) -> None:
+def test_asset_id_migration_keeps_rows_keys_and_indexes(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        _downgrade_to_0024(connection)
+        asset_id = "11111111-1111-4111-8111-111111111111"
+        path = "content/general/ru/a.mp4"
+        delivered_at = "2026-05-01T12:00:00+00:00"
+        expires = "2026-10-28T12:00:00+00:00"
+        connection.execute(
+            """
+            INSERT INTO stock_items (
+                path, language, niche, profile_id, size, created_at, content_type, content_id
+            )
+            VALUES (?, 'ru', 'general', NULL, 10, ?, 'video', ?)
+            """,
+            (path, delivered_at, asset_id),
+        )
+        connection.execute(
+            """
+            INSERT INTO stock_items (
+                path, language, niche, profile_id, size, created_at, content_type
+            )
+            VALUES ('content/general/ru/b.mp4', 'ru', 'general', NULL, 10, ?, 'video')
+            """,
+            (delivered_at,),
+        )
+        connection.execute(
+            """
+            INSERT INTO content_manifest (
+                content_id, path, asset_sha256, theme, language, content_type,
+                origin, created_at, expires_at, data
+            )
+            VALUES (?, ?, '', 'general', 'ru', 'video', 'legacy', ?, ?, '{"legacy":true}')
+            """,
+            (asset_id, path, delivered_at, expires),
+        )
+        connection.execute(
+            """
+            INSERT INTO delivery_manifest (
+                request_id, content_id, entry, path, asset_sha256, language,
+                content_type, profile_id, title, hashtags, text, uniqueization,
+                delivered_at, expires_at
+            )
+            VALUES ('request-1', ?, 1, ?, '', 'ru', 'video', NULL, NULL, '[]',
+                    NULL, NULL, ?, ?)
+            """,
+            (asset_id, path, delivered_at, expires),
+        )
+        connection.commit()
+
+        migration = importlib.import_module("content_factory.db.migrations.0025_asset_id")
+        migration.apply(connection)
+        migration.apply(connection)
+
+        for table in ("stock_items", "content_manifest", "delivery_manifest"):
+            columns = connection.columns(table)
+            assert "asset_id" in columns
+            assert "content_id" not in columns
+        stock = connection.execute(
+            "SELECT asset_id FROM stock_items WHERE path = ?",
+            (path,),
+        ).fetchone()
+        manifest = connection.execute(
+            "SELECT asset_id FROM content_manifest WHERE path = ?",
+            (path,),
+        ).fetchone()
+        delivery = connection.execute(
+            "SELECT asset_id FROM delivery_manifest WHERE request_id = 'request-1'"
+        ).fetchone()
+        assert stock is not None and manifest is not None and delivery is not None
+        assert (stock["asset_id"], manifest["asset_id"], delivery["asset_id"]) == (
+            asset_id,
+            asset_id,
+            asset_id,
+        )
+        assert _primary_key(connection, "content_manifest") == ("asset_id",)
+        assert _primary_key(connection, "delivery_manifest") == ("request_id", "asset_id")
+
+        indexes = {
+            str(row["name"])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            ).fetchall()
+        }
+        assert "idx_stock_items_asset_id" in indexes
+        assert "idx_stock_items_content_id" not in indexes
+        assert "idx_delivery_manifest_expires_at" in indexes
+
+        with pytest.raises(IntegrityError):
+            connection.execute(
+                "UPDATE stock_items SET asset_id = ? WHERE path = 'content/general/ru/b.mp4'",
+                (asset_id,),
+            )
+    finally:
+        connection.close()
+
+
+def test_asset_id_is_unique_across_stock_rows(tmp_path: Path) -> None:
     connection = connect(tmp_path / "db" / "db.sqlite3")
     try:
         connection.execute(
@@ -746,12 +873,12 @@ def test_content_id_is_unique_across_stock_rows(tmp_path: Path) -> None:
             ("content/general/ru/b.mp4", "ru", "general", "2026-05-01"),
         )
         connection.execute(
-            "UPDATE stock_items SET content_id = ? WHERE path = ?",
+            "UPDATE stock_items SET asset_id = ? WHERE path = ?",
             ("11111111-1111-4111-8111-111111111111", "content/general/ru/a.mp4"),
         )
         with pytest.raises(IntegrityError):
             connection.execute(
-                "UPDATE stock_items SET content_id = ? WHERE path = ?",
+                "UPDATE stock_items SET asset_id = ? WHERE path = ?",
                 ("11111111-1111-4111-8111-111111111111", "content/general/ru/b.mp4"),
             )
     finally:

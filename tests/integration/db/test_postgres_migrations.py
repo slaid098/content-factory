@@ -15,6 +15,7 @@ from tests.integration.db.postgres_guard import (
 from content_factory.db import connection as connection_module
 from content_factory.db.connection import connect
 from content_factory.db.migrations.runner import applied_versions
+from content_factory.schemas.database.port import Connection
 
 _TABLES = (
     "downloads",
@@ -89,6 +90,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0022",
             "0023",
             "0024",
+            "0025",
         )
     finally:
         first.close()
@@ -121,6 +123,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0022",
             "0023",
             "0024",
+            "0025",
         )
     finally:
         second.close()
@@ -130,7 +133,7 @@ def test_adapter_reports_columns_and_tables(pg: Path) -> None:
     connection = connect(pg)
     try:
         assert "content_type" in connection.columns("stock_items")
-        assert "content_id" in connection.columns("stock_items")
+        assert "asset_id" in connection.columns("stock_items")
         assert "language" in connection.columns("videos")
         assert {"cycle_id", "lease_until", "lease_owner"} <= connection.columns("videos")
         assert connection.has_table("downloads") is True
@@ -140,6 +143,66 @@ def test_adapter_reports_columns_and_tables(pg: Path) -> None:
         assert connection.has_table("flow_runs") is True
         assert connection.has_table("supplier_cycles") is True
         assert connection.columns("trusted_devices") == TRUSTED_DEVICE_COLUMNS
+    finally:
+        connection.close()
+
+
+def _constraint_definitions(connection: Connection, table: str) -> set[str]:
+    """Return primary and unique constraint definitions of one table."""
+    rows = connection.execute(
+        """
+        SELECT pg_get_constraintdef(c.oid) AS definition
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE t.relname = ? AND n.nspname = current_schema()
+          AND c.contype IN ('p', 'u')
+        """,
+        (table,),
+    ).fetchall()
+    return {str(row["definition"]) for row in rows}
+
+
+def _index_definition(connection: Connection, name: str) -> str | None:
+    """Return the definition of one index in the current schema."""
+    row = connection.execute(
+        """
+        SELECT pg_get_indexdef(i.indexrelid) AS definition
+        FROM pg_index i
+        JOIN pg_class ix ON ix.oid = i.indexrelid
+        JOIN pg_namespace n ON n.oid = ix.relnamespace
+        WHERE ix.relname = ? AND n.nspname = current_schema()
+        """,
+        (name,),
+    ).fetchone()
+    return None if row is None else str(row["definition"])
+
+
+def test_asset_id_migration_keeps_keys_and_indexes(pg: Path) -> None:
+    """Migration 0025 renames columns without losing keys or the unique index."""
+    connection = connect(pg)
+    try:
+        for table in ("stock_items", "content_manifest", "delivery_manifest"):
+            columns = connection.columns(table)
+            assert "asset_id" in columns
+            assert "content_id" not in columns
+
+        manifest = _constraint_definitions(connection, "content_manifest")
+        assert "PRIMARY KEY (asset_id)" in manifest
+        assert "UNIQUE (path)" in manifest
+        assert not any("content_id" in definition for definition in manifest)
+
+        delivery = _constraint_definitions(connection, "delivery_manifest")
+        assert "PRIMARY KEY (request_id, asset_id)" in delivery
+        assert "UNIQUE (request_id, entry)" in delivery
+        assert not any("content_id" in definition for definition in delivery)
+
+        stock_index = _index_definition(connection, "idx_stock_items_asset_id")
+        assert stock_index is not None
+        assert stock_index.startswith("CREATE UNIQUE INDEX idx_stock_items_asset_id")
+        assert "(asset_id)" in stock_index
+        assert _index_definition(connection, "idx_stock_items_content_id") is None
+        assert _index_definition(connection, "idx_delivery_manifest_expires_at") is not None
     finally:
         connection.close()
 

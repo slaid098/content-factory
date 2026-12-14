@@ -27,7 +27,7 @@ def _delivery_rows(data_dir: Path) -> list[dict[str, Any]]:
     try:
         rows = connection.execute(
             """
-            SELECT request_id, content_id, entry, path, asset_sha256, language,
+            SELECT request_id, asset_id, entry, path, asset_sha256, language,
                    content_type, profile_id, title, hashtags, text, uniqueization,
                    delivered_at, expires_at
             FROM delivery_manifest
@@ -76,7 +76,7 @@ def test_video_snapshot_keeps_the_delivered_title_and_hashtags(tmp_path: Path) -
     sidecar = _sidecar(archive)
     row = _delivery_rows(tmp_path)[0]
     assert row["request_id"] == str(REQUEST_ID)
-    assert row["content_id"] == sidecar["content_id"]
+    assert row["asset_id"] == sidecar["asset_id"]
     assert row["entry"] == 1
     assert row["path"] == source.relative_to(tmp_path).as_posix()
     assert row["asset_sha256"] == hashlib.sha256(b"video").hexdigest()
@@ -109,7 +109,7 @@ def test_photo_snapshot_keeps_the_delivered_text_without_a_title(tmp_path: Path)
 
     assert archive is not None
     row = _delivery_rows(tmp_path)[0]
-    assert row["content_id"] == _sidecar(archive)["content_id"]
+    assert row["asset_id"] == _sidecar(archive)["asset_id"]
     assert row["path"] == photo.relative_to(tmp_path).as_posix()
     assert row["content_type"] == "photo"
     assert row["title"] is None
@@ -164,7 +164,7 @@ def test_uniq_snapshot_keeps_the_provenance_out_of_the_sidecar(tmp_path: Path) -
     assert snapshot["effects"] == [{"name": "grain", "opacity": 0.1}]
 
 
-def test_repeated_request_keeps_one_snapshot_and_content_id(tmp_path: Path) -> None:
+def test_repeated_request_keeps_one_snapshot_and_asset_id(tmp_path: Path) -> None:
     add_profile(tmp_path, "dating", "profile_1")
     add_profile_video(
         tmp_path,
@@ -195,8 +195,8 @@ def test_repeated_request_keeps_one_snapshot_and_content_id(tmp_path: Path) -> N
     assert first is not None and second is not None
     rows = _delivery_rows(tmp_path)
     assert len(rows) == 1
-    assert _sidecar(first)["content_id"] == _sidecar(second)["content_id"]
-    assert rows[0]["content_id"] == _sidecar(first)["content_id"]
+    assert _sidecar(first)["asset_id"] == _sidecar(second)["asset_id"]
+    assert rows[0]["asset_id"] == _sidecar(first)["asset_id"]
 
 
 def test_snapshot_and_content_manifest_share_a_180_day_deadline(tmp_path: Path) -> None:

@@ -66,7 +66,7 @@ def upsert_item(
 
     The delivery history is never overwritten: ``delivered_at`` and
     ``request_id`` keep their values, and an unknown profile id of a new scan
-    does not erase a known one. An existing logical ``content_id`` also keeps
+    does not erase a known one. An existing logical ``asset_id`` also keeps
     its value; a fresh row takes the identity of its manifest when one exists.
 
     Args:
@@ -77,7 +77,7 @@ def upsert_item(
     """
     params = _params(item, size, created_at)
     connection.execute(_UPSERT, params)
-    _link_content_ids(connection, (params[0],))
+    _link_asset_ids(connection, (params[0],))
 
 
 def upsert_items(
@@ -92,10 +92,10 @@ def upsert_items(
     """
     params = [_params(*row) for row in items]
     connection.executemany(_UPSERT, params)
-    _link_content_ids(connection, (row[0] for row in params))
+    _link_asset_ids(connection, (row[0] for row in params))
 
 
-def content_ids(connection: Connection, paths: Iterable[str]) -> dict[str, str]:
+def asset_ids(connection: Connection, paths: Iterable[str]) -> dict[str, str]:
     """Return the logical identities already stored for *paths*.
 
     Paths without an identity are absent from the result. The read is batched
@@ -108,19 +108,19 @@ def content_ids(connection: Connection, paths: Iterable[str]) -> dict[str, str]:
         placeholders = ", ".join("?" for _ in batch)
         rows = connection.execute(
             f"""
-            SELECT path, content_id FROM stock_items
-            WHERE content_id IS NOT NULL AND path IN ({placeholders})
+            SELECT path, asset_id FROM stock_items
+            WHERE asset_id IS NOT NULL AND path IN ({placeholders})
             """,
             batch,
         ).fetchall()
-        found.update({str(row["path"]): str(row["content_id"]) for row in rows})
+        found.update({str(row["path"]): str(row["asset_id"]) for row in rows})
     return found
 
 
-def _link_content_ids(connection: Connection, paths: Iterable[str]) -> None:
+def _link_asset_ids(connection: Connection, paths: Iterable[str]) -> None:
     """Fill a missing stock identity from the manifest of its path.
 
-    The update only touches rows whose ``content_id`` is still empty, so a
+    The update only touches rows whose ``asset_id`` is still empty, so a
     repeated index pass and a publication never replace a known identity.
     """
     unique = list(dict.fromkeys(paths))
@@ -130,12 +130,12 @@ def _link_content_ids(connection: Connection, paths: Iterable[str]) -> None:
         connection.execute(
             f"""
             UPDATE stock_items
-            SET content_id = (
-                SELECT content_manifest.content_id
+            SET asset_id = (
+                SELECT content_manifest.asset_id
                 FROM content_manifest
                 WHERE content_manifest.path = stock_items.path
             )
-            WHERE content_id IS NULL AND path IN ({placeholders})
+            WHERE asset_id IS NULL AND path IN ({placeholders})
             """,
             batch,
         )
@@ -523,7 +523,7 @@ def move_profile_stock_row(
 
     The logical identity of a uniqueization copy is its ``copy_id``: only the
     path follows the file, so a split never reattributes or recomputes the
-    copy. The ``content_id`` of the stock row and of its manifest also stay
+    copy. The ``asset_id`` of the stock row and of its manifest also stay
     unchanged; only ``content_manifest.path`` moves with the file. Missing
     rows are tolerated, because metadata and stock are indexed separately.
 
@@ -565,7 +565,7 @@ def _params(
 
 
 __all__ = [
-    "content_ids",
+    "asset_ids",
     "count_ready",
     "delete_uniqueization",
     "get_uniqueization",

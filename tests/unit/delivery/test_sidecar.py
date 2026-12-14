@@ -41,7 +41,7 @@ def _asset(
     return DeliveryAsset(
         path=source,
         relative=f"content/dating/ru/{source.name}",
-        content_id=_CONTENT_ID,
+        asset_id=_CONTENT_ID,
         asset_sha256="a" * 64,
         language="ru",
         content_type=content_type,
@@ -62,7 +62,7 @@ def _write_sidecar(tmp_path: Path, asset: DeliveryAsset) -> dict[str, Any]:
         return dict(json.loads(archive.read("001.json")))
 
 
-def test_shorts_sidecar_has_only_content_id_title_and_hashtags(tmp_path: Path) -> None:
+def test_shorts_sidecar_has_only_asset_id_title_and_hashtags(tmp_path: Path) -> None:
     asset = _asset(
         tmp_path,
         content_type=ContentType.VIDEO,
@@ -73,7 +73,7 @@ def test_shorts_sidecar_has_only_content_id_title_and_hashtags(tmp_path: Path) -
     sidecar = _write_sidecar(tmp_path, asset)
 
     assert sidecar == {
-        "content_id": _CONTENT_ID,
+        "asset_id": _CONTENT_ID,
         "title": "Вечернее название",
         "hashtags": ["#dating", "#вечер"],
     }
@@ -85,13 +85,13 @@ def test_shorts_sidecar_allows_a_null_title_and_empty_hashtags(tmp_path: Path) -
     sidecar = _write_sidecar(tmp_path, asset)
 
     assert sidecar == {
-        "content_id": _CONTENT_ID,
+        "asset_id": _CONTENT_ID,
         "title": None,
         "hashtags": [],
     }
 
 
-def test_posts_sidecar_has_content_id_and_text_without_title(tmp_path: Path) -> None:
+def test_posts_sidecar_has_asset_id_and_text_without_title(tmp_path: Path) -> None:
     asset = _asset(
         tmp_path,
         content_type=ContentType.PHOTO,
@@ -102,7 +102,7 @@ def test_posts_sidecar_has_content_id_and_text_without_title(tmp_path: Path) -> 
 
     sidecar = _write_sidecar(tmp_path, asset)
 
-    assert sidecar == {"content_id": _CONTENT_ID, "text": "Текст поста"}
+    assert sidecar == {"asset_id": _CONTENT_ID, "text": "Текст поста"}
     assert "title" not in sidecar
 
 

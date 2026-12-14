@@ -32,7 +32,7 @@ class DeliveryAsset:
 
     path: Path
     relative: str
-    content_id: str
+    asset_id: str
     asset_sha256: str
     language: str
     content_type: ContentType
