@@ -801,7 +801,13 @@ def _reset_reused_claim(
     lease_until: str,
     stamp: str,
 ) -> bool:
-    """Rewrite the claim and drop its old QC state in one transaction."""
+    """Rewrite the claim, close its old item and drop its old QC state.
+
+    A completed claim may be reused after its source is imported with new
+    bytes while the old journal item still waits in ``qc_pending``. That item
+    would hold an in-flight slot forever once the QC row is deleted, so it is
+    closed in the same transaction before the QC row is dropped.
+    """
     try:
         connection.begin()
         changed = connection.execute(
@@ -822,6 +828,14 @@ def _reset_reused_claim(
         if changed == 0:
             connection.rollback()
             return False
+        generator_runs.fail_qc_item(
+            connection,
+            run_id=claim.run_id,
+            profile=claim.profile_id,
+            file=claim.item,
+            error="источник uniq импортирован заново: item старой версии снят",
+            now=stamp,
+        )
         uniq_qc.reset_for_claim(
             connection,
             profile_id=claim.profile_id,

@@ -670,3 +670,94 @@ def test_reset_for_claim_drops_an_old_pass(tmp_path: Path) -> None:
         assert uniq_qc.read_qc(connection, _PROFILE, _SOURCE, 1) is None
     finally:
         connection.close()
+
+
+def test_fail_qc_closes_a_released_item_after_a_withdrawn_pass(tmp_path: Path) -> None:
+    """A permanent verdict must close an item already released by a pass."""
+    _seed(tmp_path)
+    qc = _claim(tmp_path)
+    assert qc is not None
+    assert _release(tmp_path, qc)
+    connection = _connect(tmp_path)
+    try:
+        assert uniq_qc.invalidate_passed(
+            connection,
+            profile_id=_PROFILE,
+            source_path=_SOURCE,
+            copy_index=1,
+            reason="result uniq заменён после QC",
+            now=_NOW,
+        )
+    finally:
+        connection.close()
+
+    retry = _claim(tmp_path, "qc-2", offset=120)
+    assert retry is not None
+    connection = _connect(tmp_path)
+    try:
+        assert uniq_qc.fail_qc(
+            connection,
+            retry,
+            owner=retry.owner,
+            claim_run_id=_RUN_ID,
+            claim_profile=_PROFILE,
+            claim_item=_ITEM,
+            claim_published_path=_PUBLISHED,
+            claim_status=uniq.SOURCE_FAILED,
+            reason="источник uniq пропал после render",
+            now=_NOW + timedelta(seconds=120),
+        )
+        item = generator_runs.list_items(connection, _RUN_ID)[0]
+        claim = uniq.read_claim(connection, _PROFILE, _SOURCE, 1)
+    finally:
+        connection.close()
+
+    assert item.status == generator_runs.ITEM_FAILED
+    assert claim is not None and claim.status == uniq.SOURCE_FAILED
+
+
+def test_reused_claim_closes_the_old_qc_pending_item(tmp_path: Path) -> None:
+    """A new source version must not leave the old version's item in flight."""
+    _seed(tmp_path)
+    next_run = "20260102T000000Z"
+    next_item = "clip_01_20260102T000000Z_001_uniq.mp4"
+    connection = _connect(tmp_path)
+    try:
+        upsert_source(
+            connection,
+            SourceCandidate(
+                path=_SOURCE,
+                language="ru",
+                profile_id=_PROFILE,
+                sha256="new-source-hash",
+                size=11,
+                duration=5.0,
+            ),
+            (_NOW + timedelta(days=1)).isoformat(),
+        )
+        connection.commit()
+        claim = uniq.claim_next(
+            connection,
+            language="ru",
+            profile_id=_PROFILE,
+            owner="producer-2",
+            now=_NOW + timedelta(days=1),
+            lease_seconds=3600,
+            item=next_item,
+            run_id=next_run,
+            attempt_root=tmp_path / "uniq",
+        )
+        old_item = generator_runs.list_items(connection, _RUN_ID)[0]
+        qc = uniq_qc.read_qc(connection, _PROFILE, _SOURCE, 1)
+        in_flight = generator_runs.count_in_flight_items(connection, _PROFILE)
+    finally:
+        connection.close()
+
+    assert claim is not None
+    assert claim.attempt == 2
+    assert claim.run_id == next_run
+    assert claim.item == next_item
+    assert old_item.status == generator_runs.ITEM_FAILED
+    assert "заново" in (old_item.error or "")
+    assert qc is None
+    assert in_flight == 0

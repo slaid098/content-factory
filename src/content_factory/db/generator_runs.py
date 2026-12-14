@@ -138,14 +138,20 @@ _QC_RETRY = """
 UPDATE generator_items
 SET status = 'retry', error = ?, updated_at = ?
 WHERE run_id = ? AND profile = ? AND file = ?
-  AND status IN ('planned', 'queued', 'qc_pending')
+  AND status IN (
+    'planned', 'queued', 'qc_pending',
+    'downloaded', 'text_ready', 'assembling'
+  )
 """
 
 _QC_FAIL = """
 UPDATE generator_items
 SET status = 'failed', error = ?, updated_at = ?
 WHERE run_id = ? AND profile = ? AND file = ?
-  AND status IN ('planned', 'queued', 'qc_pending')
+  AND status IN (
+    'planned', 'queued', 'qc_pending',
+    'downloaded', 'text_running', 'text_ready', 'assembling'
+  )
 """
 
 _POSTPROCESSING = """
@@ -450,7 +456,7 @@ def retry_qc_item(
     error: str,
     now: str,
 ) -> bool:
-    """Return a QC-pending item to the retry state of its producer."""
+    """Return a QC item, including an already released one, to its producer."""
     return _transition(connection, _QC_RETRY, (error, now, run_id, profile, file))
 
 
@@ -463,7 +469,7 @@ def fail_qc_item(
     error: str,
     now: str,
 ) -> bool:
-    """Close a QC-pending item permanently."""
+    """Close a QC item, including an already released one, permanently."""
     return _transition(connection, _QC_FAIL, (error, now, run_id, profile, file))
 
 

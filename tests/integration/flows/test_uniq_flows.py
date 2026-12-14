@@ -45,6 +45,7 @@ from content_factory.db.sources import get_source, upsert_source
 from content_factory.db.steps import get_settings as read_step_settings
 from content_factory.db.steps import get_state, upsert_settings
 from content_factory.db.stock import count_ready
+from content_factory.exceptions.generator import GeneratorError
 from content_factory.flows.assembly_batch.flow import assembly_batch
 from content_factory.flows.generator_recovery.flow import generator_recovery
 from content_factory.flows.text_batch import flow as text_module
@@ -58,6 +59,7 @@ from content_factory.schemas.generator.journal import RUN_KIND_UNIQ
 from content_factory.schemas.generator.uniqueizer import SourceCandidate
 from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings
 from content_factory.services.generator import postprocess
+from content_factory.services.generator import publish as generator_publish
 from content_factory.services.production import uniq as uniq_production
 from content_factory.services.production import uniq_qc as uniq_qc_service
 from content_factory.services.steps import service
@@ -580,6 +582,81 @@ def test_qc_quality_failure_returns_the_claim_and_item_to_the_producer(
     assert claim.published_path is None
     assert item.status == generator_runs.RETRY
     assert in_flight == 0
+
+
+def test_qc_retry_after_a_withdrawn_pass_returns_the_released_item(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pass withdrawn at publish must not pin its released item in flight."""
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    source = _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    outcome = _outcome(uniq_batch.fn(_PROFILE, 1))
+    assert _run_qc().startswith("qc:passed=1")
+
+    published = (
+        tmp_path
+        / "uniq"
+        / "ru"
+        / _SLUG
+        / outcome["run"]
+        / "source"
+        / f"{_SLUG}_{outcome['run']}_001_uniq.mp4"
+    )
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        item = generator_runs.list_items(connection, outcome["run"])[0]
+    finally:
+        connection.close()
+    assert item.status == generator_runs.TEXT_READY
+
+    published.write_bytes(b"replaced after the pass")
+    with pytest.raises(GeneratorError, match="MP4"):
+        generator_publish._claim_uniqueization(item, tmp_path)
+
+    assert "retried=1" in _run_qc()
+
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        qc = uniq_qc_store.read_qc(
+            connection,
+            _PROFILE,
+            source.relative_to(tmp_path).as_posix(),
+            1,
+        )
+        claim = uniq.read_claim(
+            connection,
+            _PROFILE,
+            source.relative_to(tmp_path).as_posix(),
+            1,
+        )
+        item = generator_runs.list_items(connection, outcome["run"])[0]
+        in_flight = generator_runs.count_in_flight_items(connection, _PROFILE)
+    finally:
+        connection.close()
+    assert qc is not None and qc.status == uniq_qc_store.RETRY
+    assert claim is not None and claim.status == uniq.RETRY
+    assert claim.published_path is None
+    assert item.status == generator_runs.RETRY
+    assert in_flight == 0
+
+    second = _outcome(uniq_batch.fn(_PROFILE, 1))
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        claim = uniq.read_claim(
+            connection,
+            _PROFILE,
+            source.relative_to(tmp_path).as_posix(),
+            1,
+        )
+        new_item = generator_runs.list_items(connection, second["run"])[0]
+    finally:
+        connection.close()
+    assert claim is not None and claim.attempt == 2
+    assert claim.run_id == second["run"]
+    assert new_item.status == generator_runs.QC_PENDING
 
 
 def test_qc_transient_probe_failure_keeps_the_item_pending(
