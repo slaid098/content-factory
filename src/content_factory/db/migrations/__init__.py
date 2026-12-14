@@ -24,6 +24,7 @@ MIGRATION_MODULES = (
     "content_factory.db.migrations.0019_generator_run_kind",
     "content_factory.db.migrations.0020_uniq_target",
     "content_factory.db.migrations.0021_uniq_qc",
+    "content_factory.db.migrations.0022_seed_uint64",
 )
 
 __all__ = ["MIGRATION_MODULES"]

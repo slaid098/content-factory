@@ -195,6 +195,7 @@ def test_migration_records_its_version_once(connection: Connection) -> None:
         "0019",
         "0020",
         "0021",
+        "0022",
     ]
 
 

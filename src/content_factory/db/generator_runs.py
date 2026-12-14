@@ -185,9 +185,10 @@ def mark_qc_pending(
 ) -> None:
     """Journal a uniq source that still waits for its independent QC gate.
 
-    The plan row usually exists and only changes status. The insert heals the
-    crash window where the plan was never written, without ever downgrading an
-    item that the QC step already released to ``downloaded`` or ``text_ready``.
+    The plan row usually exists with a ``NULL`` seed, so the update also stores
+    the exact engine seed on it. The insert heals the crash window where the
+    plan was never written, without ever downgrading an item that the QC step
+    already released to ``downloaded`` or ``text_ready``.
     """
     connection.execute(
         _QC_INSERT,
@@ -207,7 +208,7 @@ def mark_qc_pending(
     )
     connection.execute(
         _QC_PENDING,
-        (QC_PENDING, frames, source_path, now, run_id, profile, file),
+        (QC_PENDING, seed, frames, source_path, now, run_id, profile, file),
     )
 
 

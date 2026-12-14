@@ -112,8 +112,8 @@ ON CONFLICT (run_id, profile, file) DO NOTHING
 
 _QC_PENDING = """
 UPDATE generator_items
-SET status = ?, frames = COALESCE(?, frames), source_path = ?, error = NULL,
-    updated_at = ?
+SET status = ?, seed = COALESCE(?, seed), frames = COALESCE(?, frames),
+    source_path = ?, error = NULL, updated_at = ?
 WHERE run_id = ? AND profile = ? AND file = ?
   AND status IN ('planned', 'queued', 'qc_pending')
 """
