@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import json
 import zipfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 
 from loguru import logger
 
-from content_factory.schemas.content.delivery import ContentType
-from content_factory.schemas.stock.uniqueization import StockUniqueization
-from content_factory.services.stock import photo_sidecar, photo_text
+from content_factory.schemas.content.delivery import ContentType, DeliveryAsset
+from content_factory.services.stock import photo_sidecar
 
 _TMP_SUFFIX = ".tmp"
 _SIDECAR_SUFFIX = ".json"
@@ -34,25 +33,14 @@ def count_archive_files(archive_path: Path) -> int:
         return sum(1 for name in archive.namelist() if not name.endswith(_SIDECAR_SUFFIX))
 
 
-def build_archive(
-    archive_path: Path,
-    sources: Sequence[Path],
-    titles: Mapping[str, str],
-    *,
-    content_type: ContentType,
-    language: str,
-    profile_id: str | None,
-    hashtags: Sequence[str] = (),
-    uniqueization: Mapping[Path, StockUniqueization] | None = None,
-) -> None:
+def build_archive(archive_path: Path, assets: Sequence[DeliveryAsset]) -> None:
     """Write the archive next to its final name and atomically replace it.
 
-    The media entry keeps its source extension; ``NNN.json`` names the one
-    type of the archive, the address and the video title or the photo text.
-    Profile hashtags are written for videos only and only when present. A uniq
-    video with stored metadata gets the top-level ``uniqueization`` block; a
-    legacy, General or photo entry gets no key at all. Any failure removes the
-    staging file before the exception is re-raised, so a failed build never
+    The media entry keeps its source extension; ``NNN.json`` carries only the
+    values YouTube Kit needs: the logical ``content_id`` and the video title
+    with hashtags, or the photo text. Service fields of the delivery request
+    and the production manifest never reach the archive. Any failure removes
+    the staging file before the exception is re-raised, so a failed build never
     leaves ``.tmp`` next to the archive.
     """
     tmp_path = _tmp_path(archive_path)
@@ -60,23 +48,12 @@ def build_archive(
     try:
         tmp_path.unlink(missing_ok=True)
         with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            for index, source in enumerate(sources, start=1):
+            for index, asset in enumerate(assets, start=1):
                 prefix = f"{index:03d}"
-                archive.write(source, arcname=f"{prefix}{source.suffix}")
+                archive.write(asset.path, arcname=f"{prefix}{asset.path.suffix}")
                 archive.writestr(
                     f"{prefix}{_SIDECAR_SUFFIX}",
-                    json.dumps(
-                        _entry_sidecar(
-                            source,
-                            content_type,
-                            language,
-                            profile_id,
-                            titles,
-                            hashtags,
-                            uniqueization,
-                        ),
-                        ensure_ascii=False,
-                    ),
+                    json.dumps(_entry_sidecar(asset), ensure_ascii=False),
                 )
         tmp_path.replace(archive_path)
         replaced = True
@@ -96,45 +73,15 @@ def remove_sources(
             _remove(photo_sidecar(source))
 
 
-def _entry_sidecar(
-    source: Path,
-    content_type: ContentType,
-    language: str,
-    profile_id: str | None,
-    titles: Mapping[str, str],
-    hashtags: Sequence[str],
-    uniqueization: Mapping[Path, StockUniqueization] | None = None,
-) -> dict[str, object]:
-    """Build the YouTube Kit sidecar of one archive entry."""
-    payload: dict[str, object] = {
-        "type": content_type.value,
-        "language": language,
-        "profile_id": profile_id,
+def _entry_sidecar(asset: DeliveryAsset) -> dict[str, object]:
+    """Build the minimal YouTube Kit sidecar of one archive entry."""
+    if asset.content_type is ContentType.PHOTO:
+        return {"content_id": asset.content_id, "text": asset.text or ""}
+    return {
+        "content_id": asset.content_id,
+        "title": asset.title,
+        "hashtags": list(asset.hashtags),
     }
-    if content_type is ContentType.PHOTO:
-        payload["text"] = _photo_text(source)
-    else:
-        payload["title"] = titles[source.stem]
-        if hashtags:
-            payload["hashtags"] = list(hashtags)
-        record = None if uniqueization is None else uniqueization.get(source)
-        if record is not None:
-            payload["uniqueization"] = record.sidecar()
-    return payload
-
-
-def _photo_text(source: Path) -> str:
-    """Return the post text of a photo; an unreadable sidecar means no text."""
-    try:
-        return photo_text(source)
-    except (OSError, ValueError) as ex:
-        sidecar = photo_sidecar(source)
-        logger.bind(
-            path=str(sidecar),
-            error=ex,
-            error_type=type(ex).__name__,
-        ).warning("Sidecar поста не читается, текст выдан пустым: {}", sidecar)
-        return ""
 
 
 def _tmp_path(archive_path: Path) -> Path:

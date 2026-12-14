@@ -30,7 +30,7 @@ from content_factory.db.connection import connect
 from content_factory.db.stock import upsert_uniqueization
 from content_factory.db.video_meta import load_video_meta
 from content_factory.exceptions import DeliveryError, ProfileError
-from content_factory.schemas.content.delivery import ContentType, DeliveryJobInfo
+from content_factory.schemas.content.delivery import ContentType, DeliveryAsset, DeliveryJobInfo
 from content_factory.schemas.content.video import VideoMeta
 from content_factory.schemas.generator.pipeline import ArtifactKind, Layer, PipelineContext
 from content_factory.schemas.stock.uniqueization import StockUniqueization
@@ -138,6 +138,19 @@ def _stock_delivery(data_dir: Path, path: str) -> tuple[str | None, str | None]:
         ).fetchone()
     assert row is not None
     return (None if row[0] is None else str(row[0]), None if row[1] is None else str(row[1]))
+
+
+def _content_id(data_dir: Path, path: str) -> str:
+    connection = connect(data_dir / "db" / "db.sqlite3")
+    try:
+        row = connection.execute(
+            "SELECT content_id FROM content_manifest WHERE path = ?",
+            (path,),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert row is not None
+    return str(row["content_id"])
 
 
 def _add_uniqueization(
@@ -315,6 +328,47 @@ def test_deliver_selects_only_titled_files_from_mixed_stock(tmp_path: Path) -> N
     assert not first.exists()
     assert not second.exists()
     assert all(path.is_file() for path in untitled)
+
+
+def test_delivery_skips_a_record_without_a_content_manifest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    log_records: list[dict[str, Any]],
+) -> None:
+    missing_hash = "a" * 64
+    valid_hash = "b" * 64
+    missing = touch_mp4(tmp_path / CONTENT_DIR / "ru" / f"{missing_hash}.mp4", b"missing")
+    valid = touch_mp4(tmp_path / CONTENT_DIR / "ru" / f"{valid_hash}.mp4", b"valid")
+    add_title(tmp_path / "db" / "db.sqlite3", missing_hash, "Без манифеста")
+    add_title(tmp_path / "db" / "db.sqlite3", valid_hash, "С манифестом")
+    original_sync = delivery_service.sync_stock
+
+    def _sync_then_drop_manifest(data_dir: Path) -> int:
+        count = original_sync(data_dir)
+        connection = connect(data_dir / "db" / "db.sqlite3")
+        try:
+            connection.execute(
+                "DELETE FROM content_manifest WHERE path = ?",
+                (f"content/ru/{missing_hash}.mp4",),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        return count
+
+    monkeypatch.setattr(delivery_service, "sync_stock", _sync_then_drop_manifest)
+
+    archive = deliver(tmp_path, "ru", 10, REQUEST_ID, retention_hours=24)
+
+    assert archive is not None
+    data = archive.read_bytes()
+    assert _zip_entries(data) == ["001.mp4", "001.json"]
+    assert _zip_bytes(data, "001.mp4") == b"valid"
+    assert not valid.exists()
+    assert missing.is_file()
+    errors = [record for record in log_records if record["function"] == "_with_manifest"]
+    assert [record["level"].name for record in errors] == ["ERROR"]
+    assert errors[0]["extra"]["path"] == f"content/ru/{missing_hash}.mp4"
 
 
 def test_deliver_writes_stored_title_without_normalization(tmp_path: Path) -> None:
@@ -553,23 +607,34 @@ def test_deliver_discards_tmp_and_keeps_sources_on_build_error(
     assert list(archive_dir.glob("*.tmp")) == []
 
 
-def test_build_archive_discards_tmp_when_title_is_missing(tmp_path: Path) -> None:
+def test_build_archive_packs_an_asset_with_a_null_title(tmp_path: Path) -> None:
     source = touch_mp4(tmp_path / CONTENT_DIR / "ru" / ("a" * 64 + ".mp4"))
     archive_path = _archive_path(tmp_path)
     archive_path.parent.mkdir(parents=True, exist_ok=True)
+    asset = DeliveryAsset(
+        path=source,
+        relative=source.relative_to(tmp_path).as_posix(),
+        content_id="11111111-1111-4111-8111-111111111111",
+        asset_sha256="",
+        language="ru",
+        content_type=ContentType.VIDEO,
+        profile_id=None,
+        title=None,
+        hashtags=(),
+        text=None,
+        uniqueization=None,
+    )
 
-    with pytest.raises(KeyError):
-        _build_archive(
-            archive_path,
-            [source],
-            {},
-            content_type=ContentType.VIDEO,
-            language="ru",
-            profile_id=None,
-        )
+    _build_archive(archive_path, [asset])
 
+    data = archive_path.read_bytes()
+    assert _zip_entries(data) == ["001.mp4", "001.json"]
+    assert _zip_sidecar(data) == {
+        "content_id": "11111111-1111-4111-8111-111111111111",
+        "title": None,
+        "hashtags": [],
+    }
     assert source.is_file()
-    assert not archive_path.exists()
     assert not archive_path.with_suffix(".tmp").exists()
 
 
@@ -1399,10 +1464,9 @@ def test_general_delivery_keeps_photos_out_of_the_archive(tmp_path: Path) -> Non
     data = archive.read_bytes()
     assert _zip_entries(data) == ["001.mp4", "001.json"]
     assert _zip_sidecar(data) == {
-        "type": "video",
-        "language": "ru",
-        "profile_id": None,
+        "content_id": _content_id(tmp_path, video.relative_to(tmp_path).as_posix()),
         "title": "Общее видео",
+        "hashtags": [],
     }
     assert not video.exists()
     assert photo.is_file()
@@ -1461,9 +1525,7 @@ def test_profile_delivery_of_photos_builds_a_photo_archive(tmp_path: Path) -> No
     assert _zip_entries(data) == ["001.jpg", "001.json"]
     assert _zip_bytes(data, "001.jpg") == b"photo"
     assert _zip_sidecar(data) == {
-        "type": "photo",
-        "language": "ru",
-        "profile_id": "dating/profile_1",
+        "content_id": _content_id(tmp_path, photo.relative_to(tmp_path).as_posix()),
         "text": "Текст поста",
     }
     assert not photo.exists()
@@ -1499,10 +1561,9 @@ def test_profile_delivery_of_videos_keeps_photos(tmp_path: Path) -> None:
     data = archive.read_bytes()
     assert _zip_entries(data) == ["001.mp4", "001.json"]
     assert _zip_sidecar(data) == {
-        "type": "video",
-        "language": "ru",
-        "profile_id": "dating/profile_1",
+        "content_id": _content_id(tmp_path, video.relative_to(tmp_path).as_posix()),
         "title": "Профильное видео",
+        "hashtags": [],
     }
     assert not video.exists()
     assert photo.is_file()
@@ -1542,9 +1603,7 @@ def test_fixed_profile_delivers_untitled_video_with_profile_title_and_hashtags(
     data = archive.read_bytes()
     assert _zip_entries(data) == ["001.mp4", "001.json"]
     assert _zip_sidecar(data) == {
-        "type": "video",
-        "language": "ru",
-        "profile_id": "dating/profile_1",
+        "content_id": _content_id(tmp_path, source.relative_to(tmp_path).as_posix()),
         "title": "Давай знакомиться ✨",
         "hashtags": ["#знакомиться", "#dating"],
     }
@@ -1617,7 +1676,7 @@ def test_generated_profile_writes_title_and_hashtags(tmp_path: Path) -> None:
             "hashtags": ["#dating"],
         },
     )
-    add_profile_video(
+    source = add_profile_video(
         tmp_path,
         "dating",
         "profile_1",
@@ -1636,12 +1695,43 @@ def test_generated_profile_writes_title_and_hashtags(tmp_path: Path) -> None:
 
     assert archive is not None
     assert _zip_sidecar(archive.read_bytes()) == {
-        "type": "video",
-        "language": "ru",
-        "profile_id": "dating/profile_1",
+        "content_id": _content_id(tmp_path, source.relative_to(tmp_path).as_posix()),
         "title": "Название видео",
         "hashtags": ["#dating"],
     }
+
+
+def test_none_profile_delivers_an_untitled_video_with_a_null_title(tmp_path: Path) -> None:
+    add_profile(
+        tmp_path,
+        "dating",
+        "profile_1",
+        delivery={"title": {"mode": "none"}},
+    )
+    source = add_profile_video(
+        tmp_path,
+        "dating",
+        "profile_1",
+        filename="dating_profile_1_run_001.mp4",
+        data=b"video",
+    )
+
+    archive = deliver(
+        tmp_path,
+        "ru",
+        10,
+        REQUEST_ID,
+        profile="dating/profile_1",
+        retention_hours=24,
+    )
+
+    assert archive is not None
+    assert _zip_sidecar(archive.read_bytes()) == {
+        "content_id": _content_id(tmp_path, source.relative_to(tmp_path).as_posix()),
+        "title": None,
+        "hashtags": [],
+    }
+    assert not source.exists()
 
 
 def test_photo_profile_with_delivery_keeps_text_only_sidecar(tmp_path: Path) -> None:
@@ -1672,9 +1762,7 @@ def test_photo_profile_with_delivery_keeps_text_only_sidecar(tmp_path: Path) -> 
 
     assert archive is not None
     assert _zip_sidecar(archive.read_bytes()) == {
-        "type": "photo",
-        "language": "ru",
-        "profile_id": "dating/profile_1",
+        "content_id": _content_id(tmp_path, photo.relative_to(tmp_path).as_posix()),
         "text": "Текст поста",
     }
     assert not photo.exists()
@@ -1822,9 +1910,7 @@ def test_producer_photo_post_is_scanned_and_delivered_with_its_text(
     data = archive.read_bytes()
     assert _zip_entries(data) == ["001.jpg", "001.json"]
     assert _zip_sidecar(data) == {
-        "type": "photo",
-        "language": "ru",
-        "profile_id": "dating/profile_2",
+        "content_id": _content_id(tmp_path, scanned[0].path.relative_to(tmp_path).as_posix()),
         "text": "Первая строка\nВторая строка\nПиши мне",
     }
     with Image.open(io.BytesIO(_zip_bytes(data, "001.jpg"))) as image:
@@ -1833,7 +1919,7 @@ def test_producer_photo_post_is_scanned_and_delivered_with_its_text(
     assert not scanned[0].path.with_suffix(".json").exists()
 
 
-def test_profile_delivery_writes_uniqueization_block_for_a_uniq_video(
+def test_profile_delivery_keeps_uniqueization_out_of_the_sidecar(
     tmp_path: Path,
 ) -> None:
     add_profile(tmp_path, "dating", "profile_1")
@@ -1860,28 +1946,28 @@ def test_profile_delivery_writes_uniqueization_block_for_a_uniq_video(
     data = archive.read_bytes()
     assert _zip_entries(data) == ["001.mp4", "001.json"]
     assert _zip_sidecar(data) == {
-        "type": "video",
-        "language": "ru",
-        "profile_id": "dating/profile_1",
+        "content_id": _content_id(tmp_path, video.relative_to(tmp_path).as_posix()),
         "title": "Название",
-        "uniqueization": {
-            "copy_id": item.copy_id,
-            "engine_version": "0.2.0",
-            "recipe_version": "recipe-1",
-            "seed": 17,
-            "effects": [{"name": "grain", "opacity": 0.1}],
-            "qc": {"passed": True, "checks": {"frames": 12}},
-            "hashes": {
-                "source_sha256": "b" * 64,
-                "copy_sha256": "c" * 64,
-            },
-        },
+        "hashtags": [],
     }
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        row = connection.execute(
+            "SELECT uniqueization FROM delivery_manifest WHERE request_id = ?",
+            (str(REQUEST_ID),),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert row is not None
+    snapshot = json.loads(str(row["uniqueization"]))
+    assert snapshot["copy_id"] == item.copy_id
+    assert snapshot["seed"] == 17
+    assert snapshot["effects"] == [{"name": "grain", "opacity": 0.1}]
 
 
 def test_legacy_profile_video_has_no_uniqueization_key(tmp_path: Path) -> None:
     add_profile(tmp_path, "dating", "profile_1")
-    add_profile_video(
+    source = add_profile_video(
         tmp_path,
         "dating",
         "profile_1",
@@ -1900,8 +1986,11 @@ def test_legacy_profile_video_has_no_uniqueization_key(tmp_path: Path) -> None:
     )
 
     assert archive is not None
-    sidecar = _zip_sidecar(archive.read_bytes())
-    assert "uniqueization" not in sidecar
+    assert _zip_sidecar(archive.read_bytes()) == {
+        "content_id": _content_id(tmp_path, source.relative_to(tmp_path).as_posix()),
+        "title": "Название",
+        "hashtags": [],
+    }
 
 
 def test_general_delivery_never_writes_uniqueization(tmp_path: Path) -> None:
@@ -1912,9 +2001,22 @@ def test_general_delivery_never_writes_uniqueization(tmp_path: Path) -> None:
     archive = deliver(tmp_path, "ru", 10, REQUEST_ID, retention_hours=24)
 
     assert archive is not None
-    sidecar = _zip_sidecar(archive.read_bytes())
-    assert sidecar["profile_id"] is None
-    assert "uniqueization" not in sidecar
+    assert _zip_sidecar(archive.read_bytes()) == {
+        "content_id": _content_id(tmp_path, general.relative_to(tmp_path).as_posix()),
+        "title": "Общее название",
+        "hashtags": [],
+    }
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        row = connection.execute(
+            "SELECT profile_id, uniqueization FROM delivery_manifest WHERE request_id = ?",
+            (str(REQUEST_ID),),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert row is not None
+    assert row["profile_id"] is None
+    assert row["uniqueization"] is None
 
 
 def test_photo_with_uniqueization_row_keeps_text_only_sidecar(tmp_path: Path) -> None:
@@ -1939,8 +2041,6 @@ def test_photo_with_uniqueization_row_keeps_text_only_sidecar(tmp_path: Path) ->
     assert archive is not None
     sidecar = _zip_sidecar(archive.read_bytes())
     assert sidecar == {
-        "type": "photo",
-        "language": "ru",
-        "profile_id": "dating/profile_1",
+        "content_id": _content_id(tmp_path, photo.relative_to(tmp_path).as_posix()),
         "text": "Текст поста",
     }

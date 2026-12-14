@@ -18,8 +18,11 @@ from content_factory.db.manifest import (
     ContentManifest,
     ensure_content,
     existing_paths,
+    expires_at,
     purge_expired,
+    save_delivery,
 )
+from content_factory.schemas.content.delivery import ContentType, DeliveryAsset
 from content_factory.schemas.database.port import Connection
 
 _NOW = "2026-05-01T12:00:00+00:00"
@@ -133,3 +136,70 @@ def test_purge_expired_removes_only_manifests_past_the_deadline(
         str(row["content_id"])
         for row in connection.execute("SELECT content_id FROM content_manifest").fetchall()
     }
+
+
+def _asset(manifest: ContentManifest, relative: str, *, title: str | None) -> DeliveryAsset:
+    """Build one delivered asset over a stored manifest."""
+    return DeliveryAsset(
+        path=Path("/unused") / relative,
+        relative=relative,
+        content_id=manifest.content_id,
+        asset_sha256=manifest.asset_sha256,
+        language=manifest.language,
+        content_type=ContentType.VIDEO,
+        profile_id=manifest.profile_id,
+        title=title,
+        hashtags=("#dating",),
+        text=None,
+        uniqueization={"copy_id": "c" * 64},
+    )
+
+
+def test_save_delivery_snapshots_values_once_and_extends_the_manifest(
+    connection: Connection,
+) -> None:
+    manifest = _ensure(connection)
+    asset = _asset(manifest, _PATH, title=None)
+    delivered_at = datetime.now(UTC).isoformat()
+
+    assert save_delivery(connection, "request-1", delivered_at, [asset]) == 1
+    assert save_delivery(connection, "request-1", delivered_at, [asset]) == 0
+
+    rows = connection.execute("SELECT * FROM delivery_manifest").fetchall()
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["title"] is None
+    assert row["hashtags"] == '["#dating"]'
+    assert row["uniqueization"] == '{"copy_id":"' + "c" * 64 + '"}'
+    delivered = datetime.fromisoformat(str(row["delivered_at"]))
+    expires = datetime.fromisoformat(str(row["expires_at"]))
+    assert expires - delivered == timedelta(days=MANIFEST_TTL_DAYS)
+    assert (
+        connection.execute(
+            "SELECT expires_at FROM content_manifest WHERE path = ?",
+            (_PATH,),
+        ).fetchone()["expires_at"]
+        == row["expires_at"]
+    )
+
+
+def test_purge_expired_removes_old_delivery_snapshots(connection: Connection) -> None:
+    old = (datetime.now(UTC) - timedelta(days=MANIFEST_TTL_DAYS + 1)).isoformat()
+    fresh = datetime.now(UTC).isoformat()
+    old_manifest = _ensure(connection, _PATH, created_at=old)
+    fresh_manifest = _ensure(connection, _OTHER, created_at=fresh)
+    save_delivery(connection, "request-old", old, [_asset(old_manifest, _PATH, title=None)])
+    save_delivery(connection, "request-fresh", fresh, [_asset(fresh_manifest, _OTHER, title=None)])
+
+    removed = purge_expired(connection)
+
+    assert removed == 2
+    rows = connection.execute("SELECT request_id FROM delivery_manifest").fetchall()
+    assert [str(row["request_id"]) for row in rows] == ["request-fresh"]
+    assert (
+        expires_at(fresh)
+        == connection.execute(
+            "SELECT expires_at FROM delivery_manifest WHERE request_id = ?",
+            ("request-fresh",),
+        ).fetchone()["expires_at"]
+    )

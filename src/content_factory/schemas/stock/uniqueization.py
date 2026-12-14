@@ -57,6 +57,21 @@ class StockUniqueization:
             },
         }
 
+    def provenance(self) -> dict[str, object]:
+        """Return the flat provenance snapshot of a delivered uniq copy."""
+        return {
+            "copy_id": self.copy_id,
+            "source_sha256": self.source_sha256,
+            "copy_index": self.copy_index,
+            "copy_sha256": self.copy_sha256,
+            "engine_version": self.engine_version,
+            "recipe_version": self.recipe_version,
+            "seed": self.seed,
+            "effects": self.effects,
+            "qc": self.qc,
+            "created_at": self.created_at,
+        }
+
 
 def copy_id_for(
     profile: str,

@@ -28,6 +28,7 @@ from tests.unit.common.profile_helpers import (
 
 from content_factory.api.app import create_app
 from content_factory.constants import ARCHIVE_DIR, CONFIG_DIR, CONTENT_DIR
+from content_factory.db.connection import connect
 from content_factory.exceptions import DeliveryError
 from content_factory.schemas.content.delivery import DeliveryJobInfo
 from content_factory.services.delivery.scheduler import (
@@ -54,6 +55,19 @@ def data_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
 
 def _client() -> TestClient:
     return TestClient(create_app())
+
+
+def _content_id(data_dir: Path, path: str) -> str:
+    connection = connect(data_dir / "db" / "db.sqlite3")
+    try:
+        row = connection.execute(
+            "SELECT content_id FROM content_manifest WHERE path = ?",
+            (path,),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert row is not None
+    return str(row["content_id"])
 
 
 def _headers(token: str | None = _TOKEN) -> dict[str, str]:
@@ -243,10 +257,9 @@ def test_delivery_returns_zip_after_title_is_added_to_untitled_stock(data_dir: P
     with zipfile.ZipFile(io.BytesIO(second.content)) as archive:
         assert archive.namelist() == ["001.mp4", "001.json"]
         assert json.loads(archive.read("001.json")) == {
-            "type": "video",
-            "language": "ru",
-            "profile_id": None,
+            "content_id": _content_id(data_dir, f"content/ru/{sha256}.mp4"),
             "title": title,
+            "hashtags": [],
         }
     assert not source.exists()
 
@@ -269,10 +282,9 @@ def test_delivery_returns_zip_with_stored_title_and_removes_stock(data_dir: Path
         assert archive.namelist() == ["001.mp4", "001.json"]
         assert archive.read("001.mp4") == b"first"
         assert json.loads(archive.read("001.json")) == {
-            "type": "video",
-            "language": "ru",
-            "profile_id": None,
+            "content_id": _content_id(data_dir, f"content/ru/{first_hash}.mp4"),
             "title": "Название из titles",
+            "hashtags": [],
         }
     assert not first.exists()
     assert second.is_file()
@@ -620,10 +632,9 @@ def test_delivery_with_query_returns_only_matching_file(data_dir: Path) -> None:
         assert archive.namelist() == ["001.mp4", "001.json"]
         assert archive.read("001.mp4") == b"first"
         assert json.loads(archive.read("001.json")) == {
-            "type": "video",
-            "language": "ru",
-            "profile_id": None,
+            "content_id": _content_id(data_dir, f"content/ru/{first_hash}.mp4"),
             "title": "Первое название",
+            "hashtags": [],
         }
     assert not first.exists()
     assert second.is_file()
@@ -893,10 +904,9 @@ def test_delivery_by_profile_returns_only_its_files(data_dir: Path) -> None:
         assert archive.namelist() == ["001.mp4", "001.json"]
         assert archive.read("001.mp4") == b"first"
         assert json.loads(archive.read("001.json")) == {
-            "type": "video",
-            "language": "ru",
-            "profile_id": "dating/profile_1",
+            "content_id": _content_id(data_dir, f"content/dating/ru/{first_hash}.mp4"),
             "title": "Первое",
+            "hashtags": [],
         }
     assert not first.exists()
     assert other.is_file()
@@ -926,10 +936,9 @@ def test_delivery_by_profile_resolves_language(
         assert archive.namelist() == ["001.mp4", "001.json"]
         assert archive.read("001.mp4") == b"first"
         assert json.loads(archive.read("001.json")) == {
-            "type": "video",
-            "language": "ru",
-            "profile_id": "dating/profile_1",
+            "content_id": _content_id(data_dir, f"content/dating/ru/{first_hash}.mp4"),
             "title": "Первое",
+            "hashtags": [],
         }
     assert not first.exists()
 
@@ -989,10 +998,9 @@ def test_general_delivery_returns_only_general_stock(data_dir: Path) -> None:
         assert archive.namelist() == ["001.mp4", "001.json"]
         assert archive.read("001.mp4") == b"general"
         assert json.loads(archive.read("001.json")) == {
-            "type": "video",
-            "language": "ru",
-            "profile_id": None,
+            "content_id": _content_id(data_dir, f"content/general/ru/{general_hash}.mp4"),
             "title": "Общее",
+            "hashtags": [],
         }
     assert not general.exists()
     assert profile.is_file()
@@ -1030,10 +1038,12 @@ def test_profile_delivery_uses_profile_language_and_stock(data_dir: Path) -> Non
         assert archive.namelist() == ["001.mp4", "001.json"]
         assert archive.read("001.mp4") == b"first"
         assert json.loads(archive.read("001.json")) == {
-            "type": "video",
-            "language": "en",
-            "profile_id": "dating/profile_1",
+            "content_id": _content_id(
+                data_dir,
+                "content/dating/en/dating_profile_1_run_001.mp4",
+            ),
             "title": "Первое",
+            "hashtags": [],
         }
     assert not first.exists()
     assert other.is_file()
@@ -1266,10 +1276,9 @@ def test_delivery_defaults_to_video_type(data_dir: Path) -> None:
     with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
         assert archive.namelist() == ["001.mp4", "001.json"]
         assert json.loads(archive.read("001.json")) == {
-            "type": "video",
-            "language": "ru",
-            "profile_id": None,
+            "content_id": _content_id(data_dir, f"content/ru/{'a' * 64}.mp4"),
             "title": "Название видео",
+            "hashtags": [],
         }
 
 
@@ -1288,9 +1297,7 @@ def test_delivery_of_photo_with_profile_returns_photo_archive(data_dir: Path) ->
         assert archive.namelist() == ["001.jpg", "001.json"]
         assert archive.read("001.jpg") == b"photo"
         assert json.loads(archive.read("001.json")) == {
-            "type": "photo",
-            "language": "ru",
-            "profile_id": "dating/profile_1",
+            "content_id": _content_id(data_dir, photo.relative_to(data_dir).as_posix()),
             "text": "Текст поста",
         }
     assert not photo.exists()
@@ -1312,9 +1319,7 @@ def test_delivery_of_post_profile_defaults_to_photo(data_dir: Path) -> None:
         assert archive.namelist() == ["001.jpg", "001.json"]
         assert archive.read("001.jpg") == b"photo"
         assert json.loads(archive.read("001.json")) == {
-            "type": "photo",
-            "language": "ru",
-            "profile_id": "dating/profile_1",
+            "content_id": _content_id(data_dir, photo.relative_to(data_dir).as_posix()),
             "text": "Текст поста",
         }
     assert not photo.exists()
