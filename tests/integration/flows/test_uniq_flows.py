@@ -618,6 +618,91 @@ def test_qc_transient_probe_failure_keeps_the_item_pending(
     assert item.status == generator_runs.QC_PENDING
 
 
+def test_qc_quality_failure_is_requeued_when_the_claim_moved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale quality verdict requeues the check instead of leaving it running."""
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    source = _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    outcome = _outcome(uniq_batch.fn(_PROFILE, 1))
+    published = (
+        tmp_path
+        / "uniq"
+        / "ru"
+        / _SLUG
+        / outcome["run"]
+        / "source"
+        / f"{_SLUG}_{outcome['run']}_001_uniq.mp4"
+    )
+    published.write_bytes(b"replaced after commit")
+    monkeypatch.setattr(uniq_qc_store, "retry_quality", lambda *_args, **_kwargs: False)
+
+    assert "retried=1" in _run_qc()
+
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        qc = uniq_qc_store.read_qc(
+            connection,
+            _PROFILE,
+            source.relative_to(tmp_path).as_posix(),
+            1,
+        )
+        claim = uniq.read_claim(
+            connection,
+            _PROFILE,
+            source.relative_to(tmp_path).as_posix(),
+            1,
+        )
+        item = generator_runs.list_items(connection, outcome["run"])[0]
+    finally:
+        connection.close()
+    assert qc is not None and qc.status == uniq_qc_store.RETRY
+    assert qc.reason == "claim uniq сменил item во время QC"
+    assert claim is not None and claim.status == uniq.COMPLETED
+    assert item.status == generator_runs.QC_PENDING
+
+
+def test_qc_source_failure_is_requeued_when_the_claim_moved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale source verdict requeues the check instead of closing the row."""
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    source = _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    outcome = _outcome(uniq_batch.fn(_PROFILE, 1))
+    source.write_bytes(b"replaced source")
+    monkeypatch.setattr(uniq_qc_store, "fail_qc", lambda *_args, **_kwargs: False)
+
+    assert "retried=1" in _run_qc()
+
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        qc = uniq_qc_store.read_qc(
+            connection,
+            _PROFILE,
+            source.relative_to(tmp_path).as_posix(),
+            1,
+        )
+        claim = uniq.read_claim(
+            connection,
+            _PROFILE,
+            source.relative_to(tmp_path).as_posix(),
+            1,
+        )
+        item = generator_runs.list_items(connection, outcome["run"])[0]
+    finally:
+        connection.close()
+    assert qc is not None and qc.status == uniq_qc_store.RETRY
+    assert qc.reason == "claim uniq сменил item во время QC"
+    assert claim is not None and claim.status == uniq.COMPLETED
+    assert item.status == generator_runs.QC_PENDING
+
+
 def test_scheduled_qc_failure_stops_only_the_qc_step(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -138,12 +138,14 @@ SET status = ?, error = ?, lease_until = ?, journaled = 0,
     published_path = NULL, published_result_path = NULL, output_sha256 = NULL,
     result_json = NULL, updated_at = ?
 WHERE profile_id = ? AND source_path = ? AND copy_index = ? AND status = ?
+  AND run_id = ? AND item = ?
 """
 
 _CLAIM_CLOSED = """
 UPDATE uniq_claims
 SET status = ?, error = ?, lease_until = ?, journaled = 1, updated_at = ?
 WHERE profile_id = ? AND source_path = ? AND copy_index = ? AND status = ?
+  AND run_id = ? AND item = ?
 """
 
 _READ = f"""
@@ -514,6 +516,75 @@ def retry_check(
     )
 
 
+def _claim_checked(
+    connection: Connection,
+    qc: UniqQc,
+    statement: str,
+    params: tuple[object, ...],
+    *,
+    claim_run_id: str,
+    claim_item: str,
+) -> bool:
+    """Apply a claim transition only to the item the check actually read.
+
+    A producer tick may adopt a completed claim after a crash and move its
+    ``run_id``/``item``. The old journal item must not be touched then; the
+    mismatch rolls the whole QC transaction back so the next tick re-reads the
+    adopted claim.
+    """
+    changed = connection.execute(
+        statement,
+        (
+            *params,
+            qc.profile_id,
+            qc.source_path,
+            qc.copy_index,
+            COMPLETED,
+            claim_run_id,
+            claim_item,
+        ),
+    ).rowcount
+    return changed > 0
+
+
+def _settle_item(
+    connection: Connection,
+    *,
+    run_id: str,
+    profile: str,
+    file: str,
+    source_path: str,
+    reason: str,
+    retry: bool,
+    stamp: str,
+) -> bool:
+    """Create the checked journal item and move it to ``retry`` or ``failed``.
+
+    The producer may crash after adopting the claim but before its journal
+    hook, so the row can still be missing. Creating it first also protects the
+    decision from a late ``qc_pending`` hook: that hook never downgrades a
+    ``retry`` or ``failed`` row.
+    """
+    generator_runs.mark_qc_pending(
+        connection,
+        run_id=run_id,
+        profile=profile,
+        file=file,
+        source_path=source_path,
+        frames=None,
+        now=stamp,
+    )
+    transition = generator_runs.retry_qc_item if retry else generator_runs.fail_qc_item
+    return transition(
+        connection,
+        run_id=run_id,
+        profile=profile,
+        file=file,
+        error=reason,
+        now=stamp,
+    )
+
+
 def retry_quality(
     connection: Connection,
     qc: UniqQc,
@@ -522,6 +593,7 @@ def retry_quality(
     claim_run_id: str,
     claim_profile: str,
     claim_item: str,
+    claim_published_path: str,
     reason: str,
     now: datetime,
 ) -> bool:
@@ -529,7 +601,9 @@ def retry_quality(
 
     The producer starts a new engine attempt on the next uniq tick. ``use_count``
     is not rolled back here: the copy index stays the same, and the next
-    completion of the same claim accepts the already counted version.
+    completion of the same claim accepts the already counted version. A claim
+    adopted to another ``run_id``/``item`` rolls the whole transaction back and
+    leaves the QC row for the next tick.
     """
     stamp = _stamp(now)
     connection.begin()
@@ -551,27 +625,28 @@ def retry_quality(
         if changed == 0:
             connection.rollback()
             return False
-        connection.execute(
+        if not _claim_checked(
+            connection,
+            qc,
             _CLAIM_COMPLETED,
-            (
-                RETRY,
-                reason,
-                stamp,
-                stamp,
-                qc.profile_id,
-                qc.source_path,
-                qc.copy_index,
-                COMPLETED,
-            ),
-        )
-        generator_runs.retry_qc_item(
+            (RETRY, reason, stamp, stamp),
+            claim_run_id=claim_run_id,
+            claim_item=claim_item,
+        ):
+            connection.rollback()
+            return False
+        if not _settle_item(
             connection,
             run_id=claim_run_id,
             profile=claim_profile,
             file=claim_item,
-            error=reason,
-            now=stamp,
-        )
+            source_path=claim_published_path,
+            reason=reason,
+            retry=True,
+            stamp=stamp,
+        ):
+            connection.rollback()
+            return False
         connection.commit()
         return True
     except BaseException:
@@ -613,6 +688,7 @@ def fail_qc(
     claim_run_id: str,
     claim_profile: str,
     claim_item: str,
+    claim_published_path: str,
     claim_status: str,
     reason: str,
     now: datetime,
@@ -621,7 +697,8 @@ def fail_qc(
 
     ``failed`` and ``source_failed`` claims are never selected by the producer
     queue; the item is closed as well. A re-imported source or an explicit
-    reset is the only way back.
+    reset is the only way back. A claim adopted to another ``run_id``/``item``
+    rolls the whole transaction back and leaves the QC row for the next tick.
     """
     stamp = _stamp(now)
     connection.begin()
@@ -643,27 +720,28 @@ def fail_qc(
         if changed == 0:
             connection.rollback()
             return False
-        connection.execute(
+        if not _claim_checked(
+            connection,
+            qc,
             _CLAIM_CLOSED,
-            (
-                claim_status,
-                reason,
-                stamp,
-                stamp,
-                qc.profile_id,
-                qc.source_path,
-                qc.copy_index,
-                COMPLETED,
-            ),
-        )
-        generator_runs.fail_qc_item(
+            (claim_status, reason, stamp, stamp),
+            claim_run_id=claim_run_id,
+            claim_item=claim_item,
+        ):
+            connection.rollback()
+            return False
+        if not _settle_item(
             connection,
             run_id=claim_run_id,
             profile=claim_profile,
             file=claim_item,
-            error=reason,
-            now=stamp,
-        )
+            source_path=claim_published_path,
+            reason=reason,
+            retry=False,
+            stamp=stamp,
+        ):
+            connection.rollback()
+            return False
         connection.commit()
         return True
     except BaseException:

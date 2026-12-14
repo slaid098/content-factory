@@ -584,14 +584,22 @@ def _close_claim(
     error: str,
     now: datetime,
 ) -> None:
-    """Move one owned claim out of the running state with *status*."""
-    connection.execute(
+    """Move one owned claim out of the running state with *status*.
+
+    A completed claim may already own a ``qc_pending`` journal item, including
+    one created by a producer tick that adopted it after a crash. Leaving that
+    item open would hold an in-flight slot forever once the claim stops being
+    ``completed`` and the QC queue can no longer select it, so the item is
+    closed in the same transaction.
+    """
+    stamp = _stamp(now)
+    changed = connection.execute(
         _FAIL,
         (
             status,
             error,
-            _stamp(now),
-            _stamp(now),
+            stamp,
+            stamp,
             claim.profile_id,
             claim.source_path,
             claim.copy_index,
@@ -600,7 +608,16 @@ def _close_claim(
             COMPLETED,
             claim.owner,
         ),
-    )
+    ).rowcount
+    if changed:
+        generator_runs.fail_qc_item(
+            connection,
+            run_id=claim.run_id,
+            profile=claim.profile_id,
+            file=claim.item,
+            error=error,
+            now=stamp,
+        )
     connection.commit()
 
 

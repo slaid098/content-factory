@@ -10,7 +10,7 @@ from pathlib import Path
 from content_factory.db import generator_runs, uniq, uniq_qc
 from content_factory.db.connection import connect
 from content_factory.db.sources import upsert_source
-from content_factory.schemas.generator.journal import JournalPlanItem
+from content_factory.schemas.generator.journal import RUN_KIND_UNIQ, JournalPlanItem
 from content_factory.schemas.generator.uniqueizer import SourceCandidate
 
 _RUN_ID = "20260101T000000Z"
@@ -52,6 +52,7 @@ def _seed(tmp_path: Path, *, claim_status: str = uniq.COMPLETED) -> None:
             count=1,
             content_type="video",
             now=_NOW.isoformat(),
+            run_kind=RUN_KIND_UNIQ,
         )
         generator_runs.insert_plan(
             connection,
@@ -155,6 +156,55 @@ def _item_status(tmp_path: Path) -> str:
     connection = _connect(tmp_path)
     try:
         return generator_runs.list_items(connection, _RUN_ID)[0].status
+    finally:
+        connection.close()
+
+
+def _crash_window(tmp_path: Path) -> None:
+    """Drop the journal row and lease of the completed-but-unjournaled claim."""
+    connection = _connect(tmp_path)
+    try:
+        connection.execute(
+            "DELETE FROM generator_items WHERE run_id = ? AND file = ?",
+            (_RUN_ID, _ITEM),
+        )
+        connection.execute(
+            "UPDATE uniq_claims SET journaled = 0, lease_until = ? "
+            "WHERE profile_id = ? AND source_path = ? AND copy_index = 1",
+            ("2025-12-31T00:00:00+00:00", _PROFILE, _SOURCE),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _adopt_claim(tmp_path: Path, *, run_id: str, item: str) -> None:
+    """Simulate a producer tick that adopts the completed claim under a new run."""
+    connection = _connect(tmp_path)
+    try:
+        generator_runs.insert_run(
+            connection,
+            run_id=run_id,
+            profiles=(_PROFILE,),
+            count=1,
+            content_type="video",
+            now=_NOW.isoformat(),
+            run_kind=RUN_KIND_UNIQ,
+        )
+        connection.execute(
+            "UPDATE uniq_claims SET run_id = ?, item = ?, journaled = 0, updated_at = ? "
+            "WHERE profile_id = ? AND source_path = ? AND copy_index = 1",
+            (run_id, item, _NOW.isoformat(), _PROFILE, _SOURCE),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _in_flight(tmp_path: Path) -> int:
+    connection = _connect(tmp_path)
+    try:
+        return generator_runs.count_in_flight_items(connection, _PROFILE)
     finally:
         connection.close()
 
@@ -273,35 +323,13 @@ def test_pass_qc_refuses_a_stale_item_after_the_producer_adopts_the_claim(
 ) -> None:
     """A producer adoption between QC read and pass must not strand its item."""
     _seed(tmp_path)
-    connection = _connect(tmp_path)
-    try:
-        connection.execute(
-            "DELETE FROM generator_items WHERE run_id = ? AND file = ?",
-            (_RUN_ID, _ITEM),
-        )
-        connection.execute(
-            "UPDATE uniq_claims SET journaled = 0, lease_until = ? "
-            "WHERE profile_id = ? AND source_path = ? AND copy_index = 1",
-            ("2025-12-31T00:00:00+00:00", _PROFILE, _SOURCE),
-        )
-        connection.commit()
-    finally:
-        connection.close()
+    _crash_window(tmp_path)
     qc = _claim(tmp_path)
     assert qc is not None
 
     adopted_run = "20260101T000100Z"
     adopted_item = "clip_01_20260101T000100Z_001_uniq.mp4"
-    connection = _connect(tmp_path)
-    try:
-        connection.execute(
-            "UPDATE uniq_claims SET run_id = ?, item = ?, updated_at = ? "
-            "WHERE profile_id = ? AND source_path = ? AND copy_index = 1",
-            (adopted_run, adopted_item, _NOW.isoformat(), _PROFILE, _SOURCE),
-        )
-        connection.commit()
-    finally:
-        connection.close()
+    _adopt_claim(tmp_path, run_id=adopted_run, item=adopted_item)
 
     assert not _release(tmp_path, qc)
     assert _qc(tmp_path).status == uniq_qc.RUNNING
@@ -363,6 +391,176 @@ def test_pass_qc_refuses_a_stale_item_after_the_producer_adopts_the_claim(
     assert claim is not None and claim.journaled is True
 
 
+def test_retry_quality_after_adoption_moves_the_adopted_item(tmp_path: Path) -> None:
+    """A stale retry verdict must not leave the adopted qc_pending item."""
+    _seed(tmp_path)
+    _crash_window(tmp_path)
+    qc = _claim(tmp_path)
+    assert qc is not None
+    adopted_run = "20260101T000100Z"
+    adopted_item = "clip_01_20260101T000100Z_001_uniq.mp4"
+    _adopt_claim(tmp_path, run_id=adopted_run, item=adopted_item)
+
+    connection = _connect(tmp_path)
+    try:
+        assert not uniq_qc.retry_quality(
+            connection,
+            qc,
+            owner=qc.owner,
+            claim_run_id=_RUN_ID,
+            claim_profile=_PROFILE,
+            claim_item=_ITEM,
+            claim_published_path=_PUBLISHED,
+            reason="QC движка uniq не пройден",
+            now=_NOW,
+        )
+    finally:
+        connection.close()
+    assert _qc(tmp_path).status == uniq_qc.RUNNING
+    assert _claim_row(tmp_path).status == uniq.COMPLETED
+    assert _in_flight(tmp_path) == 0
+
+    connection = _connect(tmp_path)
+    try:
+        assert uniq_qc.retry_check(
+            connection,
+            qc,
+            owner=qc.owner,
+            reason="claim uniq сменил item во время QC",
+            now=_NOW,
+        )
+    finally:
+        connection.close()
+    next_qc = _claim(tmp_path, "qc-2", offset=120)
+    assert next_qc is not None
+
+    connection = _connect(tmp_path)
+    try:
+        assert uniq_qc.retry_quality(
+            connection,
+            next_qc,
+            owner=next_qc.owner,
+            claim_run_id=adopted_run,
+            claim_profile=_PROFILE,
+            claim_item=adopted_item,
+            claim_published_path=_PUBLISHED,
+            reason="QC движка uniq не пройден",
+            now=_NOW + timedelta(seconds=120),
+        )
+        item = generator_runs.list_items(connection, adopted_run)[0]
+        claim = uniq.read_claim(connection, _PROFILE, _SOURCE, 1)
+    finally:
+        connection.close()
+    assert item.status == generator_runs.RETRY
+    assert claim is not None and claim.status == uniq.RETRY
+    assert claim.published_path is None
+    assert _in_flight(tmp_path) == 0
+
+
+def test_fail_qc_after_adoption_closes_the_adopted_item(tmp_path: Path) -> None:
+    """A stale permanent verdict must not leave the adopted item in flight."""
+    _seed(tmp_path)
+    _crash_window(tmp_path)
+    qc = _claim(tmp_path)
+    assert qc is not None
+    adopted_run = "20260101T000100Z"
+    adopted_item = "clip_01_20260101T000100Z_001_uniq.mp4"
+    _adopt_claim(tmp_path, run_id=adopted_run, item=adopted_item)
+
+    connection = _connect(tmp_path)
+    try:
+        assert not uniq_qc.fail_qc(
+            connection,
+            qc,
+            owner=qc.owner,
+            claim_run_id=_RUN_ID,
+            claim_profile=_PROFILE,
+            claim_item=_ITEM,
+            claim_published_path=_PUBLISHED,
+            claim_status=uniq.SOURCE_FAILED,
+            reason="источник uniq пропал после render",
+            now=_NOW,
+        )
+    finally:
+        connection.close()
+    assert _qc(tmp_path).status == uniq_qc.RUNNING
+    assert _claim_row(tmp_path).status == uniq.COMPLETED
+    assert _in_flight(tmp_path) == 0
+
+    connection = _connect(tmp_path)
+    try:
+        assert uniq_qc.retry_check(
+            connection,
+            qc,
+            owner=qc.owner,
+            reason="claim uniq сменил item во время QC",
+            now=_NOW,
+        )
+    finally:
+        connection.close()
+    next_qc = _claim(tmp_path, "qc-2", offset=120)
+    assert next_qc is not None
+
+    connection = _connect(tmp_path)
+    try:
+        assert uniq_qc.fail_qc(
+            connection,
+            next_qc,
+            owner=next_qc.owner,
+            claim_run_id=adopted_run,
+            claim_profile=_PROFILE,
+            claim_item=adopted_item,
+            claim_published_path=_PUBLISHED,
+            claim_status=uniq.SOURCE_FAILED,
+            reason="источник uniq пропал после render",
+            now=_NOW + timedelta(seconds=120),
+        )
+        item = generator_runs.list_items(connection, adopted_run)[0]
+        claim = uniq.read_claim(connection, _PROFILE, _SOURCE, 1)
+    finally:
+        connection.close()
+    assert item.status == generator_runs.ITEM_FAILED
+    assert claim is not None and claim.status == uniq.SOURCE_FAILED
+    assert _in_flight(tmp_path) == 0
+
+
+def test_invalidate_claim_closes_the_adopted_qc_pending_item(tmp_path: Path) -> None:
+    """A source failure after adoption must release the adopted in-flight item."""
+    _seed(tmp_path)
+    _crash_window(tmp_path)
+    adopted_run = "20260101T000100Z"
+    adopted_item = "clip_01_20260101T000100Z_001_uniq.mp4"
+    _adopt_claim(tmp_path, run_id=adopted_run, item=adopted_item)
+    connection = _connect(tmp_path)
+    try:
+        generator_runs.mark_qc_pending(
+            connection,
+            run_id=adopted_run,
+            profile=_PROFILE,
+            file=adopted_item,
+            source_path=_PUBLISHED,
+            frames=119,
+            now=_NOW.isoformat(),
+        )
+        connection.commit()
+        claim = uniq.read_claim(connection, _PROFILE, _SOURCE, 1)
+    finally:
+        connection.close()
+    assert claim is not None
+    assert _in_flight(tmp_path) == 1
+
+    connection = _connect(tmp_path)
+    try:
+        uniq.invalidate_claim(connection, claim, error="output uniq пропал", now=_NOW)
+        item = generator_runs.list_items(connection, adopted_run)[0]
+        closed = uniq.read_claim(connection, _PROFILE, _SOURCE, 1)
+    finally:
+        connection.close()
+    assert closed is not None and closed.status == uniq.SOURCE_FAILED
+    assert item.status == generator_runs.ITEM_FAILED
+    assert _in_flight(tmp_path) == 0
+
+
 def test_retry_check_keeps_the_item_at_qc_pending(tmp_path: Path) -> None:
     _seed(tmp_path)
     qc = _claim(tmp_path)
@@ -400,6 +598,7 @@ def test_retry_quality_returns_the_claim_and_item_to_the_producer(tmp_path: Path
             claim_run_id=_RUN_ID,
             claim_profile=_PROFILE,
             claim_item=_ITEM,
+            claim_published_path=_PUBLISHED,
             reason="QC движка uniq не пройден",
             now=_NOW,
         )
@@ -432,6 +631,7 @@ def test_fail_qc_closes_the_claim_and_item_without_a_retry(tmp_path: Path) -> No
             claim_run_id=_RUN_ID,
             claim_profile=_PROFILE,
             claim_item=_ITEM,
+            claim_published_path=_PUBLISHED,
             claim_status=uniq.SOURCE_FAILED,
             reason="источник uniq пропал после render",
             now=_NOW,

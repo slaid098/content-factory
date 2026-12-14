@@ -518,16 +518,18 @@ def _quality(
     now: datetime,
 ) -> str:
     """Return a poor copy to the producer with a new engine attempt."""
-    uniq_qc.retry_quality(
+    if not uniq_qc.retry_quality(
         connection,
         qc,
         owner=qc.owner,
         claim_run_id=claim.run_id,
         claim_profile=claim.profile_id,
         claim_item=claim.item,
+        claim_published_path=claim.published_path or "",
         reason=reason,
         now=now,
-    )
+    ):
+        return _retry_check(connection, qc, "claim uniq сменил item во время QC", now)
     logger.bind(
         profile_id=qc.profile_id,
         source=qc.source_path,
@@ -545,17 +547,19 @@ def _source_failed(
     now: datetime,
 ) -> str:
     """Close the check of a vanished or replaced source without a retry."""
-    uniq_qc.fail_qc(
+    if not uniq_qc.fail_qc(
         connection,
         qc,
         owner=qc.owner,
         claim_run_id=claim.run_id,
         claim_profile=claim.profile_id,
         claim_item=claim.item,
+        claim_published_path=claim.published_path or "",
         claim_status=uniq.SOURCE_FAILED,
         reason=reason,
         now=now,
-    )
+    ):
+        return _retry_check(connection, qc, "claim uniq сменил item во время QC", now)
     logger.bind(
         profile_id=qc.profile_id,
         source=qc.source_path,
@@ -573,17 +577,19 @@ def _permanent(
     now: datetime,
 ) -> str:
     """Close an unsupported profile/recipe/schema without an automatic retry."""
-    uniq_qc.fail_qc(
+    if not uniq_qc.fail_qc(
         connection,
         qc,
         owner=qc.owner,
         claim_run_id=claim.run_id,
         claim_profile=claim.profile_id,
         claim_item=claim.item,
+        claim_published_path=claim.published_path or "",
         claim_status=uniq.FAILED,
         reason=reason,
         now=now,
-    )
+    ):
+        return _retry_check(connection, qc, "claim uniq сменил item во время QC", now)
     logger.bind(
         profile_id=qc.profile_id,
         source=qc.source_path,
