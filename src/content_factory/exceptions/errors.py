@@ -81,3 +81,7 @@ class ProfilePreviewError(ContentFactoryError):
 
 class ProfileDescriptionError(ContentFactoryError):
     """Raised when a profile title and summary cannot be generated or saved."""
+
+
+class ProfileSplitError(ContentFactoryError):
+    """Raised when a production profile split cannot be planned or applied."""

@@ -12,7 +12,11 @@ from collections.abc import Iterable
 from content_factory.db.connection import Connection
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.steps.settings import (
+    DEFAULT_LIMIT,
+    DEFAULT_MAX_ERRORS,
+    DEFAULT_MAX_IDLE_TICKS,
     EMPTY_STATE,
+    PhotoGoal,
     StepMode,
     StepName,
     StepSettings,
@@ -73,6 +77,33 @@ ON CONFLICT(profile_id, step) DO UPDATE SET
 """
 
 _DELETE_STATE = "DELETE FROM step_state WHERE profile_id = ? AND step = ?"
+_DELETE_PROFILE_STATE = "DELETE FROM step_state WHERE profile_id = ?"
+
+_SELECT_PHOTO_GOAL = """
+SELECT photo_target, photo_refill_at
+FROM step_settings
+WHERE profile_id = ? AND step = 'generation'
+"""
+
+_SELECT_SETTINGS_ROW = """
+SELECT 1 FROM step_settings
+WHERE profile_id = ? AND step = 'generation'
+"""
+
+_INSERT_MOVED_GOAL = """
+INSERT INTO step_settings (
+    profile_id, step, mode, target, refill_at, "limit", max_errors,
+    max_idle_ticks, updated_at
+)
+VALUES (?, 'generation', ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(profile_id, step) DO NOTHING
+"""
+
+_CLEAR_PHOTO_GOAL = """
+UPDATE step_settings
+SET photo_target = 0, photo_refill_at = 0
+WHERE profile_id = ? AND step = 'generation'
+"""
 
 
 def get_settings(
@@ -168,6 +199,72 @@ def upsert_settings(connection: Connection, settings: StepSettings, now: str) ->
     )
 
 
+def get_photo_goal(connection: Connection, profile_id: str) -> PhotoGoal | None:
+    """Return the legacy photo goal of a combined profile.
+
+    Args:
+        connection: Open connection to the operational database.
+        profile_id: Profile identifier such as ``dating/profile_1``.
+
+    Returns:
+        Stored ``photo_target`` and ``photo_refill_at`` of the generation
+        step, or ``None`` when the profile has no generation row. A stored
+        zero is a real value: it disables the photo goal.
+    """
+    row = connection.execute(_SELECT_PHOTO_GOAL, (profile_id,)).fetchone()
+    if row is None:
+        return None
+    return PhotoGoal(target=int(row[0]), refill_at=int(row[1]))
+
+
+def move_photo_goal(
+    connection: Connection,
+    source_profile_id: str,
+    target_profile_id: str,
+    now: str,
+) -> bool:
+    """Move the photo goal of a combined profile to its posts profile.
+
+    The legacy ``photo_target`` and ``photo_refill_at`` columns of the source
+    generation row become the regular ``target`` and ``refill_at`` of the new
+    posts profile. The new row starts in ``manual`` mode with the default
+    guard limits: a split creates a profile, it does not start its paid work.
+    A repeated call is a no-op: an existing target row is never replaced and
+    state is dropped only together with a moved goal.
+
+    Args:
+        connection: Open connection to the operational database.
+        source_profile_id: Old combined profile that holds the photo goal.
+        target_profile_id: New posts profile that receives it.
+        now: ISO 8601 moment of the move.
+
+    Returns:
+        ``True`` when a target settings row was inserted.
+    """
+    if connection.execute(_SELECT_SETTINGS_ROW, (target_profile_id,)).fetchone() is not None:
+        return False
+    goal = get_photo_goal(connection, source_profile_id)
+    if goal is None:
+        return False
+    refill_at = goal.refill_at if goal.target > 0 else 0
+    connection.execute(
+        _INSERT_MOVED_GOAL,
+        (
+            target_profile_id,
+            StepMode.MANUAL.value,
+            goal.target,
+            refill_at,
+            DEFAULT_LIMIT,
+            DEFAULT_MAX_ERRORS,
+            DEFAULT_MAX_IDLE_TICKS,
+            now,
+        ),
+    )
+    connection.execute(_DELETE_PROFILE_STATE, (target_profile_id,))
+    connection.execute(_CLEAR_PHOTO_GOAL, (source_profile_id,))
+    return True
+
+
 def get_state(connection: Connection, profile_id: str, step: StepName) -> StepState:
     """Read the guard counters of one profile and step.
 
@@ -238,9 +335,11 @@ def reset_state(connection: Connection, profile_id: str, step: StepName) -> None
 
 
 __all__ = [
+    "get_photo_goal",
     "get_settings",
     "get_state",
     "list_settings",
+    "move_photo_goal",
     "reset_state",
     "upsert_settings",
     "upsert_state",

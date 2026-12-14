@@ -11,9 +11,11 @@ import pytest
 
 from content_factory.db.connection import connect
 from content_factory.db.steps import (
+    get_photo_goal,
     get_settings,
     get_state,
     list_settings,
+    move_photo_goal,
     reset_state,
     upsert_settings,
     upsert_state,
@@ -22,6 +24,7 @@ from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.steps.settings import (
     EMPTY_STATE,
+    PhotoGoal,
     StepMode,
     StepName,
     StepSettings,
@@ -217,3 +220,44 @@ def test_migration_moves_legacy_profile_settings(tmp_path: Path) -> None:
         assert (fifth.target, fifth.refill_at) == (0, 0)
     finally:
         connection.close()
+
+
+def test_new_settings_do_not_write_photo_columns(connection: Connection) -> None:
+    upsert_settings(connection, _settings(), _NOW)
+
+    row = connection.execute(
+        """
+        SELECT photo_target, photo_refill_at FROM step_settings
+        WHERE profile_id = ? AND step = ?
+        """,
+        ("dating/profile_2", "generation"),
+    ).fetchone()
+
+    assert (row[0], row[1]) == (0, 0)
+
+
+def test_move_photo_goal_writes_target_and_resets_state(connection: Connection) -> None:
+    connection.execute(
+        """
+        INSERT INTO step_settings (
+            profile_id, step, mode, target, refill_at, photo_target,
+            photo_refill_at, "limit", max_errors, max_idle_ticks, updated_at
+        ) VALUES ('dating/profile_1', 'generation', 'auto', 30, 5, 12, 3, 2, 3, 6, ?)
+        """,
+        (_NOW,),
+    )
+    upsert_state(
+        connection,
+        "dating/profile_1_posts",
+        StepName.GENERATION,
+        StepState(2, 1, _NOW, None, _NOW, None, None),
+        _NOW,
+    )
+
+    assert get_photo_goal(connection, "dating/profile_1") == PhotoGoal(12, 3)
+    assert move_photo_goal(connection, "dating/profile_1", "dating/profile_1_posts", _NOW)
+    posts = get_settings(connection, "dating/profile_1_posts", StepName.GENERATION, _CONFIG)
+    assert (posts.mode, posts.target, posts.refill_at) == (StepMode.MANUAL, 12, 3)
+    assert get_photo_goal(connection, "dating/profile_1") == PhotoGoal(0, 0)
+    assert get_state(connection, "dating/profile_1_posts", StepName.GENERATION) == EMPTY_STATE
+    assert not move_photo_goal(connection, "dating/profile_1", "dating/profile_1_posts", _NOW)
