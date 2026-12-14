@@ -146,17 +146,7 @@ def _write_download(
             now,
         ),
     )
-    ensure_content(
-        conn,
-        _manifest_path(item.path, data_dir),
-        asset_sha256=item.sha256,
-        theme="general",
-        language=item.video.language,
-        content_type="video",
-        origin=ORIGIN_GENERAL,
-        data=_general_data(conn, item),
-        created_at=now,
-    )
+    _write_general_manifest(conn, item, data_dir, now)
     sibling_lease, sibling_params = _sibling_lease(owner, now)
     conn.execute(
         f"""
@@ -175,6 +165,26 @@ def _write_download(
             STATUS_APPROVED,
             *sibling_params,
         ),
+    )
+
+
+def _write_general_manifest(
+    conn: Connection,
+    item: DownloadedVideo,
+    data_dir: Path,
+    now: str,
+) -> None:
+    """Write the General manifest of one downloaded video."""
+    ensure_content(
+        conn,
+        _manifest_path(item.path, data_dir),
+        asset_sha256=item.sha256,
+        theme="general",
+        language=item.video.language,
+        content_type="video",
+        origin=ORIGIN_GENERAL,
+        data=_general_data(conn, item),
+        created_at=now,
     )
 
 
