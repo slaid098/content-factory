@@ -19,7 +19,13 @@ from pathlib import Path
 
 from loguru import logger
 
-from content_factory.constants import CONTENT_DIR, LANGUAGE_CODE_RE, NICHE_CODE_RE, PROFILES_DIR
+from content_factory.constants import (
+    ARCHIVE_DIR,
+    CONTENT_DIR,
+    LANGUAGE_CODE_RE,
+    NICHE_CODE_RE,
+    PROFILES_DIR,
+)
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.stock.layout import StockFile
 from content_factory.utils.filesystem import child_directories
@@ -194,14 +200,18 @@ def migrate_flat_layout(data_dir: Path) -> int:
 
 
 def profile_slugs(profiles_root: Path) -> dict[str, str]:
-    """Map generated file prefixes to profile ids.
+    """Map generated file prefixes to active and archived profile ids.
 
-    Every ``profiles/<category>/<name>/profile.yaml`` becomes
+    Every ``profiles/<category>/<name>/profile.yaml`` and every profile under
+    the sibling ``archive/profiles/<stamp>/<category>/<name>`` becomes
     ``"<category>_<name>" -> "<category>/<name>"``. The shared ``_shared``
-    directory is skipped. A slug claimed by two profiles is ambiguous: it is
-    logged and both profiles are left out of the map, so their files get no
-    profile id. The same profile name in two categories is not a conflict:
-    the category makes their slugs different.
+    directory is skipped. Archived profiles are tombstones: their stock keeps
+    its own id instead of falling to a shorter active slug or to General. A
+    slug claimed by two different profiles is ambiguous: it is logged and both
+    profiles are left out of the map, so their files get no profile id. The
+    same profile name in two categories is not a conflict: the category makes
+    their slugs different, and the same archived profile in several stamps is
+    one owner.
 
     Args:
         profiles_root: Root ``profiles`` directory of the runtime data.
@@ -211,8 +221,24 @@ def profile_slugs(profiles_root: Path) -> dict[str, str]:
     """
     if not profiles_root.is_dir():
         return {}
+    entries = _slug_entries(profiles_root)
+    archive_root = profiles_root.parent / ARCHIVE_DIR / PROFILES_DIR
+    if archive_root.is_dir():
+        for stamp in child_directories(archive_root):
+            entries.extend(_slug_entries(stamp))
+    entries = list(dict.fromkeys(entries))
+    conflicts = _conflicting_profile_ids(entries)
+    slugs: dict[str, str] = {}
+    for slug, profile_id in sorted(entries):
+        if profile_id not in conflicts:
+            slugs[slug] = profile_id
+    return slugs
+
+
+def _slug_entries(root: Path) -> list[tuple[str, str]]:
+    """Return ``(slug, profile_id)`` pairs under one profiles-like root."""
     entries: list[tuple[str, str]] = []
-    for category in child_directories(profiles_root):
+    for category in child_directories(root):
         if category.name == _SHARED_DIR:
             continue
         for directory in child_directories(category):
@@ -221,12 +247,121 @@ def profile_slugs(profiles_root: Path) -> dict[str, str]:
             entries.append(
                 (f"{category.name}_{directory.name}", f"{category.name}/{directory.name}")
             )
-    conflicts = _conflicting_profile_ids(entries)
-    slugs: dict[str, str] = {}
-    for slug, profile_id in sorted(entries):
-        if profile_id not in conflicts:
-            slugs[slug] = profile_id
-    return slugs
+    return entries
+
+
+def profile_photo_moves(
+    content_dir: Path,
+    source_slug: str,
+    target_slug: str,
+) -> list[tuple[Path, Path]]:
+    """Return photo files and sidecars of one profile and their new names.
+
+    Only photo media (``.jpg``, ``.jpeg``, ``.png``, ``.webp``) whose name
+    starts with ``<source_slug>_`` are selected. Files already named with the
+    target prefix are skipped: a posts slug usually extends the video slug
+    (``dating_profile_1`` -> ``dating_profile_1_posts``), so without this guard
+    a repeated migration would rename the moved files again. A file is also
+    skipped when the longest profile slug belongs to another profile, so a
+    neighbouring ``dating_profile_1_extra`` keeps its photos. A readable or
+    broken text sidecar moves together with its photo, so a split never leaves
+    it behind. Sidecars are ordered before their media: an apply interrupted
+    after a sidecar still finds the source photo and finishes the pair on the
+    next run. A source sidecar whose target photo already exists is also
+    planned, which repairs an interruption between the photo and its sidecar.
+    Video files, other profiles and the shared layout stay untouched.
+
+    Args:
+        content_dir: Root ``content`` directory of the runtime data.
+        source_slug: Current file-name prefix, for example ``dating_profile_1``.
+        target_slug: New prefix, for example ``dating_profile_1_posts``.
+
+    Returns:
+        ``(source, destination)`` pairs with sidecars first per photo. When the
+        slugs are equal or the content directory is missing, the list is empty.
+    """
+    if not source_slug or not target_slug or source_slug == target_slug:
+        return []
+    slugs = profile_slugs(content_dir.parent / PROFILES_DIR)
+    if slugs and source_slug not in slugs:
+        return []
+    directories = _stock_directories(content_dir)
+    moves: list[tuple[Path, Path]] = []
+    for directory in directories:
+        moves.extend(_photo_moves(directory, source_slug, target_slug, slugs))
+    planned = {source for source, _ in moves}
+    for directory in directories:
+        moves.extend(_sidecar_moves(directory, source_slug, target_slug, slugs, planned))
+    return sorted(moves, key=_photo_move_order)
+
+
+def _photo_moves(
+    directory: Path,
+    source_slug: str,
+    target_slug: str,
+    slugs: Mapping[str, str],
+) -> list[tuple[Path, Path]]:
+    """Return the photo and sidecar moves of one stock directory."""
+    prefix = f"{source_slug}_"
+    target_prefix = f"{target_slug}_"
+    moves: list[tuple[Path, Path]] = []
+    for path in _entries(directory):
+        if _content_type(path) is not ContentType.PHOTO:
+            continue
+        if path.name.startswith(target_prefix) or not path.name.startswith(prefix):
+            continue
+        if slugs and _profile_id(path.name, slugs) != slugs[source_slug]:
+            continue
+        destination = path.with_name(f"{target_slug}_{path.name[len(prefix) :]}")
+        moves.append((path, destination))
+        sidecar = photo_sidecar(path)
+        if sidecar.is_file():
+            moves.append((sidecar, photo_sidecar(destination)))
+    return moves
+
+
+def _sidecar_moves(
+    directory: Path,
+    source_slug: str,
+    target_slug: str,
+    slugs: Mapping[str, str],
+    planned: set[Path],
+) -> list[tuple[Path, Path]]:
+    """Return source sidecars whose target photo is already in place."""
+    prefix = f"{source_slug}_"
+    moves: list[tuple[Path, Path]] = []
+    for path in _entries(directory):
+        if path.suffix.lower() != _SIDECAR_SUFFIX or path in planned:
+            continue
+        if not path.name.startswith(prefix):
+            continue
+        if slugs and _profile_id(path.name, slugs) != slugs[source_slug]:
+            continue
+        destination = path.with_name(f"{target_slug}_{path.name[len(prefix) :]}")
+        if destination.exists() or not _target_photo_exists(destination):
+            continue
+        moves.append((path, destination))
+    return moves
+
+
+def _target_photo_exists(sidecar: Path) -> bool:
+    """Return whether a moved photo already waits for this sidecar."""
+    stem = sidecar.with_suffix("")
+    return any(stem.with_suffix(suffix).is_file() for suffix in _PHOTO_SUFFIXES)
+
+
+def _photo_move_order(pair: tuple[Path, Path]) -> tuple[str, bool]:
+    """Sort sidecars before their media and keep a stable stem order."""
+    source, _ = pair
+    return (source.with_suffix("").as_posix(), source.suffix.lower() != _SIDECAR_SUFFIX)
+
+
+def _stock_directories(content_dir: Path) -> list[Path]:
+    """Return every directory of the flat and nested stock layouts."""
+    directories = list(_flat_language_dirs(content_dir))
+    for niche_dir in _niche_dirs(content_dir):
+        directories.extend(_nested_language_dirs(niche_dir))
+    return directories
 
 
 def _conflicting_profile_ids(entries: list[tuple[str, str]]) -> set[str]:
@@ -428,6 +563,7 @@ __all__ = [
     "migrate_flat_layout",
     "photo_sidecar",
     "photo_text",
+    "profile_photo_moves",
     "profile_slugs",
     "stock_files",
 ]

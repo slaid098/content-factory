@@ -94,6 +94,20 @@ class StepSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class PhotoGoal:
+    """Legacy photo goal of a combined video+photo profile.
+
+    A combined profile keeps its photo goal in ``photo_target`` and
+    ``photo_refill_at`` of the same generation row as the video goal. The
+    split moves these two values to the regular ``target`` and ``refill_at``
+    of the new posts profile; the source columns are then cleared.
+    """
+
+    target: int
+    refill_at: int
+
+
+@dataclass(frozen=True, slots=True)
 class StepState:
     """Counters of the guard of one profile and step."""
 

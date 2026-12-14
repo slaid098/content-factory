@@ -416,6 +416,82 @@ def count_ready(
     return sum(1 for sha256 in hashes if titles.get(sha256, "").strip())
 
 
+def list_profile_stock_rows(
+    connection: Connection,
+    profile_id: str,
+    content_type: ContentType = ContentType.VIDEO,
+) -> list[tuple[str, str | None]]:
+    """Return the stored rows of one profile and media type in path order.
+
+    Args:
+        connection: Open connection to the operational database.
+        profile_id: Profile identifier such as ``dating/profile_1``.
+        content_type: Media type to list; video by default.
+
+    Returns:
+        ``(relative POSIX path, delivered_at)`` pairs attributed to the
+        profile; ``delivered_at`` is ``None`` for undelivered stock.
+    """
+    rows = connection.execute(
+        """
+        SELECT path, delivered_at FROM stock_items
+        WHERE profile_id = ? AND content_type = ?
+        ORDER BY path
+        """,
+        (profile_id, content_type.value),
+    ).fetchall()
+    return [(str(row[0]), None if row[1] is None else str(row[1])) for row in rows]
+
+
+def stock_path_exists(connection: Connection, path: str) -> bool:
+    """Return whether a stock or uniqueization row already uses *path*.
+
+    Args:
+        connection: Open connection to the operational database.
+        path: Relative POSIX stock path to check.
+
+    Returns:
+        ``True`` when either table holds the path.
+    """
+    row = connection.execute("SELECT 1 FROM stock_items WHERE path = ?", (path,)).fetchone()
+    if row is not None:
+        return True
+    if not connection.has_table("stock_uniqueization"):
+        return False
+    row = connection.execute("SELECT 1 FROM stock_uniqueization WHERE path = ?", (path,)).fetchone()
+    return row is not None
+
+
+def move_profile_stock_row(
+    connection: Connection,
+    path: str,
+    new_path: str,
+    profile_id: str,
+) -> None:
+    """Move one stock row and its uniqueization metadata to another path.
+
+    The logical identity of a uniqueization copy is its ``copy_id``: only the
+    path follows the file, so a split never reattributes or recomputes the
+    copy. Missing rows are tolerated, because metadata and stock are indexed
+    separately.
+
+    Args:
+        connection: Open connection to the operational database.
+        path: Previous relative POSIX path of the file.
+        new_path: New relative POSIX path of the same file.
+        profile_id: Profile id that now owns the stock row.
+    """
+    connection.execute(
+        "UPDATE stock_items SET path = ?, profile_id = ? WHERE path = ?",
+        (new_path, profile_id, path),
+    )
+    if connection.has_table("stock_uniqueization"):
+        connection.execute(
+            "UPDATE stock_uniqueization SET path = ? WHERE path = ?",
+            (new_path, path),
+        )
+
+
 def _params(
     item: StockFile, size: int, created_at: str
 ) -> tuple[str, str, str, str, str | None, int, str]:
@@ -436,9 +512,12 @@ __all__ = [
     "delete_uniqueization",
     "get_uniqueization",
     "list_available",
+    "list_profile_stock_rows",
     "load_uniqueization",
     "mark_delivered",
+    "move_profile_stock_row",
     "prune_missing",
+    "stock_path_exists",
     "upsert_item",
     "upsert_items",
     "upsert_uniqueization",

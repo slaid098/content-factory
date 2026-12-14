@@ -18,11 +18,11 @@ from loguru import logger
 from content_factory.config.runtime import load_runtime_config
 from content_factory.config.settings import get_settings
 from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, DB_DIR, DB_FILENAME
+from content_factory.db import steps as step_store
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
 from content_factory.db.runtime_state import load_alert_times, save_alert_time
-from content_factory.db.steps import get_settings as read_settings
-from content_factory.db.steps import get_state, reset_state, upsert_settings, upsert_state
+from content_factory.db.steps import get_photo_goal, get_state, move_photo_goal, upsert_settings
 from content_factory.exceptions.errors import ConfigError, ProfileStorageError
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
@@ -111,7 +111,7 @@ def list_step_views(
     try:
         return tuple(
             _view(
-                read_settings(connection, profile.id, step, config),
+                step_store.get_settings(connection, profile.id, step, config),
                 get_state(connection, profile.id, step),
             )
             for profile in profiles
@@ -207,7 +207,7 @@ def update_profile_mode(
     try:
         views: list[StepView] = []
         for step in steps:
-            current = read_settings(connection, profile_id, step, config)
+            current = step_store.get_settings(connection, profile_id, step, config)
             updated = replace(current, mode=mode)
             upsert_settings(connection, updated, moment.isoformat())
             views.append(_view(updated, get_state(connection, profile_id, step)))
@@ -301,10 +301,10 @@ def reset_profile(
     try:
         views: list[StepView] = []
         for step in steps:
-            current = read_settings(connection, profile_id, step, config)
+            current = step_store.get_settings(connection, profile_id, step, config)
             updated = replace(current, mode=reset_mode(step))
             upsert_settings(connection, updated, moment.isoformat())
-            reset_state(connection, profile_id, step)
+            step_store.reset_state(connection, profile_id, step)
             views.append(_view(updated, get_state(connection, profile_id, step)))
         connection.commit()
     except DatabaseError as ex:
@@ -356,7 +356,7 @@ def _record_tick(
     moment = now.isoformat()
     if verdict.reason is not None:
         updated = replace(updated, tripped_at=moment, trip_reason=verdict.reason)
-    upsert_state(connection, settings.profile_id, settings.step, updated, moment)
+    step_store.upsert_state(connection, settings.profile_id, settings.step, updated, moment)
     if verdict.reason is not None:
         upsert_settings(connection, replace(settings, mode=StepMode.MANUAL), moment)
     connection.commit()
@@ -483,7 +483,9 @@ def _view(settings: StepSettings, state: StepState) -> StepView:
 
 
 __all__ = [
+    "get_photo_goal",
     "list_step_views",
+    "move_photo_goal",
     "pause",
     "pause_step",
     "record_tick",

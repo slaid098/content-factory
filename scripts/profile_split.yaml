@@ -1,0 +1,41 @@
+# Явный mapping точечной миграции трёх рабочих профилей.
+#
+# Точные profile_id, method и production сверяются с инвентаризацией
+# production-хоста перед apply: dry-run показывает расхождения и ничего не
+# пишет. Автоподстановки типов и методов здесь нет и не будет.
+#
+# pipeline трёх активных профилей фиксирован: generation + text + assembly.
+# Если профиль оказался combined video+photo, у него появляется split-секция
+# с отдельным posts ID; video остаётся на старом ID.
+profiles:
+  - profile_id: dating/profile_1
+    profile_type: shorts
+    method: generation
+    pipeline: [generation, text, assembly]
+    # split:
+    #   profile_id: dating/profile_1_posts
+    #   profile_type: posts
+    #   method: programmatic
+    #   pipeline: [generation, text, assembly]
+
+  - profile_id: dating/profile_2
+    profile_type: shorts
+    method: generation
+    pipeline: [generation, text, assembly]
+
+  - profile_id: psychology/profile_9
+    profile_type: shorts
+    method: generation
+    pipeline: [generation, text, assembly]
+
+# Отдельная секция создаёт профили уникализации с нуля. uniq/shorts_ru
+# обязателен: первый uniq-запуск идёт без блока text, поэтому font,
+# production и text_prompt.txt ему не нужны. Текст позже включается
+# добавлением блока text перед assembly, а не отдельным флагом.
+uniq:
+  - profile_id: uniq/shorts_ru
+    profile_type: shorts
+    method: uniqueization
+    language: ru
+    engine_profile: uniq/segment-speed-v1
+    pipeline: [uniq, qc, assembly]

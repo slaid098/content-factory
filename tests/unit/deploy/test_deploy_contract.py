@@ -213,6 +213,14 @@ def test_prod_dockerfile_copies_the_worker_wrapper() -> None:
     )
 
 
+def test_prod_dockerfile_copies_the_profile_split_migration() -> None:
+    dockerfile = (_ROOT / _PROD_DOCKERFILE).read_text(encoding="utf-8")
+
+    assert (
+        "COPY scripts/migrate_profile_split.py scripts/profile_split.yaml ./scripts/" in dockerfile
+    )
+
+
 def test_release_job_contract() -> None:
     workflow = _workflow()
     jobs = workflow["jobs"]

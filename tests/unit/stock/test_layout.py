@@ -16,6 +16,7 @@ from content_factory.services.stock.layout import (
     migrate_flat_layout,
     photo_sidecar,
     photo_text,
+    profile_photo_moves,
     profile_slugs,
 )
 
@@ -289,6 +290,26 @@ def test_stock_files_matches_profile_id_on_underscore_boundary(tmp_path: Path) -
     ]
 
 
+def test_stock_files_keeps_archived_stock_out_of_active_and_general(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    _profile(profiles, "dating/profile_1")
+    archive = tmp_path / "archive" / "profiles" / "20261214T120000Z"
+    _profile(archive, "dating/profile_1_extra")
+    _profile(archive, "dating/old_profile")
+    content = tmp_path / "content"
+    old = touch_mp4(content / "dating" / "ru" / "dating_old_profile_001.mp4")
+    extra = touch_mp4(content / "dating" / "ru" / "dating_profile_1_extra_001.mp4")
+    general = touch_mp4(content / "general" / "ru" / "supplier_001.mp4")
+
+    files = stock_files(content)
+
+    assert files == [
+        StockFile("dating", "ru", old, "dating/old_profile"),
+        StockFile("dating", "ru", extra, "dating/profile_1_extra"),
+        StockFile("general", "ru", general, None),
+    ]
+
+
 def test_migrate_flat_layout_moves_files_and_repeats_with_zero(tmp_path: Path) -> None:
     content = tmp_path / "content"
     first = touch_mp4(content / "ru" / "a.mp4", b"a")
@@ -344,3 +365,55 @@ def test_migrate_module_requires_a_data_dir() -> None:
         migrate.main([])
 
     assert error.value.code == 2
+
+
+def test_profile_photo_moves_moves_photos_and_text_sidecars(tmp_path: Path) -> None:
+    content = tmp_path / "content"
+    photo = touch_photo(content / "dating" / "ru" / "dating_profile_1_001.jpg", text="Подпись")
+    touch_mp4(content / "dating" / "ru" / "dating_profile_1_001.mp4")
+    touch_photo(content / "dating" / "ru" / "dating_profile_2_001.jpg")
+    touch_photo(content / "dating" / "ru" / "dating_profile_1_posts_002.jpg")
+
+    moves = profile_photo_moves(content, "dating_profile_1", "dating_profile_1_posts")
+
+    destination = content / "dating" / "ru" / "dating_profile_1_posts_001.jpg"
+    assert moves == [
+        (photo_sidecar(photo), photo_sidecar(destination)),
+        (photo, destination),
+    ]
+    assert profile_photo_moves(content, "dating_profile_1", "dating_profile_1") == []
+    assert profile_photo_moves(tmp_path / "missing", "a", "b") == []
+
+
+def test_profile_photo_moves_repairs_a_sidecar_left_after_its_photo(tmp_path: Path) -> None:
+    content = tmp_path / "content"
+    directory = content / "dating" / "ru"
+    photo = touch_photo(directory / "dating_profile_1_001.jpg", text="Подпись")
+    destination = directory / "dating_profile_1_posts_001.jpg"
+    photo.replace(destination)
+
+    moves = profile_photo_moves(content, "dating_profile_1", "dating_profile_1_posts")
+
+    assert moves == [
+        (photo_sidecar(photo), photo_sidecar(destination)),
+    ]
+
+
+def test_profile_photo_moves_keeps_a_longer_neighbour_slug(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    for name in ("profile_1", "profile_1_extra"):
+        directory = profiles / "dating" / name
+        directory.mkdir(parents=True)
+        (directory / "profile.yaml").write_text("", encoding="utf-8")
+    content = tmp_path / "content"
+    own = touch_photo(content / "dating" / "ru" / "dating_profile_1_001.jpg")
+    touch_photo(content / "dating" / "ru" / "dating_profile_1_extra_001.jpg")
+
+    moves = profile_photo_moves(content, "dating_profile_1", "dating_profile_1_posts")
+
+    assert moves == [
+        (
+            own,
+            content / "dating" / "ru" / "dating_profile_1_posts_001.jpg",
+        )
+    ]

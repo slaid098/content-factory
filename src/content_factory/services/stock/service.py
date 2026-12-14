@@ -12,6 +12,11 @@ from content_factory.constants import CONTENT_DIR, DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect_readonly, db_exists
 from content_factory.db.errors import DatabaseError
 from content_factory.db.runtime_state import read_state
+from content_factory.db.stock import (
+    list_profile_stock_rows,
+    move_profile_stock_row,
+    stock_path_exists,
+)
 from content_factory.db.titles import load_titles
 from content_factory.schemas.config.runtime import LanguageConfig
 from content_factory.schemas.content.delivery import ContentType
@@ -22,6 +27,7 @@ from content_factory.services.stock.layout import (
     language_files,
     photo_sidecar,
     photo_text,
+    profile_photo_moves,
     profile_slugs,
     stock_files,
 )
@@ -146,8 +152,12 @@ __all__ = [
     "collect_stock",
     "count_general_stock",
     "language_files",
+    "list_profile_stock_rows",
+    "move_profile_stock_row",
     "photo_sidecar",
     "photo_text",
+    "profile_photo_moves",
     "profile_slugs",
     "stock_files",
+    "stock_path_exists",
 ]
