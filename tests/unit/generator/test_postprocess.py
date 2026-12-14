@@ -15,7 +15,7 @@ from PIL import Image, ImageFont
 from tests.unit.generator.helpers import fixture_profile, make_profile
 
 from content_factory.constants import DB_DIR, DB_FILENAME, SOURCES_DIR
-from content_factory.db import uniq
+from content_factory.db import uniq, uniq_qc
 from content_factory.db.connection import connect
 from content_factory.db.generator_runs import DOWNLOADED, GeneratorItemRow
 from content_factory.db.sources import upsert_source
@@ -1049,6 +1049,7 @@ def test_assemble_video_publishes_uniq_metadata_of_its_claim(
         "params": {"crf": 18},
         "timings_ms": {"render": 5},
     }
+    result_doc = json.dumps(result)
     connection = connect(tmp_path / DB_DIR / DB_FILENAME)
     try:
         upsert_source(
@@ -1080,13 +1081,35 @@ def test_assemble_video_publishes_uniq_metadata_of_its_claim(
             connection,
             claim,
             output_sha256=source_sha256,
-            result_json=json.dumps(result),
+            result_json=result_doc,
             published_path=source,
             published_result_path=source.with_name(f"{source.name}.uniq.json"),
             now=datetime(2026, 1, 1, tzinfo=UTC),
             lease_seconds=3600,
         )
-        connection.commit()
+        due = uniq_qc.claim_due(
+            connection,
+            owner="test-qc",
+            now=datetime(2026, 1, 1, tzinfo=UTC),
+            lease_seconds=3600,
+            profiles=(_PROFILE,),
+            limit=1,
+        )
+        assert len(due) == 1
+        assert uniq_qc.pass_qc(
+            connection,
+            due[0],
+            owner="test-qc",
+            output_sha256=source_sha256,
+            result_sha256=hashlib.sha256(result_doc.encode("utf-8")).hexdigest(),
+            run_id=_RUN_ID,
+            profile=_PROFILE,
+            file=_FILE,
+            source_path=str(source),
+            release_status=DOWNLOADED,
+            frames=12,
+            now=datetime(2026, 1, 1, tzinfo=UTC),
+        )
     finally:
         connection.close()
 
