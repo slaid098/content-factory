@@ -6,11 +6,11 @@ Usage::
 
 The source is opened read-only; the destination is the database selected by
 ``CONTENT_FACTORY_DATABASE_URL`` (PostgreSQL) or the default SQLite file. The
-copy covers the operational tables, including the uniqueization metadata and
-the production manifest of published stock, and runs in one transaction, so a
-failure leaves the destination untouched. Every insert uses
-``ON CONFLICT DO NOTHING``, which makes a repeated import harmless and keeps
-the delivery history of rows that already exist.
+copy covers the operational tables, including the uniqueization metadata,
+the production manifest of published stock and the delivery snapshots, and
+runs in one transaction, so a failure leaves the destination untouched. Every
+insert uses ``ON CONFLICT DO NOTHING``, which makes a repeated import harmless
+and keeps the delivery history of rows that already exist.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ TABLES = (
     "stock_items",
     "stock_uniqueization",
     "content_manifest",
+    "delivery_manifest",
     "titles",
     "step_settings",
     "step_state",
@@ -45,10 +46,11 @@ TABLES = (
     "downloads",
 )
 
-# A source created before migration 0023 has no manifest table yet; the
-# destination runs the current migrations and receives the legacy rows on the
-# next stock synchronization.
-_OPTIONAL_TABLES = frozenset({"content_manifest"})
+# A source created before migration 0023 has no manifest table yet, and one
+# created before 0024 has no delivery snapshot table; the destination runs the
+# current migrations and receives the legacy rows on the next stock
+# synchronization.
+_OPTIONAL_TABLES = frozenset({"content_manifest", "delivery_manifest"})
 
 _BATCH_SIZE = 500
 

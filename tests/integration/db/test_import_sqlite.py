@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from importlib import import_module
 from pathlib import Path
 
 import pytest
@@ -282,6 +283,7 @@ def test_import_between_sqlite_files_is_idempotent(
         "stock_items": 1,
         "stock_uniqueization": 1,
         "content_manifest": 0,
+        "delivery_manifest": 0,
         "titles": 1,
         "step_settings": 2,
         "step_state": 1,
@@ -344,6 +346,7 @@ def test_import_preserves_delivered_at_into_postgres(pg: Path, tmp_path: Path) -
         "stock_items": 1,
         "stock_uniqueization": 1,
         "content_manifest": 0,
+        "delivery_manifest": 0,
         "titles": 1,
         "step_settings": 2,
         "step_state": 1,
@@ -372,6 +375,59 @@ def test_import_preserves_uniqueization_metadata_into_postgres(
     _assert_uniqueization_row(pg)
     assert import_sqlite(source)["stock_uniqueization"] == 0
     _assert_uniqueization_row(pg)
+
+
+def test_import_copies_delivery_snapshots(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CONTENT_FACTORY_DATA_DIR", str(tmp_path / "target"))
+    source = tmp_path / "source.sqlite3"
+    _make_source(source)
+    migration = import_module("content_factory.db.migrations.0024_delivery_manifest")
+    connection = connect(source)
+    try:
+        migration.apply(connection)
+        connection.execute(
+            """
+            INSERT INTO delivery_manifest (
+                request_id, content_id, entry, path, asset_sha256, language,
+                content_type, profile_id, title, hashtags, text, uniqueization,
+                delivered_at, expires_at
+            )
+            VALUES (?, ?, 1, ?, ?, 'ru', 'video', NULL, NULL, '["#dating"]',
+                    NULL, NULL, ?, ?)
+            """,
+            (
+                "req-1",
+                _SHA,
+                "content/general/ru/a.mp4",
+                _SHA,
+                _DELIVERED_AT,
+                "2026-10-29T12:00:00+00:00",
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    counts = import_sqlite(source)
+
+    assert counts["delivery_manifest"] == 1
+    target = connect(tmp_path / "target" / "db" / "db.sqlite3")
+    try:
+        row = target.execute(
+            "SELECT content_id, hashtags, delivered_at FROM delivery_manifest"
+        ).fetchone()
+    finally:
+        target.close()
+    assert row is not None
+    assert (row["content_id"], row["hashtags"], row["delivered_at"]) == (
+        _SHA,
+        '["#dating"]',
+        _DELIVERED_AT,
+    )
+    assert import_sqlite(source)["delivery_manifest"] == 0
 
 
 def test_cli_reports_a_missing_source(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
