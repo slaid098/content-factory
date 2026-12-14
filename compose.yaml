@@ -123,11 +123,14 @@ services:
       # Внешний движок уникализации — версионируемый артефакт хоста, не часть
       # образа. current — единственная переключаемая ссылка; рабочий каталог
       # движка лежит в app_data, чтобы :ro-монтирование не ослаблялось.
+      # Host source задаёт GENERATOR_UNIQ_ENGINE_HOST_DIR: на linux1 демон не
+      # принимает /opt как bind source, поэтому движок живёт в /root. Container
+      # target и read-only режим фиксированы.
       GENERATOR_UNIQ_EXECUTABLE: ${GENERATOR_UNIQ_EXECUTABLE:-/opt/video-uniq-engine/current/venv/bin/video-uniq-engine}
       GENERATOR_UNIQ_WORK_DIR: ${GENERATOR_UNIQ_WORK_DIR:-/app/app_data/uniq/work}
     volumes:
       - ./app_data:/app/app_data
-      - /opt/video-uniq-engine:/opt/video-uniq-engine:ro
+      - ${GENERATOR_UNIQ_ENGINE_HOST_DIR:-/opt/video-uniq-engine}:/opt/video-uniq-engine:ro
     restart: unless-stopped
     depends_on:
       init:

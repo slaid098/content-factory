@@ -134,8 +134,14 @@ def test_compose_uniq_directories_contract() -> None:
 
 def test_worker_mounts_the_external_uniq_engine_read_only() -> None:
     worker = _load("compose.yaml")["services"]["worker"]
+    mounts = [volume for volume in worker["volumes"] if "video-uniq-engine" in volume]
 
-    assert "/opt/video-uniq-engine:/opt/video-uniq-engine:ro" in worker["volumes"]
+    assert mounts == [
+        "${GENERATOR_UNIQ_ENGINE_HOST_DIR:-/opt/video-uniq-engine}:/opt/video-uniq-engine:ro"
+    ]
+    # Host source настраивается, container target и read-only режим — нет.
+    assert mounts[0].startswith("${GENERATOR_UNIQ_ENGINE_HOST_DIR:-")
+    assert mounts[0].endswith(":/opt/video-uniq-engine:ro")
     assert worker["environment"]["GENERATOR_UNIQ_EXECUTABLE"] == (
         "${GENERATOR_UNIQ_EXECUTABLE:-/opt/video-uniq-engine/current/venv/bin/video-uniq-engine}"
     )
@@ -403,6 +409,17 @@ def test_deploy_runbook_documents_worker_contract() -> None:
     assert "60 с" in runbook
     assert "15 с" in runbook
     assert "one-shot" in runbook
+
+
+def test_deploy_runbook_documents_uniq_engine_host_dir() -> None:
+    runbook = (_ROOT / _DEPLOY_README).read_text(encoding="utf-8")
+
+    assert "GENERATOR_UNIQ_ENGINE_HOST_DIR" in runbook
+    assert "/root/dockers/video-uniq-engine" in runbook
+    assert "docker compose up -d --force-recreate worker" in runbook
+    assert "test -x /opt/video-uniq-engine/current/venv/bin/video-uniq-engine" in runbook
+    assert "test ! -w /opt/video-uniq-engine" in runbook
+    assert "profiles --json" in runbook
 
 
 def _deployment(name: str) -> dict[str, Any]:
