@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -35,7 +33,7 @@ from content_factory.schemas.generator.pipeline import (
     PipelineResult,
 )
 from content_factory.schemas.generator.run import RunReport, RunStatus
-from content_factory.schemas.steps.settings import TickOutcome
+from content_factory.schemas.generator.uniq_batch import BatchKind, UniqBatchOutcome
 from content_factory.services import production
 from content_factory.services.generator import profile_slug, write_report
 from content_factory.utils.run_id import profile_run_dir
@@ -48,51 +46,6 @@ if TYPE_CHECKING:
 _LAYER = Layer("uniq", "uniq", (), ArtifactKind.VIDEO)
 _CONTENT_TYPE = "video"
 _STALE_REASON = "uniq run прерван предыдущим тиком"
-
-
-class BatchKind(StrEnum):
-    """Why one uniq batch returned its code."""
-
-    RUN = "run"
-    BUSY = "busy"
-    NO_SOURCES = "no_sources"
-    PAUSED = "paused"
-
-
-@dataclass(frozen=True, slots=True)
-class UniqBatchOutcome:
-    """Outcome code of one batch and the guard verdict it implies.
-
-    ``tick`` is the outcome of a scheduled tick for the chosen profile. A
-    batch that paused the step has already written its reason through
-    ``pause_step`` and returns ``None``, so the flow does not record the same
-    stop twice.
-    """
-
-    kind: BatchKind
-    code: str
-    status: str | None = None
-    generated: int = 0
-    failed: int = 0
-
-    @property
-    def tick(self) -> TickOutcome | None:
-        """Return the guard outcome of the scheduled tick or ``None``."""
-        if self.kind is BatchKind.PAUSED:
-            return None
-        if self.kind is BatchKind.BUSY:
-            return TickOutcome.NEUTRAL
-        if self.kind is BatchKind.NO_SOURCES:
-            return TickOutcome.IDLE
-        if self.generated and not self.failed:
-            return TickOutcome.SUCCESS
-        if self.generated:
-            return TickOutcome.PROGRESS
-        if self.failed:
-            return TickOutcome.FAILED
-        if self.status == RunStatus.RETRY.value:
-            return TickOutcome.IDLE
-        return TickOutcome.NEUTRAL
 
 
 def run_batch(
@@ -272,4 +225,4 @@ def _failed_artifact(artifact: Artifact) -> bool:
     return artifact.meta.get("status") == "failed"
 
 
-__all__ = ["UniqBatchOutcome", "run_batch"]
+__all__ = ["run_batch"]

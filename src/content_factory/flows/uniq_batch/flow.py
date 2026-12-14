@@ -16,7 +16,9 @@ from content_factory.config.settings import (
     load_generator_settings,
     prepare_data_dirs,
 )
-from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, DB_DIR
+from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, DB_DIR, DB_FILENAME
+from content_factory.db.connection import connect
+from content_factory.db.errors import DatabaseError
 from content_factory.db.lock import (
     SOURCE_IMPORT_LOCK,
     UNIQ_LOCK,
@@ -24,16 +26,16 @@ from content_factory.db.lock import (
     try_acquire,
 )
 from content_factory.flows.schedule.flow import scheduled_run
-from content_factory.flows.uniq_batch.batch import BatchKind, UniqBatchOutcome, run_batch
+from content_factory.flows.uniq_batch.batch import run_batch
 from content_factory.flows.uniq_batch.prepare import (
-    ScheduledUniq,
     _UniqProfile,
     load_profiles,
-    record_scheduled,
     scheduled_uniq,
 )
-from content_factory.schemas.steps.settings import TickOutcome
+from content_factory.schemas.generator.uniq_batch import BatchKind, UniqBatchOutcome
+from content_factory.schemas.steps.settings import StepSettings, TickOutcome
 from content_factory.services.generator import validate_count
+from content_factory.services.steps import record_tick
 from content_factory.services.stock import sync_stock
 
 
@@ -95,13 +97,28 @@ def _scheduled(settings: Settings, generator_settings: GeneratorSettings) -> str
         )
         return "uniq_idle"
     if tick.count <= 0:
-        record_scheduled(settings.data_dir, tick.settings, TickOutcome.PROGRESS, now)
-        _log_covered(tick)
+        _record_scheduled(settings.data_dir, tick.settings, TickOutcome.PROGRESS, now)
+        logger.bind(
+            flow="uniq_batch",
+            profile_id=tick.profile.name,
+            stock=tick.stock,
+            target=tick.settings.target,
+            active_claims=tick.active_claims,
+            in_flight=tick.in_flight,
+        ).info(
+            "Uniq профиля {} не нужен: остаток {}, цель {}, активные копии {}, в работе {}; "
+            "исход uniq_idle",
+            tick.profile.name,
+            tick.stock,
+            tick.settings.target,
+            tick.active_claims,
+            tick.in_flight,
+        )
         return "uniq_idle"
     try:
         result = _start(settings.data_dir, generator_settings, (tick.profile,), tick.count)
     except Exception as ex:
-        record_scheduled(
+        _record_scheduled(
             settings.data_dir,
             tick.settings,
             TickOutcome.FAILED,
@@ -111,28 +128,37 @@ def _scheduled(settings: Settings, generator_settings: GeneratorSettings) -> str
         raise
     outcome = result.tick
     if outcome is not None:
-        record_scheduled(settings.data_dir, tick.settings, outcome, now)
+        _record_scheduled(settings.data_dir, tick.settings, outcome, now)
     return result.code
 
 
-def _log_covered(tick: ScheduledUniq) -> None:
-    """Leave the target arithmetic of an idle scheduled tick in the log."""
-    logger.bind(
-        flow="uniq_batch",
-        profile_id=tick.profile.name,
-        stock=tick.stock,
-        target=tick.settings.target,
-        active_claims=tick.active_claims,
-        in_flight=tick.in_flight,
-    ).info(
-        "Uniq профиля {} не нужен: остаток {}, цель {}, активные копии {}, в работе {}; "
-        "исход uniq_idle",
-        tick.profile.name,
-        tick.stock,
-        tick.settings.target,
-        tick.active_claims,
-        tick.in_flight,
-    )
+def _record_scheduled(
+    data_dir: Path,
+    settings: StepSettings,
+    outcome: TickOutcome,
+    now: datetime,
+    *,
+    error: str | None = None,
+) -> None:
+    """Record the guard outcome of one scheduled uniq tick, best effort.
+
+    A database failure of the counter update must not abort the tick that
+    already rendered its copies; the flow keeps the outcome code in its log.
+    """
+    try:
+        connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    except (OSError, DatabaseError) as ex:
+        logger.bind(
+            profile_id=settings.profile_id,
+            step=settings.step.value,
+            error=ex,
+            error_type=type(ex).__name__,
+        ).error("Не удалось записать исход тика uniq профиля {}", settings.profile_id)
+        return
+    try:
+        record_tick(connection, settings, outcome, now=now, error=error)
+    finally:
+        connection.close()
 
 
 def _start(

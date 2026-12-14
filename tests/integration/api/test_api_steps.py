@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,8 @@ from content_factory.schemas.steps.settings import (
     StepSettings,
     StepState,
 )
-from content_factory.services.steps import service as steps_service
+
+steps_pause = import_module("content_factory.services.steps.pause")
 
 _TOKEN = "delivery-secret"
 _PREFIX = "/api/v1/production/steps"
@@ -340,7 +342,7 @@ def test_put_profile_mode_rolls_back_when_a_later_write_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     add_profile(data_dir, "dating", "profile_1")
-    original = steps_service.upsert_settings
+    original = steps_pause.upsert_settings
     written: list[StepName] = []
 
     def failing(connection: Any, settings: Any, moment: str) -> None:
@@ -349,7 +351,7 @@ def test_put_profile_mode_rolls_back_when_a_later_write_fails(
             raise OperationalError("disk is full")
         original(connection, settings, moment)
 
-    monkeypatch.setattr(steps_service, "upsert_settings", failing)
+    monkeypatch.setattr(steps_pause, "upsert_settings", failing)
 
     response = _put(
         _client(),

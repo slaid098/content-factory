@@ -24,11 +24,9 @@ from content_factory.db.errors import DatabaseError
 from content_factory.db.runtime_state import load_alert_times, save_alert_time
 from content_factory.db.steps import get_photo_goal, get_state, move_photo_goal, upsert_settings
 from content_factory.exceptions.errors import ConfigError, ProfileStorageError
-from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.notify.alert import AlertKind
-from content_factory.schemas.profiles.registry import PipelineBlock
 from content_factory.schemas.steps.api import StepView
 from content_factory.schemas.steps.settings import (
     StepMode,
@@ -43,12 +41,16 @@ from content_factory.services.notify.service import send_critical
 from content_factory.services.profiles import get_profile, list_profiles
 from content_factory.services.steps.guard import evaluate
 from content_factory.services.steps.pause import (
+    _pipeline_steps,
+    _require_applicable,
+    _view,
     pause,
     pause_step,
-    require_auto_target,
     reset,
     reset_mode,
     set_mode,
+    update_profile_mode,
+    update_step_mode,
 )
 from content_factory.utils.storage import log_storage_failure
 
@@ -130,136 +132,6 @@ def list_step_views(
         raise ProfileStorageError("не удалось прочитать настройки шагов") from ex
     finally:
         connection.close()
-
-
-def update_step_mode(
-    data_dir: Path,
-    profile_id: str,
-    step: StepName,
-    mode: StepMode,
-    *,
-    config: GeneratorConfig,
-    target: int | None = None,
-    now: datetime | None = None,
-) -> StepView:
-    """Validate the profile, switch its mode and return the effective view.
-
-    Args:
-        data_dir: Root of the runtime data directory, usually ``app_data``.
-        profile_id: Profile identifier such as ``dating/profile_2``.
-        step: Production step whose mode changes.
-        mode: New mode.
-        config: Global generator goal and threshold for a missing row.
-        target: New goal; ``None`` keeps the stored one. Both values are
-            written through the read-then-replace path, so the guard limits
-            and the threshold of the row survive.
-        now: Moment of the change; defaults to UTC now.
-
-    Returns:
-        The effective settings and the current guard state.
-
-    Raises:
-        ProfileError: The profile is missing or malformed.
-        ProfileValidationError: The uniq step would enter ``auto`` with a zero
-            target.
-        ProfileStorageError: The settings cannot be written.
-    """
-    moment = now or datetime.now(UTC)
-    _require_applicable(data_dir, profile_id, step)
-    try:
-        connection = connect(data_dir / DB_DIR / DB_FILENAME)
-    except (OSError, DatabaseError) as ex:
-        log_storage_failure(ex, "сохранить", subject="настройки шагов")
-        raise ProfileStorageError("не удалось сохранить настройки шага") from ex
-    try:
-        updated = set_mode(
-            connection,
-            profile_id,
-            step,
-            mode,
-            config=config,
-            now=moment,
-            target=target,
-        )
-        state = get_state(connection, profile_id, step)
-    except DatabaseError as ex:
-        log_storage_failure(ex, "сохранить", subject="настройки шагов")
-        raise ProfileStorageError("не удалось сохранить настройки шага") from ex
-    finally:
-        connection.close()
-    return _view(updated, state)
-
-
-def update_profile_mode(
-    data_dir: Path,
-    profile_id: str,
-    mode: StepMode,
-    *,
-    config: GeneratorConfig,
-    target: int | None = None,
-    now: datetime | None = None,
-) -> tuple[StepView, ...]:
-    """Switch every pipeline step of one profile in one transaction.
-
-    A profile is started or paused as a whole: either every applicable step
-    takes the new mode or none does. Steps outside the declared pipeline are
-    never touched. An explicit target belongs to the uniq step only; the
-    generation goal keeps its stored value. The uniq step enters ``auto`` only
-    with a positive effective target: a paid render never starts without an
-    explicit goal.
-
-    Args:
-        data_dir: Root of the runtime data directory, usually ``app_data``.
-        profile_id: Profile identifier such as ``dating/profile_2``.
-        mode: New mode of every pipeline step.
-        config: Global generator goal and threshold for a missing row.
-        target: New uniq goal; ``None`` keeps the stored one.
-        now: Moment of the change; defaults to UTC now.
-
-    Returns:
-        Effective settings and guard state of every pipeline step.
-
-    Raises:
-        ProfileError: The profile is missing or malformed.
-        ProfileValidationError: The uniq step would enter ``auto`` without a
-            positive target.
-        ProfileStorageError: The modes cannot be written.
-    """
-    moment = now or datetime.now(UTC)
-    profile = get_profile(data_dir, profile_id)
-    steps = _pipeline_steps(profile.pipeline)
-    try:
-        connection = connect(data_dir / DB_DIR / DB_FILENAME)
-    except (OSError, DatabaseError) as ex:
-        log_storage_failure(ex, "сохранить", subject="настройки шагов")
-        raise ProfileStorageError("не удалось сохранить режим профиля") from ex
-    try:
-        current_settings = {
-            step: step_store.get_settings(connection, profile_id, step, config) for step in steps
-        }
-        updated_settings = {
-            step: replace(
-                current,
-                mode=mode,
-                target=(target if target is not None and step is StepName.UNIQ else current.target),
-            )
-            for step, current in current_settings.items()
-        }
-        for step, updated in updated_settings.items():
-            require_auto_target(step, updated)
-        views: list[StepView] = []
-        for step, updated in updated_settings.items():
-            upsert_settings(connection, updated, moment.isoformat())
-            views.append(_view(updated, get_state(connection, profile_id, step)))
-        connection.commit()
-    except DatabaseError as ex:
-        with contextlib.suppress(DatabaseError):
-            connection.rollback()
-        log_storage_failure(ex, "сохранить", subject="режим профиля")
-        raise ProfileStorageError("не удалось сохранить режим профиля") from ex
-    finally:
-        connection.close()
-    return tuple(views)
 
 
 def reset_step(
@@ -355,23 +227,6 @@ def reset_profile(
     finally:
         connection.close()
     return tuple(views)
-
-
-def _pipeline_steps(pipeline: tuple[PipelineBlock, ...]) -> tuple[StepName, ...]:
-    """Return every production step the pipeline declares."""
-    return tuple(step for step in StepName if is_applicable(step, pipeline))
-
-
-def _require_applicable(data_dir: Path, profile_id: str, step: StepName) -> None:
-    """Reject a step the profile pipeline does not declare.
-
-    Raises:
-        ProfileError: The profile is missing or malformed, or its pipeline
-            has no block for the step.
-    """
-    profile = get_profile(data_dir, profile_id)
-    if not is_applicable(step, profile.pipeline):
-        raise ProfileError(f"шаг {step.value!r} не входит в pipeline профиля {profile_id}")
 
 
 def _record_tick(
@@ -505,23 +360,6 @@ def _send_trip_alert(connection: Connection, text: str, now: datetime) -> dateti
     )
 
 
-def _view(settings: StepSettings, state: StepState) -> StepView:
-    """Build the API view of one profile and step."""
-    return StepView(
-        profile_id=settings.profile_id,
-        step=settings.step,
-        mode=settings.mode,
-        target=settings.target,
-        refill_at=settings.refill_at,
-        limit=settings.limit,
-        error_streak=state.error_streak,
-        idle_ticks=state.idle_ticks,
-        tripped_at=state.tripped_at,
-        trip_reason=state.trip_reason,
-        last_success_at=state.last_success_at,
-    )
-
-
 __all__ = [
     "get_photo_goal",
     "list_step_views",
@@ -530,7 +368,9 @@ __all__ = [
     "pause_step",
     "record_tick",
     "reset",
+    "reset_profile",
     "reset_step",
     "set_mode",
+    "update_profile_mode",
     "update_step_mode",
 ]
