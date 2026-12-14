@@ -24,6 +24,7 @@ from content_factory.schemas.generator.pipeline import (
     Layer,
     PipelineContext,
 )
+from content_factory.schemas.profiles.registry import PipelineBlock
 from content_factory.services.generator.background import render_background, validate_background
 from content_factory.services.generator.media import run as run_media
 from content_factory.services.generator.plan import plan_batch, validate_count
@@ -186,7 +187,13 @@ class ScriptProducer:
         except _FAILURES as ex:
             return _failed(profile, artifact, source, context, ex)
         if context.journal is not None:
-            context.journal.downloaded(context.run_id, profile.name, artifact.item, str(source))
+            context.journal.downloaded(
+                context.run_id,
+                profile.name,
+                artifact.item,
+                str(source),
+                text_ready=PipelineBlock.TEXT not in profile.pipeline,
+            )
         logger.bind(file=artifact.item).info("Исходник ролика готов")
         return _artifact(profile, artifact, source, "downloaded", None, size)
 

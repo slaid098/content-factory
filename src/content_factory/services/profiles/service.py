@@ -12,7 +12,8 @@ from loguru import logger
 from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
-from content_factory.db.steps import get_state, list_settings
+from content_factory.db.steps import get_settings as read_step_settings
+from content_factory.db.steps import get_state
 from content_factory.db.stock import count_ready
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.profiles.api import (
@@ -49,7 +50,6 @@ from content_factory.services.profiles.registry import (
 )
 from content_factory.services.profiles.settings import (
     read_settings,
-    settings_defaults,
     updated_settings,
     write_settings,
 )
@@ -60,8 +60,11 @@ from content_factory.services.profiles.views import (
     _settings,
     _view,
     _views,
+    aggregate_settings,
+    aggregate_state,
+    default_profile_settings,
+    profile_steps,
     select_profiles,
-    settings_step,
 )
 from content_factory.services.stock import sync_stock
 
@@ -190,7 +193,7 @@ def get_profile_view(
     return _view(
         profile,
         stock.get(profile.id, 0),
-        settings.get(profile.id, settings_defaults(profile.id, global_config, profile)),
+        settings.get(profile.id, default_profile_settings(profile, global_config)),
         states.get(profile.id, EMPTY_STATE),
         _card_count(profile),
         output_dir,
@@ -227,7 +230,7 @@ def get_profile_detail(
     view = _view(
         info,
         stock.get(info.id, 0),
-        settings.get(info.id, settings_defaults(info.id, global_config, info)),
+        settings.get(info.id, default_profile_settings(info, global_config)),
         states.get(info.id, EMPTY_STATE),
         _card_count(info),
         output_dir,
@@ -327,8 +330,8 @@ def _counters(
 
     A database failure is logged and yields zeros with default settings:
     the list of profiles stays available even when accounting is broken.
-    Each profile reads the step that owns its method: ``generation`` or
-    ``uniq``.
+    Each profile reads every step of its pipeline and joins their mode and
+    trip state; the goal stays with the method step.
     """
     try:
         sync_stock(data_dir)
@@ -353,10 +356,8 @@ def _counters(
         stock = _ready_counts(connection, db_path, profiles)
         settings = _profile_settings(connection, profiles, global_config)
         states = {
-            profile.id: get_state(
-                connection,
-                profile.id,
-                settings_step(profile),
+            profile.id: aggregate_state(
+                {step: get_state(connection, profile.id, step) for step in profile_steps(profile)}
             )
             for profile in profiles
         }
@@ -377,13 +378,18 @@ def _profile_settings(
     profiles: tuple[ProfileInfo, ...],
     global_config: GeneratorConfig,
 ) -> dict[str, StepSettings]:
-    """Read the settings of the method step of every profile."""
+    """Read every pipeline step of a profile and join them into one view.
+
+    The mode of the profile is ``auto`` only when all applicable steps are
+    automatic; the goal and thresholds stay with the method step.
+    """
     settings: dict[str, StepSettings] = {}
     for profile in profiles:
-        step = settings_step(profile)
-        settings.update(
-            list_settings(connection, (profile.id,), step, global_config),
-        )
+        by_step = {
+            step: read_step_settings(connection, profile.id, step, global_config)
+            for step in profile_steps(profile)
+        }
+        settings[profile.id] = aggregate_settings(profile, by_step)
     return settings
 
 

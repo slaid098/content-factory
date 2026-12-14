@@ -94,6 +94,7 @@ class UniqProducer:
                 info = _profile_info(profile, context)
                 run_dir = context_run_dir(context, info.language, profile_slug(profile))
                 names = _planned_names(planned, profile.name, run_dir, context)
+                text_ready = PipelineBlock.TEXT not in info.pipeline
                 for filename in names:
                     artifacts.append(
                         self._produce_item(
@@ -104,6 +105,7 @@ class UniqProducer:
                             filename,
                             run_dir,
                             seen,
+                            text_ready=text_ready,
                         )
                     )
         finally:
@@ -119,6 +121,8 @@ class UniqProducer:
         filename: str,
         run_dir: Path,
         seen: set[str],
+        *,
+        text_ready: bool,
     ) -> Artifact:
         """Claim, render and publish one item; failures stay on the artifact."""
         source_dir = run_dir / _SOURCE_DIR
@@ -140,6 +144,7 @@ class UniqProducer:
                 filename,
                 source_dir,
                 now,
+                text_ready=text_ready,
             )
         except UniqSourceError as ex:
             return self._source_failure(connection, claim, profile, filename, source_dir, ex)
@@ -215,6 +220,8 @@ class UniqProducer:
         filename: str,
         source_dir: Path,
         now: datetime,
+        *,
+        text_ready: bool,
     ) -> Artifact:
         """Render, publish and journal one claimed copy."""
         copy = self._copy(connection, context, claim, language, profile, source_dir, now)
@@ -245,7 +252,7 @@ class UniqProducer:
                     source=claim.source_path,
                 ),
             )
-        _journal(context, profile, filename, published, frames)
+        _journal(context, profile, filename, published, frames, text_ready=text_ready)
         uniq.mark_journaled(connection, claim, self._clock())
         logger.bind(file=filename, profile=profile, copy_index=claim.copy_index).info(
             "Копия uniq опубликована"
@@ -664,10 +671,23 @@ def _journal(
     filename: str,
     source: Path,
     frames: int,
+    *,
+    text_ready: bool,
 ) -> None:
-    """Journal a valid published source and its measured frame count immediately."""
+    """Journal a valid published source and its measured frame count immediately.
+
+    A pipeline without a ``text`` block has nothing left before the assembly,
+    so the item is journaled as text-ready at once.
+    """
     if context.journal is not None:
-        context.journal.downloaded(context.run_id, profile, filename, str(source), frames)
+        context.journal.downloaded(
+            context.run_id,
+            profile,
+            filename,
+            str(source),
+            frames,
+            text_ready=text_ready,
+        )
 
 
 def _meta(status: str, *, error: str | None = None, source: str | None = None) -> dict[str, object]:

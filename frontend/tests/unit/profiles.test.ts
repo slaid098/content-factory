@@ -511,21 +511,23 @@ describe("createProfilesView", () => {
     );
   });
 
-  it("shows the trip reason and returns the step to auto", async () => {
+  it("shows the trip reason and returns every pipeline step to auto", async () => {
     const fetched = mockFetch((input, init) => {
       if (init?.method === "POST") {
         return jsonResponse({
-          profile_id: "dating/profile_1",
-          step: "generation",
-          mode: "auto",
-          target: 20,
-          refill_at: 5,
-          limit: 1,
-          error_streak: 0,
-          idle_ticks: 0,
-          tripped_at: null,
-          trip_reason: null,
-          last_success_at: null,
+          steps: ["generation", "text", "assembly"].map((step) => ({
+            profile_id: "dating/profile_1",
+            step,
+            mode: "auto",
+            target: 20,
+            refill_at: 5,
+            limit: 1,
+            error_streak: 0,
+            idle_ticks: 0,
+            tripped_at: null,
+            trip_reason: null,
+            last_success_at: null,
+          })),
         });
       }
       return handler({ detail: detail({ trip_reason: "ошибок подряд: 3 (порог 3)" }) })(
@@ -542,7 +544,7 @@ describe("createProfilesView", () => {
     await flush();
 
     const reset = fetched.calls().find((call) => call.init?.method === "POST");
-    expect(reset?.url).toBe("/api/v1/production/steps/dating/profile_1/generation/reset");
+    expect(reset?.url).toBe("/api/v1/production/profiles/dating/profile_1/reset");
     expect(node<HTMLElement>("profile-trip").hidden).toBe(true);
     expect(node("profile-settings-composition").textContent).toContain("Авто");
   });

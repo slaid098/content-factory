@@ -28,6 +28,7 @@ from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.notify.alert import AlertKind
+from content_factory.schemas.profiles.registry import PipelineBlock
 from content_factory.schemas.steps.api import StepView
 from content_factory.schemas.steps.settings import (
     StepMode,
@@ -263,7 +264,7 @@ def update_profile_mode(
     """
     moment = now or datetime.now(UTC)
     profile = get_profile(data_dir, profile_id)
-    steps = tuple(step for step in StepName if is_applicable(step, profile.pipeline))
+    steps = _pipeline_steps(profile.pipeline)
     try:
         connection = connect(data_dir / DB_DIR / DB_FILENAME)
     except (OSError, DatabaseError) as ex:
@@ -327,6 +328,64 @@ def reset_step(
     finally:
         connection.close()
     return _view(updated, state)
+
+
+def reset_profile(
+    data_dir: Path,
+    profile_id: str,
+    *,
+    config: GeneratorConfig,
+    now: datetime | None = None,
+) -> tuple[StepView, ...]:
+    """Clear the guard of every pipeline step in one transaction.
+
+    A profile is returned to work as a whole: every step gets the mode a
+    single reset restores (``auto``, or ``manual`` for the paid uniq step) and
+    an empty guard state. Steps outside the declared pipeline are untouched.
+
+    Args:
+        data_dir: Root of the runtime data directory, usually ``app_data``.
+        profile_id: Profile identifier such as ``dating/profile_2``.
+        config: Global generator goal and threshold for a missing row.
+        now: Moment of the change; defaults to UTC now.
+
+    Returns:
+        Effective settings and cleared guard state of every pipeline step.
+
+    Raises:
+        ProfileError: The profile is missing or malformed.
+        ProfileStorageError: The settings cannot be written.
+    """
+    moment = now or datetime.now(UTC)
+    profile = get_profile(data_dir, profile_id)
+    steps = _pipeline_steps(profile.pipeline)
+    try:
+        connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    except (OSError, DatabaseError) as ex:
+        log_storage_failure(ex, "сбросить", subject="настройки шагов")
+        raise ProfileStorageError("не удалось сбросить настройки профиля") from ex
+    try:
+        views: list[StepView] = []
+        for step in steps:
+            current = read_settings(connection, profile_id, step, config)
+            updated = replace(current, mode=_reset_mode(step))
+            upsert_settings(connection, updated, moment.isoformat())
+            reset_state(connection, profile_id, step)
+            views.append(_view(updated, get_state(connection, profile_id, step)))
+        connection.commit()
+    except DatabaseError as ex:
+        with contextlib.suppress(DatabaseError):
+            connection.rollback()
+        log_storage_failure(ex, "сбросить", subject="настройки шагов")
+        raise ProfileStorageError("не удалось сбросить настройки профиля") from ex
+    finally:
+        connection.close()
+    return tuple(views)
+
+
+def _pipeline_steps(pipeline: tuple[PipelineBlock, ...]) -> tuple[StepName, ...]:
+    """Return every production step the pipeline declares."""
+    return tuple(step for step in StepName if is_applicable(step, pipeline))
 
 
 def _require_applicable(data_dir: Path, profile_id: str, step: StepName) -> None:

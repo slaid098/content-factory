@@ -288,9 +288,11 @@ def test_card_group_gives_every_profile_its_own_report_and_source(
         file: str,
         source: str,
         frames: int | None = None,
+        *,
+        text_ready: bool = False,
     ) -> None:
         written.append(file)
-        original_downloaded(self, run_id, profile, file, source, frames)
+        original_downloaded(self, run_id, profile, file, source, frames, text_ready=text_ready)
 
     monkeypatch.setattr(journal_type, "downloaded", downloaded)
     try:

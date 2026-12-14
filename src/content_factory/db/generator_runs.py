@@ -289,11 +289,18 @@ def mark_downloaded(
     source_path: str,
     frames: int | None = None,
     now: str,
+    text_ready: bool = False,
 ) -> None:
-    """Record the source path and, when measured, the frame count."""
+    """Record the source path and, when measured, the frame count.
+
+    A profile whose pipeline has no ``text`` block has nothing to do between
+    the source and the assembly, so its item becomes ``text_ready`` at once
+    and the assembly queue picks it up.
+    """
+    status = TEXT_READY if text_ready else DOWNLOADED
     connection.execute(
         _DOWNLOADED,
-        (DOWNLOADED, frames, source_path, now, run_id, profile, file),
+        (status, frames, source_path, now, run_id, profile, file),
     )
 
 

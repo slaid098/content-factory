@@ -14,9 +14,11 @@ from tests.unit.common.profile_helpers import add_profile, make_uniq_profile, se
 from content_factory.api.app import create_app
 from content_factory.constants import DB_DIR, DB_FILENAME, SOURCES_DIR
 from content_factory.db.connection import connect
+from content_factory.db.errors import OperationalError
 from content_factory.db.sources import upsert_source
-from content_factory.db.steps import get_state, upsert_settings, upsert_state
+from content_factory.db.steps import get_settings, get_state, upsert_settings, upsert_state
 from content_factory.flows.profile_refill.flow import profile_refill
+from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.generator.uniqueizer import SourceCandidate
 from content_factory.schemas.steps.settings import (
     EMPTY_STATE,
@@ -25,10 +27,12 @@ from content_factory.schemas.steps.settings import (
     StepSettings,
     StepState,
 )
+from content_factory.services.steps import service as steps_service
 
 _TOKEN = "delivery-secret"
 _PREFIX = "/api/v1/production/steps"
 _NOW = "2026-11-24T12:00:00+00:00"
+_CONFIG = GeneratorConfig(target=20, refill_at=2)
 
 
 @pytest.fixture
@@ -223,6 +227,152 @@ def test_put_switches_only_the_selected_uniq_profile(data_dir: Path) -> None:
     assert modes["uniq/shorts_en", "uniq"] == "manual"
 
 
+def test_put_profile_mode_switches_every_pipeline_step(data_dir: Path) -> None:
+    add_profile(data_dir, "dating", "profile_1")
+    set_profile_step(
+        data_dir,
+        "dating/profile_1",
+        mode=StepMode.MANUAL,
+        target=5,
+        refill_at=1,
+    )
+
+    response = _put(
+        _client(),
+        "/api/v1/production/profiles/dating/profile_1/mode",
+        {"mode": "auto"},
+    )
+
+    assert response.status_code == 200
+    steps = response.json()["steps"]
+    assert [item["step"] for item in steps] == ["generation", "text", "assembly"]
+    assert all(item["mode"] == "auto" for item in steps)
+    assert steps[0]["target"] == 5
+    modes = {
+        (item["profile_id"], item["step"]): item["mode"] for item in _get(_client()).json()["steps"]
+    }
+    assert modes["dating/profile_1", "generation"] == "auto"
+    assert modes["dating/profile_1", "text"] == "auto"
+    assert modes["dating/profile_1", "assembly"] == "auto"
+
+
+def test_put_profile_mode_keeps_a_step_outside_the_pipeline(data_dir: Path) -> None:
+    add_profile(data_dir, "dating", "profile_1")
+    _set_uniq_step(data_dir, "dating/profile_1", mode=StepMode.AUTO)
+
+    response = _put(
+        _client(),
+        "/api/v1/production/profiles/dating/profile_1/mode",
+        {"mode": "manual"},
+    )
+
+    assert response.status_code == 200
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        assert (
+            get_settings(connection, "dating/profile_1", StepName.UNIQ, _CONFIG).mode
+            is StepMode.AUTO
+        )
+    finally:
+        connection.close()
+
+
+def test_put_profile_mode_rolls_back_when_a_later_write_fails(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_profile(data_dir, "dating", "profile_1")
+    original = steps_service.upsert_settings
+    written: list[StepName] = []
+
+    def failing(connection: Any, settings: Any, moment: str) -> None:
+        written.append(settings.step)
+        if len(written) == 2:
+            raise OperationalError("disk is full")
+        original(connection, settings, moment)
+
+    monkeypatch.setattr(steps_service, "upsert_settings", failing)
+
+    response = _put(
+        _client(),
+        "/api/v1/production/profiles/dating/profile_1/mode",
+        {"mode": "auto"},
+    )
+
+    assert response.status_code == 500
+    assert written == [StepName.GENERATION, StepName.TEXT]
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        assert (
+            get_settings(connection, "dating/profile_1", StepName.GENERATION, _CONFIG).mode
+            is StepMode.MANUAL
+        )
+        assert (
+            get_settings(connection, "dating/profile_1", StepName.TEXT, _CONFIG).mode
+            is StepMode.AUTO
+        )
+    finally:
+        connection.close()
+
+
+def test_profile_reset_clears_every_pipeline_step(data_dir: Path) -> None:
+    add_profile(data_dir, "dating", "profile_1")
+    set_profile_step(data_dir, "dating/profile_1", mode=StepMode.MANUAL)
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        for step in (StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY):
+            upsert_state(
+                connection,
+                "dating/profile_1",
+                step,
+                StepState(3, 6, _NOW, None, None, _NOW, "стоп"),
+                _NOW,
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    response = _post(_client(), "/api/v1/production/profiles/dating/profile_1/reset")
+
+    assert response.status_code == 200
+    steps = response.json()["steps"]
+    assert [item["step"] for item in steps] == ["generation", "text", "assembly"]
+    assert all(item["mode"] == "auto" for item in steps)
+    assert all(item["trip_reason"] is None for item in steps)
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        for step in (StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY):
+            assert get_state(connection, "dating/profile_1", step) == EMPTY_STATE
+    finally:
+        connection.close()
+
+
+def test_profile_reset_keeps_uniq_manual_and_clears_qc(data_dir: Path) -> None:
+    make_uniq_profile(data_dir, "uniq", "shorts_ru")
+    _set_uniq_step(data_dir, "uniq/shorts_ru", mode=StepMode.AUTO)
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        upsert_state(
+            connection,
+            "uniq/shorts_ru",
+            StepName.UNIQ_QC,
+            StepState(3, 6, _NOW, None, None, _NOW, "QC упал"),
+            _NOW,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    response = _post(_client(), "/api/v1/production/profiles/uniq/shorts_ru/reset")
+
+    assert response.status_code == 200
+    steps = {item["step"]: item for item in response.json()["steps"]}
+    assert steps["uniq"]["mode"] == "manual"
+    assert steps["uniq_qc"]["mode"] == "auto"
+    assert steps["uniq_qc"]["trip_reason"] is None
+    assert steps["assembly"]["mode"] == "auto"
+
+
 def test_put_unknown_step_returns_422(data_dir: Path) -> None:
     add_profile(data_dir, "dating", "profile_1")
 
@@ -357,6 +507,8 @@ def test_reset_missing_profile_returns_422(data_dir: Path) -> None:
         ("get", _PREFIX, None),
         ("put", f"{_PREFIX}/dating/profile_1/generation", {"mode": "auto"}),
         ("post", f"{_PREFIX}/dating/profile_1/generation/reset", None),
+        ("put", "/api/v1/production/profiles/dating/profile_1/mode", {"mode": "auto"}),
+        ("post", "/api/v1/production/profiles/dating/profile_1/reset", None),
     ],
 )
 def test_step_routes_require_the_token(

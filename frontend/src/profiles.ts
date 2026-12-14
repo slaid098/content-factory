@@ -6,7 +6,6 @@ import { formatCount, languageName } from "./lib/format";
 import { ApiError, requestJson } from "./lib/http";
 
 const PROFILES_URL = "/api/v1/content/profiles";
-const STEPS_URL = "/api/v1/production/steps";
 const AUTOSAVE_MS = 500;
 
 type ContentType = "video" | "photo";
@@ -762,9 +761,9 @@ export function createProfilesView(): ProfilesView {
     renderTrip(profile);
     setPromptStatus(ui.settingsStatus, "Возвращаем в авто…", false);
     try {
-      const step = asObject(await requestJson(stepUrl(profile), { method: "POST" }));
-      profile.mode = step.mode === "auto" ? "auto" : "manual";
-      profile.tripReason = text(step.trip_reason);
+      const reset = await resetProfile(profile.id);
+      profile.mode = reset.mode;
+      profile.tripReason = reset.tripReason;
       syncMode(profile.id, profile.mode, profile.tripReason);
       renderViewRefill(profile);
       renderTrip(profile);
@@ -1043,7 +1042,15 @@ async function putProfileMode(id: string, mode: StepMode): Promise<StepMode> {
     }),
   );
   const steps = Array.isArray(data.steps) ? data.steps.filter(isObject) : [];
-  return steps.some((step) => step.mode === "auto") ? "auto" : "manual";
+  return steps.length > 0 && steps.every((step) => step.mode === "auto") ? "auto" : "manual";
+}
+
+async function resetProfile(id: string): Promise<{ mode: StepMode; tripReason: string }> {
+  const data = asObject(await requestJson(profileResetUrl(id), { method: "POST" }));
+  const steps = Array.isArray(data.steps) ? data.steps.filter(isObject) : [];
+  const mode = steps.length > 0 && steps.every((step) => step.mode === "auto") ? "auto" : "manual";
+  const tripped = steps.find((step) => text(step.trip_reason) !== "");
+  return { mode, tripReason: tripped === undefined ? "" : text(tripped.trip_reason) };
 }
 
 function profileUrl(id: string): string {
@@ -1054,20 +1061,18 @@ function profileUrl(id: string): string {
 }
 
 function profileModeUrl(id: string): string {
+  return `${profileProductionUrl(id)}/mode`;
+}
+
+function profileResetUrl(id: string): string {
+  return `${profileProductionUrl(id)}/reset`;
+}
+
+function profileProductionUrl(id: string): string {
   const slash = id.indexOf("/");
   const category = slash < 0 ? id : id.slice(0, slash);
   const name = slash < 0 ? "" : id.slice(slash + 1);
-  return `/api/v1/production/profiles/${encodeURIComponent(category)}/${encodeURIComponent(name)}/mode`;
-}
-
-function stepUrl(profile: ProfileSummary): string {
-  const slash = profile.id.indexOf("/");
-  const category = slash < 0 ? profile.id : profile.id.slice(0, slash);
-  const name = slash < 0 ? "" : profile.id.slice(slash + 1);
-  const step = profile.method === "uniqueization" ? "uniq" : "generation";
-  return (
-    `${STEPS_URL}/${encodeURIComponent(category)}/${encodeURIComponent(name)}` + `/${step}/reset`
-  );
+  return `/api/v1/production/profiles/${encodeURIComponent(category)}/${encodeURIComponent(name)}`;
 }
 
 function promptError(error: unknown): string {

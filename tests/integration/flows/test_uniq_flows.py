@@ -310,6 +310,63 @@ def test_canary_copy_gets_frames_and_reaches_stock_after_text_and_assembly(
     assert done.final_path == str(tmp_path / "uniq" / "ru" / _SLUG / run_id / "final" / item.file)
 
 
+def test_canary_copy_without_text_reaches_stock_after_assembly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A uniq pipeline without ``text`` sends its copy straight to assembly."""
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    result = uniq_batch.fn(_PROFILE, 1)
+    outcome = _outcome(result)
+    assert outcome["status"] == "done"
+    run_id = outcome["run"]
+
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        item = generator_runs.list_items(connection, run_id)[0]
+    finally:
+        connection.close()
+    assert item.frames == 119
+    assert item.status == generator_runs.TEXT_READY
+
+    def check(path: Path, expected: float, expect_audio: bool = False) -> Any:
+        del expected, expect_audio
+        return SimpleNamespace(duration=119 / 24, path=path)
+
+    monkeypatch.setattr(
+        postprocess.media,
+        "probe",
+        lambda path: SimpleNamespace(width=1080, height=1920, duration=119 / 24, has_audio=True),
+    )
+    monkeypatch.setattr(postprocess.qa, "check_video", check)
+
+    assert assembly_batch.fn(scheduled_tick=False) == "done:1"
+
+    published = tmp_path / CONTENT_DIR / "dating" / "ru" / item.file
+    assert published.is_file()
+    sync_stock(tmp_path)
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        assert (
+            count_ready(
+                connection,
+                tmp_path / DB_DIR / DB_FILENAME,
+                _PROFILE,
+                needs_title=False,
+            )
+            == 1
+        )
+        done = generator_runs.list_items(connection, run_id)[0]
+    finally:
+        connection.close()
+    assert done.status == generator_runs.ITEM_DONE
+    assert done.final_path == str(tmp_path / "uniq" / "ru" / _SLUG / run_id / "final" / item.file)
+
+
 def test_batch_does_not_start_a_manual_profile(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

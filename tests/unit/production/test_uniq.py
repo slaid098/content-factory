@@ -72,6 +72,8 @@ class _Journal:
         file: str,
         source: str,
         frames: int | None = None,
+        *,
+        text_ready: bool = False,
     ) -> None:
         """Record one valid source and its measured frame count."""
         self.sources.append((profile, file, source))

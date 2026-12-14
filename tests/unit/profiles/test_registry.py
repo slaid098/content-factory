@@ -18,6 +18,7 @@ from content_factory.schemas.profiles.registry import (
     ProfileType,
 )
 from content_factory.services.profiles.registry import get_profile, list_profiles
+from content_factory.utils.profiles import read_profile_identity
 
 
 def _make_profile(
@@ -45,6 +46,118 @@ def _make_profile(
         encoding="utf-8",
     )
     return directory
+
+
+def _identity_data(
+    profile_type: object = "shorts",
+    method: object = "generation",
+    pipeline: object = ("generation", "assembly"),
+) -> dict[str, Any]:
+    """Build a profile.yaml mapping with an explicit identity."""
+    return {
+        "profile_type": profile_type,
+        "method": method,
+        "pipeline": list(pipeline),
+    }
+
+
+@pytest.mark.parametrize(
+    ("profile_type", "method", "pipeline"),
+    [
+        ("shorts", "generation", ["generation", "assembly"]),
+        ("shorts", "generation", ["generation", "text", "assembly"]),
+        ("shorts", "programmatic", ["generation", "assembly"]),
+        ("shorts", "programmatic", ["generation", "text", "assembly"]),
+        ("posts", "programmatic", ["generation", "text", "assembly"]),
+        ("shorts", "uniqueization", ["uniq", "qc", "assembly"]),
+        ("shorts", "uniqueization", ["uniq", "qc", "text", "assembly"]),
+    ],
+)
+def test_identity_accepts_every_allowed_pipeline(
+    profile_type: str,
+    method: str,
+    pipeline: list[str],
+) -> None:
+    identity = read_profile_identity(
+        _identity_data(profile_type, method, pipeline),
+        "dating/profile_1",
+    )
+
+    assert identity.profile_type.value == profile_type
+    assert identity.method.value == method
+    assert [block.value for block in identity.pipeline] == pipeline
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, "video", "legacy", "shorts+posts", ["shorts", "posts"]],
+)
+def test_identity_requires_an_explicit_known_profile_type(value: object) -> None:
+    data = _identity_data()
+    if value is None:
+        del data["profile_type"]
+    else:
+        data["profile_type"] = value
+
+    with pytest.raises(ProfileError, match="profile_type"):
+        read_profile_identity(data, "dating/profile_1")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, "manual", "generation+uniqueization", ["generation", "uniqueization"]],
+)
+def test_identity_requires_an_explicit_known_method(value: object) -> None:
+    data = _identity_data()
+    if value is None:
+        del data["method"]
+    else:
+        data["method"] = value
+
+    with pytest.raises(ProfileError, match="method"):
+        read_profile_identity(data, "dating/profile_1")
+
+
+@pytest.mark.parametrize(
+    ("profile_type", "method", "pipeline", "message"),
+    [
+        ("shorts", "generation", None, "pipeline"),
+        ("shorts", "generation", [], "pipeline"),
+        ("shorts", "generation", ["generation", "render", "assembly"], "неизвестный блок"),
+        ("shorts", "generation", ["generation", "generation", "assembly"], "повтор блока"),
+        ("shorts", "generation", [1, "assembly"], "должен быть строкой"),
+        ("shorts", "generation", ["assembly", "generation"], "недопустимый pipeline"),
+        ("shorts", "generation", ["generation", "uniq", "assembly"], "недопустимый pipeline"),
+        ("shorts", "generation", ["generation", "text", "assembly", "qc"], "недопустимый pipeline"),
+        ("shorts", "generation", ["generation", "text"], "недопустимый pipeline"),
+        ("shorts", "generation", ["generation", "qc", "assembly"], "недопустимый pipeline"),
+        ("shorts", "generation", ["generation", "text"], "недопустимый pipeline"),
+        (
+            "shorts",
+            "uniqueization",
+            ["uniq", "qc", "generation", "assembly"],
+            "недопустимый pipeline",
+        ),
+        ("shorts", "uniqueization", ["uniq", "assembly"], "недопустимый pipeline"),
+        ("shorts", "uniqueization", ["uniq", "qc", "text"], "недопустимый pipeline"),
+        ("posts", "generation", ["generation", "assembly"], "не поддержано"),
+        ("posts", "uniqueization", ["uniq", "qc", "assembly"], "не поддержано"),
+    ],
+)
+def test_identity_rejects_a_broken_pipeline(
+    profile_type: str,
+    method: str,
+    pipeline: object,
+    message: str,
+) -> None:
+    data = _identity_data(profile_type, method)
+    if pipeline is None:
+        del data["pipeline"]
+    else:
+        data["pipeline"] = pipeline
+
+    with pytest.raises(ProfileError, match=message):
+        read_profile_identity(data, "dating/profile_1")
 
 
 def test_lists_profiles_sorted_by_id_and_reads_fields(tmp_path: Path) -> None:

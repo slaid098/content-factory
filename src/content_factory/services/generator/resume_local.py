@@ -10,11 +10,13 @@ from typing import Protocol
 from loguru import logger
 
 from content_factory.config.settings import GeneratorSettings
+from content_factory.db import generator_runs
 from content_factory.exceptions.generator import GeneratorError
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.generator.journal import RunJournal
 from content_factory.schemas.generator.pipeline import PipelineContext
 from content_factory.schemas.generator.queue import QueueItem
+from content_factory.schemas.profiles.registry import PipelineBlock
 from content_factory.services import production
 from content_factory.services.generator.postprocess import assemble_photo
 from content_factory.services.generator.profiles import _Profile, profile_slug
@@ -76,9 +78,10 @@ def resume_local(
     """Finish local sources without renting a server or repeating text.
 
     A row with a recorded source is only journaled as downloaded when it was
-    still planned or queued; a downloaded source waits for the text and
-    assembly steps and is never regenerated. A photo without any source is a
-    valid downloaded item: its assembly draws the opaque profile canvas.
+    still planned or queued. A downloaded source waits for the text and
+    assembly steps and is never regenerated; a pipeline without a ``text``
+    block moves it straight to the assembly queue. A photo without any source
+    is a valid downloaded item: its assembly draws the opaque profile canvas.
 
     Args:
         profile: Loaded profile of the run.
@@ -109,8 +112,24 @@ def resume_local(
             _finish_legacy_photo(profile, row, run_dir, data_dir, journal)
             continue
         if row.source_path:
+            source_present = Path(row.source_path).is_file()
+            text_ready = PipelineBlock.TEXT not in profile.pipeline and source_present
             if row.status not in done_statuses:
-                journal.downloaded(run.run_id, row.profile, row.file, row.source_path)
+                journal.downloaded(
+                    run.run_id,
+                    row.profile,
+                    row.file,
+                    row.source_path,
+                    text_ready=text_ready,
+                )
+            elif row.status == generator_runs.DOWNLOADED and text_ready:
+                journal.downloaded(
+                    run.run_id,
+                    row.profile,
+                    row.file,
+                    row.source_path,
+                    text_ready=True,
+                )
             if row.type == ContentType.VIDEO.value:
                 advance_cursor(profile, settings.output_dir, run.run_id, row.look_id)
             continue

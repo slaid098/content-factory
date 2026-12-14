@@ -13,11 +13,14 @@ from tests.unit.common.profile_helpers import (
     add_profile,
     add_profile_photo,
     add_profile_video,
+    make_uniq_profile,
     set_profile_step,
 )
 
 from content_factory.constants import DB_DIR, DB_FILENAME, LANGUAGE_LABELS
+from content_factory.db.connection import connect
 from content_factory.db.errors import OperationalError
+from content_factory.db.steps import upsert_settings, upsert_state
 from content_factory.exceptions.errors import (
     ProfileStorageError,
     ProfileValidationError,
@@ -31,7 +34,12 @@ from content_factory.schemas.profiles.api import (
     ProfileUpdateRequest,
 )
 from content_factory.schemas.profiles.preview import ProfilePreview
-from content_factory.schemas.steps.settings import StepMode, StepName
+from content_factory.schemas.steps.settings import (
+    StepMode,
+    StepName,
+    StepSettings,
+    StepState,
+)
 from content_factory.services.profiles import service as profiles_service
 from content_factory.services.profiles import settings as profile_settings
 from content_factory.services.profiles.registry import get_profile
@@ -58,6 +66,65 @@ def _write_looks(directory: Path, payload: object) -> None:
     (directory / "looks.yaml").write_text(
         yaml.safe_dump(payload, allow_unicode=True),
         encoding="utf-8",
+    )
+
+
+def _set_step(
+    data_dir: Path,
+    profile_id: str,
+    step: StepName,
+    mode: StepMode,
+) -> None:
+    """Persist one step row with project defaults and the requested mode."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        upsert_settings(
+            connection,
+            StepSettings(
+                profile_id=profile_id,
+                step=step,
+                mode=mode,
+                target=20,
+                refill_at=2,
+                limit=1,
+                max_errors=3,
+                max_idle_ticks=6,
+            ),
+            _MOMENT.isoformat(),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _trip_step(
+    data_dir: Path,
+    profile_id: str,
+    step: StepName,
+    reason: str,
+    *,
+    tripped_at: str = _MOMENT.isoformat(),
+) -> None:
+    """Persist a tripped guard state of one step."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        upsert_state(
+            connection,
+            profile_id,
+            step,
+            StepState(3, 6, tripped_at, None, None, tripped_at, reason),
+            tripped_at,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _views(data_dir: Path) -> tuple[ProfileResponse, ...]:
+    return profiles_service.list_profile_views(
+        data_dir,
+        output_dir=data_dir / "generated",
+        global_config=_GLOBAL,
     )
 
 
@@ -423,6 +490,58 @@ def test_counters_fall_back_when_read_fails(
     )
 
     assert views[0].stock == 0
+
+
+def test_profile_mode_requires_every_pipeline_step_to_be_auto(tmp_path: Path) -> None:
+    add_profile(tmp_path)
+
+    assert _views(tmp_path)[0].mode is StepMode.MANUAL
+
+    _set_step(tmp_path, "dating/profile_1", StepName.GENERATION, StepMode.AUTO)
+    assert _views(tmp_path)[0].mode is StepMode.AUTO
+
+    _set_step(tmp_path, "dating/profile_1", StepName.TEXT, StepMode.MANUAL)
+    assert _views(tmp_path)[0].mode is StepMode.MANUAL
+
+
+def test_uniq_profile_mode_aggregates_uniq_qc_and_assembly(tmp_path: Path) -> None:
+    make_uniq_profile(tmp_path, "uniq", "shorts_ru")
+
+    view = _views(tmp_path)[0]
+    assert view.mode is StepMode.MANUAL
+
+    for step in (StepName.UNIQ, StepName.UNIQ_QC, StepName.ASSEMBLY):
+        _set_step(tmp_path, "uniq/shorts_ru", step, StepMode.AUTO)
+    assert _views(tmp_path)[0].mode is StepMode.AUTO
+
+    _set_step(tmp_path, "uniq/shorts_ru", StepName.UNIQ_QC, StepMode.MANUAL)
+    assert _views(tmp_path)[0].mode is StepMode.MANUAL
+
+
+def test_profile_trip_reason_comes_from_any_pipeline_step(tmp_path: Path) -> None:
+    add_profile(tmp_path)
+    _set_step(tmp_path, "dating/profile_1", StepName.GENERATION, StepMode.AUTO)
+    _set_step(tmp_path, "dating/profile_1", StepName.TEXT, StepMode.AUTO)
+    _set_step(tmp_path, "dating/profile_1", StepName.ASSEMBLY, StepMode.MANUAL)
+    _trip_step(
+        tmp_path,
+        "dating/profile_1",
+        StepName.TEXT,
+        "текст упал",
+        tripped_at="2026-05-01T12:00:00+00:00",
+    )
+    _trip_step(
+        tmp_path,
+        "dating/profile_1",
+        StepName.ASSEMBLY,
+        "сборка упала",
+        tripped_at="2026-05-01T13:00:00+00:00",
+    )
+
+    view = _views(tmp_path)[0]
+
+    assert view.mode is StepMode.MANUAL
+    assert view.trip_reason == "сборка упала"
 
 
 def test_preview_for_profile_delegates_to_preview_module(

@@ -22,6 +22,7 @@ from content_factory.schemas.steps.api import StepModeRequest, StepsResponse, St
 from content_factory.schemas.steps.settings import StepName
 from content_factory.services.steps import (
     list_step_views,
+    reset_profile,
     reset_step,
     update_profile_mode,
     update_step_mode,
@@ -95,6 +96,41 @@ def put_profile_mode(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="profile mode write failed",
+        ) from ex
+
+
+@steps_router.post(
+    "/production/profiles/{category}/{name}/reset",
+    response_model=StepsResponse,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Unsafe id or missing profile"},
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The steps cannot be reset"},
+    },
+)
+def post_profile_reset(
+    category: Annotated[str, PathParam(min_length=1, max_length=100)],
+    name: Annotated[str, PathParam(min_length=1, max_length=100)],
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> StepsResponse:
+    """Clear the guard of every pipeline step of one profile."""
+    profile_id = _profile_id(category, name)
+    global_config = _context(settings)
+    try:
+        return StepsResponse(
+            steps=reset_profile(
+                settings.data_dir,
+                profile_id,
+                config=global_config,
+            )
+        )
+    except ProfileError as ex:
+        raise _missing_profile(ex, profile_id) from ex
+    except ProfileStorageError as ex:
+        log_storage_failure(ex, "сбросить", subject="режим профиля")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="profile reset failed",
         ) from ex
 
 

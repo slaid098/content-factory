@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from collections.abc import Mapping
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -28,10 +29,12 @@ from content_factory.schemas.profiles.registry import (
 )
 from content_factory.schemas.steps.settings import (
     EMPTY_STATE,
+    StepMode,
     StepName,
     StepSettings,
     StepState,
     default_settings,
+    is_applicable,
 )
 from content_factory.services import production
 from content_factory.services.profiles.reports import latest_run
@@ -42,6 +45,49 @@ def settings_step(profile: ProfileInfo) -> StepName:
     return (
         StepName.UNIQ if profile.method is ProductionMethod.UNIQUEIZATION else StepName.GENERATION
     )
+
+
+def profile_steps(profile: ProfileInfo) -> tuple[StepName, ...]:
+    """Return every production step the declared pipeline runs."""
+    return tuple(step for step in StepName if is_applicable(step, profile.pipeline))
+
+
+def aggregate_settings(
+    profile: ProfileInfo,
+    by_step: Mapping[StepName, StepSettings],
+) -> StepSettings:
+    """Join the settings of every pipeline step into the profile view.
+
+    The goal and thresholds belong to the step that owns the profile goal,
+    while the mode belongs to the profile as a whole: it is ``auto`` only when
+    every applicable step is automatic. Callers pass every applicable step,
+    filling a missing stored row with its effective defaults.
+    """
+    goal = by_step[settings_step(profile)]
+    modes = tuple(by_step[step].mode for step in profile_steps(profile) if step in by_step)
+    mode = (
+        StepMode.AUTO if modes and all(item is StepMode.AUTO for item in modes) else StepMode.MANUAL
+    )
+    return replace(goal, mode=mode)
+
+
+def aggregate_state(states: Mapping[StepName, StepState]) -> StepState:
+    """Return the latest trip of any pipeline step, or an empty state."""
+    tripped = [state for state in states.values() if state.trip_reason is not None]
+    if not tripped:
+        return EMPTY_STATE
+    return max(tripped, key=lambda state: state.tripped_at or "")
+
+
+def default_profile_settings(
+    profile: ProfileInfo,
+    global_config: GeneratorConfig,
+) -> StepSettings:
+    """Return the aggregate defaults of a profile without stored rows."""
+    by_step = {
+        step: default_settings(profile.id, step, global_config) for step in profile_steps(profile)
+    }
+    return aggregate_settings(profile, by_step)
 
 
 def select_profiles(
@@ -78,10 +124,7 @@ def _views(
         _view(
             profile,
             stock.get(profile.id, 0),
-            settings.get(
-                profile.id,
-                default_settings(profile.id, settings_step(profile), global_config),
-            ),
+            settings.get(profile.id, default_profile_settings(profile, global_config)),
             states.get(profile.id, EMPTY_STATE),
             cards.get(profile.id),
             output_dir,
