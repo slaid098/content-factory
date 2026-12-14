@@ -13,6 +13,8 @@ from tests.unit.common.profile_helpers import seed_catalog
 from tests.unit.generator.helpers import SHARED_WORKFLOW
 
 from content_factory.api.app import create_app
+from content_factory.constants import DB_DIR, DB_FILENAME
+from content_factory.db.connection import connect
 from content_factory.services.generator.profiles import load_profile
 
 _TOKEN = "delivery-secret"
@@ -128,6 +130,25 @@ def _profile_dir(data_dir: Path, profile_id: str) -> Path:
     return data_dir / "profiles" / category / name
 
 
+def _registry_rows(data_dir: Path) -> tuple[set[str], set[str], set[str]]:
+    """Return the theme, language and profile codes stored in the database."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        themes = {
+            str(row["code"]) for row in connection.execute("SELECT code FROM themes").fetchall()
+        }
+        languages = {
+            str(row["code"]) for row in connection.execute("SELECT code FROM languages").fetchall()
+        }
+        profiles = {
+            str(row["profile_id"])
+            for row in connection.execute("SELECT profile_id FROM profiles").fetchall()
+        }
+    finally:
+        connection.close()
+    return themes, languages, profiles
+
+
 def test_create_generation_profile_returns_201_and_derived_recipe(data_dir: Path) -> None:
     _shared_assets(data_dir)
 
@@ -194,6 +215,28 @@ def test_create_occupied_id_returns_409(data_dir: Path) -> None:
     assert second.status_code == 409
     assert second.json()["detail"] == "profile already exists"
     assert client.get(f"{_PREFIX}/{_GENERATION_ID}", headers=_headers()).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (_generation_payload(theme="fashion"), "тема 'fashion' не добавлена"),
+        (_generation_payload(language="de"), "язык 'de' не добавлен"),
+    ],
+)
+def test_create_rejects_a_theme_or_language_outside_the_catalogs(
+    data_dir: Path,
+    payload: dict[str, Any],
+    message: str,
+) -> None:
+    before = _registry_rows(data_dir)
+
+    response = _post(_client(), payload)
+
+    assert response.status_code == 422
+    assert message in response.text
+    assert not _profile_dir(data_dir, payload["profile_id"]).exists()
+    assert _registry_rows(data_dir) == before
 
 
 def test_create_requires_the_delivery_token(data_dir: Path) -> None:

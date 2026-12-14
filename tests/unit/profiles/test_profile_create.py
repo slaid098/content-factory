@@ -12,14 +12,19 @@ from pydantic import ValidationError
 from tests.unit.common.profile_helpers import seed_catalog
 from tests.unit.generator.helpers import SHARED_WORKFLOW
 
+from content_factory.constants import DB_DIR, DB_FILENAME
+from content_factory.db.connection import connect
 from content_factory.exceptions.errors import (
+    DatabaseError,
     ProfileExistsError,
+    ProfileStorageError,
     ProfileValidationError,
 )
 from content_factory.schemas.profiles.api import ProfileCreateRequest
 from content_factory.schemas.profiles.delivery import TitleMode
 from content_factory.schemas.profiles.registry import ProfileType
 from content_factory.services.generator.profiles import load_profile, load_uniq_profile
+from content_factory.services.profiles import create as create_module
 from content_factory.services.profiles.create import create_profile
 
 _PROFILES = "profiles"
@@ -159,6 +164,25 @@ def _staging_directories(data_dir: Path) -> list[Path]:
     return [path for path in root.iterdir() if path.name.startswith(".staging-")]
 
 
+def _registry_rows(data_dir: Path) -> tuple[set[str], set[str], set[str]]:
+    """Return the theme, language and profile codes stored in the database."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        themes = {
+            str(row["code"]) for row in connection.execute("SELECT code FROM themes").fetchall()
+        }
+        languages = {
+            str(row["code"]) for row in connection.execute("SELECT code FROM languages").fetchall()
+        }
+        profiles = {
+            str(row["profile_id"])
+            for row in connection.execute("SELECT profile_id FROM profiles").fetchall()
+        }
+    finally:
+        connection.close()
+    return themes, languages, profiles
+
+
 def test_creates_generation_profile_with_theme_and_server_recipe(tmp_path: Path) -> None:
     _shared_assets(tmp_path)
 
@@ -273,6 +297,59 @@ def test_rejects_an_occupied_profile_id(tmp_path: Path) -> None:
 
     with pytest.raises(ProfileExistsError, match="уже существует"):
         create_profile(tmp_path, _request(_generation_payload()))
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (_generation_payload(theme="fashion"), "тема 'fashion' не добавлена"),
+        (_generation_payload(language="de"), "язык 'de' не добавлен"),
+    ],
+)
+def test_rejects_a_theme_or_language_outside_the_catalogs(
+    tmp_path: Path,
+    payload: dict[str, Any],
+    message: str,
+) -> None:
+    _shared_assets(tmp_path)
+    before = _registry_rows(tmp_path)
+
+    with pytest.raises(ProfileValidationError, match=message):
+        create_profile(tmp_path, _request(payload))
+
+    assert not (tmp_path / _PROFILES / "psychology" / "profile_new").exists()
+    assert _staging_directories(tmp_path) == []
+    assert _registry_rows(tmp_path) == before
+
+
+def test_registry_failure_removes_the_created_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _shared_assets(tmp_path)
+    calls = 0
+
+    def _fail_registry(_data_dir: Path, _profile_id: str) -> None:
+        nonlocal calls
+        calls += 1
+        raise DatabaseError("registry unavailable")
+
+    monkeypatch.setattr(create_module, "index_profile", _fail_registry)
+
+    with pytest.raises(ProfileStorageError, match="реестр"):
+        create_profile(tmp_path, _request(_generation_payload()))
+
+    assert calls == 1
+    assert not (tmp_path / _PROFILES / "psychology" / "profile_new").exists()
+    assert _staging_directories(tmp_path) == []
+    assert _GENERATION_ID not in _registry_rows(tmp_path)[2]
+
+    monkeypatch.undo()
+    created = create_profile(tmp_path, _request(_generation_payload()))
+
+    assert created.id == _GENERATION_ID
+    assert (tmp_path / _PROFILES / "psychology" / "profile_new").is_dir()
+    assert _GENERATION_ID in _registry_rows(tmp_path)[2]
 
 
 @pytest.mark.parametrize(
