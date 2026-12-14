@@ -78,21 +78,20 @@ def _fixture(tmp_path: Path) -> Path:
     fonts = data_dir / "profiles" / "_shared" / "fonts"
     fonts.mkdir(parents=True)
     (fonts / _FONT).write_bytes(b"font")
-    for profile_id, niche in (
-        ("dating/profile_1", "dating"),
-        ("dating/profile_2", "dating"),
-        ("psychology/profile_9", "psychology"),
+    for profile_id, niche, production in (
+        ("dating/profile_1", "dating", None),
+        (
+            "dating/profile_2",
+            "dating",
+            [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}],
+        ),
+        (
+            "psychology/profile_9",
+            "psychology",
+            [{"producer": "script", "type": "video", "qa": ["mp4"]}],
+        ),
     ):
-        directory = _write_profile(
-            data_dir,
-            profile_id,
-            _active_data(
-                niche,
-                [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}]
-                if profile_id != "dating/profile_1"
-                else None,
-            ),
-        )
+        directory = _write_profile(data_dir, profile_id, _active_data(niche, production))
         (directory / "text_prompt.txt").write_text(f"Промпт профиля {profile_id}", encoding="utf-8")
     for profile_id, niche in (
         ("dating/old_profile", "dating"),
@@ -107,14 +106,19 @@ def _fixture(tmp_path: Path) -> Path:
     return data_dir
 
 
-def _mapping(tmp_path: Path, *, split_target: str | None = None) -> Path:
+def _mapping(
+    tmp_path: Path,
+    *,
+    split_target: str | None = None,
+    psychology_method: str = "programmatic",
+) -> Path:
     """Write a minimal explicit mapping for the fixture profiles."""
     profiles: list[dict[str, Any]] = []
     for profile_id in _ACTIVE:
         item: dict[str, Any] = {
             "profile_id": profile_id,
             "profile_type": "shorts",
-            "method": "generation",
+            "method": (psychology_method if profile_id == "psychology/profile_9" else "generation"),
             "pipeline": ["generation", "text", "assembly"],
         }
         if split_target is not None and profile_id == "dating/profile_1":
@@ -147,6 +151,24 @@ def test_committed_mapping_is_explicit() -> None:
     mapping = load_mapping(_ROOT / "scripts" / "profile_split.yaml")
 
     assert [item.profile_id for item in mapping.profiles] == list(_ACTIVE)
+    by_id = {item.profile_id: item for item in mapping.profiles}
+    for dating_id in ("dating/profile_1", "dating/profile_2"):
+        dating = by_id[dating_id]
+        assert dating.profile_type is ProfileType.SHORTS
+        assert dating.method is ProductionMethod.GENERATION
+        assert dating.pipeline == (
+            PipelineBlock.GENERATION,
+            PipelineBlock.TEXT,
+            PipelineBlock.ASSEMBLY,
+        )
+    psychology = by_id["psychology/profile_9"]
+    assert psychology.profile_type is ProfileType.SHORTS
+    assert psychology.method is ProductionMethod.PROGRAMMATIC
+    assert psychology.pipeline == (
+        PipelineBlock.GENERATION,
+        PipelineBlock.TEXT,
+        PipelineBlock.ASSEMBLY,
+    )
     assert [item.profile_id for item in mapping.uniq] == ["uniq/shorts_ru"]
     uniq = mapping.uniq[0]
     assert uniq.profile_type is ProfileType.SHORTS
@@ -158,6 +180,44 @@ def test_committed_mapping_is_explicit() -> None:
     )
     assert uniq.engine_profile == "uniq/segment-speed-v1"
     assert uniq.language == "ru"
+
+
+def test_committed_mapping_plans_script_psychology_without_blockers(tmp_path: Path) -> None:
+    data_dir = _fixture(tmp_path)
+    mapping = load_mapping(_ROOT / "scripts" / "profile_split.yaml")
+
+    plan = build_plan(mapping, data_dir, None, force=False, now=_NOW)
+
+    assert plan.blockers == []
+    psychology = next(
+        action for action in plan.active if action.profile_id == "psychology/profile_9"
+    )
+    assert psychology.status == "update"
+    assert psychology.data is not None
+    assert psychology.data["profile_type"] == "shorts"
+    assert psychology.data["method"] == "programmatic"
+    assert psychology.data["pipeline"] == ["generation", "text", "assembly"]
+    assert psychology.data["production"] == [{"producer": "script", "type": "video", "qa": ["mp4"]}]
+
+
+def test_script_recipe_is_rejected_for_shorts_generation(tmp_path: Path) -> None:
+    data_dir = _fixture(tmp_path)
+    mapping = load_mapping(_mapping(tmp_path, psychology_method="generation"))
+
+    plan = build_plan(mapping, data_dir, None, force=False, now=_NOW)
+
+    psychology = next(
+        action for action in plan.active if action.profile_id == "psychology/profile_9"
+    )
+    assert psychology.status == "blocked"
+    assert any(
+        "неизвестный producer 'script'" in blocker
+        and "psychology/profile_9" in blocker
+        and "shorts/generation" in blocker
+        for blocker in plan.blockers
+    )
+    with pytest.raises(ProfileSplitError):
+        apply_plan(plan, None, _NOW)
 
 
 def test_dry_run_plans_types_and_archive_without_writing(tmp_path: Path) -> None:
@@ -206,10 +266,15 @@ def test_apply_types_active_profiles_and_archives_unused(tmp_path: Path) -> None
 
         profiles = {profile.id: profile for profile in list_profiles(data_dir)}
         assert set(profiles) == {*_ACTIVE, "uniq/shorts_ru"}
+        methods = {
+            "dating/profile_1": ProductionMethod.GENERATION,
+            "dating/profile_2": ProductionMethod.GENERATION,
+            "psychology/profile_9": ProductionMethod.PROGRAMMATIC,
+        }
         for profile_id in _ACTIVE:
             info = profiles[profile_id]
             assert info.profile_type is ProfileType.SHORTS
-            assert info.method is ProductionMethod.GENERATION
+            assert info.method is methods[profile_id]
             assert info.pipeline == (
                 PipelineBlock.GENERATION,
                 PipelineBlock.TEXT,
@@ -222,10 +287,17 @@ def test_apply_types_active_profiles_and_archives_unused(tmp_path: Path) -> None
         second = yaml.safe_load(
             (data_dir / "profiles" / "dating/profile_2/profile.yaml").read_text(encoding="utf-8")
         )
+        psychology = yaml.safe_load(
+            (data_dir / "profiles" / "psychology/profile_9/profile.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
         assert first["production"] == DEFAULT_PRODUCTION
         assert second["production"] == [
             {"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}
         ]
+        assert psychology["method"] == "programmatic"
+        assert psychology["production"] == [{"producer": "script", "type": "video", "qa": ["mp4"]}]
         assert first["language"] == "ru"
         assert first["delivery"] == {
             "title": {"mode": "fixed", "value": "Рабочий заголовок"},
