@@ -85,7 +85,7 @@ def test_uniq_batch_is_scheduled_and_shadow_stays_manual() -> None:
             "slug": "every-15-minutes",
             "cron": "*/15 * * * *",
             "timezone": "UTC",
-            "active": True,
+            "active": False,
         }
     ]
     assert "schedules" not in _deployment("uniq_shadow")
@@ -102,7 +102,7 @@ def test_uniq_qc_is_scheduled_and_runs_alone() -> None:
             "slug": "every-10-minutes",
             "cron": "*/10 * * * *",
             "timezone": "UTC",
-            "active": True,
+            "active": False,
         }
     ]
     assert "schedules" not in _deployment("uniq_shadow")
@@ -115,28 +115,32 @@ def test_text_and_assembly_deployments_pass_an_explicit_lane() -> None:
             "generation",
             "vast,script,card",
             "text",
+            True,
         ),
         "uniq_text_batch": (
             "src/content_factory/flows/text_batch/flow.py:text_batch",
             "uniq",
             "uniq",
             "text",
+            False,
         ),
         "assembly_batch": (
             "src/content_factory/flows/assembly_batch/flow.py:assembly_batch",
             "generation",
             "vast,script,card",
             "assembly",
+            True,
         ),
         "uniq_assembly_batch": (
             "src/content_factory/flows/assembly_batch/flow.py:assembly_batch",
             "uniq",
             "uniq",
             "assembly",
+            False,
         ),
     }
 
-    for name, (entrypoint, run_kind, producers, step) in deployments.items():
+    for name, (entrypoint, run_kind, producers, step, active) in deployments.items():
         deployment = _deployment(name)
 
         assert deployment["entrypoint"] == entrypoint
@@ -152,6 +156,6 @@ def test_text_and_assembly_deployments_pass_an_explicit_lane() -> None:
                 "slug": "every-10-minutes",
                 "cron": "*/10 * * * *",
                 "timezone": "UTC",
-                "active": True,
+                "active": active,
             }
         ]
