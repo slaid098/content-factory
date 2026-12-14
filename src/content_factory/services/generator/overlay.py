@@ -467,6 +467,28 @@ def mix(
         temporary.unlink(missing_ok=True)
 
 
+def mix_music(source: Path, output: Path, audio: Path | None) -> None:
+    """Encode a source without a card and apply the profile music policy.
+
+    A profile whose pipeline has no ``text`` block has no card to draw. The
+    source is encoded as is and its model audio is dropped, while a configured
+    music track replaces it, exactly as a carded video gets its music.
+
+    Args:
+        source: Silent mp4 downloaded from the server.
+        output: Final mp4 in the ``final/`` directory.
+        audio: Music track, or ``None`` for a silent final.
+    """
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output.with_name(f".{output.stem}.tmp{output.suffix}")
+    try:
+        media.run(_music_command(source, temporary, audio))
+        if temporary.is_file():
+            temporary.replace(output)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _box(
     profile: _Profile,
     style: _OverlayStyle,
@@ -572,10 +594,7 @@ def _command(
         command += ["-stream_loop", "-1", "-i", str(audio)]
         command += [
             "-filter_complex",
-            (
-                "[0:v][1:v]overlay=0:0:format=auto,format=yuv420p[v];"
-                f"[2:a]volume={_MUSIC_VOLUME},afade=t=in:st=0:d=0.5[a]"
-            ),
+            "[0:v][1:v]overlay=0:0:format=auto,format=yuv420p[v];" + _music_filter(2),
             "-map",
             "[v]",
             "-map",
@@ -586,7 +605,42 @@ def _command(
             "128k",
             "-shortest",
         ]
-    command += [
+    command += _encode_args(output)
+    return command
+
+
+def _music_command(source: Path, output: Path, audio: Path | None) -> list[str]:
+    """Build the ffmpeg command of a source without a text card."""
+    command = ["ffmpeg", "-y", "-v", "error", "-i", str(source)]
+    if audio is None:
+        command += ["-vf", "format=yuv420p", "-an"]
+    else:
+        command += ["-stream_loop", "-1", "-i", str(audio)]
+        command += [
+            "-filter_complex",
+            f"[0:v]format=yuv420p[v];{_music_filter(1)}",
+            "-map",
+            "[v]",
+            "-map",
+            "[a]",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-shortest",
+        ]
+    command += _encode_args(output)
+    return command
+
+
+def _music_filter(audio_input: int) -> str:
+    """Return the volume and fade filter of one audio input."""
+    return f"[{audio_input}:a]volume={_MUSIC_VOLUME},afade=t=in:st=0:d=0.5[a]"
+
+
+def _encode_args(output: Path) -> list[str]:
+    """Return the shared H.264 tail of a final mp4."""
+    return [
         "-c:v",
         "libx264",
         "-preset",
@@ -597,7 +651,6 @@ def _command(
         "+faststart",
         str(output),
     ]
-    return command
 
 
 def _wrap(

@@ -122,6 +122,48 @@ def test_mix_without_music_keeps_the_video_silent(tmp_path: Path, monkeypatch) -
     assert "-stream_loop" not in commands[0]
 
 
+def test_mix_music_replaces_the_source_audio_with_the_track(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    commands: list[list[str]] = []
+
+    def run(command: list[str]) -> None:
+        commands.append(command)
+        target = Path(command[-1])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"final")
+
+    monkeypatch.setattr(overlay_module.media, "run", run)
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"video")
+    audio = tmp_path / "music.mp3"
+    audio.write_bytes(b"music")
+    output = tmp_path / "final" / "video.mp4"
+
+    overlay_module.mix_music(source, output, audio)
+
+    assert output.read_bytes() == b"final"
+    assert "-stream_loop" in commands[0]
+    assert str(audio) in commands[0]
+    assert "overlay" not in " ".join(commands[0])
+
+
+def test_mix_music_without_a_track_keeps_the_final_silent(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    commands: list[list[str]] = []
+    monkeypatch.setattr(overlay_module.media, "run", lambda command: commands.append(command))
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"video")
+
+    overlay_module.mix_music(source, tmp_path / "out.mp4", None)
+
+    assert "-an" in commands[0]
+    assert "-stream_loop" not in commands[0]
+
+
 def test_mix_reports_a_broken_card(tmp_path: Path, monkeypatch) -> None:
     profile = fixture_profile(tmp_path / "profiles")
     card = _Overlay(blocks=(_TextBlock(lines=("Текст",)),))

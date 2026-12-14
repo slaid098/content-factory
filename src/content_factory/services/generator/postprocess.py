@@ -344,9 +344,11 @@ def assemble_video(
     rng: random.Random,
     data_root: Path,
 ) -> Path:
-    """Mix the source with its text card, check the mp4 and publish it.
+    """Mix or encode the source, check the mp4 and publish it.
 
-    A final mp4 that already passes the declared checks is reused, so a
+    A profile with a ``text`` block mixes its card over the source; a profile
+    without one publishes the source itself, with the same music policy. A
+    final mp4 that already passes the declared checks is reused, so a
     publication failure after encoding does not encode the video again.
     Publication is idempotent: an already published file with the same
     content is accepted and never duplicated.
@@ -363,8 +365,9 @@ def assemble_video(
 
     Raises:
         MissingSource: The downloaded source is gone.
-        GeneratorError: The text card is missing, the source cannot be mixed,
-            a declared QA check rejected the final, or publication failed.
+        GeneratorError: The declared text card is missing, the source cannot
+            be mixed, a declared QA check rejected the final, or publication
+            failed.
     """
     source = _source(item)
     if profile.method is ProductionMethod.UNIQUEIZATION:
@@ -372,15 +375,20 @@ def assemble_video(
     if item.frames is None:
         raise GeneratorError(f"у ролика {item.file} не задано число кадров")
     layer = _video_layer(profile)
-    card = texts.load_overlay(_text_path(run_dir, item.file))
-    if card is None:
-        raise GeneratorError(f"нет текста ролика {item.file}: {_text_path(run_dir, item.file)}")
+    card = None
+    if PipelineBlock.TEXT in profile.pipeline:
+        card = texts.load_overlay(_text_path(run_dir, item.file))
+        if card is None:
+            raise GeneratorError(f"нет текста ролика {item.file}: {_text_path(run_dir, item.file)}")
     final = run_dir / _FINAL_DIR / item.file
     expected = media.video_seconds(item.frames, profile.fps)
     info = _checked_final(profile, layer, final, expected)
     if info is None:
         audio = _choose_audio(profile, item, run_dir, rng)
-        overlay.mix(profile, card, source, final, audio)
+        if card is None:
+            overlay.mix_music(source, final, audio)
+        else:
+            overlay.mix(profile, card, source, final, audio)
         info = qa.check_declared(
             layer.checks,
             final,

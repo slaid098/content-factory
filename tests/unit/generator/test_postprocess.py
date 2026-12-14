@@ -867,6 +867,51 @@ def test_assemble_requires_frames_and_text(tmp_path: Path) -> None:
         )
 
 
+def test_assemble_publishes_a_video_without_a_text_block(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "profiles"
+    make_profile(
+        root,
+        pipeline=["generation", "assembly"],
+        production=[{"producer": "vast", "type": "video", "qa": ["mp4"]}],
+    )
+    (root / "dating" / "profile_2" / "text_prompt.txt").unlink()
+    profile = load_profile("dating/profile_2", root)
+    source = _source(tmp_path)
+    run_dir = _run_dir(tmp_path)
+    audios: list[Path | None] = []
+    mixed: list[tuple[Path, Path]] = []
+
+    def mix_music(source: Path, output: Path, audio: Path | None) -> None:
+        audios.append(audio)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(b"final")
+        mixed.append((source, output))
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise AssertionError("a profile without text must not mix a card")
+
+    def check(path: Path, expected: float, expect_audio: bool = False) -> SimpleNamespace:
+        del expected, expect_audio
+        return SimpleNamespace(duration=4.96, path=path)
+
+    monkeypatch.setattr(postprocess.overlay, "mix_music", mix_music)
+    monkeypatch.setattr(postprocess.overlay, "mix", forbidden)
+    monkeypatch.setattr(postprocess.qa, "check_video", check)
+
+    final = postprocess.assemble_video(profile, _item(source), run_dir, random.Random(1), tmp_path)
+
+    assert final == run_dir / "final" / _FILE
+    assert final.read_bytes() == b"final"
+    assert mixed == [(source, final)]
+    assert audios == [profile.audio_tracks[0]]
+    assert not _text_path(run_dir).exists()
+    assert (tmp_path / "content" / "dating" / "ru" / _FILE).read_bytes() == b"final"
+
+
 def test_assemble_photo_publishes_the_pair_and_reuses_the_final(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
