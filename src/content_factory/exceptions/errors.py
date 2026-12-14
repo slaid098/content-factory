@@ -71,6 +71,10 @@ class ProfileValidationError(ContentFactoryError):
     """Raised when per-profile refill settings violate a range rule."""
 
 
+class ProfileExistsError(ContentFactoryError):
+    """Raised when a profile directory with the requested id already exists."""
+
+
 class ProfileStorageError(ContentFactoryError):
     """Raised when per-profile settings cannot be read or written."""
 

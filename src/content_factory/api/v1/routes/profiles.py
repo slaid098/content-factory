@@ -26,6 +26,7 @@ from content_factory.constants import (
 )
 from content_factory.exceptions.errors import (
     ConfigError,
+    ProfileExistsError,
     ProfilePreviewError,
     ProfileStorageError,
     ProfileValidationError,
@@ -33,6 +34,7 @@ from content_factory.exceptions.errors import (
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.profiles.api import (
+    ProfileCreateRequest,
     ProfileDetailResponse,
     ProfilePrompts,
     ProfileResponse,
@@ -43,7 +45,9 @@ from content_factory.schemas.profiles.api import (
     PromptTextRequest,
 )
 from content_factory.schemas.profiles.registry import ProductionMethod, ProfileType
+from content_factory.services.profiles import create_profile as create_profile_service
 from content_factory.services.profiles import (
+    get_profile_view,
     list_profiles_response,
     preview_for_profile,
     update_profile_settings,
@@ -91,6 +95,52 @@ def list_profiles(
         niche=niche,
         profile_type=profile_type,
         method=method,
+    )
+
+
+@profiles_router.post(
+    "/content/profiles",
+    response_model=ProfileResponse,
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_409_CONFLICT: {"description": "Profile id is already taken"},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {
+            "description": "Unsafe id or invalid profile contract"
+        },
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "Profile cannot be written"},
+    },
+)
+def create_profile(
+    payload: ProfileCreateRequest,
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> ProfileResponse:
+    """Create a profile atomically from the declared type, method and assets."""
+    try:
+        profile = create_profile_service(settings.data_dir, payload)
+    except ProfileExistsError as ex:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="profile already exists",
+        ) from ex
+    except ProfileValidationError as ex:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(ex),
+        ) from ex
+    except ProfileStorageError as ex:
+        logger.bind(error=ex, error_type=type(ex).__name__).error("Не удалось создать профиль")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="profile write failed",
+        ) from ex
+    output_dir, uniq_output_dir, global_config = _context(settings)
+    return get_profile_view(
+        settings.data_dir,
+        profile.id,
+        output_dir=output_dir,
+        uniq_output_dir=uniq_output_dir,
+        global_config=global_config,
     )
 
 
