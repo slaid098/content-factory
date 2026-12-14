@@ -796,6 +796,44 @@ def test_recipe_rejects_checks_of_another_type(
         load_profile("dating/profile_2", tmp_path / "profiles")
 
 
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"profile_type": _DELETE}, "profile_type"),
+        ({"profile_type": "video"}, "profile_type"),
+        ({"profile_type": "shorts+posts"}, "profile_type"),
+        ({"method": _DELETE}, "method"),
+        ({"method": "manual"}, "method"),
+        ({"method": "generation+uniqueization"}, "method"),
+        ({"pipeline": _DELETE}, "pipeline"),
+        ({"pipeline": []}, "pipeline"),
+        ({"pipeline": ["generation", "render", "assembly"]}, "неизвестный блок"),
+        ({"pipeline": ["generation", "generation", "assembly"]}, "повтор блока"),
+        ({"pipeline": ["assembly", "generation"]}, "недопустимый pipeline"),
+        ({"pipeline": ["generation", "uniq", "assembly"]}, "недопустимый pipeline"),
+        ({"pipeline": ["generation", "text", "assembly", "qc"]}, "недопустимый pipeline"),
+        (
+            {
+                "profile_type": "posts",
+                "method": "generation",
+                "pipeline": ["generation", "assembly"],
+            },
+            "не поддержано",
+        ),
+    ],
+)
+def test_loader_rejects_a_broken_identity_or_pipeline(
+    tmp_path: Path,
+    changes: dict[str, Any],
+    message: str,
+) -> None:
+    make_profile(tmp_path / "profiles")
+    _rewrite(tmp_path / "profiles", **changes)
+
+    with pytest.raises(ProfileError, match=message):
+        load_profile("dating/profile_2", tmp_path / "profiles")
+
+
 def test_old_media_qa_name_is_an_unknown_check(tmp_path: Path) -> None:
     make_profile(
         tmp_path / "profiles",
