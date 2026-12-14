@@ -16,7 +16,9 @@ from typing import Any
 import pytest
 import yaml
 
+from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.profiles.contracts import CONTRACT_PROFILES
+from content_factory.services.profile_contracts import apply_contract_plan, build_contract_plan
 from content_factory.services.titles import client as titles_client
 from content_factory.services.titles.client import GENERAL_TITLE_RULES
 
@@ -339,6 +341,35 @@ def test_uniq_without_delivery_gets_only_none(
     assert _run(capsys, profiles_dir, "--apply")[0] == 0
 
     assert _load_yaml(path)["delivery"] == {"title": {"mode": "none"}}
+
+
+def test_service_plan_and_apply_rewrite_only_the_implicit_profiles(
+    profiles_dir: Path,
+) -> None:
+    plan = build_contract_plan(profiles_dir, model=_MODEL)
+
+    assert plan.errors == []
+    assert {action.profile_id: action.status for action in plan.actions} == {
+        "dating/profile_1": "unchanged",
+        "dating/profile_2": "update",
+        "psychology/profile_9": "update",
+        "uniq/shorts_ru": "update",
+    }
+    assert apply_contract_plan(plan) == (
+        "dating/profile_2",
+        "psychology/profile_9",
+        "uniq/shorts_ru",
+    )
+    assert apply_contract_plan(build_contract_plan(profiles_dir, model=_MODEL)) == ()
+
+
+def test_service_apply_refuses_a_blocked_plan(profiles_dir: Path) -> None:
+    _set_title(profiles_dir, "dating/profile_2", {"mode": "fixed"})
+    plan = build_contract_plan(profiles_dir, model=_MODEL)
+
+    assert plan.errors
+    with pytest.raises(ProfileError, match="apply запрещён"):
+        apply_contract_plan(plan)
 
 
 def test_identity_niche_pipeline_and_assets_stay_unchanged(
