@@ -5,8 +5,9 @@
 # пишет. Автоподстановки типов и методов здесь нет и не будет.
 #
 # pipeline трёх активных профилей фиксирован: generation + text + assembly.
-# Если профиль оказался combined video+photo, у него появляется split-секция
-# с отдельным posts ID; video остаётся на старом ID.
+# Метод следует за producer: dating — generation/vast, psychology —
+# programmatic/script. Если профиль оказался combined video+photo, у него
+# появляется split-секция с отдельным posts ID; video остаётся на старом ID.
 profiles:
   - profile_id: dating/profile_1
     profile_type: shorts
@@ -23,9 +24,11 @@ profiles:
     method: generation
     pipeline: [generation, text, assembly]
 
+  # Профиль уже производит script, а CF0 разрешает его только для
+  # shorts/programmatic: тип видео и production не меняются.
   - profile_id: psychology/profile_9
     profile_type: shorts
-    method: generation
+    method: programmatic
     pipeline: [generation, text, assembly]
 
 # Отдельная секция создаёт профили уникализации с нуля. uniq/shorts_ru
