@@ -235,6 +235,45 @@ def test_titles_metadata_uses_own_flow_and_schedule_when_assembly_is_manual(
     assert checks["check_video"]["mode"] == "manual"
 
 
+def test_titles_check_keeps_unknown_schedule_when_its_deployment_is_missing(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _full_profile(data_dir, "dating/profile_1")
+    prefect_config = data_dir / "prefect.yaml"
+    prefect_config.write_text(
+        "deployments:\n"
+        "  - name: assembly_batch\n"
+        "    entrypoint: src/content_factory/flows/assembly_batch/flow.py:assembly_batch\n"
+        "    schedules:\n"
+        "      - slug: hourly\n"
+        '        cron: "0 * * * *"\n'
+        "        timezone: UTC\n"
+        "        active: false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CONTENT_FACTORY_PREFECT_CONFIG", str(prefect_config))
+
+    response = _get(_client(), f"{_PREFIX}/profile_1")
+
+    assert response.status_code == 200
+    body = response.json()
+    assembly = _stage(body["stages"], "assembly")
+    assert assembly["flow"] == "assembly_batch"
+    assert assembly["schedule"] == "0 * * * *"
+    assert assembly["active"] is False
+    assert assembly["schedule_status"] == "known"
+    titles = next(check for check in assembly["checks"] if check["id"] == "titles")
+    assert titles["flow"] == "titles"
+    assert titles["prefect_deployment"] == "titles"
+    assert titles["schedule"] is None
+    assert titles["cron"] is None
+    assert titles["tick"] is None
+    assert titles["active"] is None
+    assert titles["schedule_active"] is None
+    assert titles["schedule_status"] == "unknown"
+
+
 def test_existing_legacy_profiles_resolve_by_canonical_and_legacy_ids(
     data_dir: Path,
 ) -> None:

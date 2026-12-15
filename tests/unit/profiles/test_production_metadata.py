@@ -331,6 +331,43 @@ def test_dynamic_check_and_producer_appear_in_profile_metadata(tmp_path: Path) -
         producer_registry.reset()
 
 
+def test_static_check_keeps_explicit_unknown_and_none_context() -> None:
+    try:
+        production_qa.register("static_unknown", production_qa.QA_SOURCE)
+        metadata.register_check_metadata(
+            "static_unknown",
+            name="Static unknown",
+            description="Static check with explicit missing schedule",
+            stage="source",
+            engine="python",
+            rules=["keeps explicit unknown schedule"],
+            thresholds={"limit": 1},
+            flow="profile_refill",
+            mode="manual",
+            schedule=None,
+            cron=None,
+            tick=None,
+            active=None,
+            schedule_active=None,
+            schedule_status="unknown",
+            prefect_deployment="profile_refill",
+        )
+
+        check = metadata.check_contract("static_unknown")
+
+        assert check.flow == "profile_refill"
+        assert check.mode is StepMode.MANUAL
+        assert check.schedule is None
+        assert check.cron is None
+        assert check.tick is None
+        assert check.active is None
+        assert check.schedule_active is None
+        assert check.schedule_status == "unknown"
+        assert check.prefect_deployment == "profile_refill"
+    finally:
+        production_qa.reset()
+
+
 def test_prefect_schedule_reader_handles_manual_missing_and_unknown(tmp_path: Path) -> None:
     deployments = metadata.load_prefect_deployments()
     assert deployments is not None

@@ -5,7 +5,8 @@ from content_factory.services.profiles.backfill import backfill_registry
 from content_factory.services.profiles.create import create_profile
 from content_factory.services.profiles.describe import describe_profile
 from content_factory.services.profiles.registry import (
-    index_profile, remove_profile, resolve_profile_name)  # fmt: skip
+    index_profile, is_storage_profile_id, remove_profile,
+    resolve_profile_name)  # fmt: skip
 from content_factory.services.profiles.service import (
     decide_refill, get_profile, get_profile_view, is_safe_profile_id,
     list_profiles, list_profiles_response, preview_for_profile,
@@ -17,7 +18,7 @@ __all__ = [
     "backfill_registry", "create_profile", "decide_refill", "describe_profile",
     "general_title_policy",
     "get_profile", "get_profile_view", "index_profile", "is_safe_profile_id",
-    "list_profiles", "list_profiles_response", "preview_for_profile",
+    "is_storage_profile_id", "list_profiles", "list_profiles_response", "preview_for_profile",
     "remove_profile", "resolve_profile_name", "select_profiles", "title_policy",
     "update_profile_settings",
 ]  # fmt: skip

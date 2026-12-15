@@ -23,7 +23,7 @@ from content_factory.schemas.profiles.split import (
     UniqMapping,
 )
 from content_factory.services.profile_split.constants import _ACTIVE_COUNT, _SHARED_DIR
-from content_factory.services.profiles import is_safe_profile_id
+from content_factory.services.profiles import is_storage_profile_id
 from content_factory.utils.profiles import (
     read_profile_engine_profile,
     read_profile_identity,
@@ -173,7 +173,7 @@ def _profile_id(item: dict[str, Any], label: str) -> str:
     if not isinstance(raw, str) or not raw.strip():
         raise ProfileSplitError(f"у {label} нет profile_id")
     profile_id = raw.strip()
-    if not is_safe_profile_id(profile_id) or profile_id.split("/", 1)[0] == _SHARED_DIR:
+    if not is_storage_profile_id(profile_id) or profile_id.split("/", 1)[0] == _SHARED_DIR:
         raise ProfileSplitError(f"недопустимый profile_id в {label}: {profile_id!r}")
     return profile_id
 
