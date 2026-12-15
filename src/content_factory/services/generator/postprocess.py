@@ -239,7 +239,13 @@ def write_text_result(
     card = _select_text_card(cards, cursor_path)
     outcome = _generate_card(profile, item, run_dir, writer, gate, rng, card=card)
     texts.save_overlay(path, outcome.overlay)
-    _advance_text_cursor(cards, card, cursor_path, item)
+    _advance_text_cursor(
+        cards,
+        card,
+        cursor_path=cursor_path,
+        run_id=getattr(item, "run_id", run_dir.name),
+        profile_name=profile.name,
+    )
     if settings is not None:
         provenance = _provenance(settings, profile, item, outcome)
         _write_meta(_meta_path(run_dir, item.file), provenance)
@@ -282,8 +288,10 @@ def _select_text_card(
 def _advance_text_cursor(
     cards: tuple[LibraryCard, ...],
     card: LibraryCard | None,
+    *,
     cursor_path: Path,
-    item: QueueItem,
+    run_id: str,
+    profile_name: str,
 ) -> None:
     """Save the next text card after a successful accepted generation."""
     if card is None or not cards:
@@ -293,11 +301,11 @@ def _advance_text_cursor(
             cursor_path,
             card_ids=tuple(entry.id for entry in cards),
             card_id=card.id,
-            run_id=item.run_id,
+            run_id=run_id,
         )
     except (OSError, LockError) as ex:
         logger.bind(
-            profile=item.profile,
+            profile=profile_name,
             card_id=card.id,
             error=str(ex),
             error_type=type(ex).__name__,
