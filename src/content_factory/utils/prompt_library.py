@@ -19,13 +19,14 @@ from __future__ import annotations
 
 import random
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
 import yaml
 
 from content_factory.exceptions.generator import ProfileError
+from content_factory.schemas.generator.jade import DEFAULT_RUBRIC, JadeSettings
+from content_factory.schemas.profiles.prompt_library import LibraryCard, LibraryModifier
 from content_factory.utils.prompts import (
     TEXT_PROMPT_FILENAME,
     card_prompt,
@@ -45,29 +46,7 @@ _CARD_ID_KEYS = ("id",)
 _RESERVED_LOOK_KEYS = frozenset({"id", "title", "name", "description", "summary"})
 
 
-@dataclass(frozen=True, slots=True)
-class LibraryCard:
-    """One prompt card of a role with stable identity and display text."""
-
-    id: str
-    title: str
-    description: str
-    body: str
-    values: Mapping[str, object] = field(default_factory=dict)
-    overridden: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class LibraryModifier:
-    """A prompt modifier kept outside the card roles (for example negative)."""
-
-    id: str
-    title: str
-    description: str
-    body: str
-
-
-class LookLike(Protocol):
+class _LookLike(Protocol):
     """Appearance card fields the video-card view reads."""
 
     @property
@@ -206,8 +185,26 @@ def read_modifiers(directory: Path) -> tuple[LibraryModifier, ...]:
     )
 
 
+def rubric_text(profile: Any, *, default: str = DEFAULT_RUBRIC) -> str:
+    """Return the Jade rubric the profile uses, preferring a QA library card.
+
+    An explicit QA card of ``prompts.yaml`` overrides the file-based sources.
+    Otherwise a profile with its own rubric uses that text and every other
+    profile falls back to *default* (the built-in rubric).
+    """
+    directory = getattr(profile, "dir", None)
+    if isinstance(directory, Path):
+        cards = read_library_role(directory, "qa")
+        if cards:
+            return cards[0].body.strip()
+    settings: JadeSettings | None = getattr(profile, "jade", None)
+    if settings is None:
+        return default
+    return settings.rubric or default
+
+
 def video_cards_from_looks(
-    looks: Sequence[LookLike],
+    looks: Sequence[_LookLike],
     template: str | None,
 ) -> tuple[LibraryCard, ...]:
     """Build video-role cards from loaded looks and the scene template.
@@ -432,15 +429,13 @@ __all__ = [
     "LIBRARY_FILENAME",
     "NEGATIVE_PROMPT_FILENAME",
     "PROMPT_ROLES",
-    "LibraryCard",
-    "LibraryModifier",
-    "LookLike",
     "qa_card",
     "read_image_cards",
     "read_library_role",
     "read_modifiers",
     "read_negative_prompt",
     "read_text_cards",
+    "rubric_text",
     "video_cards_from_looks",
     "write_text_card",
 ]

@@ -25,29 +25,36 @@ from content_factory.schemas.profiles.api import (
     PromptLibraryRole,
     PromptModifier,
 )
+from content_factory.schemas.profiles.prompt_library import LibraryCard
 from content_factory.schemas.profiles.registry import (
     PipelineBlock,
     ProductionMethod,
     ProfileType,
 )
 from content_factory.services.generator import (
-    jade,
     load_profile,
     load_uniq_profile,
     profile_identity,
-    rotation,
 )
 from content_factory.services.profiles.registry import get_profile
 from content_factory.utils.prompt_library import (
     LIBRARY_FILENAME,
-    LibraryCard,
     qa_card,
     read_image_cards,
     read_library_role,
     read_modifiers,
     read_text_cards,
+    rubric_text,
     video_cards_from_looks,
     write_text_card,
+)
+from content_factory.utils.prompt_rotation import (
+    cursor_path,
+    next_card_id,
+    read_cursor_state,
+    read_text_cursor_state,
+    resolve_text_card_id,
+    text_cursor_path,
 )
 from content_factory.utils.prompts import (
     card_prompt,
@@ -296,7 +303,7 @@ def _roles(
     root = _cursor_root(profile, output_dir, uniq_output_dir)
     text_next = _text_next(text_cards, profile, root)
     video_last = _video_last(profile, root)
-    video_next = rotation.next_card_id(tuple(card.id for card in video_cards), video_last)
+    video_next = next_card_id(tuple(card.id for card in video_cards), video_last)
     return {
         "text": _role(
             "text",
@@ -366,7 +373,7 @@ def _qa_cards(profile: _PromptProfile) -> tuple[LibraryCard, ...]:
     if library:
         return library
     custom = bool(profile.jade is not None and profile.jade.rubric)
-    return (qa_card(jade.rubric_text(profile), custom=custom),)
+    return (qa_card(rubric_text(profile), custom=custom),)
 
 
 def _cursor_root(
@@ -390,18 +397,16 @@ def _text_next(
         return None
     ids = tuple(card.id for card in cards)
     if root is None:
-        return rotation.resolve_text_card_id(ids, None)
-    path = rotation.text_cursor_path(root, profile.language, profile_slug(profile))
-    return rotation.resolve_text_card_id(ids, rotation.read_text_cursor_state(path))
+        return resolve_text_card_id(ids, None)
+    path = text_cursor_path(root, profile.language, profile_slug(profile))
+    return resolve_text_card_id(ids, read_text_cursor_state(path))
 
 
 def _video_last(profile: _PromptProfile, root: Path | None) -> str | None:
     """Read the last generated video look from the existing rotation cursor."""
     if root is None:
         return None
-    state = rotation.read_cursor_state(
-        rotation.cursor_path(root, profile.language, profile_slug(profile))
-    )
+    state = read_cursor_state(cursor_path(root, profile.language, profile_slug(profile)))
     return None if state is None else state[0]
 
 
@@ -434,13 +439,10 @@ def _photo_prompt(profile: _PromptProfile) -> PromptFile | None:
     """Keep the legacy photo/text prompt field compatible with old clients."""
     if not _has_text_block(profile.pipeline):
         return None
-    try:
-        name, text = read_text_prompt_file(profile.dir)
-    except ProfileError:
-        library = read_library_role(profile.dir, "text")
-        if not library:
-            raise
+    library = read_library_role(profile.dir, "text")
+    if library:
         return PromptFile(filename=LIBRARY_FILENAME, text=library[0].body)
+    name, text = read_text_prompt_file(profile.dir)
     return PromptFile(filename=name, text=text)
 
 

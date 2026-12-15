@@ -32,13 +32,14 @@ from content_factory.schemas.generator.jade import JadeVerdict
 from content_factory.schemas.generator.pipeline import ArtifactKind, Layer
 from content_factory.schemas.generator.queue import QueueItem
 from content_factory.schemas.generator.text import TextProvenance, TextWriter
+from content_factory.schemas.profiles.prompt_library import LibraryCard
 from content_factory.schemas.profiles.registry import PipelineBlock, ProductionMethod
 from content_factory.services import production
 from content_factory.services.generator import jade, media, overlay, qa, rotation, texts
 from content_factory.services.generator.profiles import _Profile, text_prompt
 from content_factory.services.generator.publish import publish_copy, publish_photo
 from content_factory.services.generator.texts import _Gate, _Overlay
-from content_factory.utils.prompt_library import LibraryCard, read_text_cards
+from content_factory.utils.prompt_library import read_text_cards
 
 _TEXT_DIR = "text"
 _FINAL_DIR = "final"
@@ -324,8 +325,8 @@ def _generate_card(
     """
     prompt = None if card is None else card.body.strip()
     effective_gate = gate
-    if card is not None and isinstance(gate, jade.CardGate):
-        effective_gate = gate.with_rules(card.body.strip())
+    if gate is not None and prompt is not None:
+        effective_gate = jade.bind_gate_rules(gate, prompt)
     outcome = texts.generate_outcome(
         profile,
         writer,

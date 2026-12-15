@@ -252,6 +252,57 @@ def test_prompts_reflect_text_and_video_rotation_cursors_without_writing(
     assert text_cursor.read_bytes() == cursor_before
 
 
+def test_legacy_photo_prompt_follows_library_text_cards_on_get_and_put(data_dir: Path) -> None:
+    directory = _video_profile(data_dir)
+    (directory / "prompts.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "roles": {
+                    "text": {
+                        "cards": [
+                            {
+                                "id": "t1",
+                                "title": "Первый",
+                                "body": "Текст из библиотеки.",
+                            },
+                            {"id": "t2", "title": "Второй", "body": "Второй вариант."},
+                        ]
+                    }
+                }
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    client = _client()
+    path = f"{_PREFIX}/dating/profile_1/prompts"
+
+    first = _get(client, path)
+
+    assert first.status_code == 200
+    body: dict[str, Any] = first.json()
+    assert body["photo"] == {
+        "filename": "prompts.yaml",
+        "text": "Текст из библиотеки.",
+    }
+    assert body["photo"]["text"] == body["roles"]["text"]["cards"][0]["body"]
+
+    response = client.put(
+        f"{path}/text",
+        json={"text": "Обновлённый текст."},
+        headers=_headers(),
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"filename": "prompts.yaml", "text": "Обновлённый текст."}
+    after = _get(client, path).json()
+    assert after["photo"]["text"] == "Обновлённый текст."
+    assert after["photo"]["text"] == after["roles"]["text"]["cards"][0]["body"]
+    assert (directory / "text_prompt.txt").read_text(encoding="utf-8") == (
+        "Сгенерируй текст карточки.\n"
+    )
+
+
 def test_prompts_yaml_text_cards_are_migrated_for_posts_without_legacy_text_file(
     data_dir: Path,
 ) -> None:

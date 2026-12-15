@@ -16,9 +16,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from pathlib import Path
 from typing import Any
 
 from loguru import logger
@@ -26,47 +25,17 @@ from loguru import logger
 from content_factory.exceptions.generator import TextError
 from content_factory.schemas.generator.jade import (
     CRITERIA,
+    DEFAULT_RUBRIC,
     JadeSettings,
     JadeVerdict,
 )
 from content_factory.schemas.generator.text import TextWriter
 from content_factory.services.generator.profiles import text_prompt
-from content_factory.utils.prompt_library import read_library_role
+from content_factory.utils.prompt_library import rubric_text as _library_rubric_text
 
 _MAX_CRITERION = 10
 _JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
-_RUBRIC = """Ты — Jade, редактор коротких вертикальных видео для психологического
-канала. Тебе дают правила профиля и готовую карточку текста. Оцени карточку
-по семи критериям, каждый от 0 до 10:
-
-- hook — заголовок цепляет, звучит как живая фраза, а не как тема статьи;
-- scene — каждый пункт показывает конкретную бытовую сцену, а не обобщение;
-- punch — вторая строка вскрывает механику или чувство, не пересказывает факт;
-- voice — живой разговорный тон, обращение «ты», без канцелярита и терминов;
-- audience — женщина 25–45 узнаёт себя: «это же я» или «это же он»;
-- variety — пункты про разные грани темы, без повторов формулировок;
-- format — соблюдены правила профиля: ровно 7 блоков, заголовок капсом,
-  в пункте ровно две строки, нет запрещённых слов и эмодзи.
-
-Шкала:
-- 9–10 — готово к публикации, править нечего; 10 — только исключительный текст;
-- 7–8 — хороший рабочий текст уровня канала, мелкая шлифовка не обязательна;
-- 5–6 — заметная слабость: абстракция, повтор, канцелярит, сломанный формат;
-- 3–4 — плохо: пункт не про сцену или смысл потерян;
-- 0–2 — критерий отсутствует или текст не по правилам.
-
-Не завышай 10 и не занижай 8: конкретная живая карточка с мелкими
-шероховатостями — это 8, а не 6. Небольшое отклонение длины строки (до 20%)
-не снижает format ниже 8, если структура и число блоков верные. Снижай
-format до 5–6 только при сломанной структуре: неверное число блоков, строки
-не по две, заголовок не капсом, эмодзи или запрещённые слова.
-
-Верни строго один JSON без пояснений вокруг:
-{"scores": {"hook": 0, "scene": 0, "punch": 0, "voice": 0, "audience": 0,
-"variety": 0, "format": 0}, "reasons": {"hook": "...", "scene": "...",
-"punch": "...", "voice": "...", "audience": "...", "variety": "...",
-"format": "..."}}
-"""
+_RUBRIC = DEFAULT_RUBRIC
 
 
 def rubric_text(profile: Any) -> str:
@@ -77,26 +46,18 @@ def rubric_text(profile: Any) -> str:
     gets the built-in rubric. The provenance step hashes exactly this text,
     so the helper is public next to the judge that sends it.
     """
-    directory = getattr(profile, "dir", None)
-    if isinstance(directory, Path):
-        cards = read_library_role(directory, "qa")
-        if cards:
-            return cards[0].body.strip()
-    settings: JadeSettings | None = profile.jade
-    if settings is None:
-        return _RUBRIC
-    return settings.rubric or _RUBRIC
+    return _library_rubric_text(profile, default=_RUBRIC)
 
 
 @dataclass(frozen=True, slots=True)
-class CardGate:
+class _CardGate:
     """Judge gate bound to a profile and, when chosen, a text card body."""
 
     profile: Any
     judge: TextWriter
     rules: str | None = None
 
-    def with_rules(self, rules: str) -> CardGate:
+    def with_rules(self, rules: str) -> _CardGate:
         """Return a gate that judges against the chosen text card rules."""
         return replace(self, rules=rules)
 
@@ -135,7 +96,7 @@ def judge_card(
     return verdict
 
 
-def card_gate(profile: Any, judge: TextWriter) -> CardGate:
+def card_gate(profile: Any, judge: TextWriter) -> Callable[[Any], JadeVerdict]:
     """Bind the judge and the profile rules into a gate for ``generate_overlay``.
 
     Args:
@@ -143,10 +104,24 @@ def card_gate(profile: Any, judge: TextWriter) -> CardGate:
         judge: Text model port used as the independent judge.
 
     Returns:
-        Callable that scores one parsed card and can be bound to a chosen
-        text card with :meth:`CardGate.with_rules`.
+        Callable that scores one parsed card; :func:`bind_gate_rules` binds
+        the rules of a chosen text card when the gate supports it.
     """
-    return CardGate(profile=profile, judge=judge)
+    return _CardGate(profile=profile, judge=judge)
+
+
+def bind_gate_rules(
+    gate: Callable[[Any], JadeVerdict],
+    rules: str,
+) -> Callable[[Any], JadeVerdict]:
+    """Bind the chosen text-card rules to a Jade gate when it supports them.
+
+    Test doubles and custom gates pass through unchanged, so callers keep the
+    generic callable contract of ``texts.generate_outcome``.
+    """
+    if isinstance(gate, _CardGate):
+        return gate.with_rules(rules)
+    return gate
 
 
 def parse_verdict(raw: str, settings: JadeSettings | None = None) -> JadeVerdict:

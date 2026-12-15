@@ -299,14 +299,14 @@ def test_text_cursor_helpers_handle_missing_broken_and_empty_states(tmp_path: Pa
     path.write_text(json.dumps({"next_card_id": 42}), encoding="utf-8")
     assert rotation.read_text_cursor_state(path) is None
 
-    state = rotation.advance_text_cursor(
+    next_id = rotation.advance_text_cursor(
         path,
         card_ids=["a", "b", "c"],
         card_id="c",
         run_id="run-1",
     )
-    assert state.next_card_id == "a"
-    assert rotation.read_text_cursor_state(path) == rotation.TextCursorState("a", "c")
+    assert next_id == "a"
+    assert rotation.read_text_cursor_state(path) == ("a", "c")
     assert not list(path.parent.glob(".*.tmp"))
 
 
@@ -330,7 +330,8 @@ def test_parallel_text_cursor_updates_stay_valid(tmp_path: Path) -> None:
     assert payload["last_card_id"] in card_ids
     state = rotation.read_text_cursor_state(path)
     assert state is not None
-    assert state.next_card_id in card_ids
+    assert state[0] in card_ids
+    assert state[1] in card_ids
     assert not list(path.parent.glob(".*.tmp"))
 
 
