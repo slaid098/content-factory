@@ -499,8 +499,22 @@ def _update(
 def _prompts(profile_id: str, settings: Settings) -> ProfilePrompts:
     """Return prompts by canonical or legacy identifier."""
     require_safe_profile_id(profile_id)
+    output_dir: Path | None = None
+    uniq_output_dir: Path | None = None
     try:
-        return read_profile_prompts(settings.data_dir, profile_id)
+        generator = load_generator_settings()
+    except ConfigError:
+        generator = None
+    if generator is not None:
+        output_dir = generator.output_dir
+        uniq_output_dir = generator.uniq_output_dir
+    try:
+        return read_profile_prompts(
+            settings.data_dir,
+            profile_id,
+            output_dir=output_dir,
+            uniq_output_dir=uniq_output_dir,
+        )
     except ProfileError as ex:
         raise profile_error(ex, profile_id) from ex
 

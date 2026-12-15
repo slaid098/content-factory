@@ -24,10 +24,10 @@ from content_factory.services.generator.overlay_quality import minimum_density
 from content_factory.services.generator.profiles import (
     _SHARED_DIR,
     _WORKFLOWS_DIR,
-    _optional_text,
     _read_yaml,
     profile_dir,
 )
+from content_factory.utils.prompt_library import read_negative_prompt
 
 OVERLAY_CATEGORY = "overlay"
 DEFAULT_MIN_DENSITY = 3.0
@@ -97,7 +97,7 @@ def load_overlay_profile(name: str, root: Path) -> OverlayProfile:
         min_density=minimum_density(
             _positive_float(data, "min_density", profile_name, DEFAULT_MIN_DENSITY)
         ),
-        negative_prompt=_optional_text(directory / "negative_prompt.txt"),
+        negative_prompt=read_negative_prompt(directory),
         cfg=_optional_float(data, "cfg"),
     )
 

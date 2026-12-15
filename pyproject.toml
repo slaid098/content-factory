@@ -598,6 +598,15 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/generator/resume_report.py"
 reason = "сборка run.json из строк журнала, выделена из resume.py; db-порт, ORM-моделей нет"
 
+# rotation.py пишет курсор text_rotation.json атомарно под файловой
+# блокировкой db.lock (fcntl), как overlay_cli.py и адаптеры uniqueizer.
+# ORM-моделей и обхода слоя здесь нет; запись курсора вызывает postprocess
+# той же капсулы, поэтому вынос блокировки в service.py разорвал бы вызов.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/generator/rotation.py"
+reason = "атомарная запись text_rotation.json под файловой блокировкой db.lock (fcntl); ORM-моделей нет"
+
 # text_report.py — чистый слой отчёта: БД читает операторский CLI
 # scripts/text_report.py. Граф достижимости намеренно не считает CLI входом
 # капсулы, поэтому модуль выглядит недостижимым, хотя он не мёртв и покрыт

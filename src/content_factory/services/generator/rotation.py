@@ -3,89 +3,35 @@
 The cursor lives next to the run directories of one ``language + profile``
 pair, so a batch can continue with the card that follows the last successful
 one across runs. It is a single capsule: when the cursor moves to a database,
-only this module changes.
+only this module changes. The read model and path layout are shared with the
+profile prompt API through :mod:`content_factory.utils.prompt_rotation`.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from collections.abc import Sequence
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from loguru import logger
 
-ROTATION_FILENAME = "rotation.json"
-
-
-def read_cursor(path: Path) -> str | None:
-    """Read the id of the last successfully generated appearance card.
-
-    A missing file is the normal first-run state and is not logged. A broken
-    file is logged as a warning and treated as absent, so the next batch
-    starts from the first card and rewrites the cursor on its first success.
-
-    Args:
-        path: Path of ``rotation.json``.
-
-    Returns:
-        ``last_look_id`` from the file or ``None`` when it cannot be used.
-    """
-    payload = _read_payload(path)
-    if payload is None:
-        return None
-    look_id = payload.get("last_look_id")
-    if not isinstance(look_id, str):
-        _warn(path, f"поле last_look_id должно быть строкой, получено {type(look_id).__name__}")
-        return None
-    return look_id
-
-
-def read_cursor_state(path: Path) -> tuple[str, str | None] | None:
-    """Read the card id and the run that moved the cursor.
-
-    Args:
-        path: Path of ``rotation.json``.
-
-    Returns:
-        ``(last_look_id, run_id)``, or ``None`` when the cursor is missing or
-        unusable. ``run_id`` is ``None`` for older cursor files without it.
-    """
-    payload = _read_payload(path)
-    if payload is None:
-        return None
-    look_id = payload.get("last_look_id")
-    if not isinstance(look_id, str):
-        _warn(path, f"поле last_look_id должно быть строкой, получено {type(look_id).__name__}")
-        return None
-    run_id = payload.get("run_id")
-    return look_id, run_id if isinstance(run_id, str) else None
-
-
-def _read_payload(path: Path) -> dict[str, Any] | None:
-    """Read the cursor JSON object, logging a missing or broken file once."""
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
-    except OSError as ex:
-        _warn(path, f"не удалось прочитать файл: {ex}", ex)
-        return None
-    try:
-        payload: Any = json.loads(raw)
-    except json.JSONDecodeError as ex:
-        _warn(path, f"битый JSON: {ex}", ex)
-        return None
-    if not isinstance(payload, dict):
-        _warn(path, f"ожидался JSON-объект, получено {type(payload).__name__}")
-        return None
-    return payload
-
-
-def cursor_path(output_dir: Path, language: str, slug: str) -> Path:
-    """Return the rotation cursor path of one ``language + profile`` pair."""
-    return output_dir / language / slug / ROTATION_FILENAME
+from content_factory.db.lock import locked
+from content_factory.utils.prompt_rotation import (
+    ROTATION_FILENAME,
+    TEXT_ROTATION_FILENAME,
+    cursor_path,
+    next_card_id,
+    read_cursor,
+    read_cursor_state,
+    read_text_cursor_state,
+    resolve_text_card_id,
+    text_cursor_path,
+)
 
 
 def read_profile_cursor(output_dir: Path, language: str, slug: str) -> str | None:
@@ -101,6 +47,69 @@ def read_profile_cursor(output_dir: Path, language: str, slug: str) -> str | Non
         missing or unusable.
     """
     return read_cursor(output_dir / language / slug / ROTATION_FILENAME)
+
+
+def advance_text_cursor(
+    path: Path,
+    *,
+    card_ids: Sequence[str],
+    card_id: str,
+    run_id: str,
+    now: datetime | None = None,
+) -> str | None:
+    """Move the text cursor to the card after *card_id*, atomically.
+
+    The write section is serialized with the shared advisory lock next to the
+    cursor file, so parallel text ticks of one profile cannot produce a torn
+    or mismatched cursor. The JSON file is replaced atomically in the same
+    directory.
+
+    Args:
+        path: Path of ``text_rotation.json``.
+        card_ids: Current card ids of the text role in their configured order.
+        card_id: Card used by the successfully generated text.
+        run_id: Identifier of the run that produced the text.
+        now: Moment of the update, stored as ISO-8601 UTC.
+
+    Returns:
+        The next text card id, or ``None`` for an empty role.
+    """
+    ids = tuple(card_ids)
+    next_id = next_card_id(ids, card_id) if card_id in ids else (ids[0] if ids else None)
+    payload = {
+        "next_card_id": next_id,
+        "last_card_id": card_id,
+        "run_id": run_id,
+        "updated_at": (now or datetime.now(UTC)).astimezone(UTC).isoformat(),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = path.with_name(f".{path.name}.lock")
+    with locked(lock_file):
+        _write_text_cursor(path, payload)
+    return next_id
+
+
+def _write_text_cursor(path: Path, payload: dict[str, Any]) -> None:
+    """Replace the text cursor JSON atomically, keeping a complete file."""
+    temporary: Path | None = None
+    try:
+        descriptor, name = tempfile.mkstemp(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+        )
+        temporary = Path(name)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.chmod(0o644)
+        temporary.replace(path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
 
 
 def advance_cursor(path: Path, last_look_id: str, run_id: str, now: datetime) -> None:
@@ -176,12 +185,18 @@ def advance_profile_cursor(
         ).warning("Курсор карточек не обновлён — следующий прогон может повторить карточку")
 
 
-def _warn(path: Path, reason: str, error: Exception | None = None) -> None:
-    """Log an unusable cursor with its path and reason."""
-    context = logger.bind(path=str(path), reason=reason)
-    if error is None:
-        context.warning("Курсор карточек не прочитан")
-    else:
-        context.bind(error=str(error), error_type=type(error).__name__).warning(
-            "Курсор карточек не прочитан"
-        )
+__all__ = [
+    "ROTATION_FILENAME",
+    "TEXT_ROTATION_FILENAME",
+    "advance_cursor",
+    "advance_profile_cursor",
+    "advance_text_cursor",
+    "cursor_path",
+    "next_card_id",
+    "read_cursor",
+    "read_cursor_state",
+    "read_profile_cursor",
+    "read_text_cursor_state",
+    "resolve_text_card_id",
+    "text_cursor_path",
+]

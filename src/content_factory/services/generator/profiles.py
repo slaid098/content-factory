@@ -38,11 +38,11 @@ from content_factory.utils.profiles import (
     read_profile_positive_int,
     reject_uniq_generator_keys,
 )
+from content_factory.utils.prompt_library import read_negative_prompt, read_text_cards
 from content_factory.utils.prompts import (
     card_prompt,
     read_look_overrides,
     read_template_file,
-    read_text_prompt_file,
 )
 from content_factory.utils.run_id import profile_slug
 
@@ -278,7 +278,7 @@ def load_profile(name: str, root: Path) -> _Profile:
         production=recipe.layers,
         jade=_read_jade(data.get("jade"), directory),
         text_model=_optional_str(data.get("text_model")),
-        negative_prompt=(_optional_text(directory / "negative_prompt.txt") if generation else None),
+        negative_prompt=(read_negative_prompt(directory) if generation else None),
         cfg=_optional_float(data, "cfg") if generation else None,
         rent=_method_rent(data, generation, name),
         style=_overlay_style(data),
@@ -542,19 +542,25 @@ def build_prompt(profile: _Profile, look: _Look, rng: random.Random) -> str:
 
 
 def text_prompt(profile: _Profile) -> str:
-    """Return the system prompt of the text model.
+    """Return the primary system prompt of the text model.
+
+    The prompt comes from the first card of the ``text`` role: explicit cards
+    of ``prompts.yaml`` when present, otherwise the legacy ``text_prompt.txt``.
 
     Args:
         profile: Loaded profile.
 
     Returns:
-        Stripped text of ``text_prompt.txt``.
+        Stripped body of the primary text card.
 
     Raises:
-        ProfileError: ``text_prompt.txt`` is missing or empty.
+        ProfileError: No text card exists, or ``text_prompt.txt`` is missing
+            or empty.
     """
-    _, text = read_text_prompt_file(profile.dir)
-    return text.strip()
+    cards = read_text_cards(profile.dir)
+    if not cards:
+        raise ProfileError(f"нет text_prompt.txt: {profile.dir / 'text_prompt.txt'}")
+    return cards[0].body.strip()
 
 
 def _profile_name(directory: Path, root: Path) -> str:
@@ -745,14 +751,6 @@ def _optional_float(data: Mapping[str, Any], key: str) -> float | None:
         return float(raw)
     except (TypeError, ValueError) as ex:
         raise ProfileError(f"{key} должен быть числом") from ex
-
-
-def _optional_text(path: Path) -> str | None:
-    """Read an optional prompt file, skipping an empty one."""
-    if not path.is_file():
-        return None
-    text = path.read_text(encoding="utf-8").strip()
-    return text or None
 
 
 def _optional_str(value: object) -> str | None:
