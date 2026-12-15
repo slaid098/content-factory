@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi import Path as PathParam
 from fastapi.responses import FileResponse
 from loguru import logger
+from starlette.convertors import Convertor, register_url_convertor
 
 from content_factory.api.v1.routes.content import (
     profile_error,
@@ -62,6 +63,21 @@ from content_factory.services.profiles.service import (
 )
 
 profiles_router = APIRouter()
+
+
+class _CanonicalProfileConvertor(Convertor[str]):
+    """Route convertor for flat canonical ``profile_<N>`` profile ids."""
+
+    regex = r"profile_[1-9]\d*"
+
+    def convert(self, value: str) -> str:
+        return value
+
+    def to_string(self, value: str) -> str:
+        return value
+
+
+register_url_convertor("canonical_profile", _CanonicalProfileConvertor())
 
 _AUTH_RESPONSES: dict[int | str, dict[str, str]] = {
     status.HTTP_401_UNAUTHORIZED: {"description": "Missing or invalid token"},
@@ -184,7 +200,7 @@ def update_profile_by_id(
 
 
 @profiles_router.get(
-    "/content/profiles/{profile_id}/prompts",
+    "/content/profiles/{profile_id:canonical_profile}/prompts",
     response_model=ProfilePrompts,
     responses={
         **_AUTH_RESPONSES,
@@ -259,7 +275,7 @@ def put_prompt_text_by_id(
 
 
 @profiles_router.get(
-    "/content/profiles/{profile_id}/preview",
+    "/content/profiles/{profile_id:canonical_profile}/preview",
     response_class=Response,
     responses={
         **_AUTH_RESPONSES,

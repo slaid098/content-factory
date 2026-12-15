@@ -358,6 +358,28 @@ def test_posts_profile_pipeline_has_no_image_prompts_or_vision_qa(
     assert "image" not in {check["id"] for check in assembly["checks"]}
 
 
+@pytest.mark.parametrize("name", ["prompts", "preview"])
+def test_legacy_detail_route_is_not_shadowed_by_flat_subresources(
+    data_dir: Path,
+    name: str,
+) -> None:
+    _full_profile(data_dir, f"dating/{name}")
+    client = _client()
+
+    legacy = _get(client, f"{_PREFIX}/dating/{name}")
+
+    assert legacy.status_code == 200
+    body = legacy.json()
+    assert body["legacy_id"] == f"dating/{name}"
+    assert body["id"] == body["canonical_id"]
+    canonical_id = body["canonical_id"]
+    canonical_prompts = _get(client, f"{_PREFIX}/{canonical_id}/prompts")
+    canonical_preview = _get(client, f"{_PREFIX}/{canonical_id}/preview")
+    assert canonical_prompts.status_code == 200
+    assert canonical_preview.status_code == 404
+    assert canonical_preview.json() == {"detail": "preview not found"}
+
+
 def test_canonical_and_legacy_routes_share_prompts_and_patch(data_dir: Path) -> None:
     _full_profile(data_dir, "dating/profile_1")
     client = _client()
