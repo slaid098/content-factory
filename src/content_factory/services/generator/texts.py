@@ -57,6 +57,7 @@ class TextOutcome:
     overlay: _Overlay
     verdict: JadeVerdict | None
     attempts: int
+    prompt_text: str | None = None
 
 
 class TextClient:
@@ -150,11 +151,12 @@ def generate_overlay(
     pause: float = _TEXT_PAUSE,
     rng: random.Random | None = None,
     sleep: Callable[[float], None] | None = None,
+    prompt: str | None = None,
 ) -> _Overlay:
     """Generate one card and return it, keeping the old call contract.
 
     Args:
-        profile: _Profile whose ``text_prompt.txt`` drives the model.
+        profile: _Profile whose text card drives the model.
         writer: Text model port.
         gate: Jade gate that scores a parsed card; a rejected card is
             rewritten with the verdict as feedback. ``None`` skips the gate
@@ -163,6 +165,8 @@ def generate_overlay(
         pause: Seconds between attempts.
         rng: Random source for prompt spin options.
         sleep: Pause function; tests replace it to stay fast.
+        prompt: Body of the selected text card; ``None`` uses the primary
+            text card of the profile.
 
     Returns:
         Parsed overlay of one video that passed the gate when it is set.
@@ -179,6 +183,7 @@ def generate_overlay(
         pause=pause,
         rng=rng,
         sleep=sleep,
+        prompt=prompt,
     ).overlay
 
 
@@ -191,11 +196,12 @@ def generate_outcome(
     pause: float = _TEXT_PAUSE,
     rng: random.Random | None = None,
     sleep: Callable[[float], None] | None = None,
+    prompt: str | None = None,
 ) -> TextOutcome:
     """Generate one card together with its verdict and writer call count.
 
     Args:
-        profile: _Profile whose ``text_prompt.txt`` drives the model.
+        profile: _Profile whose text card drives the model.
         writer: Text model port.
         gate: Jade gate that scores a parsed card; a rejected card is
             rewritten with the verdict as feedback. ``None`` skips the gate
@@ -204,6 +210,8 @@ def generate_outcome(
         pause: Seconds between attempts.
         rng: Random source for prompt spin options.
         sleep: Pause function; tests replace it to stay fast.
+        prompt: Body of the selected text card; ``None`` uses the primary
+            text card of the profile.
 
     Returns:
         Accepted overlay, its verdict when the gate is set, and the number of
@@ -215,18 +223,24 @@ def generate_outcome(
     """
     randomizer = rng or random.Random()  # noqa: S311 — prompt variety, not secrets
     waiter = sleep or time.sleep
-    prompt = _spin(text_prompt(profile), randomizer)
+    source = (prompt if prompt is not None else text_prompt(profile)).strip()
+    model_prompt = _spin(source, randomizer)
     feedback = ""
     last = "пустой ответ"
     for attempt in range(1, max(1, attempts) + 1):
         try:
-            raw = writer.write(prompt, feedback) if feedback else writer.write(prompt)
+            raw = writer.write(model_prompt, feedback) if feedback else writer.write(model_prompt)
         except TextError as ex:
             last = str(ex)
         else:
             overlay, verdict, feedback, last = _candidate(profile, raw, gate)
             if overlay is not None:
-                return TextOutcome(overlay=overlay, verdict=verdict, attempts=attempt)
+                return TextOutcome(
+                    overlay=overlay,
+                    verdict=verdict,
+                    attempts=attempt,
+                    prompt_text=source,
+                )
         logger.bind(profile=profile.name, attempt=attempt, error=last).warning(
             "Текст не получен — повтор"
         )

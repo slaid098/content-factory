@@ -251,14 +251,51 @@ class PromptCard(BaseModel):
     overridden: bool
 
 
+class PromptLibraryCard(BaseModel):
+    """One card of a prompt role with stable identity and display text."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    title: str
+    description: str
+    body: str
+
+
+class PromptLibraryRole(BaseModel):
+    """Cards, count, rotation policy and next pointer of one prompt role."""
+
+    model_config = ConfigDict(frozen=True)
+
+    role: Literal["text", "video", "image", "qa"]
+    count: int = Field(ge=0)
+    rotation: Literal["round_robin", "fixed", "none"]
+    next: str | None = None
+    cards: tuple[PromptLibraryCard, ...]
+    message: str | None = None
+
+
+class PromptModifier(BaseModel):
+    """A profile modifier prompt kept outside the role cards."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    title: str
+    description: str
+    body: str
+
+
 class ProfilePrompts(BaseModel):
-    """Prompt files and cards of one profile."""
+    """Legacy prompt files and the unified role-card library of one profile."""
 
     model_config = ConfigDict(frozen=True)
 
     template: PromptFile | None
     cards: tuple[PromptCard, ...]
     photo: PromptFile | None
+    roles: dict[str, PromptLibraryRole] = Field(default_factory=dict)
+    modifiers: tuple[PromptModifier, ...] = ()
 
 
 class PromptTextRequest(BaseModel):
@@ -419,5 +456,8 @@ __all__ = [
     "PromptCard",
     "PromptCardResponse",
     "PromptFile",
+    "PromptLibraryCard",
+    "PromptLibraryRole",
+    "PromptModifier",
     "PromptTextRequest",
 ]

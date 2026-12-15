@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 from loguru import logger
 from PIL import Image, ImageOps
 
+from content_factory.exceptions.errors import LockError
 from content_factory.exceptions.generator import GeneratorError, ProfileError, QaError
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.generator.jade import JadeVerdict
@@ -33,10 +34,11 @@ from content_factory.schemas.generator.queue import QueueItem
 from content_factory.schemas.generator.text import TextProvenance, TextWriter
 from content_factory.schemas.profiles.registry import PipelineBlock, ProductionMethod
 from content_factory.services import production
-from content_factory.services.generator import jade, media, overlay, qa, texts
+from content_factory.services.generator import jade, media, overlay, qa, rotation, texts
 from content_factory.services.generator.profiles import _Profile, text_prompt
 from content_factory.services.generator.publish import publish_copy, publish_photo
 from content_factory.services.generator.texts import _Gate, _Overlay
+from content_factory.utils.prompt_library import LibraryCard, read_text_cards
 
 _TEXT_DIR = "text"
 _FINAL_DIR = "final"
@@ -58,13 +60,15 @@ class WrittenText:
     """Outcome of the text step for one item.
 
     ``attempts`` is zero when an already saved card was reused: no writer call
-    happened in this tick.
+    happened in this tick. ``card_id`` names the text card that drove the
+    generation, or is ``None`` for a reused card.
     """
 
     path: Path
     overlay: _Overlay
     verdict: JadeVerdict | None
     attempts: int
+    card_id: str | None = None
 
 
 def make_text_handler(
@@ -229,8 +233,12 @@ def write_text_result(
     saved = texts.load_overlay(path)
     if saved is not None:
         return WrittenText(path=path, overlay=saved, verdict=None, attempts=0)
-    outcome = _generate_card(profile, item, run_dir, writer, gate, rng)
+    cards = _text_cards(profile)
+    cursor_path = _text_cursor_path(run_dir)
+    card = _select_text_card(cards, cursor_path)
+    outcome = _generate_card(profile, item, run_dir, writer, gate, rng, card=card)
     texts.save_overlay(path, outcome.overlay)
+    _advance_text_cursor(cards, card, cursor_path, item)
     if settings is not None:
         provenance = _provenance(settings, profile, item, outcome)
         _write_meta(_meta_path(run_dir, item.file), provenance)
@@ -241,7 +249,60 @@ def write_text_result(
         overlay=outcome.overlay,
         verdict=outcome.verdict,
         attempts=outcome.attempts,
+        card_id=None if card is None else card.id,
     )
+
+
+def _text_cards(profile: _Profile) -> tuple[LibraryCard, ...]:
+    """Read the current text cards of a profile from disk."""
+    directory = getattr(profile, "dir", None)
+    if not isinstance(directory, Path):
+        return ()
+    return read_text_cards(directory)
+
+
+def _text_cursor_path(run_dir: Path) -> Path:
+    """Return the per-profile text cursor next to the run directory."""
+    return run_dir.parent / rotation.TEXT_ROTATION_FILENAME
+
+
+def _select_text_card(
+    cards: tuple[LibraryCard, ...],
+    cursor_path: Path,
+) -> LibraryCard | None:
+    """Pick the next text card, normalizing a cursor after card edits."""
+    if not cards:
+        return None
+    state = rotation.read_text_cursor_state(cursor_path)
+    next_id = rotation.resolve_text_card_id(tuple(card.id for card in cards), state)
+    return next((card for card in cards if card.id == next_id), cards[0])
+
+
+def _advance_text_cursor(
+    cards: tuple[LibraryCard, ...],
+    card: LibraryCard | None,
+    cursor_path: Path,
+    item: QueueItem,
+) -> None:
+    """Save the next text card after a successful accepted generation."""
+    if card is None or not cards:
+        return
+    try:
+        rotation.advance_text_cursor(
+            cursor_path,
+            card_ids=tuple(entry.id for entry in cards),
+            card_id=card.id,
+            run_id=item.run_id,
+        )
+    except (OSError, LockError) as ex:
+        logger.bind(
+            profile=item.profile,
+            card_id=card.id,
+            error=str(ex),
+            error_type=type(ex).__name__,
+        ).warning(
+            "Курсор текстовых карточек не обновлён — следующий запуск может повторить карточку"
+        )
 
 
 def _generate_card(
@@ -251,6 +312,8 @@ def _generate_card(
     writer: TextWriter,
     gate: _Gate | None,
     rng: random.Random,
+    *,
+    card: LibraryCard | None = None,
 ) -> texts.TextOutcome:
     """Generate one card, keeping script titles distinct within the run.
 
@@ -259,7 +322,17 @@ def _generate_card(
     The attempts of every writer call are summed, because each one costs
     money and belongs to the accepted card of the item.
     """
-    outcome = texts.generate_outcome(profile, writer, gate=gate, rng=rng)
+    prompt = None if card is None else card.body.strip()
+    effective_gate = gate
+    if card is not None and isinstance(gate, jade.CardGate):
+        effective_gate = gate.with_rules(card.body.strip())
+    outcome = texts.generate_outcome(
+        profile,
+        writer,
+        gate=effective_gate,
+        rng=rng,
+        prompt=prompt,
+    )
     if item.producer != production.SCRIPT_PRODUCER:
         return outcome
     used_titles = _saved_titles(run_dir)
@@ -269,7 +342,13 @@ def _generate_card(
         if not title or title not in used_titles:
             return replace(outcome, attempts=total)
         logger.bind(profile=profile.name, title=title).warning("Заголовок повторился — ещё текст")
-        outcome = texts.generate_outcome(profile, writer, gate=gate, rng=rng)
+        outcome = texts.generate_outcome(
+            profile,
+            writer,
+            gate=effective_gate,
+            rng=rng,
+            prompt=prompt,
+        )
         total += outcome.attempts
     return replace(outcome, attempts=total)
 
@@ -298,7 +377,7 @@ def _provenance(
         text_json=texts.overlay_json(outcome.overlay),
         writer_model=profile.text_model or settings.model,
         judge_model=judge_model,
-        prompt_sha256=_sha256(text_prompt(profile)),
+        prompt_sha256=_sha256(outcome.prompt_text or text_prompt(profile)),
         rubric_sha256=rubric_sha256,
         verdict_score=None if verdict is None else verdict.score,
         verdict_scores={} if verdict is None else dict(verdict.scores),

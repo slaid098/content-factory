@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from loguru import logger
@@ -29,6 +31,7 @@ from content_factory.schemas.generator.jade import (
 )
 from content_factory.schemas.generator.text import TextWriter
 from content_factory.services.generator.profiles import text_prompt
+from content_factory.utils.prompt_library import read_library_role
 
 _MAX_CRITERION = 10
 _JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
@@ -69,24 +72,55 @@ format до 5–6 только при сломанной структуре: н�
 def rubric_text(profile: Any) -> str:
     """Return the rubric the judge sends for this profile.
 
-    A profile with its own rubric file uses that text; every other profile
+    A QA card of ``prompts.yaml`` overrides the file-based sources. Otherwise
+    a profile with its own rubric file uses that text; every other profile
     gets the built-in rubric. The provenance step hashes exactly this text,
     so the helper is public next to the judge that sends it.
     """
+    directory = getattr(profile, "dir", None)
+    if isinstance(directory, Path):
+        cards = read_library_role(directory, "qa")
+        if cards:
+            return cards[0].body.strip()
     settings: JadeSettings | None = profile.jade
     if settings is None:
         return _RUBRIC
     return settings.rubric or _RUBRIC
 
 
-def judge_card(profile: Any, overlay: Any, judge: TextWriter) -> JadeVerdict:
+@dataclass(frozen=True, slots=True)
+class CardGate:
+    """Judge gate bound to a profile and, when chosen, a text card body."""
+
+    profile: Any
+    judge: TextWriter
+    rules: str | None = None
+
+    def with_rules(self, rules: str) -> CardGate:
+        """Return a gate that judges against the chosen text card rules."""
+        return replace(self, rules=rules)
+
+    def __call__(self, overlay: Any) -> JadeVerdict:
+        """Score one candidate card of the bound profile and text card."""
+        return judge_card(self.profile, overlay, self.judge, rules=self.rules)
+
+
+def judge_card(
+    profile: Any,
+    overlay: Any,
+    judge: TextWriter,
+    *,
+    rules: str | None = None,
+) -> JadeVerdict:
     """Ask the judge model to score one card against the profile rules.
 
     Args:
-        profile: Loaded profile whose ``text_prompt.txt`` defines the format
-            and whose ``jade`` settings define the rubric, floors and score.
+        profile: Loaded profile whose text card defines the format and whose
+            ``jade`` settings define the rubric, floors and score.
         overlay: Parsed card of one video.
         judge: Text model port used as the independent judge.
+        rules: Body of the selected text card; ``None`` keeps the primary
+            text card of the profile.
 
     Returns:
         Parsed verdict of the judge.
@@ -94,13 +128,14 @@ def judge_card(profile: Any, overlay: Any, judge: TextWriter) -> JadeVerdict:
     Raises:
         TextError: The judge is unavailable or returned an unusable verdict.
     """
-    raw = judge.write(rubric_text(profile), _card_message(text_prompt(profile), overlay))
+    rules_text = text_prompt(profile) if rules is None else rules
+    raw = judge.write(rubric_text(profile), _card_message(rules_text, overlay))
     verdict = parse_verdict(raw, profile.jade)
     logger.bind(score=verdict.score, failed=verdict.failed).info("Jade: вердикт получен")
     return verdict
 
 
-def card_gate(profile: Any, judge: TextWriter) -> Callable[[Any], JadeVerdict]:
+def card_gate(profile: Any, judge: TextWriter) -> CardGate:
     """Bind the judge and the profile rules into a gate for ``generate_overlay``.
 
     Args:
@@ -108,14 +143,10 @@ def card_gate(profile: Any, judge: TextWriter) -> Callable[[Any], JadeVerdict]:
         judge: Text model port used as the independent judge.
 
     Returns:
-        Callable that scores one parsed card.
+        Callable that scores one parsed card and can be bound to a chosen
+        text card with :meth:`CardGate.with_rules`.
     """
-
-    def gate(overlay: Any) -> JadeVerdict:
-        """Score one candidate card of the bound profile."""
-        return judge_card(profile, overlay, judge)
-
-    return gate
+    return CardGate(profile=profile, judge=judge)
 
 
 def parse_verdict(raw: str, settings: JadeSettings | None = None) -> JadeVerdict:
