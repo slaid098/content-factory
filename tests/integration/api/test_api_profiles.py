@@ -787,7 +787,9 @@ def test_profile_with_audio_dir_loads_detail_prompts_and_preview(
 
     assert detail.status_code == 200
     body = detail.json()
-    assert body["id"] == "psychology/profile_9"
+    assert body["id"] == "profile_9"
+    assert body["canonical_id"] == "profile_9"
+    assert body["legacy_id"] == "psychology/profile_9"
     assert body["settings"]["video"]["audio_tracks"] == 1
     assert prompts.status_code == 200
     assert prompts.json()["template"]["filename"] == "prompt_template.txt"
