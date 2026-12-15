@@ -632,8 +632,8 @@ def _profile_info(profile: Any, context: PipelineContext) -> Any:
     from content_factory.services.profiles import get_profile
 
     name = str(getattr(profile, "name", "")).strip()
-    if not name or "/" not in name:
-        raise UniqPermanentError(f"неизвестный profile uniq: {name!r}")
+    if not name:
+        raise UniqPermanentError("неизвестный profile uniq: пустое имя")
     try:
         info = get_profile(context.data_dir, name)
     except ProfileError as ex:

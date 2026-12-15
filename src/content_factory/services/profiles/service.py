@@ -31,10 +31,13 @@ from content_factory.schemas.profiles.registry import (
 )
 from content_factory.schemas.steps.settings import (
     EMPTY_STATE,
+    StepName,
     StepSettings,
     StepState,
+    default_settings,
 )
 from content_factory.services.generator import load_profile, load_uniq_profile
+from content_factory.services.production import metadata as production_metadata
 from content_factory.services.profiles.preview import profile_preview
 from content_factory.services.profiles.prompts import (
     read_profile_prompts,
@@ -237,8 +240,19 @@ def get_profile_detail(
         uniq_output_dir or output_dir,
     )
     loaded = _load_profile(info, data_dir)
+    step_map = _profile_step_map(info, data_dir, global_config)
+    stages = production_metadata.profile_pipeline(
+        info, loaded, step_map, global_config=global_config
+    )
+    blocks = tuple(info.pipeline)
+    base = view.model_dump()
+    base.pop("pipeline", None)
     return ProfileDetailResponse(
-        **view.model_dump(),
+        **base,
+        pipeline=blocks,
+        pipeline_blocks=blocks,
+        stages=stages,
+        pipeline_stages=stages,
         production=_production(loaded),
         settings=_settings(loaded, info),
     )
@@ -311,6 +325,30 @@ def preview_for_profile(data_dir: Path, profile_id: str) -> ProfilePreview | Non
         ProfilePreviewError: ffprobe or ffmpeg cannot build the video preview.
     """
     return profile_preview(data_dir, get_profile(data_dir, profile_id))
+
+
+def _profile_step_map(
+    info: ProfileInfo,
+    data_dir: Path,
+    global_config: GeneratorConfig,
+) -> dict[StepName, StepSettings]:
+    """Return effective settings of every step of one profile."""
+    defaults = {
+        step: default_settings(info.id, step, global_config) for step in profile_steps(info)
+    }
+    try:
+        connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    except (OSError, DatabaseError):
+        return defaults
+    try:
+        return {
+            step: read_step_settings(connection, info.id, step, global_config)
+            for step in profile_steps(info)
+        }
+    except DatabaseError:
+        return defaults
+    finally:
+        connection.close()
 
 
 def _load_profile(info: ProfileInfo, data_dir: Path) -> object:

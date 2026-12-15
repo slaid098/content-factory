@@ -25,7 +25,7 @@ from content_factory.exceptions.errors import ProfileStorageError, ProfileValida
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.database.port import Connection
-from content_factory.schemas.profiles.registry import PipelineBlock
+from content_factory.schemas.profiles.registry import PipelineBlock, ProfileInfo
 from content_factory.schemas.steps.api import StepView
 from content_factory.schemas.steps.settings import (
     StepMode,
@@ -121,19 +121,19 @@ def pause_step(
     try:
         updated = pause(
             connection,
-            profile_id,
+            profile.id,
             step,
             reason,
             config=config,
             now=moment,
         )
-        state = get_state(connection, profile_id, step)
+        state = get_state(connection, profile.id, step)
     except DatabaseError as ex:
         log_storage_failure(ex, "остановить", subject="настройки шага")
         raise ProfileStorageError("не удалось остановить шаг") from ex
     finally:
         connection.close()
-    return _view(updated, state)
+    return _view(updated, state, profile.public_id)
 
 
 def set_mode(
@@ -263,7 +263,7 @@ def update_step_mode(
         ProfileStorageError: The settings cannot be written.
     """
     moment = now or datetime.now(UTC)
-    _require_applicable(data_dir, profile_id, step)
+    profile = _require_applicable(data_dir, profile_id, step)
     try:
         connection = connect(data_dir / DB_DIR / DB_FILENAME)
     except (OSError, DatabaseError) as ex:
@@ -272,20 +272,20 @@ def update_step_mode(
     try:
         updated = set_mode(
             connection,
-            profile_id,
+            profile.id,
             step,
             mode,
             config=config,
             now=moment,
             target=target,
         )
-        state = get_state(connection, profile_id, step)
+        state = get_state(connection, profile.id, step)
     except DatabaseError as ex:
         log_storage_failure(ex, "сохранить", subject="настройки шагов")
         raise ProfileStorageError("не удалось сохранить настройки шага") from ex
     finally:
         connection.close()
-    return _view(updated, state)
+    return _view(updated, state, profile.public_id)
 
 
 def update_profile_mode(
@@ -333,7 +333,7 @@ def update_profile_mode(
         raise ProfileStorageError("не удалось сохранить режим профиля") from ex
     try:
         current_settings = {
-            step: read_settings(connection, profile_id, step, config) for step in steps
+            step: read_settings(connection, profile.id, step, config) for step in steps
         }
         updated_settings = {
             step: replace(
@@ -348,7 +348,7 @@ def update_profile_mode(
         views: list[StepView] = []
         for step, updated in updated_settings.items():
             upsert_settings(connection, updated, moment.isoformat())
-            views.append(_view(updated, get_state(connection, profile_id, step)))
+            views.append(_view(updated, get_state(connection, profile.id, step), profile.public_id))
         connection.commit()
     except DatabaseError as ex:
         with contextlib.suppress(DatabaseError):
@@ -365,8 +365,8 @@ def _pipeline_steps(pipeline: tuple[PipelineBlock, ...]) -> tuple[StepName, ...]
     return tuple(step for step in StepName if is_applicable(step, pipeline))
 
 
-def _require_applicable(data_dir: Path, profile_id: str, step: StepName) -> None:
-    """Reject a step the profile pipeline does not declare.
+def _require_applicable(data_dir: Path, profile_id: str, step: StepName) -> ProfileInfo:
+    """Validate the profile and step and return the resolved profile.
 
     Raises:
         ProfileError: The profile is missing or malformed, or its pipeline
@@ -375,12 +375,17 @@ def _require_applicable(data_dir: Path, profile_id: str, step: StepName) -> None
     profile = get_profile(data_dir, profile_id)
     if not is_applicable(step, profile.pipeline):
         raise ProfileError(f"шаг {step.value!r} не входит в pipeline профиля {profile_id}")
+    return profile
 
 
-def _view(settings: StepSettings, state: StepState) -> StepView:
+def _view(
+    settings: StepSettings,
+    state: StepState,
+    profile_id: str | None = None,
+) -> StepView:
     """Build the API view of one profile and step."""
     return StepView(
-        profile_id=settings.profile_id,
+        profile_id=profile_id or settings.profile_id,
         step=settings.step,
         mode=settings.mode,
         target=settings.target,

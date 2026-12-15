@@ -49,7 +49,7 @@ from content_factory.services.generator import (
 from content_factory.services.profiles.registry import (
     get_profile,
     index_profile,
-    is_safe_profile_id,
+    is_storage_profile_id,
 )
 from content_factory.utils.profiles import (
     read_profile_delivery,
@@ -463,7 +463,7 @@ def _safe_parts(profile_id: str) -> tuple[str, str]:
         ProfileValidationError: The id escapes the profiles root or names the
             shared asset directory.
     """
-    if not is_safe_profile_id(profile_id):
+    if not is_storage_profile_id(profile_id):
         raise ProfileValidationError(f"небезопасный id профиля: {profile_id!r}")
     category, name = profile_id.split("/", 1)
     if category == _SHARED_DIR or name == _SHARED_DIR:

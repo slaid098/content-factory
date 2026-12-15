@@ -140,17 +140,17 @@ def test_list_returns_every_profile_with_defaults(data_dir: Path) -> None:
     assert response.status_code == 200
     assert response.json() == {
         "steps": [
-            _view("auto/profile_2"),
-            _queue_view("auto/profile_2", "text"),
-            _queue_view("auto/profile_2", "assembly"),
+            _view("profile_2"),
+            _queue_view("profile_2", "text"),
+            _queue_view("profile_2", "assembly"),
             {
-                **_view("dating/profile_1"),
+                **_view("profile_1"),
                 "mode": "auto",
                 "target": 5,
                 "refill_at": 1,
             },
-            _queue_view("dating/profile_1", "text"),
-            _queue_view("dating/profile_1", "assembly"),
+            _queue_view("profile_1", "text"),
+            _queue_view("profile_1", "assembly"),
         ]
     }
 
@@ -188,8 +188,8 @@ def test_put_switches_only_the_selected_uniq_profile(data_dir: Path) -> None:
     modes = {
         (item["profile_id"], item["step"]): item["mode"] for item in _get(_client()).json()["steps"]
     }
-    assert modes["uniq/shorts_ru", "uniq"] == "auto"
-    assert modes["uniq/shorts_en", "uniq"] == "manual"
+    assert modes["profile_1", "uniq"] == "auto"
+    assert modes["profile_2", "uniq"] == "manual"
 
 
 def test_put_uniq_auto_requires_a_positive_effective_target(data_dir: Path) -> None:
@@ -283,9 +283,9 @@ def test_put_profile_mode_switches_every_pipeline_step(data_dir: Path) -> None:
     modes = {
         (item["profile_id"], item["step"]): item["mode"] for item in _get(_client()).json()["steps"]
     }
-    assert modes["dating/profile_1", "generation"] == "auto"
-    assert modes["dating/profile_1", "text"] == "auto"
-    assert modes["dating/profile_1", "assembly"] == "auto"
+    assert modes["profile_1", "generation"] == "auto"
+    assert modes["profile_1", "text"] == "auto"
+    assert modes["profile_1", "assembly"] == "auto"
 
 
 def test_put_profile_mode_auto_for_uniq_requires_a_positive_target(data_dir: Path) -> None:

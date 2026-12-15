@@ -39,7 +39,7 @@ from content_factory.schemas.profiles.registry import PipelineBlock, ProductionM
 from content_factory.services import production
 from content_factory.services.generator import choose_run_id, parse_names, validate_count
 from content_factory.services.production import ProducerRegistry, UniqShadowProducer
-from content_factory.services.profiles import list_profiles
+from content_factory.services.profiles import list_profiles, resolve_profile_name
 
 _LAYER = Layer("uniq", "uniq", (), ArtifactKind.VIDEO)
 
@@ -174,14 +174,7 @@ def _load_profiles(data_dir: Path, value: str) -> tuple[_ShadowProfile, ...]:
     profiles = list_profiles(data_dir)
     resolved: list[_ShadowProfile] = []
     for name in names:
-        matches = [
-            profile for profile in profiles if profile.id == name or profile.id.endswith(f"/{name}")
-        ]
-        if not matches:
-            raise ProfileError(f"профиль не найден: {name}")
-        if len(matches) > 1:
-            raise ProfileError(f"имя профиля неоднозначно, укажите категорию: {name}")
-        profile = matches[0]
+        profile = resolve_profile_name(profiles, name)
         if (
             profile.profile_type is not ProfileType.SHORTS
             or profile.method is not ProductionMethod.UNIQUEIZATION

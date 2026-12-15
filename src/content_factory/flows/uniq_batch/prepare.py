@@ -37,7 +37,11 @@ from content_factory.schemas.profiles.registry import (
 )
 from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings
 from content_factory.services.generator import parse_names, profile_slug
-from content_factory.services.profiles import list_profiles, title_policy
+from content_factory.services.profiles import (
+    list_profiles,
+    resolve_profile_name,
+    title_policy,
+)
 from content_factory.services.steps import pause_step
 
 if TYPE_CHECKING:
@@ -200,14 +204,7 @@ def _adapt(profile: ProfileInfo) -> _UniqProfile:
 
 def _resolve_profile(profiles: Sequence[ProfileInfo], name: str) -> ProfileInfo:
     """Return the registry profile named by a full or short id."""
-    matches = [
-        profile for profile in profiles if profile.id == name or profile.id.endswith(f"/{name}")
-    ]
-    if not matches:
-        raise ProfileError(f"профиль не найден: {name}")
-    if len(matches) > 1:
-        raise ProfileError(f"имя профиля неоднозначно, укажите категорию: {name}")
-    profile = matches[0]
+    profile = resolve_profile_name(profiles, name)
     if not is_uniq_profile(profile):
         raise ProfileError(
             f"профиль {profile.id} не участвует в уникализации: "

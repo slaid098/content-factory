@@ -956,10 +956,12 @@ def test_profile_registry_migration_upgrades_a_populated_database(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A populated 0025 database keeps its rows and records 0026."""
+    """A populated 0025 database keeps its rows and records 0026 and 0027."""
     db_path = tmp_path / "db" / "db.sqlite3"
     before_0026 = tuple(
-        name for name in runner.MIGRATION_MODULES if not name.endswith("0026_profile_registry")
+        name
+        for name in runner.MIGRATION_MODULES
+        if not name.endswith(("0026_profile_registry", "0027_profile_identity"))
     )
     monkeypatch.setattr(runner, "MIGRATION_MODULES", before_0026)
     connection_module._ready.clear()
@@ -982,8 +984,8 @@ def test_profile_registry_migration_upgrades_a_populated_database(
         monkeypatch.undo()
         applied = runner.apply_migrations(connection, db_path=db_path)
 
-        assert applied == ("0026",)
-        assert applied_versions(connection)[-1] == "0026"
+        assert applied == ("0026", "0027")
+        assert applied_versions(connection)[-1] == "0027"
         assert connection.has_table("themes")
         assert connection.has_table("languages")
         assert connection.has_table("profiles")

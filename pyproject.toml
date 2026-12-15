@@ -374,6 +374,11 @@ check_id = "dead_module"
 path = "src/content_factory/db/migrations/0026_profile_registry.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
 
+[[tool.audit.ignore]]
+check_id = "dead_module"
+path = "src/content_factory/db/migrations/0027_profile_identity.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
 # Producer теневого прогона — адаптер внешнего движка, как и UniqProducer:
 # источники и публикация идут через db-порт (connection/sources), ORM-моделей
 # в капсуле нет. Вынести доступ в отдельный repository ради проверки значило
@@ -700,3 +705,30 @@ reason = "миграция подключается по строке из MIGRA
 check_id = "dead_module"
 path = "src/content_factory/db/migrations/0018_stock_uniqueization.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
+# Реестр контрактов профиля читает фактические значения владельцев (generator,
+# titles, config, prefect.yaml), чтобы не держать вторую копию констант (#313).
+[[tool.audit.ignore]]
+check_id = "capsule_door"
+path = "src/content_factory/services/production/metadata.py"
+reason = "реестр контрактов читает значения модулей generator/titles без второй копии констант (#313)"
+
+# Detail профиля отдаёт заказанный pipeline из registry-контракта production;
+# импорт только read-only метаданных, не вызов production-пайплайна.
+[[tool.audit.ignore]]
+check_id = "capsule_door"
+path = "src/content_factory/services/profiles/service.py"
+reason = "detail профиля читает read-only pipeline из реестра контрактов production (#313)"
+
+# Read-only обзор настроек собирает метаданные stages/checks/settings из
+# production-реестра и читает languages/step_settings через db.connection без
+# записи и без ORM; при отсутствии БД файл не создаётся.
+[[tool.audit.ignore]]
+check_id = "capsule_door"
+path = "src/content_factory/services/settings/overview.py"
+reason = "read-only обзор собирает метаданные контракта из production (#313)"
+
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/settings/overview.py"
+reason = "read-only чтение languages/step_settings через db.connection без записи и ORM; БД не создаётся (#313)"

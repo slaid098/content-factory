@@ -151,7 +151,7 @@ def test_list_profile_views_filters_by_language(tmp_path: Path) -> None:
         language="de",
     )
 
-    assert [view.id for view in views] == ["auto/profile_3", "dating/profile_1"]
+    assert [view.id for view in views] == ["profile_3", "profile_1"]
     assert all(view.language_label == "Немецкий" for view in views)
 
 
@@ -167,7 +167,7 @@ def test_list_profile_views_filters_by_niche(tmp_path: Path) -> None:
         niche="dating",
     )
 
-    assert [view.id for view in views] == ["auto/profile_3", "dating/profile_1"]
+    assert [view.id for view in views] == ["profile_3", "profile_1"]
 
 
 def test_list_profile_views_combines_language_and_niche(tmp_path: Path) -> None:
@@ -183,7 +183,7 @@ def test_list_profile_views_combines_language_and_niche(tmp_path: Path) -> None:
         niche="dating",
     )
 
-    assert [view.id for view in views] == ["dating/profile_1"]
+    assert [view.id for view in views] == ["profile_1"]
 
 
 def test_list_profile_views_returns_empty_for_an_unknown_language(tmp_path: Path) -> None:
@@ -225,7 +225,7 @@ def test_list_profile_views_counts_stock_only_for_matching_profiles(
         language="de",
     )
 
-    assert [view.id for view in views] == ["dating/profile_1"]
+    assert [view.id for view in views] == ["profile_1"]
     assert counted and set(counted) == {"dating/profile_1"}
 
 
@@ -255,7 +255,7 @@ def test_list_profiles_response_counts_stock_only_for_matching_profiles(
         language="de",
     )
 
-    assert [profile.id for profile in response.profiles] == ["dating/profile_1"]
+    assert [profile.id for profile in response.profiles] == ["profile_1"]
     assert counted and set(counted) == {"dating/profile_1"}
     assert response.total == 2
 
@@ -273,7 +273,7 @@ def test_list_profiles_response_counts_before_filter(tmp_path: Path) -> None:
         niche="dating",
     )
 
-    assert [profile.id for profile in response.profiles] == ["dating/profile_1"]
+    assert [profile.id for profile in response.profiles] == ["profile_1"]
     assert response.total == 3
     assert response.niches == ("dating", "overlay")
     assert [(option.code, option.label) for option in response.languages] == [
@@ -348,7 +348,7 @@ def test_list_profile_views_without_looks_yaml_reports_no_cards(tmp_path: Path) 
         global_config=_GLOBAL,
     )
 
-    assert [view.id for view in views] == ["dating/profile_1"]
+    assert [view.id for view in views] == ["profile_1"]
     assert views[0].cards is None
 
 
@@ -365,7 +365,7 @@ def test_list_profile_views_keeps_a_profile_with_broken_looks_yaml(
         global_config=_GLOBAL,
     )
 
-    assert [view.id for view in views] == ["dating/profile_1"]
+    assert [view.id for view in views] == ["profile_1"]
     assert views[0].cards is None
     assert any(
         record["level"].name == "WARNING" and "looks.yaml" in record["message"]

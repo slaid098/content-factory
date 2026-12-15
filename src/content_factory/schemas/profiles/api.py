@@ -10,6 +10,10 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 from content_factory.constants import LANGUAGE_CODE_RE, NICHE_CODE_RE
 from content_factory.schemas.generator.run import RunStatus
 from content_factory.schemas.profiles.delivery import TitleMode
+from content_factory.schemas.profiles.pipeline import (
+    PipelineCheckContract,
+    PipelineStageContract,
+)
 from content_factory.schemas.profiles.registry import PipelineBlock, ProductionMethod, ProfileType
 from content_factory.schemas.steps.settings import StepMode
 
@@ -48,12 +52,14 @@ class LanguageOption(BaseModel):
     label: str
 
 
-class ProfileResponse(BaseModel):
-    """One profile with its type, method, pipeline, stock and step settings."""
+class ProfileBaseResponse(BaseModel):
+    """Shared safe fields of a profile list row and a profile detail."""
 
     model_config = ConfigDict(frozen=True)
 
     id: str
+    canonical_id: str = ""
+    legacy_id: str = ""
     category: str
     name: str
     language: str
@@ -65,7 +71,6 @@ class ProfileResponse(BaseModel):
     cards: int | None = Field(default=None, ge=0)
     profile_type: ProfileType
     method: ProductionMethod
-    pipeline: tuple[PipelineBlock, ...]
     width: int | None = Field(default=None, ge=0)
     height: int | None = Field(default=None, ge=0)
     audio: bool
@@ -77,6 +82,12 @@ class ProfileResponse(BaseModel):
     trip_reason: str | None = None
     preview_url: str
     last_run: ProfileLastRun | None
+
+
+class ProfileResponse(ProfileBaseResponse):
+    """One profile with its type, method, pipeline blocks, stock and settings."""
+
+    pipeline: tuple[PipelineBlock, ...]
 
 
 class ProfilesResponse(BaseModel):
@@ -203,9 +214,19 @@ class ProfileSettings(BaseModel):
     delivery: ProfileDeliverySettings
 
 
-class ProfileDetailResponse(ProfileResponse):
-    """One profile with its recipe and safe settings."""
+class ProfileDetailResponse(ProfileBaseResponse):
+    """One profile with its pipeline blocks, stage metadata and safe settings.
 
+    ``pipeline`` keeps the string block list expected by the existing frontend;
+    ``pipeline_blocks`` mirrors it for clients that name the blocks explicitly.
+    Ordered stage contracts with checks stay available in ``stages`` and the
+    ``pipeline_stages`` alias.
+    """
+
+    pipeline: tuple[PipelineBlock, ...]
+    pipeline_blocks: tuple[PipelineBlock, ...] = ()
+    stages: tuple[PipelineStageContract, ...]
+    pipeline_stages: tuple[PipelineStageContract, ...] = ()
     production: tuple[ProductionStep, ...]
     settings: ProfileSettings
 
@@ -375,12 +396,15 @@ class ProfileUpdateRequest(BaseModel):
 
 __all__ = [
     "LanguageOption",
+    "PipelineCheckContract",
+    "PipelineStageContract",
     "ProductionCheck",
     "ProductionStep",
     "ProfileCreateDelivery",
     "ProfileCreateRequest",
     "ProfileCreateTitle",
     "ProfileDeliverySettings",
+    "ProfileBaseResponse",
     "ProfileDetailResponse",
     "ProfileLastRun",
     "ProfileOverlayStyle",

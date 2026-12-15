@@ -156,7 +156,9 @@ def test_create_generation_profile_returns_201_and_derived_recipe(data_dir: Path
 
     assert response.status_code == 201
     body = response.json()
-    assert body["id"] == _GENERATION_ID
+    assert body["id"] == "profile_1"
+    assert body["canonical_id"] == "profile_1"
+    assert body["legacy_id"] == _GENERATION_ID
     assert body["category"] == "psychology"
     assert body["name"] == "profile_new"
     assert body["theme"] == "psychology"
@@ -221,13 +223,13 @@ def test_created_profile_appears_in_filters_without_stock(data_dir: Path) -> Non
     assert created.json()["stock"] == 0
     assert listing.status_code == 200
     body = listing.json()
-    assert [item["id"] for item in body["profiles"]] == ["fashion/profile_new"]
+    assert [item["id"] for item in body["profiles"]] == ["profile_1"]
     assert body["profiles"][0]["theme"] == "fashion"
     assert body["profiles"][0]["stock"] == 0
     assert body["niches"] == ["fashion"]
     assert [language["code"] for language in body["languages"]] == ["ru"]
     assert filtered.status_code == 200
-    assert [item["id"] for item in filtered.json()["profiles"]] == ["fashion/profile_new"]
+    assert [item["id"] for item in filtered.json()["profiles"]] == ["profile_1"]
 
 
 def test_create_defaults_to_none_title_policy(data_dir: Path) -> None:
@@ -310,8 +312,8 @@ def test_create_several_uniqueization_profiles(data_dir: Path) -> None:
     assert first.json()["pipeline"] == ["uniq", "qc", "assembly"]
     listing = client.get(_PREFIX, headers=_headers())
     assert [item["id"] for item in listing.json()["profiles"]] == [
-        "uniq/first",
-        "uniq/second",
+        "profile_1",
+        "profile_2",
     ]
     for name in ("first", "second"):
         assert client.get(f"{_PREFIX}/uniq/{name}", headers=_headers()).status_code == 200

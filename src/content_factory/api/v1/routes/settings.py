@@ -8,6 +8,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Response, status
 from loguru import logger
+from pydantic import ValidationError
 
 from content_factory.api.v1.routes.content import require_delivery_token
 from content_factory.config.settings import Settings, load_generator_settings
@@ -28,6 +29,7 @@ from content_factory.schemas.settings.api import (
     SettingsApplyResponse,
     SettingsPreviewResponse,
 )
+from content_factory.schemas.settings.overview import SettingsOverviewResponse
 from content_factory.schemas.settings.registry import (
     LanguageCatalogItem,
     LanguageCatalogResponse,
@@ -49,7 +51,12 @@ from content_factory.services.catalog import (
     list_themes,
     update_language,
 )
-from content_factory.services.settings import apply_settings, preview_settings, read_settings
+from content_factory.services.settings import (
+    apply_settings,
+    preview_settings,
+    read_settings,
+)
+from content_factory.services.settings import read_only_settings as read_settings_overview
 
 settings_router = APIRouter()
 
@@ -124,6 +131,42 @@ def get_generator_settings(
         safety_frame_attempts=generator.safety_frame_attempts,
         model=generator.model,
     )
+
+
+@settings_router.get(
+    "/content/settings/readonly",
+    response_model=SettingsOverviewResponse,
+    responses=_READ_RESPONSES,
+)
+def get_readonly_settings(
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> SettingsOverviewResponse:
+    """Return the safe read-only values from config, env, DB and Prefect."""
+    return _overview(settings.data_dir)
+
+
+@settings_router.get(
+    "/content/settings/overview",
+    response_model=SettingsOverviewResponse,
+    responses=_READ_RESPONSES,
+)
+def get_settings_overview(
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> SettingsOverviewResponse:
+    """Alias of the read-only safe settings overview."""
+    return _overview(settings.data_dir)
+
+
+def _overview(data_dir: FilePath) -> SettingsOverviewResponse:
+    """Build the safe overview and map failures without leaking values."""
+    try:
+        return read_settings_overview(data_dir)
+    except (ConfigError, ValidationError) as ex:
+        logger.bind(error_type=type(ex).__name__).error("Не удалось прочитать обзор настроек")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="settings unavailable",
+        ) from ex
 
 
 @settings_router.post(

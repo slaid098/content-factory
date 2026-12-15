@@ -902,6 +902,27 @@ def test_delivery_rejects_query_with_profile(data_dir: Path, path: str) -> None:
     assert response.status_code == 422
 
 
+def test_delivery_by_canonical_profile_id_resolves_its_stock(data_dir: Path) -> None:
+    add_profile(data_dir, "dating", "profile_1")
+    first_hash = "dating_profile_1_run_001"
+    first = add_profile_video(
+        data_dir,
+        "dating",
+        "profile_1",
+        filename=f"{first_hash}.mp4",
+        data=b"first",
+    )
+    add_title(data_dir / "db" / "db.sqlite3", first_hash, "Первое")
+
+    response = _post(_client(), language=None, profile="profile_1")
+
+    assert response.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert archive.namelist() == ["001.mp4", "001.json"]
+        assert archive.read("001.mp4") == b"first"
+    assert not first.exists()
+
+
 def test_delivery_by_profile_returns_only_its_files(data_dir: Path) -> None:
     add_profile(data_dir, "dating", "profile_1")
     add_profile(data_dir, "dating", "profile_2")

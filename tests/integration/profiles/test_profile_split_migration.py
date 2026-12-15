@@ -206,6 +206,25 @@ def test_committed_mapping_is_explicit() -> None:
     assert uniq.language == "ru"
 
 
+@pytest.mark.parametrize("target", ["profile", "uniq", "split"])
+def test_flat_canonical_profile_id_in_mapping_is_rejected(
+    tmp_path: Path,
+    target: str,
+) -> None:
+    path = _mapping(tmp_path, split_target="dating/profile_1_posts")
+    payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if target == "profile":
+        payload["profiles"][0]["profile_id"] = "profile_1"
+    elif target == "uniq":
+        payload["uniq"][0]["profile_id"] = "profile_1"
+    else:
+        payload["profiles"][0]["split"]["profile_id"] = "profile_1"
+    path.write_text(yaml.safe_dump(payload, allow_unicode=True), encoding="utf-8")
+
+    with pytest.raises(ProfileSplitError, match="недопустимый profile_id"):
+        load_mapping(path)
+
+
 def test_committed_mapping_plans_script_psychology_without_blockers(tmp_path: Path) -> None:
     data_dir = _fixture(tmp_path)
     mapping = load_mapping(_ROOT / "scripts" / "profile_split.yaml")

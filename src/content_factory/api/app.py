@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from content_factory.api.device_gate import DeviceGateMiddleware
 from content_factory.api.device_join import join_router
+from content_factory.api.path_compat import ProfilePathCompatMiddleware
 from content_factory.api.ui_page import UI_DIR, ui_router
 from content_factory.api.v1.routes.content import content_router
 from content_factory.api.v1.routes.profiles import profiles_router
@@ -50,6 +51,7 @@ def create_app() -> FastAPI:
     """Build the FastAPI application."""
     app = FastAPI(title="content-factory", version="0.1.0", lifespan=_lifespan)
     app.add_middleware(DeviceGateMiddleware)
+    app.add_middleware(ProfilePathCompatMiddleware)
     app.include_router(version_router)
     app.include_router(stock_router, prefix="/api/v1", tags=["stock"])
     app.include_router(content_router, prefix="/api/v1", tags=["content"])

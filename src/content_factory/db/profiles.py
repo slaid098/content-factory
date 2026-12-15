@@ -24,6 +24,7 @@ from content_factory.schemas.profiles.registry import (
     ProfileType,
     RegistryProfile,
     ThemeEntry,
+    allocate_canonical_id,
 )
 
 if TYPE_CHECKING:
@@ -49,21 +50,51 @@ ON CONFLICT(code) DO NOTHING
 _UPDATE_LANGUAGE = "UPDATE languages SET stock_target = ?, updated_at = ? WHERE code = ?"
 _DELETE_LANGUAGE = "DELETE FROM languages WHERE code = ?"
 
-_SELECT_PROFILES = """
-SELECT profile_id, name, language, theme, profile_type, method, pipeline, deliverable
+_PROFILE_COLUMNS = (
+    "profile_id, name, language, theme, profile_type, method, pipeline, deliverable, canonical_id"
+)
+_SELECT_PROFILES = f"""
+SELECT {_PROFILE_COLUMNS}
 FROM profiles
 ORDER BY profile_id
 """
-_SELECT_PROFILE = """
-SELECT profile_id, name, language, theme, profile_type, method, pipeline, deliverable
+_SELECT_PROFILE = f"""
+SELECT {_PROFILE_COLUMNS}
 FROM profiles
 WHERE profile_id = ?
 """
+_SELECT_PROFILE_BY_CANONICAL = f"""
+SELECT {_PROFILE_COLUMNS}
+FROM profiles
+WHERE canonical_id = ?
+"""
+_SELECT_PROFILE_BY_ALIAS = """
+SELECT p.profile_id, p.name, p.language, p.theme, p.profile_type, p.method,
+       p.pipeline, p.deliverable, p.canonical_id
+FROM profiles p
+JOIN profile_aliases a ON a.profile_id = p.profile_id
+WHERE a.alias = ?
+"""
+_SELECT_CANONICAL_IDS = """
+SELECT canonical_id FROM profiles
+WHERE canonical_id IS NOT NULL AND canonical_id <> ''
+"""
+_INSERT_ALIAS = """
+INSERT INTO profile_aliases (alias, profile_id)
+VALUES (?, ?)
+ON CONFLICT(alias) DO NOTHING
+"""
+_SELECT_ALIASES = """
+SELECT alias FROM profile_aliases
+WHERE profile_id = ?
+ORDER BY alias
+"""
+_DELETE_ALIASES = "DELETE FROM profile_aliases WHERE profile_id = ?"
 _UPSERT_PROFILE = """
 INSERT INTO profiles (
     profile_id, name, language, theme, profile_type, method, pipeline,
-    deliverable, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    deliverable, canonical_id, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(profile_id) DO UPDATE SET
     name = excluded.name,
     language = excluded.language,
@@ -72,6 +103,7 @@ ON CONFLICT(profile_id) DO UPDATE SET
     method = excluded.method,
     pipeline = excluded.pipeline,
     deliverable = excluded.deliverable,
+    canonical_id = excluded.canonical_id,
     updated_at = excluded.updated_at
 """
 _DELETE_PROFILE = "DELETE FROM profiles WHERE profile_id = ?"
@@ -188,13 +220,45 @@ def list_registry_profiles(
 
 
 def get_registry_profile(connection: Connection, profile_id: str) -> RegistryProfile | None:
-    """Return one registry profile, or ``None`` when it is not registered."""
+    """Return one registry profile by storage id, canonical id or alias."""
     row = connection.execute(_SELECT_PROFILE, (profile_id,)).fetchone()
+    if row is None:
+        row = connection.execute(_SELECT_PROFILE_BY_CANONICAL, (profile_id,)).fetchone()
+    if row is None:
+        row = connection.execute(_SELECT_PROFILE_BY_ALIAS, (profile_id,)).fetchone()
     return None if row is None else _registry_profile(row)
 
 
-def upsert_registry_profile(connection: Connection, profile: RegistryProfile) -> None:
-    """Insert or refresh one profile row, deriving ``deliverable`` from method."""
+def resolve_registry_profile_id(connection: Connection, profile_id: str) -> str | None:
+    """Return the storage profile id of a storage id, canonical id or alias."""
+    row = get_registry_profile(connection, profile_id)
+    return None if row is None else row.profile_id
+
+
+def list_profile_aliases(connection: Connection, profile_id: str) -> tuple[str, ...]:
+    """Return every legacy alias of one stored profile id."""
+    rows = connection.execute(_SELECT_ALIASES, (profile_id,)).fetchall()
+    return tuple(str(row["alias"]) for row in rows)
+
+
+def upsert_registry_profile(connection: Connection, profile: RegistryProfile) -> str:
+    """Insert or refresh one profile row and return its canonical id.
+
+    A new row keeps the canonical id passed by the caller, otherwise reuses
+    the stored canonical id, otherwise gets the smallest free ``profile_<N>``.
+    The storage id is always recorded as a legacy alias.
+    """
+    existing = _direct_profile(connection, profile.profile_id)
+    requested = profile.canonical_id.strip()
+    if requested:
+        canonical = requested
+    elif existing is not None and existing.canonical_id:
+        canonical = existing.canonical_id
+    else:
+        used = {
+            str(row["canonical_id"]) for row in connection.execute(_SELECT_CANONICAL_IDS).fetchall()
+        }
+        canonical = allocate_canonical_id(used, profile.name)
     now = _now()
     connection.execute(
         _UPSERT_PROFILE,
@@ -207,15 +271,26 @@ def upsert_registry_profile(connection: Connection, profile: RegistryProfile) ->
             profile.method.value,
             _pipeline_text(profile.pipeline),
             int(deliverable_of(profile.method)),
+            canonical,
             now,
             now,
         ),
     )
+    connection.execute(_INSERT_ALIAS, (profile.profile_id, profile.profile_id))
+    return canonical
 
 
 def delete_registry_profile(connection: Connection, profile_id: str) -> bool:
-    """Delete one profile row; return whether it existed."""
-    return connection.execute(_DELETE_PROFILE, (profile_id,)).rowcount > 0
+    """Delete one profile row and its aliases; return whether it existed."""
+    stored_id = resolve_registry_profile_id(connection, profile_id) or profile_id
+    connection.execute(_DELETE_ALIASES, (stored_id,))
+    return connection.execute(_DELETE_PROFILE, (stored_id,)).rowcount > 0
+
+
+def _direct_profile(connection: Connection, profile_id: str) -> RegistryProfile | None:
+    """Return one registry profile by its stored profile id only."""
+    row = connection.execute(_SELECT_PROFILE, (profile_id,)).fetchone()
+    return None if row is None else _registry_profile(row)
 
 
 def count_registry_profiles(connection: Connection) -> int:
@@ -247,6 +322,7 @@ def _registry_profile(row: Row) -> RegistryProfile:
         method=ProductionMethod(str(row["method"])),
         pipeline=_parse_pipeline(str(row["pipeline"])),
         deliverable=bool(row["deliverable"]),
+        canonical_id=str(row["canonical_id"] or ""),
     )
 
 
@@ -279,8 +355,10 @@ __all__ = [
     "insert_language",
     "insert_theme_if_missing",
     "list_languages",
+    "list_profile_aliases",
     "list_registry_profiles",
     "list_themes",
+    "resolve_registry_profile_id",
     "update_language_target",
     "upsert_registry_profile",
     "upsert_theme",

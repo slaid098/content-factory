@@ -141,12 +141,14 @@ def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path)
     assert response.status_code == 200
     body = response.json()
     assert [item["id"] for item in body["profiles"]] == [
-        "auto/profile_2",
-        "dating/profile_1",
+        "profile_2",
+        "profile_1",
     ]
     first, second = body["profiles"]
     assert first == {
-        "id": "auto/profile_2",
+        "id": "profile_2",
+        "canonical_id": "profile_2",
+        "legacy_id": "auto/profile_2",
         "category": "auto",
         "name": "profile_2",
         "language": "en",
@@ -167,7 +169,7 @@ def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path)
         "refill_at": 2,
         "mode": "manual",
         "trip_reason": None,
-        "preview_url": "/api/v1/content/profiles/auto/profile_2/preview",
+        "preview_url": "/api/v1/content/profiles/profile_2/preview",
         "last_run": None,
         "outputs": ["video"],
     }
@@ -210,8 +212,8 @@ def test_list_filters_by_language(data_dir: Path) -> None:
     assert response.status_code == 200
     body = response.json()
     assert [profile["id"] for profile in body["profiles"]] == [
-        "auto/profile_3",
-        "dating/profile_1",
+        "profile_3",
+        "profile_1",
     ]
     assert {profile["language_label"] for profile in body["profiles"]} == {"Немецкий"}
     assert body["total"] == 3
@@ -227,8 +229,8 @@ def test_list_filters_by_niche(data_dir: Path) -> None:
 
     assert response.status_code == 200
     assert [profile["id"] for profile in response.json()["profiles"]] == [
-        "auto/profile_3",
-        "dating/profile_1",
+        "profile_3",
+        "profile_1",
     ]
 
 
@@ -241,7 +243,7 @@ def test_list_combines_language_and_niche_filters(data_dir: Path) -> None:
 
     assert response.status_code == 200
     body = response.json()
-    assert [profile["id"] for profile in body["profiles"]] == ["dating/profile_1"]
+    assert [profile["id"] for profile in body["profiles"]] == ["profile_1"]
     assert body["total"] == 3
 
 
@@ -252,18 +254,18 @@ def test_list_filters_by_profile_type_and_method(data_dir: Path) -> None:
 
     catalog = _get(_client(), _PREFIX).json()
     assert [profile["id"] for profile in catalog["profiles"]] == [
-        "dating/profile_1",
-        "script/posts_ru",
-        "uniq/shorts_ru",
+        "profile_1",
+        "profile_2",
+        "profile_3",
     ]
     assert catalog["total"] == 3
     assert catalog["niches"] == ["dating", "script"]
 
     for query, expected in (
-        ("profile_type=posts", ["script/posts_ru"]),
-        ("method=uniqueization", ["uniq/shorts_ru"]),
-        ("profile_type=shorts&method=uniqueization", ["uniq/shorts_ru"]),
-        ("profile_type=shorts", ["dating/profile_1", "uniq/shorts_ru"]),
+        ("profile_type=posts", ["profile_2"]),
+        ("method=uniqueization", ["profile_3"]),
+        ("profile_type=shorts&method=uniqueization", ["profile_3"]),
+        ("profile_type=shorts", ["profile_1", "profile_3"]),
     ):
         response = _get(_client(), f"{_PREFIX}?{query}")
 
@@ -367,7 +369,7 @@ def test_list_returns_null_cards_without_looks_yaml(data_dir: Path) -> None:
     response = _get(_client(), _PREFIX)
 
     assert response.status_code == 200
-    assert [profile["id"] for profile in response.json()["profiles"]] == ["dating/profile_1"]
+    assert [profile["id"] for profile in response.json()["profiles"]] == ["profile_1"]
     assert response.json()["profiles"][0]["cards"] is None
 
 
@@ -378,7 +380,7 @@ def test_list_survives_broken_looks_yaml(data_dir: Path) -> None:
     response = _get(_client(), _PREFIX)
 
     assert response.status_code == 200
-    assert [profile["id"] for profile in response.json()["profiles"]] == ["dating/profile_1"]
+    assert [profile["id"] for profile in response.json()["profiles"]] == ["profile_1"]
     assert response.json()["profiles"][0]["cards"] is None
 
 
@@ -447,9 +449,11 @@ def test_get_returns_one_profile(data_dir: Path) -> None:
 
     assert response.status_code == 200
     body = response.json()
-    assert body["id"] == "dating/profile_1"
+    assert body["id"] == "profile_1"
+    assert body["canonical_id"] == "profile_1"
+    assert body["legacy_id"] == "dating/profile_1"
     assert body["stock"] == 1
-    assert body["preview_url"] == _PREFIX + "/dating/profile_1/preview"
+    assert body["preview_url"] == _PREFIX + "/profile_1/preview"
 
 
 def test_get_missing_profile_returns_404(data_dir: Path) -> None:
@@ -783,7 +787,9 @@ def test_profile_with_audio_dir_loads_detail_prompts_and_preview(
 
     assert detail.status_code == 200
     body = detail.json()
-    assert body["id"] == "psychology/profile_9"
+    assert body["id"] == "profile_9"
+    assert body["canonical_id"] == "profile_9"
+    assert body["legacy_id"] == "psychology/profile_9"
     assert body["settings"]["video"]["audio_tracks"] == 1
     assert prompts.status_code == 200
     assert prompts.json()["template"]["filename"] == "prompt_template.txt"
@@ -962,7 +968,9 @@ def test_get_detail_returns_outputs_recipe_and_safe_settings(data_dir: Path) -> 
 
     assert response.status_code == 200
     body = response.json()
-    assert body["id"] == "dating/profile_1"
+    assert body["id"] == "profile_1"
+    assert body["canonical_id"] == "profile_1"
+    assert body["legacy_id"] == "dating/profile_1"
     assert body["cards"] == 3
     assert body["outputs"] == ["video"]
     assert body["production"] == [

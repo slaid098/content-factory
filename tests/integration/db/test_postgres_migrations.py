@@ -92,6 +92,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0024",
             "0025",
             "0026",
+            "0027",
         )
     finally:
         first.close()
@@ -126,6 +127,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0024",
             "0025",
             "0026",
+            "0027",
         )
     finally:
         second.close()
@@ -349,10 +351,13 @@ def test_profile_registry_migration_upgrades_a_populated_database(
     monkeypatch.setenv("CONTENT_FACTORY_DATABASE_URL", postgres_url)
     connection = connect(pg)
     try:
+        connection.execute("DROP TABLE IF EXISTS profile_aliases CASCADE")
         connection.execute("DROP TABLE IF EXISTS profiles CASCADE")
         connection.execute("DROP TABLE IF EXISTS themes CASCADE")
         connection.execute("DROP TABLE IF EXISTS languages CASCADE")
-        connection.execute("DELETE FROM schema_migrations WHERE version = ?", ("0026",))
+        connection.execute(
+            "DELETE FROM schema_migrations WHERE version IN (?, ?)", ("0026", "0027")
+        )
         now = "2026-05-01T12:00:00+00:00"
         connection.execute(
             """
@@ -367,11 +372,12 @@ def test_profile_registry_migration_upgrades_a_populated_database(
 
         applied = apply_migrations(connection, db_path=pg)
 
-        assert applied == ("0026",)
-        assert applied_versions(connection)[-1] == "0026"
+        assert applied == ("0026", "0027")
+        assert applied_versions(connection)[-1] == "0027"
         assert connection.has_table("themes")
         assert connection.has_table("languages")
         assert connection.has_table("profiles")
+        assert connection.has_table("profile_aliases")
         row = connection.execute(
             "SELECT path, language, niche FROM stock_items WHERE path = ?",
             ("content/general/ru/kept.mp4",),
