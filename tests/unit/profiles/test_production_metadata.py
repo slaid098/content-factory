@@ -205,7 +205,7 @@ def test_dynamic_check_and_producer_appear_in_profile_metadata(tmp_path: Path) -
             global_config=default_config().generator,
         )
         assert info.public_id == "profile_1"
-        generation = loaded.pipeline[0]
+        generation = loaded.stages[0]
         assert generation.producer == "dynamic_producer"
         assert generation.producer_metadata is not None
         assert generation.producer_metadata.id == "dynamic_producer"

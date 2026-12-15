@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from tests.unit.common.profile_helpers import add_profile
-from tests.unit.generator.helpers import make_profile
+from tests.unit.generator.helpers import make_profile, make_uniq_profile
 
 from content_factory.api.app import create_app
 from content_factory.constants import PROFILES_DIR
@@ -110,12 +111,15 @@ def test_detail_exposes_ordered_pipeline_stages_and_checks_for_shorts(
     assert body["id"] == body["canonical_id"] == "profile_1"
     assert body["legacy_id"] == "dating/profile_1"
     assert body["preview_url"] == f"{_PREFIX}/profile_1/preview"
-    assert [stage["id"] for stage in body["pipeline"]] == [
+    assert body["pipeline"] == ["generation", "text", "assembly"]
+    assert body["pipeline_blocks"] == body["pipeline"]
+    assert body["pipeline_stages"] == body["stages"]
+    assert [stage["id"] for stage in body["stages"]] == [
         "generation",
         "text",
         "assembly",
     ]
-    for stage in body["pipeline"]:
+    for stage in body["stages"]:
         assert stage["block"] == stage["id"]
         assert stage["name"]
         assert stage["description"]
@@ -129,7 +133,7 @@ def test_detail_exposes_ordered_pipeline_stages_and_checks_for_shorts(
         assert "prompt_links" in stage
         assert "rubric_links" in stage
 
-    generation = _stage(body["pipeline"], "generation")
+    generation = _stage(body["stages"], "generation")
     assert generation["producer"] == "vast"
     assert generation["flow"] == "profile_refill"
     assert generation["schedule"] == "*/15 * * * *"
@@ -152,7 +156,7 @@ def test_detail_exposes_ordered_pipeline_stages_and_checks_for_shorts(
     assert clef["schedule_status"] == "known"
     assert clef["mode"] == generation["mode"]
 
-    text = _stage(body["pipeline"], "text")
+    text = _stage(body["stages"], "text")
     assert text["flow"] == "text_batch"
     assert text["schedule"] == "*/10 * * * *"
     assert text["mode"] == "auto"
@@ -179,7 +183,7 @@ def test_detail_exposes_ordered_pipeline_stages_and_checks_for_shorts(
         "format",
     ]
 
-    assembly = _stage(body["pipeline"], "assembly")
+    assembly = _stage(body["stages"], "assembly")
     assert assembly["flow"] == "assembly_batch"
     assert assembly["schedule"] == "*/10 * * * *"
     checks = {check["id"]: check for check in assembly["checks"]}
@@ -249,29 +253,30 @@ def test_posts_profile_pipeline_has_no_image_prompts_or_vision_qa(
     body = response.json()
     assert body["id"] == "profile_1"
     assert body["outputs"] == ["photo"]
-    assert [stage["id"] for stage in body["pipeline"]] == [
+    assert body["pipeline"] == ["generation", "text", "assembly"]
+    assert [stage["id"] for stage in body["stages"]] == [
         "generation",
         "text",
         "assembly",
     ]
-    generation = _stage(body["pipeline"], "generation")
+    generation = _stage(body["stages"], "generation")
     assert generation["producer"] == "card"
     assert generation["prompts"] == []
     assert generation["producer_metadata"]["outputs"] == ["photo"]
     assert generation["producer_metadata"]["prompts"] == []
     assert generation["checks"] == []
 
-    text = _stage(body["pipeline"], "text")
+    text = _stage(body["stages"], "text")
     assert [check["id"] for check in text["checks"]] == ["jade"]
 
-    assembly = _stage(body["pipeline"], "assembly")
+    assembly = _stage(body["stages"], "assembly")
     checks = {check["id"]: check for check in assembly["checks"]}
     assert "check_image" in checks
     assert "sidecar" in checks
     assert checks["check_image"]["vision"] is False
     assert checks["check_image"]["vision_checks"] is False
     assert checks["check_image"]["prompts"] == []
-    assert all(check["vision"] is False for stage in body["pipeline"] for check in stage["checks"])
+    assert all(check["vision"] is False for stage in body["stages"] for check in stage["checks"])
     assert "image" not in {check["id"] for check in assembly["checks"]}
 
 
@@ -329,8 +334,8 @@ def test_audio_true_with_default_and_custom_audio_dir(data_dir: Path) -> None:
 
     assert default_body["settings"]["video"]["audio_tracks"] == 1
     assert custom_body["settings"]["video"]["audio_tracks"] == 1
-    assert _stage(default_body["pipeline"], "generation")["thresholds"]["audio_tracks"] == 1
-    assert _stage(custom_body["pipeline"], "generation")["thresholds"]["audio_tracks"] == 1
+    assert _stage(default_body["stages"], "generation")["thresholds"]["audio_tracks"] == 1
+    assert _stage(custom_body["stages"], "generation")["thresholds"]["audio_tracks"] == 1
 
 
 def test_dynamic_registered_stage_and_check_appear_in_profile_api(
@@ -360,7 +365,7 @@ def test_dynamic_registered_stage_and_check_appear_in_profile_api(
 
         assert response.status_code == 200
         body = response.json()
-        generation = _stage(body["pipeline"], "generation")
+        generation = _stage(body["stages"], "generation")
         assert generation["producer"] == "smoke_producer"
         assert generation["producer_metadata"]["id"] == "smoke_producer"
         assert [check["id"] for check in generation["checks"]] == ["clef", "smoke_check"]
@@ -372,7 +377,7 @@ def test_dynamic_registered_stage_and_check_appear_in_profile_api(
         assert smoke["flow"] == generation["flow"]
         assert smoke["schedule"] == generation["schedule"]
         assert smoke["mode"] == generation["mode"]
-        assembly = _stage(body["pipeline"], "assembly")
+        assembly = _stage(body["stages"], "assembly")
         assert "check_video" in {check["id"] for check in assembly["checks"]}
     finally:
         production_qa.reset()
@@ -517,3 +522,149 @@ def test_readonly_settings_api_does_not_contain_literal_secret_names_in_metadata
         "delivery_token",
     ):
         assert name not in payload.lower()
+
+
+def _frontend_profile_url(profile_id: str) -> str:
+    """Mirror frontend profileUrl in frontend/src/profiles.ts."""
+    slash = profile_id.find("/")
+    category = profile_id if slash < 0 else profile_id[:slash]
+    name = "" if slash < 0 else profile_id[slash + 1 :]
+    return f"{_PREFIX}/{quote(category, safe='')}/{quote(name, safe='')}"
+
+
+def _frontend_production_url(profile_id: str) -> str:
+    """Mirror frontend profileProductionUrl in frontend/src/profiles.ts."""
+    slash = profile_id.find("/")
+    category = profile_id if slash < 0 else profile_id[:slash]
+    name = "" if slash < 0 else profile_id[slash + 1 :]
+    return f"/api/v1/production/profiles/{quote(category, safe='')}/{quote(name, safe='')}"
+
+
+def _frontend_normalize_pipeline(value: Any) -> list[str]:
+    """Mirror frontend normalizePipeline accepting only block strings."""
+    allowed = ("generation", "uniq", "qc", "text", "assembly")
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str) and item in allowed]
+
+
+def test_detail_pipeline_stays_compatible_with_current_frontend(data_dir: Path) -> None:
+    _full_profile(data_dir, "dating/profile_1")
+
+    response = _get(_client(), f"{_PREFIX}/profile_1")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert _frontend_normalize_pipeline(body["pipeline"]) == [
+        "generation",
+        "text",
+        "assembly",
+    ]
+    assert "text" in _frontend_normalize_pipeline(body["pipeline"])
+    assert body["pipeline_blocks"] == body["pipeline"]
+    assert [stage["id"] for stage in body["stages"]] == body["pipeline"]
+    assert body["pipeline_stages"] == body["stages"]
+
+
+def test_current_frontend_profile_urls_work_without_redirects(data_dir: Path) -> None:
+    _full_profile(data_dir, "dating/profile_1")
+    client = _client()
+    base = _frontend_profile_url("profile_1")
+    assert base == f"{_PREFIX}/profile_1/"
+    detail = client.get(base, headers=_headers(), follow_redirects=False)
+    assert detail.status_code == 200
+    assert detail.json()["id"] == "profile_1"
+
+    prompts_url = f"{base}/prompts"
+    assert prompts_url == f"{_PREFIX}/profile_1//prompts"
+    prompts = client.get(prompts_url, headers=_headers(), follow_redirects=False)
+    assert prompts.status_code == 200
+    template = client.put(
+        f"{base}/prompts/template",
+        json={"text": "new scene template"},
+        headers=_headers(),
+        follow_redirects=False,
+    )
+    assert template.status_code == 200
+    card = client.put(
+        f"{base}/prompts/cards/c01",
+        json={"text": "new card prompt"},
+        headers=_headers(),
+        follow_redirects=False,
+    )
+    assert card.status_code == 200
+    assert card.json()["overridden"] is True
+    text = client.put(
+        f"{base}/prompts/text",
+        json={"text": "new text prompt"},
+        headers=_headers(),
+        follow_redirects=False,
+    )
+    assert text.status_code == 200
+    updated = client.get(prompts_url, headers=_headers(), follow_redirects=False).json()
+    assert updated["template"]["text"] == "new scene template"
+    assert updated["photo"]["text"] == "new text prompt"
+    assert updated["cards"][0]["overridden"] is True
+
+    production = _frontend_production_url("profile_1")
+    assert production == "/api/v1/production/profiles/profile_1/"
+    mode = client.put(
+        f"{production}/mode",
+        json={"mode": "manual"},
+        headers=_headers(),
+        follow_redirects=False,
+    )
+    assert mode.status_code == 200
+    reset = client.post(
+        f"{production}/reset",
+        headers=_headers(),
+        follow_redirects=False,
+    )
+    assert reset.status_code == 200
+
+    legacy = _frontend_profile_url("dating/profile_1")
+    assert client.get(legacy, headers=_headers(), follow_redirects=False).status_code == 200
+    assert (
+        client.get(f"{legacy}/prompts", headers=_headers(), follow_redirects=False).status_code
+        == 200
+    )
+    legacy_production = _frontend_production_url("dating/profile_1")
+    assert (
+        client.put(
+            f"{legacy_production}/mode",
+            json={"mode": "manual"},
+            headers=_headers(),
+            follow_redirects=False,
+        ).status_code
+        == 200
+    )
+
+
+def test_uniqueization_detail_assigns_uniq_only_to_uniq_and_qc_stages(
+    data_dir: Path,
+) -> None:
+    make_uniq_profile(data_dir / PROFILES_DIR, "uniq/profile_1", text=True)
+    index_profile(data_dir, "uniq/profile_1")
+    client = _client()
+
+    response = _get(client, f"{_PREFIX}/profile_1")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["pipeline"] == ["uniq", "qc", "text", "assembly"]
+    stages = {stage["id"]: stage for stage in body["stages"]}
+    assert [stage["id"] for stage in body["stages"]] == body["pipeline"]
+    for stage_id in ("uniq", "qc"):
+        stage = stages[stage_id]
+        assert stage["producer"] == "uniq"
+        assert stage["producers"] == ["uniq"]
+        assert stage["producer_metadata"]["id"] == "uniq"
+    assert [check["id"] for check in stages["uniq"]["checks"]] == []
+    assert [check["id"] for check in stages["qc"]["checks"]] == ["uniq_qc"]
+    for stage_id in ("text", "assembly"):
+        stage = stages[stage_id]
+        assert stage["producer"] is None
+        assert stage["producers"] == []
+        assert stage["producer_metadata"] is None
+    assert [check["id"] for check in stages["text"]["checks"]] == ["jade"]
+    assert stages["assembly"]["checks"] == []

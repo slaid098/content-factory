@@ -163,15 +163,16 @@ def _enrich_check(
 
 
 def _profile_producers(
+    block: PipelineBlock,
     loaded: Any,
     is_uniq: bool,
 ) -> tuple[str | None, tuple[str, ...]]:
-    """Return the primary producer and all producers of a profile."""
+    """Return the primary producer and all producers of one profile stage."""
     layers = tuple(getattr(loaded, "production", ()) or ())
     if layers:
         producers = tuple(dict.fromkeys(layer.producer for layer in layers))
         return producers[0], producers
-    if is_uniq:
+    if is_uniq and block in (PipelineBlock.UNIQ, PipelineBlock.QC):
         return "uniq", ("uniq",)
     return None, ()
 
@@ -189,7 +190,7 @@ def _profile_stage(
     step = _step_for_block(block)
     is_uniq = info.method is ProductionMethod.UNIQUEIZATION
     layers = tuple(getattr(loaded, "production", ()) or ())
-    producer, producers = _profile_producers(loaded, is_uniq)
+    producer, producers = _profile_producers(block, loaded, is_uniq)
     producer_meta = _producer_dict(producer) if producer else None
     schedule = _stage_schedule(block, is_uniq, path)
     default = default_settings(info.id, step, global_config)

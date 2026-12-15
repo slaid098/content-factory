@@ -215,9 +215,18 @@ class ProfileSettings(BaseModel):
 
 
 class ProfileDetailResponse(ProfileBaseResponse):
-    """One profile with its ordered stage metadata, recipe and safe settings."""
+    """One profile with its pipeline blocks, stage metadata and safe settings.
 
-    pipeline: tuple[PipelineStageContract, ...]
+    ``pipeline`` keeps the string block list expected by the existing frontend;
+    ``pipeline_blocks`` mirrors it for clients that name the blocks explicitly.
+    Ordered stage contracts with checks stay available in ``stages`` and the
+    ``pipeline_stages`` alias.
+    """
+
+    pipeline: tuple[PipelineBlock, ...]
+    pipeline_blocks: tuple[PipelineBlock, ...] = ()
+    stages: tuple[PipelineStageContract, ...]
+    pipeline_stages: tuple[PipelineStageContract, ...] = ()
     production: tuple[ProductionStep, ...]
     settings: ProfileSettings
 

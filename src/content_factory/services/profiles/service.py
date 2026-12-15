@@ -241,17 +241,18 @@ def get_profile_detail(
     )
     loaded = _load_profile(info, data_dir)
     step_map = _profile_step_map(info, data_dir, global_config)
-    pipeline = production_metadata.profile_pipeline(
-        info,
-        loaded,
-        step_map,
-        global_config=global_config,
+    stages = production_metadata.profile_pipeline(
+        info, loaded, step_map, global_config=global_config
     )
+    blocks = tuple(info.pipeline)
     base = view.model_dump()
     base.pop("pipeline", None)
     return ProfileDetailResponse(
         **base,
-        pipeline=pipeline,
+        pipeline=blocks,
+        pipeline_blocks=blocks,
+        stages=stages,
+        pipeline_stages=stages,
         production=_production(loaded),
         settings=_settings(loaded, info),
     )
