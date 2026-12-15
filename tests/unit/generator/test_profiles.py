@@ -459,6 +459,40 @@ def test_audio_can_be_disabled_and_profile_font_wins(tmp_path: Path) -> None:
     assert profile.font == local_font.resolve()
 
 
+@pytest.mark.parametrize("audio_dir", ["audio_approved", "assets/music"])
+def test_audio_dir_from_profile_is_used(tmp_path: Path, audio_dir: str) -> None:
+    root = tmp_path / "profiles"
+    make_profile(root, audio_dir=audio_dir)
+    track = root / "dating" / "profile_2" / audio_dir / "neutral_1.mp3"
+
+    profile = load_profile("dating/profile_2", root)
+
+    assert profile.audio_tracks == (track,)
+
+
+def test_audio_disabled_ignores_audio_dir(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(root, audio=False, audio_dir="audio_approved")
+    approved = root / "dating" / "profile_2" / "audio_approved"
+    approved.mkdir()
+    (approved / "neutral_1.mp3").write_bytes(b"music")
+
+    profile = load_profile("dating/profile_2", root)
+
+    assert profile.audio_tracks == ()
+
+
+def test_audio_without_audio_dir_keeps_default_folder(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(root, audio=False, extra={"audio": True})
+    approved = root / "dating" / "profile_2" / "audio_approved"
+    approved.mkdir()
+    (approved / "neutral_1.mp3").write_bytes(b"music")
+
+    with pytest.raises(ProfileError, match="audio включён"):
+        load_profile("dating/profile_2", root)
+
+
 def test_broken_workflow_json_is_reported(tmp_path: Path) -> None:
     root = tmp_path / "profiles"
     make_profile(root)

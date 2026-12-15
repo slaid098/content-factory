@@ -106,11 +106,19 @@ function prompts(overrides: Record<string, unknown> = {}): Record<string, unknow
   };
 }
 
+interface RouteOverride {
+  detail?: unknown;
+  prompts?: unknown;
+  detailStatus?: number;
+  promptsStatus?: number;
+}
+
 interface HandlerOverrides {
   detail?: unknown;
   prompts?: unknown;
   profiles?: unknown[];
   total?: number;
+  routes?: Record<string, RouteOverride>;
 }
 
 function handler(overrides: HandlerOverrides = {}): FetchHandler {
@@ -134,6 +142,23 @@ function handler(overrides: HandlerOverrides = {}): FetchHandler {
     }
     if (path === "/api/v1/content/profiles/dating/profile_1/prompts" && method === "GET") {
       return jsonResponse(overrides.prompts ?? prompts());
+    }
+    if (path.startsWith("/api/v1/content/profiles/") && method === "GET") {
+      const parts = path.slice("/api/v1/content/profiles/".length).split("/");
+      if (parts.length === 2 || (parts.length === 3 && parts[2] === "prompts")) {
+        const category = decodeURIComponent(parts[0] ?? "");
+        const name = decodeURIComponent(parts[1] ?? "");
+        const route = overrides.routes?.[`${category}/${name}`];
+        if (route) {
+          const isPrompts = parts.length === 3;
+          const status = (isPrompts ? route.promptsStatus : route.detailStatus) ?? 200;
+          const body = isPrompts ? route.prompts : route.detail;
+          if (status !== 200) {
+            return jsonResponse(body ?? { detail: "profile not found" }, status);
+          }
+          return jsonResponse(body ?? (isPrompts ? prompts() : detail()));
+        }
+      }
     }
     if (url.endsWith("/prompts/template") && method === "PUT") {
       return jsonResponse({ filename: "prompt_template.txt", text: bodyOf(init).text });
@@ -187,6 +212,77 @@ function gear(): HTMLButtonElement {
     throw new Error("gear button missing");
   }
   return found;
+}
+
+function gearFor(id: string): HTMLButtonElement {
+  const found = node("profiles-list").querySelector<HTMLButtonElement>(
+    `.profile-open[aria-label="Открыть профиль ${id}"]`,
+  );
+  if (!found) {
+    throw new Error(`gear button missing for ${id}`);
+  }
+  return found;
+}
+
+function previewImage(): HTMLImageElement {
+  return node<HTMLImageElement>("profile-preview-image");
+}
+
+function lightboxImage(): HTMLImageElement {
+  return node<HTMLImageElement>("profile-lightbox-image");
+}
+
+function dispatchPreviewLoad(): void {
+  previewImage().dispatchEvent(new Event("load"));
+}
+
+function dispatchPreviewError(): void {
+  previewImage().dispatchEvent(new Event("error"));
+}
+
+async function openProfileById(id: string): Promise<void> {
+  gearFor(id).click();
+  await flush();
+  await flush();
+}
+
+interface TwoProfilesOptions {
+  psychologyDetailStatus?: number;
+  psychologyDetail?: unknown;
+  psychologyPromptsStatus?: number;
+}
+
+function twoProfilesHandler(options: TwoProfilesOptions = {}): FetchHandler {
+  const datingSummary = summary();
+  const psychologySummary = summary({
+    id: "psychology/profile_9",
+    category: "psychology",
+    name: "profile_9",
+    niche: "psychology",
+    preview_url: "/api/v1/content/profiles/psychology/profile_9/preview",
+  });
+  const psychologyDetail = detail({
+    id: "psychology/profile_9",
+    category: "psychology",
+    name: "profile_9",
+    niche: "psychology",
+    preview_url: "/api/v1/content/profiles/psychology/profile_9/preview",
+  });
+  const detailFailed =
+    options.psychologyDetailStatus !== undefined && options.psychologyDetailStatus !== 200;
+  return handler({
+    profiles: [datingSummary, psychologySummary],
+    routes: {
+      "psychology/profile_9": {
+        detail: detailFailed
+          ? (options.psychologyDetail ?? { detail: "profile not found" })
+          : (options.psychologyDetail ?? psychologyDetail),
+        prompts: prompts(),
+        detailStatus: options.psychologyDetailStatus,
+        promptsStatus: options.psychologyPromptsStatus,
+      },
+    },
+  });
 }
 
 function refillButton(): HTMLButtonElement {
@@ -705,13 +801,14 @@ describe("createProfilesView", () => {
   it("opens the lightbox, closes it on Escape and restores focus", async () => {
     mockFetch(handler());
     await openProfile();
+    dispatchPreviewLoad();
 
     const preview = node<HTMLButtonElement>("profile-preview");
     preview.click();
 
     const dialog = node<HTMLDialogElement>("profile-lightbox");
     expect(dialog.open).toBe(true);
-    expect(node("profile-lightbox-image").getAttribute("src")).toBe(
+    expect(lightboxImage().getAttribute("src")).toBe(
       "/api/v1/content/profiles/dating/profile_1/preview",
     );
 
@@ -724,6 +821,7 @@ describe("createProfilesView", () => {
   it("closes the lightbox from the close button and the backdrop", async () => {
     mockFetch(handler());
     await openProfile();
+    dispatchPreviewLoad();
     const preview = node<HTMLButtonElement>("profile-preview");
     const dialog = node<HTMLDialogElement>("profile-lightbox");
 
@@ -734,6 +832,112 @@ describe("createProfilesView", () => {
     preview.click();
     dialog.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     expect(dialog.open).toBe(false);
+  });
+
+  it("shows a preview only after load and ignores stale events after navigation", async () => {
+    mockFetch(twoProfilesHandler());
+    await openProfile();
+
+    const preview = node<HTMLButtonElement>("profile-preview");
+    const image = previewImage();
+    const fallback = node("profile-preview-fallback");
+    const dialog = node<HTMLDialogElement>("profile-lightbox");
+    expect(image.hidden).toBe(true);
+    expect(image.getAttribute("src")).toBe("/api/v1/content/profiles/dating/profile_1/preview");
+    expect(preview.disabled).toBe(true);
+    preview.click();
+    expect(dialog.open).toBe(false);
+
+    node<HTMLButtonElement>("profile-back").click();
+    expect(image.hidden).toBe(true);
+    expect(image.hasAttribute("src")).toBe(false);
+    expect(lightboxImage().hasAttribute("src")).toBe(false);
+    expect(preview.disabled).toBe(true);
+    dispatchPreviewLoad();
+    dispatchPreviewError();
+    expect(image.hidden).toBe(true);
+    expect(image.hasAttribute("src")).toBe(false);
+    expect(fallback.hidden).toBe(false);
+
+    await openProfileById("psychology/profile_9");
+    expect(node("profile-view-title").textContent).toBe("psychology/profile_9");
+    expect(image.hidden).toBe(true);
+    expect(image.getAttribute("src")).toBe("/api/v1/content/profiles/psychology/profile_9/preview");
+    expect(preview.disabled).toBe(true);
+    preview.click();
+    expect(dialog.open).toBe(false);
+
+    dispatchPreviewLoad();
+    expect(image.hidden).toBe(false);
+    expect(fallback.hidden).toBe(true);
+    expect(preview.disabled).toBe(false);
+    expect(image.alt).toBe("Превью профиля psychology/profile_9");
+    dispatchPreviewError();
+    expect(image.hidden).toBe(false);
+
+    preview.click();
+    expect(dialog.open).toBe(true);
+    expect(lightboxImage().getAttribute("src")).toBe(
+      "/api/v1/content/profiles/psychology/profile_9/preview",
+    );
+  });
+
+  it("hides the previous frame and clears the lightbox before the next preview loads", async () => {
+    mockFetch(twoProfilesHandler());
+    await openProfile();
+    dispatchPreviewLoad();
+    expect(previewImage().hidden).toBe(false);
+    node<HTMLButtonElement>("profile-preview").click();
+    expect(node<HTMLDialogElement>("profile-lightbox").open).toBe(true);
+
+    await openProfileById("psychology/profile_9");
+
+    const image = previewImage();
+    expect(image.hidden).toBe(true);
+    expect(image.getAttribute("src")).toBe("/api/v1/content/profiles/psychology/profile_9/preview");
+    expect(lightboxImage().hasAttribute("src")).toBe(false);
+    expect(node<HTMLDialogElement>("profile-lightbox").open).toBe(false);
+    expect(node<HTMLButtonElement>("profile-preview").disabled).toBe(true);
+  });
+
+  it("shows the fallback and blocks the lightbox when the preview fails", async () => {
+    mockFetch(handler());
+    await openProfile();
+
+    dispatchPreviewError();
+
+    const image = previewImage();
+    const preview = node<HTMLButtonElement>("profile-preview");
+    const fallback = node("profile-preview-fallback");
+    expect(image.hidden).toBe(true);
+    expect(image.hasAttribute("src")).toBe(false);
+    expect(fallback.hidden).toBe(false);
+    expect(fallback.textContent).toBe("Нет превью");
+    expect(preview.disabled).toBe(true);
+    preview.click();
+    expect(node<HTMLDialogElement>("profile-lightbox").open).toBe(false);
+  });
+
+  it("clears the previous frame and lightbox when the next detail request fails", async () => {
+    mockFetch(twoProfilesHandler({ psychologyDetailStatus: 404 }));
+    await openProfile();
+    dispatchPreviewLoad();
+    expect(previewImage().hidden).toBe(false);
+    node<HTMLButtonElement>("profile-preview").click();
+    expect(node<HTMLDialogElement>("profile-lightbox").open).toBe(true);
+
+    await openProfileById("psychology/profile_9");
+
+    const image = previewImage();
+    expect(node("profile-view-message").textContent).toBe("Профиль не найден.");
+    expect(node("profile-view-message").textContent).not.toBe("Архив уже удалён.");
+    expect(image.hidden).toBe(true);
+    expect(image.hasAttribute("src")).toBe(false);
+    expect(lightboxImage().hasAttribute("src")).toBe(false);
+    expect(node<HTMLDialogElement>("profile-lightbox").open).toBe(false);
+    expect(node<HTMLButtonElement>("profile-preview").disabled).toBe(true);
+    node<HTMLButtonElement>("profile-preview").click();
+    expect(node<HTMLDialogElement>("profile-lightbox").open).toBe(false);
   });
 
   it("returns from the profile view to the list and restores the gear focus", async () => {
