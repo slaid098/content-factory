@@ -135,12 +135,8 @@ class ProducerRegistry(_FactoryRegistryMixin[LayerProducer]):
     _UNKNOWN_ERROR = "неизвестный producer"
 
     def register(self, name: str, factory: _ProducerFactory) -> None:
-        """Register a producer and publish its metadata in the process registry."""
+        """Register a producer factory in the process registry."""
         super().register(name, factory)
-        if self is globals().get("_DEFAULT"):
-            from content_factory.services.production import metadata
-
-            metadata.register_generic_producer(name.strip())
 
 
 _DEFAULT = ProducerRegistry(_BUILTINS)
@@ -171,7 +167,7 @@ def reset() -> None:
     from content_factory.services.production import metadata
 
     for name in set(_DEFAULT._factories) - set(_BUILTINS):  # noqa: SLF001 — process store
-        metadata.unregister_generic_producer(name)
+        metadata.unregister_producer_metadata(name)
     _DEFAULT.reset()
     for name, factory in _BUILTINS.items():
         _DEFAULT._factories[name] = factory  # noqa: SLF001 — restore builtins without hooks

@@ -14,6 +14,7 @@ from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.generator.jade import CRITERIA, FLOORS, PASS_SCORE
 from content_factory.schemas.profiles.pipeline import PipelineCheckContract
 from content_factory.schemas.profiles.registry import PipelineBlock
+from content_factory.schemas.steps.settings import StepMode
 from content_factory.services.production import metadata
 from content_factory.services.production import qa as production_qa
 from content_factory.services.production import registry as producer_registry
@@ -37,6 +38,38 @@ class _FakeProducer:
     def produce_layer(self, layer: Any, inputs: Any, context: Any) -> tuple[Any, ...]:
         del layer, inputs, context
         return ()
+
+
+def _assert_complete_check_metadata(check_id: str, check: PipelineCheckContract) -> None:
+    """Assert every public field of a registered check metadata is filled."""
+    assert check.id == check_id
+    assert check.name
+    assert check.description
+    assert check.flow
+    assert check.mode is not None
+    assert check.schedule
+    assert check.tick
+    assert check.schedule_status == "known"
+    assert check.engine
+    assert check.rules
+    assert check.thresholds
+    assert isinstance(check.prompt_links, tuple)
+    assert isinstance(check.rubric_links, tuple)
+
+
+def _assert_complete_producer_metadata(
+    producer_id: str,
+    producer: PipelineCheckContract,
+) -> None:
+    """Assert explicit producer metadata has the required fields."""
+    assert producer.id == producer_id
+    assert producer.name
+    assert producer.description
+    assert producer.kind == "producer"
+    assert producer.engine
+    assert producer.outputs
+    assert producer.rules
+    assert isinstance(producer.prompts, tuple)
 
 
 def test_every_registered_check_and_producer_has_metadata() -> None:
@@ -159,6 +192,12 @@ def test_uniq_qc_titles_and_sidecar_metadata() -> None:
     assert titles.engine == "llm-vision"
     assert titles.vision is True
     assert titles.sidecar is True
+    assert titles.flow == "titles"
+    assert titles.prefect_deployment == "titles"
+    assert titles.mode is StepMode.AUTO
+    assert titles.schedule == titles.tick == "*/10 * * * *"
+    assert titles.schedule_status == "known"
+    assert titles.active is True
     assert sidecar.sidecar is True
     assert sidecar.kind == "artifact"
     assert sidecar.format == "json"
@@ -169,23 +208,87 @@ def test_uniq_qc_titles_and_sidecar_metadata() -> None:
     assert any("vision" in rule for rule in card.rules)
 
 
-def test_missing_check_metadata_fails_explicitly(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(metadata, "_CHECK_BUILDERS", {})
-    monkeypatch.setattr(metadata, "_GENERIC_CHECKS", {})
-    monkeypatch.setattr(metadata, "_CUSTOM_CHECKS", {})
+def test_missing_check_metadata_fails_explicitly() -> None:
+    try:
+        production_qa.register("new_check", production_qa.QA_SOURCE)
 
-    with pytest.raises(ProfileError, match="нет метаданных проверки 'clef'"):
-        metadata.check_contract("clef")
-    with pytest.raises(ProfileError, match="нет метаданных проверки 'new_check'"):
-        metadata.check_contract("new_check")
+        with pytest.raises(ProfileError, match="нет метаданных проверки 'new_check'"):
+            metadata.check_contract("new_check")
+        with pytest.raises(ProfileError, match="нет метаданных проверки 'new_check'"):
+            metadata.all_checks_metadata()
+    finally:
+        production_qa.reset()
+
+
+def test_missing_producer_metadata_fails_explicitly() -> None:
+    try:
+        producer_registry.register("new_producer", _FakeProducer)
+
+        with pytest.raises(ProfileError, match="нет метаданных producer 'new_producer'"):
+            metadata.all_producers_metadata()
+    finally:
+        producer_registry.reset()
+
+
+def test_incomplete_explicit_metadata_fails_explicitly() -> None:
+    try:
+        production_qa.register("partial_check", production_qa.QA_SOURCE)
+        metadata.register_check_metadata(
+            "partial_check",
+            name="Partial",
+            description="",
+            stage="source",
+            engine="python",
+            rules=[],
+            thresholds={},
+        )
+        with pytest.raises(ProfileError, match="неполные метаданные проверки 'partial_check'"):
+            metadata.check_contract("partial_check")
+
+        producer_registry.register("partial_producer", _FakeProducer)
+        metadata.register_producer_metadata(
+            "partial_producer",
+            name="Partial",
+            description="",
+            engine="python",
+            outputs=[],
+            rules=[],
+        )
+        with pytest.raises(ProfileError, match="неполные метаданные producer 'partial_producer'"):
+            metadata.all_producers_metadata()
+    finally:
+        production_qa.reset()
+        producer_registry.reset()
 
 
 def test_dynamic_check_and_producer_appear_in_profile_metadata(tmp_path: Path) -> None:
     try:
         production_qa.register("dynamic_check", production_qa.QA_SOURCE)
+        metadata.register_check_metadata(
+            "dynamic_check",
+            name="Dynamic check",
+            description="Dynamic QA check metadata",
+            stage="source",
+            engine="python",
+            rules=["проверяет динамический этап"],
+            thresholds={"limit": 1},
+        )
         producer_registry.register("dynamic_producer", _FakeProducer)
-        assert "dynamic_check" in metadata.all_checks_metadata()
-        assert "dynamic_producer" in metadata.all_producers_metadata()
+        metadata.register_producer_metadata(
+            "dynamic_producer",
+            name="Dynamic producer",
+            description="Dynamic producer metadata",
+            engine="python",
+            outputs=["video"],
+            rules=["пишет видео"],
+            prompts=[],
+        )
+        checks = metadata.all_checks_metadata()
+        producers = metadata.all_producers_metadata()
+        assert "dynamic_check" in checks
+        assert "dynamic_producer" in producers
+        _assert_complete_check_metadata("dynamic_check", checks["dynamic_check"])
+        _assert_complete_producer_metadata("dynamic_producer", producers["dynamic_producer"])
 
         root = tmp_path / PROFILES_DIR
         make_profile(
@@ -270,28 +373,16 @@ def test_static_stage_metadata_covers_every_block() -> None:
 
 def test_every_registered_check_has_complete_static_metadata() -> None:
     for check_id, check in metadata.all_checks_metadata().items():
-        assert check.id == check_id
-        assert check.name
-        assert check.description
-        assert check.flow
-        assert check.mode is not None
-        assert check.schedule
-        assert check.tick
-        assert check.schedule_status == "known"
-        assert check.engine
-        assert check.rules
-        assert check.thresholds
-        assert isinstance(check.prompt_links, tuple)
-        assert isinstance(check.rubric_links, tuple)
+        _assert_complete_check_metadata(check_id, check)
+    for producer_id, producer in metadata.all_producers_metadata().items():
+        _assert_complete_producer_metadata(producer_id, producer)
 
 
 def test_profile_detail_fails_explicitly_when_check_metadata_is_missing(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     try:
         production_qa.register("orphan_check", production_qa.QA_FINAL)
-        monkeypatch.delitem(metadata._GENERIC_CHECKS, "orphan_check", raising=False)
         root = tmp_path / PROFILES_DIR
         make_profile(
             root,

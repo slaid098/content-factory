@@ -2,9 +2,10 @@
 
 The registry does not keep a second copy of thresholds, frame sizes, criteria
 or schedules: every value is read from the module, settings object or
-``prefect.yaml`` that owns it. Newly registered producers and QA checks get a
-generic metadata entry at registration time, while an unknown name without a
-registered description fails explicitly instead of showing an empty block.
+``prefect.yaml`` that owns it. Registered producers and QA checks carry only
+explicit metadata from :func:`register_check_metadata` or
+:func:`register_producer_metadata`; missing or incomplete metadata fails
+explicitly instead of showing a fabricated block.
 """
 
 from __future__ import annotations
@@ -15,12 +16,14 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from pydantic import ValidationError
 
 from content_factory.config.settings import GeneratorSettings, Settings, get_settings
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.generator.jade import CRITERIA, FLOORS, PASS_SCORE
 from content_factory.schemas.profiles.pipeline import PipelineCheckContract
 from content_factory.schemas.profiles.registry import PipelineBlock
+from content_factory.schemas.steps.settings import StepMode
 
 _PREFECT_ENV = "CONTENT_FACTORY_PREFECT_CONFIG"
 _PREFECT_PATH = Path(__file__).resolve().parents[4] / "prefect.yaml"
@@ -37,8 +40,6 @@ _KNOWN_CHECK_IDS = (
     "uniq_qc",
 )
 _KNOWN_PRODUCERS = ("vast", "script", "card", "uniq")
-_GENERIC_CHECKS: dict[str, dict[str, Any]] = {}
-_GENERIC_PRODUCERS: dict[str, dict[str, Any]] = {}
 _CUSTOM_CHECKS: dict[str, dict[str, Any]] = {}
 _CUSTOM_PRODUCERS: dict[str, dict[str, Any]] = {}
 
@@ -297,6 +298,7 @@ def _titles_contract() -> dict[str, Any]:
     from content_factory.services.titles import client as titles_client
     from content_factory.services.titles import text as titles_text
 
+    view = deployment_view("titles")
     return {
         "id": "titles",
         "name": "Названия",
@@ -307,6 +309,15 @@ def _titles_contract() -> dict[str, Any]:
         "implementation": "validate_title",
         "source": _source("titles.text"),
         "vision": True,
+        "flow": "titles",
+        "mode": StepMode.AUTO,
+        "schedule": view.get("schedule"),
+        "cron": view.get("cron"),
+        "tick": view.get("tick"),
+        "active": view.get("active"),
+        "schedule_active": view.get("schedule_active"),
+        "schedule_status": view.get("schedule_status", "unknown"),
+        "prefect_deployment": view.get("prefect_deployment", "titles"),
         "rules": [
             f"длина {titles_text._TITLE_MIN_LENGTH}–{titles_text._TITLE_MAX_LENGTH} символов",
             f"{titles_text._TITLE_MIN_WORDS}–{titles_text._TITLE_MAX_WORDS} слов",
@@ -476,32 +487,41 @@ _CHECK_BUILDERS = {
 }
 
 
-def register_generic_check(name: str, stage: str | None = None) -> None:
-    """Record a generic metadata entry for a newly registered QA check."""
-    clean = name.strip()
-    if not clean:
-        return
-    if clean in _KNOWN_CHECK_IDS:
-        return
-    entry = _GENERIC_CHECKS.setdefault(
-        clean,
-        {
-            "id": clean,
-            "name": clean,
-            "description": f"Зарегистрированная проверка {clean}",
-            "kind": "check",
-            "stage": stage or "",
-            "engine": None,
-            "implementation": clean,
-            "source": "registry",
-            "vision": False,
-            "rules": [],
-            "thresholds": {},
-            "prompts": [],
-        },
-    )
-    if stage:
-        entry["stage"] = stage
+def _missing_check_fields(data: Mapping[str, Any], *, require_context: bool) -> list[str]:
+    """Return required check metadata fields missing from *data*."""
+    missing: list[str] = []
+    for key in ("name", "description", "engine"):
+        value = data.get(key)
+        if not isinstance(value, str) or not value.strip():
+            missing.append(key)
+    if not data.get("rules"):
+        missing.append("rules")
+    thresholds = data.get("thresholds")
+    if not isinstance(thresholds, Mapping) or not thresholds:
+        missing.append("thresholds")
+    if require_context:
+        flow = data.get("flow")
+        if not isinstance(flow, str) or not flow.strip():
+            missing.append("flow")
+        if data.get("mode") is None:
+            missing.append("mode")
+    return missing
+
+
+def _validated_check_contract(
+    data: Mapping[str, Any],
+    check_id: str,
+    *,
+    require_context: bool,
+) -> PipelineCheckContract:
+    """Validate explicit check metadata and fail on incomplete entries."""
+    missing = _missing_check_fields(data, require_context=require_context)
+    if missing:
+        raise ProfileError(f"неполные метаданные проверки {check_id!r}: нет {', '.join(missing)}")
+    try:
+        return PipelineCheckContract.model_validate(data)
+    except ValidationError as ex:
+        raise ProfileError(f"некорректные метаданные проверки {check_id!r}: {ex}") from ex
 
 
 def register_check_metadata(
@@ -517,16 +537,15 @@ def register_check_metadata(
     if not clean:
         raise ProfileError("пустой id метаданных проверки")
     entry = dict(_CUSTOM_CHECKS.get(clean) or {})
-    if clean in _GENERIC_CHECKS:
-        entry = {**_GENERIC_CHECKS[clean], **entry}
-    entry.update(
-        {
-            "id": clean,
-            "name": name or entry.get("name") or clean,
-            "description": description or entry.get("description") or f"Проверка {clean}",
-            "kind": fields.pop("kind", entry.get("kind", "check")),
-        }
-    )
+    entry["id"] = clean
+    if name is not None:
+        entry["name"] = name
+    entry.setdefault("name", clean)
+    if description is not None:
+        entry["description"] = description
+    elif "description" not in entry:
+        entry["description"] = ""
+    entry["kind"] = fields.pop("kind", entry.get("kind", "check"))
     if stage is not None:
         entry["stage"] = stage
     entry.update(fields)
@@ -534,11 +553,16 @@ def register_check_metadata(
     return PipelineCheckContract.model_validate(entry)
 
 
-def check_contract(check_id: str, *, jade: Any | None = None) -> PipelineCheckContract:
+def check_contract(
+    check_id: str,
+    *,
+    jade: Any | None = None,
+    with_context: bool = True,
+) -> PipelineCheckContract:
     """Return the metadata of one check, failing explicitly when absent.
 
     Raises:
-        ProfileError: No metadata of *check_id* is registered.
+        ProfileError: No metadata of *check_id* is registered or it is incomplete.
     """
     from content_factory.services.production.metadata_pipeline import _with_check_context
 
@@ -546,31 +570,29 @@ def check_contract(check_id: str, *, jade: Any | None = None) -> PipelineCheckCo
     if not clean:
         raise ProfileError("пустой id проверки")
     if clean in _CUSTOM_CHECKS:
-        return PipelineCheckContract.model_validate(
-            _with_check_context(_CUSTOM_CHECKS[clean], clean)
-        )
-    builder = _CHECK_BUILDERS.get(clean)
-    if builder is not None:
+        data: Mapping[str, Any] = _CUSTOM_CHECKS[clean]
+    else:
+        builder = _CHECK_BUILDERS.get(clean)
+        if builder is None:
+            raise ProfileError(f"нет метаданных проверки {clean!r}")
         data = _jade_contract(jade) if clean == "jade" else builder()
-        return PipelineCheckContract.model_validate(_with_check_context(data, clean))
-    generic = _GENERIC_CHECKS.get(clean)
-    if generic is not None:
-        return PipelineCheckContract.model_validate(_with_check_context(generic, clean))
-    raise ProfileError(f"нет метаданных проверки {clean!r}")
+    if with_context:
+        data = _with_check_context(data, clean)
+    return _validated_check_contract(data, clean, require_context=with_context)
 
 
-def unregister_generic_check(name: str) -> None:
-    """Drop generic metadata of a check removed by a registry reset."""
+def unregister_check_metadata(name: str) -> None:
+    """Drop explicit metadata of a check removed by a registry reset."""
     clean = name.strip()
     if clean and clean not in _KNOWN_CHECK_IDS:
-        _GENERIC_CHECKS.pop(clean, None)
+        _CUSTOM_CHECKS.pop(clean, None)
 
 
-def unregister_generic_producer(name: str) -> None:
-    """Drop generic metadata of a producer removed by a registry reset."""
+def unregister_producer_metadata(name: str) -> None:
+    """Drop explicit metadata of a producer removed by a registry reset."""
     clean = name.strip()
     if clean and clean not in _KNOWN_PRODUCERS:
-        _GENERIC_PRODUCERS.pop(clean, None)
+        _CUSTOM_PRODUCERS.pop(clean, None)
 
 
 def _vast_producer() -> dict[str, Any]:
@@ -649,36 +671,26 @@ _PRODUCER_BUILDERS = {
 
 
 def _producer_dict(name: str) -> dict[str, Any]:
-    """Build metadata of one registered producer."""
+    """Build metadata of one registered producer or fail explicitly."""
     if name in _CUSTOM_PRODUCERS:
-        return dict(_CUSTOM_PRODUCERS[name])
-    builder = _PRODUCER_BUILDERS.get(name)
-    if builder is not None:
-        return builder()
-    generic = _GENERIC_PRODUCERS.get(name)
-    if generic is not None:
-        return dict(generic)
-    raise ProfileError(f"нет метаданных producer {name!r}")
-
-
-def register_generic_producer(name: str) -> None:
-    """Record generic metadata for a newly registered producer."""
-    clean = name.strip()
-    if not clean or clean in _KNOWN_PRODUCERS:
-        return
-    _GENERIC_PRODUCERS.setdefault(
-        clean,
-        {
-            "id": clean,
-            "name": clean,
-            "description": f"Зарегистрированный producer {clean}",
-            "kind": "producer",
-            "engine": None,
-            "outputs": [],
-            "rules": [],
-            "prompts": [],
-        },
-    )
+        data = dict(_CUSTOM_PRODUCERS[name])
+    else:
+        builder = _PRODUCER_BUILDERS.get(name)
+        if builder is None:
+            raise ProfileError(f"нет метаданных producer {name!r}")
+        data = builder()
+    missing: list[str] = []
+    for key in ("name", "description", "engine"):
+        value = data.get(key)
+        if not isinstance(value, str) or not value.strip():
+            missing.append(key)
+    if not data.get("outputs"):
+        missing.append("outputs")
+    if not data.get("rules"):
+        missing.append("rules")
+    if missing:
+        raise ProfileError(f"неполные метаданные producer {name!r}: нет {', '.join(missing)}")
+    return data
 
 
 def register_producer_metadata(
@@ -693,16 +705,15 @@ def register_producer_metadata(
     if not clean:
         raise ProfileError("пустой id метаданных producer")
     entry = dict(_CUSTOM_PRODUCERS.get(clean) or {})
-    if clean in _GENERIC_PRODUCERS:
-        entry = {**_GENERIC_PRODUCERS[clean], **entry}
-    entry.update(
-        {
-            "id": clean,
-            "name": name or entry.get("name") or clean,
-            "description": description or entry.get("description") or f"Producer {clean}",
-            "kind": fields.pop("kind", entry.get("kind", "producer")),
-        }
-    )
+    entry["id"] = clean
+    if name is not None:
+        entry["name"] = name
+    entry.setdefault("name", clean)
+    if description is not None:
+        entry["description"] = description
+    elif "description" not in entry:
+        entry["description"] = ""
+    entry["kind"] = fields.pop("kind", entry.get("kind", "producer"))
     entry.update(fields)
     _CUSTOM_PRODUCERS[clean] = entry
     return PipelineCheckContract.model_validate(entry)
@@ -720,7 +731,6 @@ def all_checks_metadata() -> dict[str, PipelineCheckContract]:
     names: set[str] = set(_KNOWN_CHECK_IDS)
     names.update(production_qa.available())
     names.update(production_qa.default_checks().available())
-    names.update(_GENERIC_CHECKS)
     names.update(_CUSTOM_CHECKS)
     result: dict[str, PipelineCheckContract] = {}
     for name in sorted(names):
@@ -734,7 +744,6 @@ def all_producers_metadata() -> dict[str, PipelineCheckContract]:
 
     names: set[str] = set(_KNOWN_PRODUCERS)
     names.update(registry.available())
-    names.update(_GENERIC_PRODUCERS)
     names.update(_CUSTOM_PRODUCERS)
     return {name: producer_contract(name) for name in sorted(names)}
 
@@ -979,11 +988,9 @@ __all__ = [
     "producer_contract",
     "profile_pipeline",
     "register_check_metadata",
-    "register_generic_check",
-    "register_generic_producer",
     "register_producer_metadata",
     "settings_contract",
     "stage_contracts_metadata",
-    "unregister_generic_check",
-    "unregister_generic_producer",
+    "unregister_check_metadata",
+    "unregister_producer_metadata",
 ]

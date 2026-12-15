@@ -56,10 +56,6 @@ class Registry:
         if stage not in (QA_SOURCE, QA_FINAL):
             raise GeneratorError(f"неизвестный этап QA-проверки {stage!r}")
         self._checks[clean] = _QaCheck(clean, stage)
-        if self is globals().get("_DEFAULT"):
-            from content_factory.services.production import metadata
-
-            metadata.register_generic_check(clean, stage)
 
     def resolve(self, name: str) -> _QaCheck:
         """Return the check registered under *name*.
@@ -83,7 +79,7 @@ class Registry:
             from content_factory.services.production import metadata
 
             for name in set(self._checks) - set(_BUILTINS):
-                metadata.unregister_generic_check(name)
+                metadata.unregister_check_metadata(name)
         self._checks = {name: _QaCheck(name, stage) for name, stage in _BUILTINS.items()}
 
     def has(self, names: tuple[str, ...], stage: str) -> bool:
@@ -135,13 +131,10 @@ class CheckRegistry(_FactoryRegistryMixin[LayerCheck]):
         self._hooked: set[str] = set()
 
     def register(self, name: str, factory: Callable[[], LayerCheck]) -> None:
-        """Register a check factory and publish metadata for the process registry."""
+        """Register a check factory and expose it in the process QA registry."""
         super().register(name, factory)
         clean = name.strip()
         if self is globals().get("_DEFAULT_CHECKS") and clean:
-            from content_factory.services.production import metadata
-
-            metadata.register_generic_check(clean)
             default_registry = globals().get("_DEFAULT")
             if default_registry is not None and not default_registry._checks.get(clean):
                 default_registry.register(clean, QA_FINAL)
@@ -155,7 +148,7 @@ class CheckRegistry(_FactoryRegistryMixin[LayerCheck]):
             from content_factory.services.production import metadata
 
             for name in set(self._factories) - set(_BUILTIN_CHECK_FACTORIES):
-                metadata.unregister_generic_check(name)
+                metadata.unregister_check_metadata(name)
             for name in self._hooked:
                 if default_registry is not None:
                     default_registry._checks.pop(name, None)

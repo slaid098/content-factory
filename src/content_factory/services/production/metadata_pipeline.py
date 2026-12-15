@@ -61,7 +61,7 @@ def _check_block(check_id: str, stage: str | None) -> PipelineBlock | None:
         return PipelineBlock.TEXT
     if check_id == "uniq_qc":
         return PipelineBlock.QC
-    if check_id in {"mp4", "check_video", "image", "check_image", "titles", "sidecar"}:
+    if check_id in {"mp4", "check_video", "image", "check_image", "sidecar"}:
         return PipelineBlock.ASSEMBLY
     from content_factory.services.production.qa import QA_FINAL, QA_SOURCE
 
@@ -73,14 +73,34 @@ def _check_block(check_id: str, stage: str | None) -> PipelineBlock | None:
     }.get(stage or "")
 
 
+def _fill_missing_context(result: dict[str, Any], key: str, value: Any) -> None:
+    """Set one context field only when the check has no explicit value."""
+    current = result.get(key)
+    missing = (
+        current is None or current == "" or (isinstance(current, (list, tuple)) and not current)
+    )
+    if (
+        key == "schedule_status"
+        and current in (None, "", "unknown")
+        and value
+        not in (
+            None,
+            "unknown",
+        )
+    ):
+        missing = True
+    if missing:
+        result[key] = value
+
+
 def _with_check_context(entry: Mapping[str, Any], check_id: str) -> dict[str, Any]:
     """Fill missing flow/mode/schedule context from the owning default stage.
 
-    Concrete profile stages override these values in :func:`_enrich_check`.
+    Explicitly set fields (for example the independent ``titles`` flow) stay
+    untouched; concrete profile stages fill remaining fields in
+    :func:`_enrich_check`.
     """
     result = dict(entry)
-    if result.get("flow") is not None or result.get("schedule") is not None:
-        return result
     block = _check_block(check_id, result.get("stage"))
     if block is None:
         return result
@@ -99,8 +119,7 @@ def _with_check_context(entry: Mapping[str, Any], check_id: str) -> dict[str, An
         "prefect_deployment": schedule.get("prefect_deployment"),
     }
     for key, value in context.items():
-        if result.get(key) is None:
-            result[key] = value
+        _fill_missing_context(result, key, value)
     return result
 
 
@@ -133,7 +152,7 @@ def _enrich_check(
     producer: str | None,
     producers: tuple[str, ...],
 ) -> dict[str, Any]:
-    """Attach the context of the owning stage to one check metadata dict."""
+    """Fill missing check context from the owning stage without overwriting it."""
     mode_value = mode.value if hasattr(mode, "value") else mode
     prompts = tuple(check.get("prompts") or ())
     rubric = check.get("rubric")
@@ -154,7 +173,8 @@ def _enrich_check(
     result = dict(check)
     if not result.get("stage"):
         result["stage"] = stage.value
-    result.update(context)
+    for key, value in context.items():
+        _fill_missing_context(result, key, value)
     if not result.get("prompt_links"):
         result["prompt_links"] = prompts
     if not result.get("rubric_links"):
@@ -360,8 +380,8 @@ def _pipeline_check(name: str, loaded: Any) -> PipelineCheckContract:
     """Return the canonical check metadata of one recipe QA name."""
     canonical = {"mp4": "check_video", "image": "check_image"}.get(name, name)
     if canonical == "jade":
-        return check_contract("jade", jade=getattr(loaded, "jade", None))
-    return check_contract(canonical)
+        return check_contract("jade", jade=getattr(loaded, "jade", None), with_context=False)
+    return check_contract(canonical, with_context=False)
 
 
 def _profile_checks(
@@ -387,13 +407,19 @@ def _profile_checks(
                 if stage == production_qa.QA_FINAL:
                     checks.append(_pipeline_check(name, loaded).model_dump())
         if info.profile_type is ProfileType.POSTS:
-            checks.append(check_contract("sidecar").model_dump())
+            checks.append(check_contract("sidecar", with_context=False).model_dump())
         elif info.delivery.title.mode is TitleMode.GENERATED:
-            checks.append(check_contract("titles").model_dump())
+            checks.append(check_contract("titles", with_context=False).model_dump())
     elif block is PipelineBlock.TEXT:
-        checks.append(check_contract("jade", jade=getattr(loaded, "jade", None)).model_dump())
+        checks.append(
+            check_contract(
+                "jade",
+                jade=getattr(loaded, "jade", None),
+                with_context=False,
+            ).model_dump()
+        )
     elif block is PipelineBlock.QC:
-        checks.append(check_contract("uniq_qc").model_dump())
+        checks.append(check_contract("uniq_qc", with_context=False).model_dump())
     return checks
 
 
@@ -435,17 +461,17 @@ def _static_stage_producer(block: PipelineBlock) -> tuple[str | None, tuple[str,
 def _static_stage_checks(block: PipelineBlock) -> list[dict[str, Any]]:
     """Return the static check metadata owned by one production stage."""
     if block is PipelineBlock.GENERATION:
-        return [check_contract("clef").model_dump()]
+        return [check_contract("clef", with_context=False).model_dump()]
     if block is PipelineBlock.TEXT:
-        return [check_contract("jade").model_dump()]
+        return [check_contract("jade", with_context=False).model_dump()]
     if block is PipelineBlock.QC:
-        return [check_contract("uniq_qc").model_dump()]
+        return [check_contract("uniq_qc", with_context=False).model_dump()]
     if block is PipelineBlock.ASSEMBLY:
         return [
-            check_contract("check_video").model_dump(),
-            check_contract("check_image").model_dump(),
-            check_contract("sidecar").model_dump(),
-            check_contract("titles").model_dump(),
+            check_contract("check_video", with_context=False).model_dump(),
+            check_contract("check_image", with_context=False).model_dump(),
+            check_contract("sidecar", with_context=False).model_dump(),
+            check_contract("titles", with_context=False).model_dump(),
         ]
     return []
 

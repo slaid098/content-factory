@@ -196,6 +196,43 @@ def test_detail_exposes_ordered_pipeline_stages_and_checks_for_shorts(
     assert checks["titles"]["max_words"] == 7
     assert checks["titles"]["engine"] == "llm-vision"
     assert checks["titles"]["vision"] is True
+    assert checks["titles"]["flow"] == "titles"
+    assert checks["titles"]["prefect_deployment"] == "titles"
+    assert checks["titles"]["schedule"] == "*/10 * * * *"
+    assert checks["titles"]["tick"] == "*/10 * * * *"
+    assert checks["titles"]["mode"] == "auto"
+    assert checks["titles"]["schedule_status"] == "known"
+
+
+def test_titles_metadata_uses_own_flow_and_schedule_when_assembly_is_manual(
+    data_dir: Path,
+) -> None:
+    _full_profile(data_dir, "dating/profile_1")
+    client = _client()
+    changed = client.put(
+        "/api/v1/production/profiles/profile_1/mode",
+        json={"mode": "manual"},
+        headers=_headers(),
+    )
+    assert changed.status_code == 200
+
+    response = _get(client, f"{_PREFIX}/profile_1")
+
+    assert response.status_code == 200
+    body = response.json()
+    assembly = _stage(body["stages"], "assembly")
+    assert assembly["mode"] == "manual"
+    assert assembly["flow"] == "assembly_batch"
+    checks = {check["id"]: check for check in assembly["checks"]}
+    titles = checks["titles"]
+    assert titles["flow"] == "titles"
+    assert titles["prefect_deployment"] == "titles"
+    assert titles["schedule"] == "*/10 * * * *"
+    assert titles["tick"] == "*/10 * * * *"
+    assert titles["mode"] == "auto"
+    assert titles["schedule_status"] == "known"
+    assert checks["check_video"]["flow"] == "assembly_batch"
+    assert checks["check_video"]["mode"] == "manual"
 
 
 def test_existing_legacy_profiles_resolve_by_canonical_and_legacy_ids(
@@ -345,7 +382,25 @@ def test_dynamic_registered_stage_and_check_appear_in_profile_api(
 ) -> None:
     try:
         production_qa.register("smoke_check", production_qa.QA_SOURCE)
+        metadata.register_check_metadata(
+            "smoke_check",
+            name="Smoke check",
+            description="Smoke QA check metadata",
+            stage="source",
+            engine="python",
+            rules=["smoke check rule"],
+            thresholds={"smoke": True},
+        )
         producer_registry.register("smoke_producer", _FakeProducer)
+        metadata.register_producer_metadata(
+            "smoke_producer",
+            name="Smoke producer",
+            description="Smoke producer metadata",
+            engine="python",
+            outputs=["video"],
+            rules=["smoke producer rule"],
+            prompts=[],
+        )
         assert "smoke_check" in metadata.all_checks_metadata()
         assert "smoke_producer" in metadata.all_producers_metadata()
         _full_profile(
@@ -373,8 +428,8 @@ def test_dynamic_registered_stage_and_check_appear_in_profile_api(
         assert [check["id"] for check in generation["checks"]] == ["clef", "smoke_check"]
         smoke = generation["checks"][1]
         assert smoke["id"] == "smoke_check"
-        assert smoke["name"] == "smoke_check"
-        assert smoke["description"]
+        assert smoke["name"] == "Smoke check"
+        assert smoke["description"] == "Smoke QA check metadata"
         assert smoke["stage"] == "source"
         assert smoke["flow"] == generation["flow"]
         assert smoke["schedule"] == generation["schedule"]
