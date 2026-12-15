@@ -389,7 +389,10 @@ def _method_audio(
 ) -> tuple[Path, ...]:
     """Read profile music: generation defaults to on, programmatic only on request."""
     enabled = bool(data.get("audio", True)) if generation else bool(data.get("audio", False))
-    return _audio_tracks(directory, {"audio": enabled})
+    return _audio_tracks(
+        directory,
+        {"audio": enabled, "audio_dir": data.get("audio_dir")},
+    )
 
 
 def _method_rent(data: Mapping[str, Any], generation: bool, name: str) -> _RentOptions:

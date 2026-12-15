@@ -671,3 +671,70 @@ def test_profile_preview_ignores_the_legacy_flat_cache(
     assert result == ProfilePreview(_cache(tmp_path), "image/jpeg")
     assert calls == [source]
     assert legacy.read_bytes() == b"old"
+
+
+def test_profile_preview_isolates_the_same_name_across_categories(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    psychology = _profile(
+        tmp_path,
+        category="psychology",
+        name="profile_9",
+        niche="common",
+    )
+    dating = _profile(tmp_path, category="dating", name="profile_9", niche="common")
+    psychology_source = add_profile_video(
+        tmp_path,
+        category="psychology",
+        name="profile_9",
+        niche="common",
+        filename="psychology_profile_9_run_001.mp4",
+        data=b"psychology",
+        mtime=1_000,
+    )
+    dating_source = add_profile_video(
+        tmp_path,
+        category="dating",
+        name="profile_9",
+        niche="common",
+        filename="dating_profile_9_run_001.mp4",
+        data=b"dating",
+        mtime=2_000,
+    )
+    calls: list[Path] = []
+
+    def _extract(source_path: Path, target_path: Path) -> None:
+        calls.append(source_path)
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_bytes(source_path.read_bytes())
+
+    monkeypatch.setattr(preview, "extract_preview", _extract)
+
+    psychology_preview = preview.profile_preview(tmp_path, psychology)
+    dating_preview = preview.profile_preview(tmp_path, dating)
+
+    psychology_cache = tmp_path / PREVIEW_DIR / "psychology" / "profile_9.jpg"
+    dating_cache = tmp_path / PREVIEW_DIR / "dating" / "profile_9.jpg"
+    assert psychology_preview == ProfilePreview(psychology_cache, "image/jpeg")
+    assert dating_preview == ProfilePreview(dating_cache, "image/jpeg")
+    assert calls == [psychology_source, dating_source]
+    assert psychology_cache.read_bytes() == b"psychology"
+    assert dating_cache.read_bytes() == b"dating"
+
+
+def test_profile_preview_ignores_foreign_and_stale_caches_without_media(tmp_path: Path) -> None:
+    profile = _profile(
+        tmp_path,
+        category="psychology",
+        name="profile_9",
+        niche="psychology",
+    )
+    foreign = tmp_path / PREVIEW_DIR / "dating" / "profile_9.jpg"
+    foreign.parent.mkdir(parents=True)
+    foreign.write_bytes(b"foreign")
+    stale = tmp_path / PREVIEW_DIR / "psychology" / "profile_9.jpg"
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"stale")
+
+    assert preview.profile_preview(tmp_path, profile) is None

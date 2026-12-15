@@ -5,6 +5,8 @@ export const MESSAGES = {
   empty: "В стоке этого языка нет видео.",
   busy: "Сборка уже идёт. Дождитесь её завершения и попробуйте снова.",
   archiveGone: "Архив уже удалён.",
+  profileMissing: "Профиль не найден.",
+  notFound: "Не найдено.",
   jobGone: "Задача не найдена или её срок истёк.",
   offline: "Сервер недоступен. Проверьте соединение и попробуйте ещё раз.",
   timeout: "Сервер не ответил вовремя. Попробуйте ещё раз.",
@@ -91,17 +93,34 @@ async function statusError(response: Response): Promise<ApiError> {
   if (response.status === 503) {
     return new ApiError(MESSAGES.disabled, 503);
   }
+  const detail = await errorDetail(response);
   if (response.status === 404) {
-    return new ApiError(MESSAGES.archiveGone, 404, await errorDetail(response));
+    return new ApiError(notFoundMessage(detail), 404, detail);
   }
   if (response.status === 409) {
-    return new ApiError(MESSAGES.busy, 409, await errorDetail(response));
+    return new ApiError(MESSAGES.busy, 409, detail);
   }
-  const detail = await errorDetail(response);
   if (response.status === 422) {
-    return new ApiError(detail || MESSAGES.invalid, 422);
+    return new ApiError(detail || MESSAGES.invalid, 422, detail);
   }
-  return new ApiError(detail || `Сервер вернул ошибку (код ${response.status}).`, response.status);
+  return new ApiError(
+    detail || `Сервер вернул ошибку (код ${response.status}).`,
+    response.status,
+    detail,
+  );
+}
+
+/**
+ * Pick a Russian message for a 404 from the server detail.
+ */
+function notFoundMessage(detail: string): string {
+  if (detail === "archive not found") {
+    return MESSAGES.archiveGone;
+  }
+  if (detail === "profile not found") {
+    return MESSAGES.profileMissing;
+  }
+  return MESSAGES.notFound;
 }
 
 /**

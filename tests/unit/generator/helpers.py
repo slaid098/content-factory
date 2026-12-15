@@ -55,6 +55,7 @@ def make_profile(
     height: int = 896,
     renderer: str = "default",
     audio: bool = True,
+    audio_dir: str | None = None,
     workflow: bool = False,
     block2_y: bool = True,
     frames_jitter: int = 11,
@@ -135,15 +136,17 @@ def make_profile(
         data["hug_text"] = hug_text
     if max_text_width is not None:
         data["max_text_width"] = max_text_width
+    if audio_dir is not None:
+        data["audio_dir"] = audio_dir
     if extra:
         data.update(extra)
     (directory / "profile.yaml").write_text(
         yaml.safe_dump(data, allow_unicode=True), encoding="utf-8"
     )
     if audio:
-        audio_dir = directory / "audio"
-        audio_dir.mkdir()
-        (audio_dir / "neutral_1.mp3").write_bytes(b"music")
+        folder = directory / (audio_dir or "audio")
+        folder.mkdir(parents=True)
+        (folder / "neutral_1.mp3").write_bytes(b"music")
     fonts = root / "_shared" / "fonts"
     fonts.mkdir(parents=True, exist_ok=True)
     (fonts / "arialbd.ttf").write_bytes(b"font")

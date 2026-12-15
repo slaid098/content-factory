@@ -38,7 +38,6 @@ describe("requestJson", () => {
 
   it.each([
     [401, MESSAGES.unauthorized],
-    [404, MESSAGES.archiveGone],
     [409, MESSAGES.busy],
     [503, MESSAGES.disabled],
   ])("maps status %i to a fixed Russian message", async (status, message) => {
@@ -48,6 +47,43 @@ describe("requestJson", () => {
       name: "ApiError",
       message,
       status,
+    });
+  });
+
+  it("maps 404 by the server detail instead of calling every missing resource an archive", async () => {
+    mockFetch(() => jsonResponse({ detail: "archive not found" }, 404));
+    await expect(requestJson("/api/v1/content/archives/ru/id.zip")).rejects.toMatchObject({
+      name: "ApiError",
+      message: MESSAGES.archiveGone,
+      status: 404,
+      detail: "archive not found",
+    });
+
+    vi.unstubAllGlobals();
+    mockFetch(() => jsonResponse({ detail: "profile not found" }, 404));
+    await expect(requestJson("/api/v1/content/profiles/x/y")).rejects.toMatchObject({
+      name: "ApiError",
+      message: MESSAGES.profileMissing,
+      status: 404,
+      detail: "profile not found",
+    });
+
+    vi.unstubAllGlobals();
+    mockFetch(() => jsonResponse({ detail: "server text" }, 404));
+    await expect(requestJson("/api/v1/content/x")).rejects.toMatchObject({
+      name: "ApiError",
+      message: MESSAGES.notFound,
+      status: 404,
+      detail: "server text",
+    });
+
+    vi.unstubAllGlobals();
+    mockFetch(() => jsonResponse({}, 404));
+    await expect(requestJson("/api/v1/content/x")).rejects.toMatchObject({
+      name: "ApiError",
+      message: MESSAGES.notFound,
+      status: 404,
+      detail: "",
     });
   });
 

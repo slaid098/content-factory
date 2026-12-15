@@ -716,6 +716,135 @@ def test_preview_missing_profile_returns_404(data_dir: Path) -> None:
     response = _get(_client(), f"{_PREFIX}/dating/missing/preview")
 
     assert response.status_code == 404
+    assert response.json() == {"detail": "profile not found"}
+
+
+def test_missing_profile_routes_report_profile_not_found(data_dir: Path) -> None:
+    client = _client()
+
+    for suffix in ("", "/prompts", "/preview"):
+        response = _get(client, f"{_PREFIX}/dating/missing{suffix}")
+
+        assert response.status_code == 404
+        assert response.json() == {"detail": "profile not found"}
+
+
+def test_preview_without_media_and_missing_profile_have_distinct_404_details(
+    data_dir: Path,
+) -> None:
+    add_profile(data_dir, "dating", "profile_1")
+    client = _client()
+
+    empty = _get(client, f"{_PREFIX}/dating/profile_1/preview")
+    missing = _get(client, f"{_PREFIX}/dating/missing/preview")
+
+    assert empty.status_code == 404
+    assert empty.json() == {"detail": "preview not found"}
+    assert missing.status_code == 404
+    assert missing.json() == {"detail": "profile not found"}
+
+
+@pytest.mark.parametrize("suffix", ["", "/prompts", "/preview"])
+def test_profile_routes_reject_unsafe_profile_id(data_dir: Path, suffix: str) -> None:
+    response = _get(_client(), f"{_PREFIX}/dating%5Cescape/profile_1{suffix}")
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": "unsafe profile id"}
+
+
+def test_profile_with_audio_dir_loads_detail_prompts_and_preview(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = make_profile(
+        data_dir / PROFILES_DIR,
+        "psychology/profile_9",
+        audio_dir="audio_approved",
+        extra={"niche": "psychology"},
+    )
+    index_profile(data_dir, "psychology/profile_9")
+    assert (directory / "audio_approved" / "neutral_1.mp3").is_file()
+    assert not (directory / "audio").exists()
+    add_profile_video(
+        data_dir,
+        "psychology",
+        "profile_9",
+        filename="psychology_profile_9_run_001.mp4",
+        mtime=1_000,
+    )
+    calls: list[Path] = []
+    monkeypatch.setattr(preview, "extract_preview", _fake_extract(calls))
+    client = _client()
+    base = f"{_PREFIX}/psychology/profile_9"
+
+    detail = _get(client, base)
+    prompts = _get(client, f"{base}/prompts")
+    preview_response = _get(client, f"{base}/preview")
+
+    assert detail.status_code == 200
+    body = detail.json()
+    assert body["id"] == "psychology/profile_9"
+    assert body["settings"]["video"]["audio_tracks"] == 1
+    assert prompts.status_code == 200
+    assert prompts.json()["template"]["filename"] == "prompt_template.txt"
+    assert preview_response.status_code == 200
+    assert preview_response.headers["Content-Type"] == "image/jpeg"
+    assert preview_response.content == b"\xff\xd8frame"
+    assert (data_dir / PREVIEW_DIR / "psychology" / "profile_9.jpg").is_file()
+    assert len(calls) == 1
+
+
+def test_preview_isolates_same_name_profiles_across_categories(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for profile_id in ("psychology/profile_9", "dating/profile_9"):
+        make_profile(
+            data_dir / PROFILES_DIR,
+            profile_id,
+            extra={"niche": "common"},
+        )
+        index_profile(data_dir, profile_id)
+    psychology_source = add_profile_video(
+        data_dir,
+        "psychology",
+        "profile_9",
+        niche="common",
+        filename="psychology_profile_9_run_001.mp4",
+        data=b"psychology",
+        mtime=1_000,
+    )
+    dating_source = add_profile_video(
+        data_dir,
+        "dating",
+        "profile_9",
+        niche="common",
+        filename="dating_profile_9_run_001.mp4",
+        data=b"dating",
+        mtime=2_000,
+    )
+    calls: list[Path] = []
+
+    def extract(source_path: Path, target_path: Path) -> None:
+        calls.append(source_path)
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_bytes(source_path.read_bytes())
+
+    monkeypatch.setattr(preview, "extract_preview", extract)
+    client = _client()
+
+    psychology = _get(client, f"{_PREFIX}/psychology/profile_9/preview")
+    dating = _get(client, f"{_PREFIX}/dating/profile_9/preview")
+
+    assert psychology.status_code == 200
+    assert dating.status_code == 200
+    assert psychology.content == b"psychology"
+    assert dating.content == b"dating"
+    assert calls == [psychology_source, dating_source]
+    psychology_cache = data_dir / PREVIEW_DIR / "psychology" / "profile_9.jpg"
+    dating_cache = data_dir / PREVIEW_DIR / "dating" / "profile_9.jpg"
+    assert psychology_cache.read_bytes() == b"psychology"
+    assert dating_cache.read_bytes() == b"dating"
 
 
 def test_preview_failure_returns_503_without_stderr(

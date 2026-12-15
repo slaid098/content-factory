@@ -202,6 +202,9 @@ export function createProfilesView(): ProfilesView {
   let lastTrigger: HTMLButtonElement | null = null;
   let lightboxTrigger: HTMLElement | null = null;
   let viewToken = 0;
+  let previewToken = 0;
+  let previewLoaded = false;
+  let previewCleanup: (() => void) | null = null;
   let loading = false;
   let filterLanguage = "";
   let filterNiche = "";
@@ -422,6 +425,8 @@ export function createProfilesView(): ProfilesView {
     const token = ++viewToken;
     resetEditors();
     closeLightbox();
+    resetPreview();
+    viewProfile = null;
     ui.listView.hidden = true;
     ui.view.hidden = false;
     setText(ui.title, id);
@@ -506,22 +511,64 @@ export function createProfilesView(): ProfilesView {
   }
 
   function renderPreview(profile: ProfileDetail): void {
+    resetPreview();
     ui.preview.setAttribute("aria-label", `Открыть превью профиля ${profile.id}`);
     if (!profile.previewUrl) {
-      ui.previewImage.removeAttribute("src");
-      toggle(ui.previewImage, false);
-      toggle(ui.previewFallback, true);
-      ui.preview.disabled = true;
       return;
     }
-    ui.preview.disabled = false;
-    setText(ui.previewFallback, "Нет превью");
-    if (ui.previewImage.getAttribute("src") !== profile.previewUrl) {
+    const token = previewToken;
+    const image = ui.previewImage;
+    const onLoad = (): void => {
+      if (token !== previewToken) {
+        return;
+      }
+      detachPreviewListeners();
+      previewLoaded = true;
+      ui.preview.disabled = false;
       toggle(ui.previewFallback, false);
       toggle(ui.previewImage, true);
-      ui.previewImage.alt = `Превью профиля ${profile.id}`;
-      ui.previewImage.src = profile.previewUrl;
-    }
+    };
+    const onError = (): void => {
+      if (token !== previewToken) {
+        return;
+      }
+      detachPreviewListeners();
+      previewToken += 1;
+      previewLoaded = false;
+      image.removeAttribute("src");
+      toggle(image, false);
+      toggle(ui.previewFallback, true);
+      setText(ui.previewFallback, "Нет превью");
+      ui.preview.disabled = true;
+    };
+    previewCleanup = () => {
+      image.removeEventListener("load", onLoad);
+      image.removeEventListener("error", onError);
+    };
+    image.alt = `Превью профиля ${profile.id}`;
+    image.addEventListener("load", onLoad);
+    image.addEventListener("error", onError);
+    image.src = profile.previewUrl;
+  }
+
+  function resetPreview(): void {
+    previewToken += 1;
+    previewLoaded = false;
+    detachPreviewListeners();
+    ui.previewImage.removeAttribute("src");
+    ui.previewImage.alt = "";
+    toggle(ui.previewImage, false);
+    toggle(ui.previewFallback, true);
+    setText(ui.previewFallback, "Нет превью");
+    ui.preview.disabled = true;
+    ui.preview.setAttribute("aria-label", "Открыть превью профиля");
+    ui.lightboxImage.removeAttribute("src");
+    ui.lightboxImage.alt = "";
+  }
+
+  function detachPreviewListeners(): void {
+    previewCleanup?.();
+    previewCleanup = null;
   }
 
   function renderViewRefill(profile: ProfileDetail): void {
@@ -790,6 +837,7 @@ export function createProfilesView(): ProfilesView {
     viewToken += 1;
     closeLightbox();
     resetEditors();
+    resetPreview();
     viewProfile = null;
     ui.view.hidden = true;
     ui.listView.hidden = false;
@@ -810,7 +858,10 @@ export function createProfilesView(): ProfilesView {
 
   function openLightbox(): void {
     const profile = viewProfile;
-    if (profile === null || !profile.previewUrl) {
+    if (profile === null || !profile.previewUrl || !previewLoaded) {
+      return;
+    }
+    if (ui.previewImage.hidden || ui.previewImage.getAttribute("src") !== profile.previewUrl) {
       return;
     }
     lightboxTrigger = ui.preview;
@@ -870,11 +921,6 @@ export function createProfilesView(): ProfilesView {
   ui.lightbox.addEventListener("cancel", (event) => {
     event.preventDefault();
     closeLightbox();
-  });
-  ui.previewImage.addEventListener("error", () => {
-    toggle(ui.previewImage, false);
-    toggle(ui.previewFallback, true);
-    setText(ui.previewFallback, "Нет превью");
   });
   ui.tabShorts.addEventListener("click", () => {
     selectTab("shorts");
