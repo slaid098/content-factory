@@ -55,7 +55,7 @@ from content_factory.services.production.uniq_engine import (
     sha256_file,
     validate_completed,
 )
-from content_factory.services.profiles import list_profiles
+from content_factory.services.profiles import list_profiles, resolve_profile_name
 from content_factory.services.steps.service import record_tick
 
 QC_LEASE_SECONDS = 600
@@ -98,16 +98,7 @@ def resolve_profiles(data_dir: Path, value: str) -> tuple[ProfileInfo, ...]:
     profiles = list_profiles(data_dir)
     resolved: list[ProfileInfo] = []
     for name in names:
-        matches = [
-            profile
-            for profile in profiles
-            if profile.public_id == name or profile.id == name or profile.id.endswith(f"/{name}")
-        ]
-        if not matches:
-            raise ProfileError(f"профиль не найден: {name}")
-        if len(matches) > 1:
-            raise ProfileError(f"имя профиля неоднозначно, укажите категорию: {name}")
-        profile = matches[0]
+        profile = resolve_profile_name(profiles, name)
         if not is_qc_profile(profile):
             raise ProfileError(
                 f"профиль {profile.id} не участвует в QC уникализации: "

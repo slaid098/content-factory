@@ -17,7 +17,7 @@ API creation, the profile split and the one-shot YAML backfill share it.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -102,6 +102,26 @@ def list_profiles(data_dir: Path) -> tuple[ProfileInfo, ...]:
         except ProfileError as ex:
             logger.bind().warning("Профиль {} пропущен: {}", row.profile_id, ex)
     return tuple(profiles)
+
+
+def resolve_profile_name(profiles: Sequence[ProfileInfo], name: str) -> ProfileInfo:
+    """Return the one profile matching a canonical, full or short name.
+
+    Exact matches by canonical public id or legacy full id take priority over
+    short ``category/name`` suffix matches, so a canonical id is never
+    shadowed by another category with the same short name. Ambiguity is
+    checked separately inside the exact and inside the suffix candidates.
+
+    Raises:
+        ProfileError: No profile matches or the match is ambiguous.
+    """
+    exact = [profile for profile in profiles if profile.public_id == name or profile.id == name]
+    candidates = exact or [profile for profile in profiles if profile.id.endswith(f"/{name}")]
+    if not candidates:
+        raise ProfileError(f"профиль не найден: {name}")
+    if len(candidates) > 1:
+        raise ProfileError(f"имя профиля неоднозначно, укажите категорию: {name}")
+    return candidates[0]
 
 
 def get_profile(data_dir: Path, profile_id: str) -> ProfileInfo:
