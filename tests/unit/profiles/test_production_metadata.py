@@ -98,7 +98,10 @@ def test_jade_metadata_matches_the_rubric_schema() -> None:
     }
     assert jade.attempts == 4
     assert jade.temperature == 0
+    assert jade.prompts == ("text_prompt.txt", "jade.rubric")
+    assert jade.prompt_links == jade.prompts
     assert jade.rubric_links
+    assert jade.rubric_links[0].endswith("generator.jade:_RUBRIC")
 
 
 def test_media_checks_metadata_matches_generator_qa() -> None:
@@ -153,6 +156,8 @@ def test_uniq_qc_titles_and_sidecar_metadata() -> None:
     assert titles.max_length == titles.max_chars == 70
     assert titles.min_words == 2
     assert titles.max_words == 7
+    assert titles.engine == "llm-vision"
+    assert titles.vision is True
     assert titles.sidecar is True
     assert sidecar.sidecar is True
     assert sidecar.kind == "artifact"

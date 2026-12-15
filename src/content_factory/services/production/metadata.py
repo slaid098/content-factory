@@ -245,6 +245,7 @@ def _jade_contract(jade: Any | None = None) -> dict[str, Any]:
     pass_score = PASS_SCORE
     model = settings.judge_model
     rubric = _source("generator.jade:_RUBRIC")
+    rubric_prompt = "jade.rubric"
     if jade is not None:
         floors = dict(jade.floors or FLOORS)
         pass_score = jade.pass_score
@@ -252,6 +253,7 @@ def _jade_contract(jade: Any | None = None) -> dict[str, Any]:
             model = jade.model
         if jade.rubric:
             rubric = "profile:jade.rubric"
+            rubric_prompt = rubric
     criteria = list(CRITERIA)
     return {
         "id": "jade",
@@ -275,8 +277,8 @@ def _jade_contract(jade: Any | None = None) -> dict[str, Any]:
             "floors": floors,
         },
         "rubric": rubric,
-        "prompts": ["text_prompt.txt", "jade.rubric"],
-        "prompt_links": ["text_prompt.txt", "jade.rubric"],
+        "prompts": ["text_prompt.txt", rubric_prompt],
+        "prompt_links": ["text_prompt.txt", rubric_prompt],
         "rubric_links": [rubric],
         "function": "judge_card",
         "rules": [
@@ -304,7 +306,7 @@ def _titles_contract() -> dict[str, Any]:
         "engine": "llm-vision",
         "implementation": "validate_title",
         "source": _source("titles.text"),
-        "vision": False,
+        "vision": True,
         "rules": [
             f"длина {titles_text._TITLE_MIN_LENGTH}–{titles_text._TITLE_MAX_LENGTH} символов",
             f"{titles_text._TITLE_MIN_WORDS}–{titles_text._TITLE_MAX_WORDS} слов",

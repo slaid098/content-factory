@@ -194,6 +194,8 @@ def test_detail_exposes_ordered_pipeline_stages_and_checks_for_shorts(
     assert checks["titles"]["max_length"] == 70
     assert checks["titles"]["min_words"] == 2
     assert checks["titles"]["max_words"] == 7
+    assert checks["titles"]["engine"] == "llm-vision"
+    assert checks["titles"]["vision"] is True
 
 
 def test_existing_legacy_profiles_resolve_by_canonical_and_legacy_ids(
@@ -697,3 +699,28 @@ def test_generation_recipe_producers_apply_only_to_generation_stage(data_dir: Pa
         assert stage["checks"]
         assert all(check["producer"] is None for check in stage["checks"])
         assert all(check["producers"] == [] for check in stage["checks"])
+
+
+def test_jade_custom_rubric_links_match_stage_and_check(data_dir: Path) -> None:
+    directory = _full_profile(
+        data_dir,
+        "dating/profile_1",
+        audio=False,
+        extra={"jade": {"rubric": "jade_rubric.txt"}},
+    )
+    (directory / "jade_rubric.txt").write_text("Моя рубрика для оценки.", encoding="utf-8")
+
+    response = _get(_client(), f"{_PREFIX}/profile_1")
+
+    assert response.status_code == 200
+    body = response.json()
+    stages = {stage["id"]: stage for stage in body["stages"]}
+    text_stage = stages["text"]
+    jade = next(check for check in text_stage["checks"] if check["id"] == "jade")
+    assert text_stage["prompts"] == ["text_prompt.txt", "profile:jade.rubric"]
+    assert text_stage["prompt_links"] == ["text_prompt.txt", "profile:jade.rubric"]
+    assert text_stage["rubric_links"] == ["profile:jade.rubric"]
+    assert jade["rubric"] == "profile:jade.rubric"
+    assert jade["prompts"] == text_stage["prompts"]
+    assert jade["prompt_links"] == text_stage["prompt_links"]
+    assert jade["rubric_links"] == text_stage["rubric_links"]
