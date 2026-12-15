@@ -556,7 +556,7 @@ def test_list_step_views_reports_every_registry_profile(tmp_path: Path) -> None:
         if view.step is StepName.GENERATION
     ]
 
-    assert [view.profile_id for view in views] == ["dating/profile_1", "dating/profile_2"]
+    assert [view.profile_id for view in views] == ["profile_1", "profile_2"]
     assert views[0].mode is StepMode.MANUAL
     assert views[1].mode is StepMode.AUTO
     assert views[1].target == 5
@@ -590,16 +590,16 @@ def test_queue_steps_follow_the_profile_pipeline(tmp_path: Path) -> None:
     }
 
     assert steps == {
-        "dating/no_text": [StepName.GENERATION, StepName.ASSEMBLY],
-        "dating/with_text": [StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY],
-        "uniq/shorts_ru": [StepName.ASSEMBLY, StepName.UNIQ, StepName.UNIQ_QC],
-        "uniq/shorts_text": [StepName.TEXT, StepName.ASSEMBLY, StepName.UNIQ, StepName.UNIQ_QC],
-        "script/posts": [StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY],
+        "profile_1": [StepName.GENERATION, StepName.ASSEMBLY],
+        "profile_2": [StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY],
+        "profile_3": [StepName.ASSEMBLY, StepName.UNIQ, StepName.UNIQ_QC],
+        "profile_4": [StepName.TEXT, StepName.ASSEMBLY, StepName.UNIQ, StepName.UNIQ_QC],
+        "profile_5": [StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY],
     }
     modes = {(view.profile_id, view.step): view.mode for view in views}
-    assert modes[("uniq/shorts_ru", StepName.ASSEMBLY)] is StepMode.AUTO
-    assert modes[("uniq/shorts_text", StepName.TEXT)] is StepMode.AUTO
-    assert modes[("dating/no_text", StepName.GENERATION)] is StepMode.MANUAL
+    assert modes[("profile_3", StepName.ASSEMBLY)] is StepMode.AUTO
+    assert modes[("profile_4", StepName.TEXT)] is StepMode.AUTO
+    assert modes[("profile_1", StepName.GENERATION)] is StepMode.MANUAL
 
 
 def test_old_rows_of_absent_blocks_are_inert(tmp_path: Path) -> None:
@@ -610,7 +610,7 @@ def test_old_rows_of_absent_blocks_are_inert(tmp_path: Path) -> None:
     views = [
         view
         for view in service.list_step_views(tmp_path, _CONFIG)
-        if view.profile_id == "uniq/shorts_ru"
+        if view.profile_id == "profile_1"
     ]
 
     assert [view.step for view in views] == [StepName.ASSEMBLY, StepName.UNIQ, StepName.UNIQ_QC]
