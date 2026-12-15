@@ -169,7 +169,7 @@ def _profile_producers(
 ) -> tuple[str | None, tuple[str, ...]]:
     """Return the primary producer and all producers of one profile stage."""
     layers = tuple(getattr(loaded, "production", ()) or ())
-    if layers:
+    if block is PipelineBlock.GENERATION and layers:
         producers = tuple(dict.fromkeys(layer.producer for layer in layers))
         return producers[0], producers
     if is_uniq and block in (PipelineBlock.UNIQ, PipelineBlock.QC):

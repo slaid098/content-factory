@@ -668,3 +668,32 @@ def test_uniqueization_detail_assigns_uniq_only_to_uniq_and_qc_stages(
         assert stage["producer_metadata"] is None
     assert [check["id"] for check in stages["text"]["checks"]] == ["jade"]
     assert stages["assembly"]["checks"] == []
+
+
+def test_generation_recipe_producers_apply_only_to_generation_stage(data_dir: Path) -> None:
+    _full_profile(
+        data_dir,
+        "dating/profile_1",
+        production=[{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}],
+    )
+
+    response = _get(_client(), f"{_PREFIX}/profile_1")
+
+    assert response.status_code == 200
+    body = response.json()
+    stages = {stage["id"]: stage for stage in body["stages"]}
+    generation = stages["generation"]
+    assert generation["producer"] == "vast"
+    assert generation["producers"] == ["vast"]
+    assert generation["producer_metadata"]["id"] == "vast"
+    assert generation["checks"]
+    assert all(check["producer"] == "vast" for check in generation["checks"])
+    assert all(check["producers"] == ["vast"] for check in generation["checks"])
+    for stage_id in ("text", "assembly"):
+        stage = stages[stage_id]
+        assert stage["producer"] is None
+        assert stage["producers"] == []
+        assert stage["producer_metadata"] is None
+        assert stage["checks"]
+        assert all(check["producer"] is None for check in stage["checks"])
+        assert all(check["producers"] == [] for check in stage["checks"])
