@@ -13,6 +13,7 @@ from loguru import logger
 
 from content_factory.api.v1.routes.content import (
     profile_error,
+    profile_id_from_segments,
     require_delivery_token,
     require_safe_profile_id,
 )
@@ -145,6 +146,145 @@ def create_profile(
 
 
 @profiles_router.get(
+    "/content/profiles/{profile_id}",
+    response_model=ProfileDetailResponse,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_404_NOT_FOUND: {"description": "Profile is missing"},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Unsafe profile id"},
+    },
+)
+def get_profile_by_id(
+    profile_id: Annotated[str, PathParam(min_length=1, max_length=201)],
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> ProfileDetailResponse:
+    """Return one profile by canonical flat id or legacy alias."""
+    return _detail(profile_id, settings)
+
+
+@profiles_router.patch(
+    "/content/profiles/{profile_id}",
+    response_model=ProfileResponse,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_404_NOT_FOUND: {"description": "Profile is missing"},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {
+            "description": "Unsafe id or invalid refill settings"
+        },
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "Settings cannot be written"},
+    },
+)
+def update_profile_by_id(
+    profile_id: Annotated[str, PathParam(min_length=1, max_length=201)],
+    payload: ProfileUpdateRequest,
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> ProfileResponse:
+    """Apply a partial update by canonical flat id or legacy alias."""
+    return _update(profile_id, payload, settings)
+
+
+@profiles_router.get(
+    "/content/profiles/{profile_id}/prompts",
+    response_model=ProfilePrompts,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_404_NOT_FOUND: {"description": "Profile is missing or broken"},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Unsafe profile id"},
+    },
+)
+def get_profile_prompts_by_id(
+    profile_id: Annotated[str, PathParam(min_length=1, max_length=201)],
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> ProfilePrompts:
+    """Return the prompts of one profile by canonical flat id or legacy alias."""
+    return _prompts(profile_id, settings)
+
+
+@profiles_router.put(
+    "/content/profiles/{profile_id}/prompts/template",
+    response_model=PromptFile,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_404_NOT_FOUND: {"description": "Profile is missing or broken"},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Invalid prompt text"},
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "Prompt cannot be written"},
+    },
+)
+def put_prompt_template_by_id(
+    profile_id: Annotated[str, PathParam(min_length=1, max_length=201)],
+    payload: PromptTextRequest,
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> PromptFile:
+    """Replace the scene template by canonical flat id or legacy alias."""
+    return _put_template(profile_id, payload, settings)
+
+
+@profiles_router.put(
+    "/content/profiles/{profile_id}/prompts/cards/{look_id}",
+    response_model=PromptCardResponse,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_404_NOT_FOUND: {"description": "Profile or card is missing"},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Invalid prompt text"},
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "Prompt cannot be written"},
+    },
+)
+def put_prompt_card_by_id(
+    profile_id: Annotated[str, PathParam(min_length=1, max_length=201)],
+    look_id: Annotated[str, PathParam(min_length=1, max_length=100)],
+    payload: PromptTextRequest,
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> PromptCardResponse:
+    """Store or clear a card prompt override by canonical flat id or legacy alias."""
+    return _put_card(profile_id, look_id, payload, settings)
+
+
+@profiles_router.put(
+    "/content/profiles/{profile_id}/prompts/text",
+    response_model=PromptFile,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_404_NOT_FOUND: {"description": "Profile has no photo layer"},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Invalid prompt text"},
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "Prompt cannot be written"},
+    },
+)
+def put_prompt_text_by_id(
+    profile_id: Annotated[str, PathParam(min_length=1, max_length=201)],
+    payload: PromptTextRequest,
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> PromptFile:
+    """Replace the text prompt by canonical flat id or legacy alias."""
+    return _put_text(profile_id, payload, settings)
+
+
+@profiles_router.get(
+    "/content/profiles/{profile_id}/preview",
+    response_class=Response,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_200_OK: {
+            "description": "JPEG frame of the newest video or the newest photo post",
+            "content": {
+                "image/jpeg": {},
+                "image/png": {},
+                "image/webp": {},
+            },
+        },
+        status.HTTP_404_NOT_FOUND: {"description": "Profile is missing or has no media yet"},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Unsafe profile id"},
+        status.HTTP_503_SERVICE_UNAVAILABLE: {"description": "Preview cannot be built"},
+    },
+)
+def get_profile_preview_by_id(
+    profile_id: Annotated[str, PathParam(min_length=1, max_length=201)],
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> Response:
+    """Return a preview by canonical flat id or legacy alias."""
+    return _preview(profile_id, settings)
+
+
+@profiles_router.get(
     "/content/profiles/{category}/{name}",
     response_model=ProfileDetailResponse,
     responses={
@@ -159,18 +299,7 @@ def get_profile(
     settings: Annotated[Settings, Depends(require_delivery_token)],
 ) -> ProfileDetailResponse:
     """Return one profile with its recipe and safe settings."""
-    profile_id = _profile_id(category, name)
-    output_dir, uniq_output_dir, global_config = _context(settings)
-    try:
-        return get_profile_detail(
-            settings.data_dir,
-            profile_id,
-            output_dir=output_dir,
-            uniq_output_dir=uniq_output_dir,
-            global_config=global_config,
-        )
-    except ProfileError as ex:
-        raise profile_error(ex, profile_id) from ex
+    return _detail(_profile_id(category, name), settings)
 
 
 @profiles_router.patch(
@@ -192,7 +321,138 @@ def update_profile(
     settings: Annotated[Settings, Depends(require_delivery_token)],
 ) -> ProfileResponse:
     """Apply a partial update of the per-profile refill settings."""
-    profile_id = _profile_id(category, name)
+    return _update(_profile_id(category, name), payload, settings)
+
+
+@profiles_router.get(
+    "/content/profiles/{category}/{name}/prompts",
+    response_model=ProfilePrompts,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_404_NOT_FOUND: {"description": "Profile is missing or broken"},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Unsafe profile id"},
+    },
+)
+def get_profile_prompts(
+    category: Annotated[str, PathParam(min_length=1, max_length=100)],
+    name: Annotated[str, PathParam(min_length=1, max_length=100)],
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> ProfilePrompts:
+    """Return the template, cards and photo prompt of one profile."""
+    return _prompts(_profile_id(category, name), settings)
+
+
+@profiles_router.put(
+    "/content/profiles/{category}/{name}/prompts/template",
+    response_model=PromptFile,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_404_NOT_FOUND: {"description": "Profile is missing or broken"},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Invalid prompt text"},
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "Prompt cannot be written"},
+    },
+)
+def put_prompt_template(
+    category: Annotated[str, PathParam(min_length=1, max_length=100)],
+    name: Annotated[str, PathParam(min_length=1, max_length=100)],
+    payload: PromptTextRequest,
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> PromptFile:
+    """Replace the scene template used by one profile."""
+    return _put_template(_profile_id(category, name), payload, settings)
+
+
+@profiles_router.put(
+    "/content/profiles/{category}/{name}/prompts/cards/{look_id}",
+    response_model=PromptCardResponse,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_404_NOT_FOUND: {"description": "Profile or card is missing"},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Invalid prompt text"},
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "Prompt cannot be written"},
+    },
+)
+def put_prompt_card(
+    category: Annotated[str, PathParam(min_length=1, max_length=100)],
+    name: Annotated[str, PathParam(min_length=1, max_length=100)],
+    look_id: Annotated[str, PathParam(min_length=1, max_length=100)],
+    payload: PromptTextRequest,
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> PromptCardResponse:
+    """Store or clear one appearance card prompt override."""
+    return _put_card(_profile_id(category, name), look_id, payload, settings)
+
+
+@profiles_router.put(
+    "/content/profiles/{category}/{name}/prompts/text",
+    response_model=PromptFile,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_404_NOT_FOUND: {"description": "Profile has no photo layer"},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Invalid prompt text"},
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "Prompt cannot be written"},
+    },
+)
+def put_prompt_text(
+    category: Annotated[str, PathParam(min_length=1, max_length=100)],
+    name: Annotated[str, PathParam(min_length=1, max_length=100)],
+    payload: PromptTextRequest,
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> PromptFile:
+    """Replace the photo text prompt of one profile."""
+    return _put_text(_profile_id(category, name), payload, settings)
+
+
+@profiles_router.get(
+    "/content/profiles/{category}/{name}/preview",
+    response_class=Response,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_200_OK: {
+            "description": "JPEG frame of the newest video or the newest photo post",
+            "content": {
+                "image/jpeg": {},
+                "image/png": {},
+                "image/webp": {},
+            },
+        },
+        status.HTTP_404_NOT_FOUND: {"description": "Profile is missing or has no media yet"},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Unsafe profile id"},
+        status.HTTP_503_SERVICE_UNAVAILABLE: {"description": "Preview cannot be built"},
+    },
+)
+def get_profile_preview(
+    category: Annotated[str, PathParam(min_length=1, max_length=100)],
+    name: Annotated[str, PathParam(min_length=1, max_length=100)],
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> Response:
+    """Return a preview of the newest profile video or its newest photo post."""
+    return _preview(_profile_id(category, name), settings)
+
+
+def _detail(profile_id: str, settings: Settings) -> ProfileDetailResponse:
+    """Return one profile detail by any supported identifier."""
+    require_safe_profile_id(profile_id)
+    output_dir, uniq_output_dir, global_config = _context(settings)
+    try:
+        return get_profile_detail(
+            settings.data_dir,
+            profile_id,
+            output_dir=output_dir,
+            uniq_output_dir=uniq_output_dir,
+            global_config=global_config,
+        )
+    except ProfileError as ex:
+        raise profile_error(ex, profile_id) from ex
+
+
+def _update(
+    profile_id: str,
+    payload: ProfileUpdateRequest,
+    settings: Settings,
+) -> ProfileResponse:
+    """Apply a partial profile settings update by any supported identifier."""
+    require_safe_profile_id(profile_id)
     output_dir, uniq_output_dir, global_config = _context(settings)
     try:
         return update_profile_settings(
@@ -220,126 +480,58 @@ def update_profile(
         ) from ex
 
 
-@profiles_router.get(
-    "/content/profiles/{category}/{name}/prompts",
-    response_model=ProfilePrompts,
-    responses={
-        **_AUTH_RESPONSES,
-        status.HTTP_404_NOT_FOUND: {"description": "Profile is missing or broken"},
-        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Unsafe profile id"},
-    },
-)
-def get_profile_prompts(
-    category: Annotated[str, PathParam(min_length=1, max_length=100)],
-    name: Annotated[str, PathParam(min_length=1, max_length=100)],
-    settings: Annotated[Settings, Depends(require_delivery_token)],
-) -> ProfilePrompts:
-    """Return the template, cards and photo prompt of one profile."""
-    profile_id = _profile_id(category, name)
+def _prompts(profile_id: str, settings: Settings) -> ProfilePrompts:
+    """Return prompts by canonical or legacy identifier."""
+    require_safe_profile_id(profile_id)
     try:
         return read_profile_prompts(settings.data_dir, profile_id)
     except ProfileError as ex:
         raise profile_error(ex, profile_id) from ex
 
 
-@profiles_router.put(
-    "/content/profiles/{category}/{name}/prompts/template",
-    response_model=PromptFile,
-    responses={
-        **_AUTH_RESPONSES,
-        status.HTTP_404_NOT_FOUND: {"description": "Profile is missing or broken"},
-        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Invalid prompt text"},
-        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "Prompt cannot be written"},
-    },
-)
-def put_prompt_template(
-    category: Annotated[str, PathParam(min_length=1, max_length=100)],
-    name: Annotated[str, PathParam(min_length=1, max_length=100)],
+def _put_template(
+    profile_id: str,
     payload: PromptTextRequest,
-    settings: Annotated[Settings, Depends(require_delivery_token)],
+    settings: Settings,
 ) -> PromptFile:
-    """Replace the scene template used by one profile."""
-    profile_id = _profile_id(category, name)
+    """Write the scene template by canonical or legacy identifier."""
+    require_safe_profile_id(profile_id)
     return _write_prompt(
         profile_id,
         lambda: write_prompt_template(settings.data_dir, profile_id, payload.text),
     )
 
 
-@profiles_router.put(
-    "/content/profiles/{category}/{name}/prompts/cards/{look_id}",
-    response_model=PromptCardResponse,
-    responses={
-        **_AUTH_RESPONSES,
-        status.HTTP_404_NOT_FOUND: {"description": "Profile or card is missing"},
-        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Invalid prompt text"},
-        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "Prompt cannot be written"},
-    },
-)
-def put_prompt_card(
-    category: Annotated[str, PathParam(min_length=1, max_length=100)],
-    name: Annotated[str, PathParam(min_length=1, max_length=100)],
-    look_id: Annotated[str, PathParam(min_length=1, max_length=100)],
+def _put_card(
+    profile_id: str,
+    look_id: str,
     payload: PromptTextRequest,
-    settings: Annotated[Settings, Depends(require_delivery_token)],
+    settings: Settings,
 ) -> PromptCardResponse:
-    """Store or clear one appearance card prompt override."""
-    profile_id = _profile_id(category, name)
+    """Write one card override by canonical or legacy identifier."""
+    require_safe_profile_id(profile_id)
     return _write_prompt(
         profile_id,
         lambda: write_card_prompt(settings.data_dir, profile_id, look_id, payload.text),
     )
 
 
-@profiles_router.put(
-    "/content/profiles/{category}/{name}/prompts/text",
-    response_model=PromptFile,
-    responses={
-        **_AUTH_RESPONSES,
-        status.HTTP_404_NOT_FOUND: {"description": "Profile has no photo layer"},
-        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Invalid prompt text"},
-        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "Prompt cannot be written"},
-    },
-)
-def put_prompt_text(
-    category: Annotated[str, PathParam(min_length=1, max_length=100)],
-    name: Annotated[str, PathParam(min_length=1, max_length=100)],
+def _put_text(
+    profile_id: str,
     payload: PromptTextRequest,
-    settings: Annotated[Settings, Depends(require_delivery_token)],
+    settings: Settings,
 ) -> PromptFile:
-    """Replace the photo text prompt of one profile."""
-    profile_id = _profile_id(category, name)
+    """Write the text prompt by canonical or legacy identifier."""
+    require_safe_profile_id(profile_id)
     return _write_prompt(
         profile_id,
         lambda: write_text_prompt(settings.data_dir, profile_id, payload.text),
     )
 
 
-@profiles_router.get(
-    "/content/profiles/{category}/{name}/preview",
-    response_class=Response,
-    responses={
-        **_AUTH_RESPONSES,
-        status.HTTP_200_OK: {
-            "description": "JPEG frame of the newest video or the newest photo post",
-            "content": {
-                "image/jpeg": {},
-                "image/png": {},
-                "image/webp": {},
-            },
-        },
-        status.HTTP_404_NOT_FOUND: {"description": "Profile is missing or has no media yet"},
-        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Unsafe profile id"},
-        status.HTTP_503_SERVICE_UNAVAILABLE: {"description": "Preview cannot be built"},
-    },
-)
-def get_profile_preview(
-    category: Annotated[str, PathParam(min_length=1, max_length=100)],
-    name: Annotated[str, PathParam(min_length=1, max_length=100)],
-    settings: Annotated[Settings, Depends(require_delivery_token)],
-) -> Response:
-    """Return a preview of the newest profile video or its newest photo post."""
-    profile_id = _profile_id(category, name)
+def _preview(profile_id: str, settings: Settings) -> Response:
+    """Return the newest preview by canonical or legacy identifier."""
+    require_safe_profile_id(profile_id)
     try:
         preview = preview_for_profile(settings.data_dir, profile_id)
     except ProfileError as ex:
@@ -389,9 +581,7 @@ def _write_prompt[T](profile_id: str, action: Callable[[], T]) -> T:
 
 def _profile_id(category: str, name: str) -> str:
     """Build a safe profile id from path segments."""
-    profile_id = f"{category}/{name}"
-    require_safe_profile_id(profile_id)
-    return profile_id
+    return profile_id_from_segments(category, name)
 
 
 def _context(settings: Settings) -> tuple[Path, Path, GeneratorConfig]:

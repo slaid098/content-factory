@@ -2,12 +2,41 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.profiles.delivery import DeliveryInfo
+
+CANONICAL_PROFILE_RE = re.compile(r"profile_([1-9]\d*)")
+"""Canonical flat profile id ``profile_<N>`` with a positive number."""
+
+
+def is_canonical_profile_id(value: str) -> bool:
+    """Return whether *value* is a canonical flat ``profile_<N>`` id."""
+    return CANONICAL_PROFILE_RE.fullmatch(value) is not None
+
+
+def allocate_canonical_id(used: Iterable[str], preferred_name: str | None = None) -> str:
+    """Return the next free canonical ``profile_<N>`` id.
+
+    The profile name is preferred when it is already a canonical id and is
+    still free; otherwise the smallest positive free number is used.
+    """
+    taken = set(used)
+    if (
+        preferred_name is not None
+        and is_canonical_profile_id(preferred_name)
+        and preferred_name not in taken
+    ):
+        return preferred_name
+    number = 1
+    while f"profile_{number}" in taken:
+        number += 1
+    return f"profile_{number}"
 
 
 class ProfileType(StrEnum):
@@ -73,6 +102,7 @@ class RegistryProfile:
     method: ProductionMethod
     pipeline: tuple[PipelineBlock, ...]
     deliverable: bool
+    canonical_id: str = ""
 
     @property
     def category(self) -> str:
@@ -110,6 +140,12 @@ class ProfileInfo:
     engine_profile: str | None = None
     deliverable: bool = True
     language_title: str = ""
+    canonical_id: str = ""
+
+    @property
+    def public_id(self) -> str:
+        """Return the canonical flat id, falling back to the storage id."""
+        return self.canonical_id or self.id
 
     @property
     def outputs(self) -> frozenset[ContentType]:
@@ -123,6 +159,7 @@ def content_type_of(profile_type: ProfileType) -> ContentType:
 
 
 __all__ = [
+    "CANONICAL_PROFILE_RE",
     "LanguageEntry",
     "PipelineBlock",
     "ProfileIdentity",
@@ -131,5 +168,7 @@ __all__ = [
     "ProductionMethod",
     "RegistryProfile",
     "ThemeEntry",
+    "allocate_canonical_id",
     "content_type_of",
+    "is_canonical_profile_id",
 ]

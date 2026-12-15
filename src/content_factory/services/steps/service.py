@@ -118,15 +118,19 @@ def list_step_views(
         log_storage_failure(ex, "прочитать", subject="настройки шагов")
         raise ProfileStorageError("не удалось прочитать настройки шагов") from ex
     try:
-        return tuple(
-            _view(
-                step_store.get_settings(connection, profile.id, step, config),
-                get_state(connection, profile.id, step),
-            )
-            for profile in profiles
-            for step in StepName
-            if is_applicable(step, profile.pipeline)
-        )
+        views: list[StepView] = []
+        for profile in profiles:
+            for step in StepName:
+                if not is_applicable(step, profile.pipeline):
+                    continue
+                views.append(
+                    _view(
+                        step_store.get_settings(connection, profile.id, step, config),
+                        get_state(connection, profile.id, step),
+                        profile.public_id,
+                    )
+                )
+        return tuple(views)
     except DatabaseError as ex:
         log_storage_failure(ex, "прочитать", subject="настройки шагов")
         raise ProfileStorageError("не удалось прочитать настройки шагов") from ex
@@ -159,21 +163,21 @@ def reset_step(
         ProfileError: The profile is missing or malformed.
     """
     moment = now or datetime.now(UTC)
-    _require_applicable(data_dir, profile_id, step)
+    profile = _require_applicable(data_dir, profile_id, step)
     try:
         connection = connect(data_dir / DB_DIR / DB_FILENAME)
     except (OSError, DatabaseError) as ex:
         log_storage_failure(ex, "сбросить", subject="настройки шагов")
         raise ProfileStorageError("не удалось сбросить настройки шага") from ex
     try:
-        updated = reset(connection, profile_id, step, config=config, now=moment)
-        state = get_state(connection, profile_id, step)
+        updated = reset(connection, profile.id, step, config=config, now=moment)
+        state = get_state(connection, profile.id, step)
     except DatabaseError as ex:
         log_storage_failure(ex, "сбросить", subject="настройки шагов")
         raise ProfileStorageError("не удалось сбросить настройки шага") from ex
     finally:
         connection.close()
-    return _view(updated, state)
+    return _view(updated, state, profile.public_id)
 
 
 def reset_profile(
@@ -213,11 +217,11 @@ def reset_profile(
     try:
         views: list[StepView] = []
         for step in steps:
-            current = step_store.get_settings(connection, profile_id, step, config)
+            current = step_store.get_settings(connection, profile.id, step, config)
             updated = replace(current, mode=reset_mode(step))
             upsert_settings(connection, updated, moment.isoformat())
-            step_store.reset_state(connection, profile_id, step)
-            views.append(_view(updated, get_state(connection, profile_id, step)))
+            step_store.reset_state(connection, profile.id, step)
+            views.append(_view(updated, get_state(connection, profile.id, step), profile.public_id))
         connection.commit()
     except DatabaseError as ex:
         with contextlib.suppress(DatabaseError):

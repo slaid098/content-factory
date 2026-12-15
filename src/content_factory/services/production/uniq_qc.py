@@ -99,7 +99,9 @@ def resolve_profiles(data_dir: Path, value: str) -> tuple[ProfileInfo, ...]:
     resolved: list[ProfileInfo] = []
     for name in names:
         matches = [
-            profile for profile in profiles if profile.id == name or profile.id.endswith(f"/{name}")
+            profile
+            for profile in profiles
+            if profile.public_id == name or profile.id == name or profile.id.endswith(f"/{name}")
         ]
         if not matches:
             raise ProfileError(f"профиль не найден: {name}")

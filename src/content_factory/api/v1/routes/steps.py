@@ -9,6 +9,7 @@ from fastapi import Path as PathParam
 from loguru import logger
 
 from content_factory.api.v1.routes.content import (
+    profile_id_from_segments,
     require_delivery_token,
     require_safe_profile_id,
 )
@@ -61,6 +62,157 @@ def list_steps(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="steps unavailable",
+        ) from ex
+
+
+@steps_router.put(
+    "/production/profiles/{profile_id}/mode",
+    response_model=StepsResponse,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {
+            "description": ("Unsafe id, missing profile, invalid mode or uniq target")
+        },
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The modes cannot be written"},
+    },
+)
+def put_profile_mode_by_id(
+    profile_id: Annotated[str, PathParam(min_length=1, max_length=201)],
+    payload: StepModeRequest,
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> StepsResponse:
+    """Switch every pipeline step by canonical flat id or legacy alias."""
+    require_safe_profile_id(profile_id)
+    global_config = _context(settings)
+    try:
+        return StepsResponse(
+            steps=update_profile_mode(
+                settings.data_dir,
+                profile_id,
+                payload.mode,
+                config=global_config,
+                target=payload.target,
+            )
+        )
+    except ProfileValidationError as ex:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(ex),
+        ) from ex
+    except ProfileError as ex:
+        raise _missing_profile(ex, profile_id) from ex
+    except ProfileStorageError as ex:
+        log_storage_failure(ex, "сохранить", subject="режим профиля")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="profile mode write failed",
+        ) from ex
+
+
+@steps_router.post(
+    "/production/profiles/{profile_id}/reset",
+    response_model=StepsResponse,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Unsafe id or missing profile"},
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The steps cannot be reset"},
+    },
+)
+def post_profile_reset_by_id(
+    profile_id: Annotated[str, PathParam(min_length=1, max_length=201)],
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> StepsResponse:
+    """Clear every pipeline guard by canonical flat id or legacy alias."""
+    require_safe_profile_id(profile_id)
+    global_config = _context(settings)
+    try:
+        return StepsResponse(
+            steps=reset_profile(
+                settings.data_dir,
+                profile_id,
+                config=global_config,
+            )
+        )
+    except ProfileError as ex:
+        raise _missing_profile(ex, profile_id) from ex
+    except ProfileStorageError as ex:
+        log_storage_failure(ex, "сбросить", subject="режим профиля")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="profile reset failed",
+        ) from ex
+
+
+@steps_router.put(
+    "/production/steps/{profile_id}/{step}",
+    response_model=StepView,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {
+            "description": ("Unsafe id, missing profile, unknown step, invalid mode or uniq target")
+        },
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The mode cannot be written"},
+    },
+)
+def put_step_mode_by_id(
+    profile_id: Annotated[str, PathParam(min_length=1, max_length=201)],
+    step: StepName,
+    payload: StepModeRequest,
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> StepView:
+    """Switch one step by canonical flat id or legacy alias."""
+    require_safe_profile_id(profile_id)
+    global_config = _context(settings)
+    try:
+        return update_step_mode(
+            settings.data_dir,
+            profile_id,
+            step,
+            payload.mode,
+            config=global_config,
+            target=payload.target,
+        )
+    except ProfileValidationError as ex:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(ex),
+        ) from ex
+    except ProfileError as ex:
+        raise _missing_profile(ex, profile_id) from ex
+    except ProfileStorageError as ex:
+        log_storage_failure(ex, "сохранить", subject="настройки шагов")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="step write failed",
+        ) from ex
+
+
+@steps_router.post(
+    "/production/steps/{profile_id}/{step}/reset",
+    response_model=StepView,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Unsafe id, missing profile or step"},
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The step cannot be reset"},
+    },
+)
+def post_step_reset_by_id(
+    profile_id: Annotated[str, PathParam(min_length=1, max_length=201)],
+    step: StepName,
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> StepView:
+    """Clear one guard and restore its default by canonical id or legacy alias."""
+    require_safe_profile_id(profile_id)
+    global_config = _context(settings)
+    try:
+        return reset_step(settings.data_dir, profile_id, step, config=global_config)
+    except ProfileError as ex:
+        raise _missing_profile(ex, profile_id) from ex
+    except ProfileStorageError as ex:
+        log_storage_failure(ex, "сбросить", subject="настройки шагов")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="step reset failed",
         ) from ex
 
 
@@ -229,9 +381,7 @@ def post_step_reset(
 
 def _profile_id(category: str, name: str) -> str:
     """Build and validate a profile id from two path segments."""
-    profile_id = f"{category}/{name}"
-    require_safe_profile_id(profile_id)
-    return profile_id
+    return profile_id_from_segments(category, name)
 
 
 def _missing_profile(ex: ProfileError, profile_id: str) -> HTTPException:

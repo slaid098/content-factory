@@ -56,6 +56,10 @@ class Registry:
         if stage not in (QA_SOURCE, QA_FINAL):
             raise GeneratorError(f"неизвестный этап QA-проверки {stage!r}")
         self._checks[clean] = _QaCheck(clean, stage)
+        if self is globals().get("_DEFAULT"):
+            from content_factory.services.production import metadata
+
+            metadata.register_generic_check(clean, stage)
 
     def resolve(self, name: str) -> _QaCheck:
         """Return the check registered under *name*.
@@ -75,6 +79,11 @@ class Registry:
 
     def reset(self) -> None:
         """Restore the built-in checks, dropping test injections."""
+        if self is globals().get("_DEFAULT"):
+            from content_factory.services.production import metadata
+
+            for name in set(self._checks) - set(_BUILTINS):
+                metadata.unregister_generic_check(name)
         self._checks = {name: _QaCheck(name, stage) for name, stage in _BUILTINS.items()}
 
     def has(self, names: tuple[str, ...], stage: str) -> bool:
@@ -120,6 +129,41 @@ class CheckRegistry(_FactoryRegistryMixin[LayerCheck]):
     _EMPTY_ERROR = "пустое имя проверки"
     _UNKNOWN_ERROR = "неизвестная проверка"
 
+    def __init__(self, factories: Mapping[str, Callable[[], LayerCheck]] | None = None) -> None:
+        """Start with *factories* and no process-level metadata hooks."""
+        super().__init__(factories)
+        self._hooked: set[str] = set()
+
+    def register(self, name: str, factory: Callable[[], LayerCheck]) -> None:
+        """Register a check factory and publish metadata for the process registry."""
+        super().register(name, factory)
+        clean = name.strip()
+        if self is globals().get("_DEFAULT_CHECKS") and clean:
+            from content_factory.services.production import metadata
+
+            metadata.register_generic_check(clean)
+            default_registry = globals().get("_DEFAULT")
+            if default_registry is not None and not default_registry._checks.get(clean):
+                default_registry.register(clean, QA_FINAL)
+                self._hooked.add(clean)
+
+    def reset(self) -> None:
+        """Restore the built-in factories and drop test injections."""
+        process = self is globals().get("_DEFAULT_CHECKS")
+        default_registry = globals().get("_DEFAULT")
+        if process:
+            from content_factory.services.production import metadata
+
+            for name in set(self._factories) - set(_BUILTIN_CHECK_FACTORIES):
+                metadata.unregister_generic_check(name)
+            for name in self._hooked:
+                if default_registry is not None:
+                    default_registry._checks.pop(name, None)
+        self._hooked.clear()
+        super().reset()
+        if process:
+            self._factories.update(_BUILTIN_CHECK_FACTORIES)
+
 
 def _mp4_check() -> LayerCheck:
     """Build the layer adapter of the existing mp4 check."""
@@ -142,13 +186,13 @@ def _image_check() -> LayerCheck:
     return ArtifactCheck(image_reason)
 
 
-_DEFAULT_CHECKS = CheckRegistry(
-    {
-        "clef": _clef_check,
-        "image": _image_check,
-        "mp4": _mp4_check,
-    }
-)
+_BUILTIN_CHECK_FACTORIES: Mapping[str, Callable[[], LayerCheck]] = {
+    "clef": _clef_check,
+    "image": _image_check,
+    "mp4": _mp4_check,
+}
+
+_DEFAULT_CHECKS = CheckRegistry(_BUILTIN_CHECK_FACTORIES)
 
 
 def default_checks() -> CheckRegistry:
@@ -157,8 +201,8 @@ def default_checks() -> CheckRegistry:
 
 
 def available_checks() -> tuple[str, ...]:
-    """Return the built-in layer check names in a stable order."""
-    return _DEFAULT_CHECKS.available()
+    """Return the registered check names in a stable order."""
+    return tuple(sorted(set(_DEFAULT_CHECKS.available()) | set(_DEFAULT.available())))
 
 
 _DEFAULT = Registry(_BUILTINS)
@@ -180,8 +224,9 @@ def available() -> tuple[str, ...]:
 
 
 def reset() -> None:
-    """Restore the process registry to the built-in checks."""
+    """Restore the process registries to the built-in checks."""
     _DEFAULT.reset()
+    _DEFAULT_CHECKS.reset()
 
 
 def has(names: tuple[str, ...], stage: str) -> bool:

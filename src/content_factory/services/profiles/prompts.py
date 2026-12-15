@@ -22,6 +22,7 @@ from content_factory.schemas.profiles.api import (
 )
 from content_factory.schemas.profiles.registry import PipelineBlock, ProductionMethod
 from content_factory.services.generator import load_profile, load_uniq_profile, profile_identity
+from content_factory.services.profiles.registry import get_profile
 from content_factory.utils.prompts import (
     TEXT_PROMPT_FILENAME,
     card_prompt,
@@ -211,12 +212,13 @@ def write_text_prompt(data_dir: Path, profile_id: str, text: str) -> PromptFile:
 
 
 def _load_profile(data_dir: Path, profile_id: str) -> _PromptProfile:
-    """Load a validated profile with the loader of its method."""
+    """Resolve a canonical or legacy id and load the profile of its method."""
+    storage_id = get_profile(data_dir, profile_id).id
     root = data_dir / PROFILES_DIR
-    identity = profile_identity(profile_id, root)
+    identity = profile_identity(storage_id, root)
     if identity.method is ProductionMethod.UNIQUEIZATION:
-        return load_uniq_profile(profile_id, root)
-    return load_profile(profile_id, root)
+        return load_uniq_profile(storage_id, root)
+    return load_profile(storage_id, root)
 
 
 def _card_prompt(profile: _PromptProfile, look: _PromptLook) -> str:

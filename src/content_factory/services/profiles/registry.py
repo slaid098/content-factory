@@ -18,6 +18,7 @@ API creation, the profile split and the one-shot YAML backfill share it.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -40,7 +41,9 @@ from content_factory.db.profiles import (
     insert_language,
     insert_theme_if_missing,
     list_languages,
+    list_profile_aliases,
     list_registry_profiles,
+    resolve_registry_profile_id,
     upsert_registry_profile,
 )
 from content_factory.exceptions.generator import ProfileError
@@ -49,6 +52,7 @@ from content_factory.schemas.profiles.registry import (
     ProductionMethod,
     ProfileInfo,
     RegistryProfile,
+    is_canonical_profile_id,
 )
 from content_factory.services import production
 from content_factory.utils.profiles import (
@@ -105,7 +109,8 @@ def get_profile(data_dir: Path, profile_id: str) -> ProfileInfo:
 
     Args:
         data_dir: Root of the runtime data directory, usually ``app_data``.
-        profile_id: Profile identifier such as ``dating/profile_2``.
+        profile_id: Canonical ``profile_<N>``, legacy ``category/name`` or an
+            alias of a registered profile.
 
     Returns:
         Registry fields of the profile.
@@ -114,7 +119,8 @@ def get_profile(data_dir: Path, profile_id: str) -> ProfileInfo:
         ProfileError: The id is unsafe, the profile is not registered, or its
             ``profile.yaml`` is missing or malformed.
     """
-    _split_id(profile_id)
+    if not is_safe_profile_id(profile_id):
+        raise ProfileError(f"небезопасный id профиля: {profile_id!r}")
     row, title = _read_one(data_dir, profile_id)
     try:
         return _read_info(data_dir, row, title)
@@ -159,20 +165,40 @@ def index_profile(data_dir: Path, profile_id: str) -> ProfileInfo:
         pipeline=identity.pipeline,
         deliverable=deliverable_of(identity.method),
     )
-    _write_registry(data_dir, row)
-    return _read_info(data_dir, row, language_label(language))
+    canonical = _write_registry(data_dir, row)
+    return _read_info(data_dir, replace(row, canonical_id=canonical), language_label(language))
 
 
 def is_safe_profile_id(profile_id: str) -> bool:
-    """Return whether an id is a safe ``<category>/<name>`` pair.
+    """Return whether an id is a safe canonical or ``<category>/<name>`` id.
 
     Args:
-        profile_id: Profile identifier such as ``dating/profile_2``.
+        profile_id: Canonical ``profile_<N>`` or legacy ``dating/profile_2``.
 
     Returns:
-        ``True`` for exactly two non-empty segments without path escapes.
+        ``True`` for a canonical flat id or exactly two non-empty segments
+        without path escapes.
     """
+    return is_canonical_profile_id(profile_id) or _lexically_safe_parts(profile_id) is not None
+
+
+def is_storage_profile_id(profile_id: str) -> bool:
+    """Return whether an id has the lexical shape ``category/name``."""
     return _lexically_safe_parts(profile_id) is not None
+
+
+def get_profile_aliases(data_dir: Path, profile_id: str) -> tuple[str, ...]:
+    """Return every legacy alias of one registered profile."""
+    if not is_safe_profile_id(profile_id):
+        raise ProfileError(f"небезопасный id профиля: {profile_id!r}")
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        stored_id = resolve_registry_profile_id(connection, profile_id)
+        if stored_id is None:
+            raise ProfileError(f"профиль не найден: {profile_id}")
+        return list_profile_aliases(connection, stored_id)
+    finally:
+        connection.close()
 
 
 def remove_profile(data_dir: Path, profile_id: str) -> bool:
@@ -188,7 +214,8 @@ def remove_profile(data_dir: Path, profile_id: str) -> bool:
     Raises:
         ProfileError: The id is unsafe.
     """
-    _split_id(profile_id)
+    if not is_safe_profile_id(profile_id):
+        raise ProfileError(f"небезопасный id профиля: {profile_id!r}")
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
         removed = delete_registry_profile(connection, profile_id)
@@ -214,12 +241,15 @@ def _read_registry(data_dir: Path) -> tuple[tuple[RegistryProfile, ...], dict[st
 
 
 def _read_one(data_dir: Path, profile_id: str) -> tuple[RegistryProfile, str]:
-    """Read one registry row and its language title."""
+    """Read one registry row by storage id, canonical id or alias."""
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
         row = get_registry_profile(connection, profile_id)
         if row is None:
             raise ProfileError(f"профиль не найден: {profile_id}")
+        if not row.canonical_id:
+            fallback = profile_id if is_canonical_profile_id(profile_id) else ""
+            row = replace(row, canonical_id=fallback)
         return row, _language_title(connection, row.language)
     finally:
         connection.close()
@@ -231,8 +261,8 @@ def _language_title(connection: Connection, code: str) -> str:
     return entry.title if entry is not None else language_label(code)
 
 
-def _write_registry(data_dir: Path, row: RegistryProfile) -> None:
-    """Store one profile row together with its theme and language references."""
+def _write_registry(data_dir: Path, row: RegistryProfile) -> str:
+    """Store one profile row and return its canonical id."""
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
         insert_theme_if_missing(connection, row.theme, row.theme)
@@ -244,8 +274,9 @@ def _write_registry(data_dir: Path, row: RegistryProfile) -> None:
                 stock_target=0,
             ),
         )
-        upsert_registry_profile(connection, row)
+        canonical = upsert_registry_profile(connection, row)
         connection.commit()
+        return canonical
     except BaseException:
         connection.rollback()
         raise
@@ -301,6 +332,7 @@ def _read_info(data_dir: Path, row: RegistryProfile, language_title: str) -> Pro
     production.read_recipe(data, row.profile_id)
     return ProfileInfo(
         id=row.profile_id,
+        canonical_id=row.canonical_id,
         category=category,
         name=name,
         language=row.language,
@@ -348,8 +380,10 @@ def _read_yaml(path: Path) -> Mapping[str, Any]:
 __all__ = [
     "ProfileInfo",
     "get_profile",
+    "get_profile_aliases",
     "index_profile",
     "is_safe_profile_id",
+    "is_storage_profile_id",
     "list_profiles",
     "remove_profile",
 ]

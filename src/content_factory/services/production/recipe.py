@@ -142,7 +142,7 @@ def _read_layer(
         )
     if producer in seen:
         raise ProfileError(f"повтор producer {producer!r} в production профиля {name}")
-    if producer not in allowed_producers:
+    if producer not in allowed_producers and not _custom_producer_allowed(producer):
         allowed = ", ".join(sorted(allowed_producers))
         raise ProfileError(
             f"неизвестный producer {producer!r} в профиле {name} для "
@@ -165,6 +165,17 @@ def _read_layer(
         output=output,
         checks=_qa_names(item.get("qa"), name, index, allowed_qa, content_type),
     )
+
+
+def _custom_producer_allowed(producer: str) -> bool:
+    """Allow a newly registered producer while keeping builtin pairs fixed."""
+    builtins = {
+        registry.VAST_PRODUCER,
+        registry.SCRIPT_PRODUCER,
+        registry.CARD_PRODUCER,
+        registry.UNIQ_PRODUCER,
+    }
+    return producer not in builtins and producer in registry.available()
 
 
 def _reject_engine_keys(data: Mapping[str, Any], name: str, place: str) -> None:

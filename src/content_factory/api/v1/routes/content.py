@@ -109,6 +109,13 @@ def require_safe_profile_id(profile_id: str) -> None:
         )
 
 
+def profile_id_from_segments(category: str, name: str) -> str:
+    """Build and validate a profile id from two path segments."""
+    profile_id = f"{category}/{name}"
+    require_safe_profile_id(profile_id)
+    return profile_id
+
+
 def profile_error(ex: ProfileError, profile_id: str | None = None) -> HTTPException:
     """Map a missing or malformed profile to 404 without exposing details.
 

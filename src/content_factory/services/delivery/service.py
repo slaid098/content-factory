@@ -81,6 +81,10 @@ def deliver(
     """
     profile_id = None if profile == GENERAL_PROFILE else profile
     profile_info = None if profile_id is None else get_profile(data_dir, profile_id)
+    if profile_info is not None:
+        # Stock rows and delivery metadata keep the storage id; canonical id
+        # and legacy aliases resolve to it before any stock query.
+        profile_id = profile_info.id
     resolved = _checked_language(
         language,
         None if profile_info is None else profile_info.language,

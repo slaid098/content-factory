@@ -167,8 +167,11 @@ def _view(
     uniq_output_dir: Path,
 ) -> ProfileResponse:
     """Build the API response of one profile."""
+    public_id = profile.public_id
     return ProfileResponse(
-        id=profile.id,
+        id=public_id,
+        canonical_id=public_id,
+        legacy_id=profile.id,
         category=profile.category,
         name=profile.name,
         language=profile.language,
@@ -194,7 +197,7 @@ def _view(
         refill_at=settings.refill_at,
         mode=settings.mode,
         trip_reason=state.trip_reason,
-        preview_url=f"/api/v1/content/profiles/{profile.category}/{profile.name}/preview",
+        preview_url=f"/api/v1/content/profiles/{public_id}/preview",
         last_run=latest_run(output_dir, profile, uniq_output_dir),
     )
 

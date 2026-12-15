@@ -201,7 +201,9 @@ def _adapt(profile: ProfileInfo) -> _UniqProfile:
 def _resolve_profile(profiles: Sequence[ProfileInfo], name: str) -> ProfileInfo:
     """Return the registry profile named by a full or short id."""
     matches = [
-        profile for profile in profiles if profile.id == name or profile.id.endswith(f"/{name}")
+        profile
+        for profile in profiles
+        if profile.public_id == name or profile.id == name or profile.id.endswith(f"/{name}")
     ]
     if not matches:
         raise ProfileError(f"профиль не найден: {name}")
