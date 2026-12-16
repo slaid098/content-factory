@@ -18,18 +18,13 @@ database cannot stop the search window.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
-from loguru import logger
-
-from content_factory.db.connection import connect, db_exists
+from content_factory.db import retention, uniq_retention
 from content_factory.db.errors import DatabaseError
 from content_factory.exceptions.errors import SupplierError
 from content_factory.schemas.database.port import Connection
-from content_factory.services.production import uniq_retention
 
 REJECTED_DAYS = 30
 DELIVERED_DAYS = 180
@@ -38,8 +33,6 @@ FLOW_RUNS_DAYS = 30
 UNUSED_QUERY_DAYS = 180
 BATCH = 500
 MAX_BATCHES = 20
-
-_INTERVAL = timedelta(hours=24)
 
 # ``downloads`` goes before ``videos``: the foreign key is checked on SQLite.
 _REJECTED_DOWNLOADS = """
@@ -150,23 +143,6 @@ WHERE (language, query) IN (
 """
 
 
-@contextmanager
-def _transaction(db_path: Path) -> Iterator[Connection]:
-    """Open one cleanup transaction and translate driver errors."""
-    try:
-        connection = connect(db_path)
-    except OSError as ex:
-        raise SupplierError(f"не удалось открыть базу уборки {db_path}: {ex}") from ex
-    try:
-        yield connection
-        connection.commit()
-    except BaseException:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
-
-
 def cleanup_if_due(db_path: Path, now: datetime) -> int:
     """Run the cleanup when the last one is at least 24 hours old.
 
@@ -187,34 +163,12 @@ def cleanup_if_due(db_path: Path, now: datetime) -> int:
         DatabaseError: The database is unreadable or a statement fails.
         SupplierError: The transaction cannot be opened.
     """
-    if not db_exists(db_path):
-        return 0
-    moment = _as_utc(now)
-    with _transaction(db_path) as connection:
-        connection.execute(
-            """
-            INSERT INTO runtime_state (id, last_cleanup_at, updated_at)
-            VALUES (1, NULL, ?)
-            ON CONFLICT (id) DO NOTHING
-            """,
-            (moment.isoformat(),),
-        )
-        row = connection.execute(
-            "SELECT last_cleanup_at FROM runtime_state WHERE id = 1"
-        ).fetchone()
-        stored = None if row is None else row["last_cleanup_at"]
-        last = None if stored is None else str(stored)
-        due = True
-        if last is not None:
-            try:
-                due = moment - _parse_time(last) >= _INTERVAL
-            except ValueError:
-                due = True
-        if not due:
-            return 0
-        if not _claim(connection, last=last, now=moment.isoformat()):
-            return 0
-        return _cleanup(connection, moment, db_path)
+    return retention.cleanup_if_due(
+        db_path,
+        now,
+        cleanup_fn=_runner(db_path),
+        error_type=SupplierError,
+    )
 
 
 def cleanup_safely(db_path: Path, now: datetime) -> int:
@@ -227,13 +181,11 @@ def cleanup_safely(db_path: Path, now: datetime) -> int:
     Returns:
         Number of deleted rows; ``0`` when the cleanup is not due or fails.
     """
-    try:
-        return cleanup_if_due(db_path, now)
-    except (DatabaseError, SupplierError) as ex:
-        logger.bind(error=ex, error_type=type(ex).__name__).warning(
-            "Уборка базы не удалась, сбор продолжается"
-        )
-        return 0
+    return retention.cleanup_safely(
+        lambda: cleanup_if_due(db_path, now),
+        caught=(DatabaseError, SupplierError),
+        failure_message="Уборка базы не удалась, сбор продолжается",
+    )
 
 
 def cleanup(db_path: Path, now: datetime) -> int:
@@ -253,24 +205,21 @@ def cleanup(db_path: Path, now: datetime) -> int:
         DatabaseError: The database is unreadable or a statement fails.
         SupplierError: The transaction cannot be opened.
     """
-    moment = _as_utc(now)
-    with _transaction(db_path) as connection:
+    return retention.cleanup(
+        db_path,
+        now,
+        cleanup_fn=_runner(db_path),
+        error_type=SupplierError,
+    )
+
+
+def _runner(db_path: Path) -> retention.CleanupFn:
+    """Bind the supplier cleanup path for the shared retention scaffold."""
+
+    def run(connection: Connection, moment: datetime) -> int:
         return _cleanup(connection, moment, db_path)
 
-
-def _claim(connection: Connection, *, last: str | None, now: str) -> bool:
-    """Write the stamp only when no parallel tick changed it since the read."""
-    if last is None:
-        condition = "last_cleanup_at IS NULL"
-        params: tuple[object, ...] = ()
-    else:
-        condition = "last_cleanup_at = ?"
-        params = (last,)
-    cursor = connection.execute(
-        f"UPDATE runtime_state SET last_cleanup_at = ? WHERE id = 1 AND {condition}",
-        (now, *params),
-    )
-    return cursor.rowcount > 0
+    return run
 
 
 def _cleanup(connection: Connection, now: datetime, db_path: Path) -> int:
@@ -441,16 +390,6 @@ def _delete_stock(
 def _cutoff(now: datetime, days: int) -> str:
     """Return the ISO 8601 moment ``days`` before ``now``."""
     return (now - timedelta(days=days)).isoformat()
-
-
-def _as_utc(value: datetime) -> datetime:
-    """Return an aware UTC datetime, treating a naive one as UTC."""
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-
-
-def _parse_time(value: str) -> datetime:
-    """Parse a stored ISO 8601 moment as an aware UTC datetime."""
-    return _as_utc(datetime.fromisoformat(value))
 
 
 __all__ = [

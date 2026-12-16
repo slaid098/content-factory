@@ -19,6 +19,7 @@ from pydantic import ValidationError
 
 from content_factory.exceptions.generator import UniqPermanentError, UniqRetryableError
 from content_factory.schemas.generator.uniq import (
+    ContentIdVerdict,
     PreflightResult,
     UniqResult,
     UniqStatus,
@@ -33,10 +34,10 @@ from content_factory.services.production.uniq_content_id import (
     CONTENT_ID_ERROR,
     CONTENT_ID_NOT_CHECKED,
     CONTENT_ID_REJECTED,
-    ContentIdVerdict,
     check_content_id,
     validate_verdict,
 )
+from content_factory.services.production.uniq_process import output_text
 
 _PERMANENT_CODES = frozenset(
     {
@@ -115,7 +116,7 @@ def preflight(
         return PreflightResult(False, f"движок uniq не ответил на preflight за {timeout} с")
     except OSError as ex:
         return PreflightResult(False, f"движок uniq не запустился: {ex}")
-    output = _output(process)
+    output = output_text(process, limit=_PREFLIGHT_OUTPUT_LIMIT)
     if process.returncode != 0:
         return PreflightResult(
             False,
@@ -198,12 +199,6 @@ def _profile_ids(data: Any) -> set[str] | None:
         if isinstance(value, str):
             ids.add(value)
     return ids
-
-
-def _output(process: subprocess.CompletedProcess[bytes]) -> str:
-    """Return a short, log-safe text of a probe process."""
-    text = (process.stdout or process.stderr).decode("utf-8", errors="replace").strip()
-    return text[-_PREFLIGHT_OUTPUT_LIMIT:]
 
 
 def run_engine(

@@ -4,23 +4,20 @@ Only terminal attempt rows and old attempt scratch directories of a terminal
 copy are removed. An active claim or QC row keeps its attempt records and
 directories, and accepted stock or published copy artifacts are never touched.
 The cleanup runs at most once a day through the same
-``runtime_state.last_cleanup_at`` stamp as the supplier cleanup, using the
-existing daily cleanup entry.
+``runtime_state.last_cleanup_at`` stamp as the supplier cleanup.
 """
 
 from __future__ import annotations
 
 import shutil
 import stat
-from collections.abc import Iterator
-from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from loguru import logger
 
 from content_factory.config.settings import load_generator_settings
-from content_factory.db.connection import connect, db_exists
+from content_factory.db import retention as common
 from content_factory.db.errors import DatabaseError
 from content_factory.exceptions.errors import ConfigError
 from content_factory.schemas.database.port import Connection
@@ -29,7 +26,6 @@ ATTEMPT_TTL_DAYS = 7
 BATCH = 500
 MAX_BATCHES = 20
 
-_INTERVAL = timedelta(hours=24)
 _ACTIVE_STATUSES = ("pending", "running", "retry")
 
 _OLD_ATTEMPTS = """
@@ -89,23 +85,6 @@ WHERE c.status IN ('running', 'retry')
 """
 
 
-@contextmanager
-def _transaction(db_path: Path) -> Iterator[Connection]:
-    """Open one cleanup transaction and translate driver errors."""
-    try:
-        connection = connect(db_path)
-    except OSError as ex:
-        raise DatabaseError(f"не удалось открыть базу уборки {db_path}: {ex}") from ex
-    try:
-        yield connection
-        connection.commit()
-    except BaseException:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
-
-
 def cleanup_if_due(
     db_path: Path,
     now: datetime,
@@ -114,52 +93,20 @@ def cleanup_if_due(
 ) -> int:
     """Run the uniq cleanup when the last daily cleanup is at least 24 hours old.
 
-    The due check, deletions and the new ``last_cleanup_at`` stamp run in one
-    transaction, so a failed cleanup leaves both the rows and the stamp
-    untouched. The stamp is shared with the supplier retention: the daily
-    collector runs both cleanups under the same transaction and stamp.
-
     Args:
         db_path: Path to the operational database.
         now: Current aware UTC moment.
-        work_dir: Optional uniq work root; by default the configured
-            ``GENERATOR_UNIQ_WORK_DIR`` setting.
+        work_dir: Optional uniq work root; by default the configured setting.
 
     Returns:
-        Number of deleted rows and directories; ``0`` when the cleanup is not
-        due or the database does not exist.
-
-    Raises:
-        DatabaseError: The database is unreadable or a statement fails.
+        Number of deleted rows and directories; ``0`` when not due.
     """
-    if not db_exists(db_path):
-        return 0
-    moment = _as_utc(now)
-    with _transaction(db_path) as connection:
-        connection.execute(
-            """
-            INSERT INTO runtime_state (id, last_cleanup_at, updated_at)
-            VALUES (1, NULL, ?)
-            ON CONFLICT (id) DO NOTHING
-            """,
-            (moment.isoformat(),),
-        )
-        row = connection.execute(
-            "SELECT last_cleanup_at FROM runtime_state WHERE id = 1"
-        ).fetchone()
-        stored = None if row is None else row["last_cleanup_at"]
-        last = None if stored is None else str(stored)
-        due = True
-        if last is not None:
-            try:
-                due = moment - _parse_time(last) >= _INTERVAL
-            except ValueError:
-                due = True
-        if not due:
-            return 0
-        if not _claim(connection, last=last, now=moment.isoformat()):
-            return 0
-        return _cleanup(connection, moment, work_dir=_resolve_work_dir(work_dir))
+    return common.cleanup_if_due(
+        db_path,
+        now,
+        cleanup_fn=_runner(work_dir),
+        error_type=DatabaseError,
+    )
 
 
 def cleanup_safely(
@@ -169,13 +116,11 @@ def cleanup_safely(
     work_dir: Path | None = None,
 ) -> int:
     """Run :func:`cleanup_if_due`, turning a failure into zero."""
-    try:
-        return cleanup_if_due(db_path, now, work_dir=work_dir)
-    except (DatabaseError, OSError) as ex:
-        logger.bind(error=ex, error_type=type(ex).__name__).warning(
-            "Уборка записей и каталогов uniq не удалась, работа продолжается"
-        )
-        return 0
+    return common.cleanup_safely(
+        lambda: cleanup_if_due(db_path, now, work_dir=work_dir),
+        caught=(DatabaseError,),
+        failure_message="Уборка записей и каталогов uniq не удалась, работа продолжается",
+    )
 
 
 def cleanup(
@@ -186,9 +131,6 @@ def cleanup(
 ) -> int:
     """Delete every old terminal attempt row and directory.
 
-    The deletions run in one transaction; the stamp of
-    :func:`cleanup_if_due` is not written here.
-
     Args:
         db_path: Path to the operational database.
         now: Current aware UTC moment.
@@ -197,9 +139,12 @@ def cleanup(
     Returns:
         Number of deleted rows and directories.
     """
-    moment = _as_utc(now)
-    with _transaction(db_path) as connection:
-        return _cleanup(connection, moment, work_dir=_resolve_work_dir(work_dir))
+    return common.cleanup(
+        db_path,
+        now,
+        cleanup_fn=_runner(work_dir),
+        error_type=DatabaseError,
+    )
 
 
 def cleanup_in_transaction(
@@ -209,7 +154,16 @@ def cleanup_in_transaction(
     work_dir: Path | None = None,
 ) -> int:
     """Delete old terminal uniq attempts inside an existing transaction."""
-    return _cleanup(connection, _as_utc(now), work_dir=_resolve_work_dir(work_dir))
+    return _cleanup(connection, common.as_utc(now), work_dir=_resolve_work_dir(work_dir))
+
+
+def _runner(work_dir: Path | None) -> common.CleanupFn:
+    """Bind the uniq work directory for the shared retention scaffold."""
+
+    def run(connection: Connection, moment: datetime) -> int:
+        return _cleanup(connection, moment, work_dir=_resolve_work_dir(work_dir))
+
+    return run
 
 
 def _cleanup(connection: Connection, now: datetime, *, work_dir: Path | None) -> int:
@@ -353,31 +307,6 @@ def _resolve_work_dir(work_dir: Path | None) -> Path | None:
         return load_generator_settings().uniq_work_dir
     except (ConfigError, OSError, ValueError):
         return None
-
-
-def _claim(connection: Connection, *, last: str | None, now: str) -> bool:
-    """Write the stamp only when no parallel tick changed it since the read."""
-    if last is None:
-        condition = "last_cleanup_at IS NULL"
-        params: tuple[object, ...] = ()
-    else:
-        condition = "last_cleanup_at = ?"
-        params = (last,)
-    cursor = connection.execute(
-        f"UPDATE runtime_state SET last_cleanup_at = ? WHERE id = 1 AND {condition}",
-        (now, *params),
-    )
-    return cursor.rowcount > 0
-
-
-def _as_utc(value: datetime) -> datetime:
-    """Return an aware UTC datetime, treating a naive one as UTC."""
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-
-
-def _parse_time(value: str) -> datetime:
-    """Parse a stored ISO 8601 moment as an aware UTC datetime."""
-    return _as_utc(datetime.fromisoformat(value))
 
 
 __all__ = [

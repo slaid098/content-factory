@@ -13,11 +13,12 @@ import json
 import math
 import shutil
 import subprocess
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from content_factory.exceptions.generator import UniqRetryableError
+from content_factory.schemas.generator.uniq import ContentIdVerdict
+from content_factory.services.production.uniq_process import output_text
 
 CONTENT_ID_CHECKED = "checked"
 CONTENT_ID_NOT_CHECKED = "not_checked"
@@ -26,16 +27,6 @@ CONTENT_ID_ERROR = "error"
 
 _SCHEMA_VERSION = 1
 _OUTPUT_LIMIT = 500
-
-
-@dataclass(frozen=True, slots=True)
-class ContentIdVerdict:
-    """Validated verdict of one Content ID check."""
-
-    available: bool
-    checked: bool
-    similarity: float | None
-    reason: str | None
 
 
 def check_content_id(
@@ -92,7 +83,7 @@ def check_content_id(
     except OSError as ex:
         raise UniqRetryableError(f"content-id не запустился: {ex}") from ex
     if process.returncode != 0:
-        detail = _output(process)
+        detail = output_text(process, limit=_OUTPUT_LIMIT, stderr_first=True)
         raise UniqRetryableError(
             f"content-id завершился с кодом {process.returncode}: {detail or 'нет вывода'}"
         )
@@ -155,12 +146,6 @@ def _path_text(path: Path, label: str) -> str:
     if not text.strip() or "\x00" in text:
         raise UniqRetryableError(f"content-id: недопустимый путь {label}")
     return str(path.resolve())
-
-
-def _output(process: subprocess.CompletedProcess[bytes]) -> str:
-    """Return a short, log-safe output of a failed content-id process."""
-    text = (process.stderr or process.stdout or b"").decode("utf-8", errors="replace").strip()
-    return text[-_OUTPUT_LIMIT:]
 
 
 __all__ = [

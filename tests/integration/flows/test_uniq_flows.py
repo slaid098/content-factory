@@ -29,7 +29,7 @@ from content_factory.constants import (
     SOURCES_DIR,
     UNIQUE_DIR,
 )
-from content_factory.db import generator_runs, uniq
+from content_factory.db import generator_runs, uniq, uniq_retention
 from content_factory.db import uniq_qc as uniq_qc_store
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
@@ -63,7 +63,6 @@ from content_factory.services.generator import publish as generator_publish
 from content_factory.services.incidents import list_incidents
 from content_factory.services.production import uniq as uniq_production
 from content_factory.services.production import uniq_qc as uniq_qc_service
-from content_factory.services.production import uniq_retention
 from content_factory.services.steps import service
 from content_factory.services.stock import sync_stock
 

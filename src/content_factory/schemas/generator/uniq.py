@@ -126,6 +126,23 @@ class RenderedCopy:
 
 
 @dataclass(frozen=True, slots=True)
+class ContentIdVerdict:
+    """Validated verdict of one Content ID check.
+
+    Attributes:
+        available: Whether the Content ID engine is connected.
+        checked: Whether the engine actually compared the pair.
+        similarity: Similarity in ``[0, 1]`` when checked, otherwise ``None``.
+        reason: Optional reason of a stub or unchecked verdict.
+    """
+
+    available: bool
+    checked: bool
+    similarity: float | None
+    reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class PreflightResult:
     """Verdict of the external engine check before an automatic run.
 
@@ -215,6 +232,7 @@ def _text(value: object) -> str:
 
 __all__ = [
     "UNIQ_SCHEMA_VERSION",
+    "ContentIdVerdict",
     "RenderedCopy",
     "UniqError",
     "UniqResult",

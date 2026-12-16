@@ -6,14 +6,14 @@ import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from content_factory.db import uniq_retention
 from content_factory.db.connection import connect
-from content_factory.schemas.database.port import Connection
-from content_factory.services.production import uniq_retention
-from content_factory.services.production.uniq_retention import (
+from content_factory.db.uniq_retention import (
     cleanup,
     cleanup_if_due,
     cleanup_safely,
 )
+from content_factory.schemas.database.port import Connection
 
 _NOW = datetime(2026, 6, 1, 12, tzinfo=UTC)
 _DB = Path("db") / "db.sqlite3"
