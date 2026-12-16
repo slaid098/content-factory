@@ -184,6 +184,11 @@ def test_three_passed_copies_exhaust_source_only_for_their_profile(tmp_path: Pat
             == 3
         )
         assert _claim(connection, profile_id=profile_a, tmp_path=tmp_path) is None
+        closed = uniq.read_claim(connection, profile_a, source_a, 4)
+        closed_qc = uniq_qc.read_qc(connection, profile_a, source_a, 4)
+        assert closed is not None and closed.status == uniq.FAILED
+        assert closed.error and "исчерпан" in closed.error
+        assert closed_qc is not None and closed_qc.status == uniq_qc.FAILED
         # Legacy source selection still sees the source row; only uniq skips it.
         assert [item.path for item in list_next_sources(connection, "ru", profile_a, None, 5)] == [
             source_a
@@ -558,5 +563,8 @@ def test_resumable_pages_past_more_than_scan_limit_exhausted_retry_claims(
         assert claim.source_path == valid
         assert claim.copy_index == 1
         assert claim.attempt == 2
+        closed = uniq.read_claim(connection, profile, paths[0], 1)
+        assert closed is not None and closed.status == uniq.FAILED
+        assert closed.error and "исчерпан" in closed.error
     finally:
         connection.close()

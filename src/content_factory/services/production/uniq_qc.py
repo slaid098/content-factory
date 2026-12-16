@@ -345,6 +345,17 @@ def _check(
         if transient:
             return _retry_check(connection, qc, reason, now)
         return _source_failed(connection, qc, claim, reason, now)
+    if (
+        uniq_qc.count_passed(
+            connection,
+            profile_id=qc.profile_id,
+            source_path=qc.source_path,
+            source_sha256=claim.source_sha256,
+            exclude_copy_index=qc.copy_index,
+        )
+        >= _COPY_LIMIT
+    ):
+        return _reject_copy_limit(connection, qc, claim, now)
     gate = _content_id_gate(connection, context, qc, claim, output)
     if not gate.accepted:
         reason = gate.reason or "content_id не принял копию"
@@ -371,17 +382,6 @@ def _check(
             similarity_original=gate.similarity_original,
             similarity_max_sibling=gate.similarity_max_sibling,
         )
-    if (
-        uniq_qc.count_passed(
-            connection,
-            profile_id=qc.profile_id,
-            source_path=qc.source_path,
-            source_sha256=claim.source_sha256,
-            exclude_copy_index=qc.copy_index,
-        )
-        >= _COPY_LIMIT
-    ):
-        return _reject_copy_limit(connection, qc, claim, gate, now)
     if not _release_checked(
         connection,
         qc,
@@ -829,17 +829,10 @@ def _reject_copy_limit(
     connection: Connection,
     qc: uniq_qc.UniqQc,
     claim: uniq.UniqClaim,
-    gate: _ContentIdGate,
     now: datetime,
 ) -> str:
     """Close a copy that would exceed the three accepted copies of its source."""
     reason = f"лимит {_COPY_LIMIT} QC-passed копий исходника исчерпан"
-    content = _content_kwargs(
-        content_id_status=gate.status,
-        content_id_reason=gate.reason,
-        similarity_original=gate.similarity_original,
-        similarity_max_sibling=gate.similarity_max_sibling,
-    )
     if not uniq_qc.fail_qc(
         connection,
         qc,
@@ -851,8 +844,6 @@ def _reject_copy_limit(
         claim_status=uniq.FAILED,
         reason=reason,
         now=now,
-        attempt=_attempt_number(connection, qc),
-        **content,
     ):
         return _retry_check(connection, qc, "claim uniq сменил item во время QC", now)
     logger.bind(

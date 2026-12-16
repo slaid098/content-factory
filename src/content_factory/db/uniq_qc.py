@@ -143,6 +143,14 @@ WHERE profile_id = ? AND source_path = ? AND copy_index = ?
 
 _FAIL_CHECK = _FAIL
 
+_FAIL_EXHAUSTED = """
+UPDATE uniq_qc
+SET status = 'failed', owner = '', lease_until = ?, reason = ?, checked_at = ?,
+    updated_at = ?
+WHERE profile_id = ? AND source_path = ? AND copy_index = ?
+  AND status IN ('pending', 'running', 'retry')
+"""
+
 _INVALIDATE = """
 UPDATE uniq_qc
 SET status = 'retry', owner = '', lease_until = ?, reason = ?, checked_at = ?,
@@ -1001,6 +1009,37 @@ def retry_quality(
         raise
 
 
+def fail_exhausted(
+    connection: Connection,
+    *,
+    profile_id: str,
+    source_path: str,
+    copy_index: int,
+    reason: str,
+    now: datetime,
+) -> bool:
+    """Close an active QC row whose source version is already exhausted.
+
+    The update runs inside the caller's transaction together with closing the
+    claim and its journal item, so retention never sees a terminal claim paired
+    with a still-active QC row.
+    """
+    stamp = _stamp(now)
+    changed = connection.execute(
+        _FAIL_EXHAUSTED,
+        (
+            stamp,
+            reason,
+            stamp,
+            stamp,
+            profile_id,
+            source_path,
+            copy_index,
+        ),
+    ).rowcount
+    return changed > 0
+
+
 def fail_check(
     connection: Connection,
     qc: UniqQc,
@@ -1246,6 +1285,7 @@ __all__ = [
     "count_passed",
     "ensure_pending",
     "fail_check",
+    "fail_exhausted",
     "fail_qc",
     "failed_attempt_count",
     "invalidate_passed",

@@ -141,7 +141,7 @@ UPDATE generator_items
 SET status = 'failed', error = ?, updated_at = ?
 WHERE run_id = ? AND profile = ? AND file = ?
   AND status IN (
-    'planned', 'queued', 'qc_pending',
+    'planned', 'queued', 'retry', 'qc_pending',
     'downloaded', 'text_running', 'text_ready', 'assembling'
   )
 """

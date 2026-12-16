@@ -15,6 +15,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from loguru import logger
+
 from content_factory.db import generator_runs, uniq_qc
 from content_factory.db.errors import IntegrityError
 from content_factory.db.sources import get_source, list_next_sources, mark_used_if
@@ -111,6 +113,14 @@ ORDER BY updated_at, source_path, copy_index
 LIMIT ? OFFSET ?
 """
 
+_CLOSE_EXHAUSTED = """
+UPDATE uniq_claims
+SET status = ?, error = ?, lease_until = ?, journaled = 1, updated_at = ?
+WHERE profile_id = ? AND source_path = ? AND copy_index = ?
+  AND source_sha256 = ?
+  AND (status = ? OR (status = ? AND lease_until < ?))
+"""
+
 _UNFINISHED = """
 SELECT {columns} FROM uniq_claims
 WHERE language = ? AND profile_id = ? AND status = ? AND journaled = 0
@@ -134,6 +144,7 @@ ON CONFLICT(language, profile_id) DO UPDATE SET
 
 _SCAN_LIMIT = 50
 _COMPLETION_GRACE_SECONDS = 60
+_EXHAUSTED_ERROR = "источник uniq исчерпан: лимит копий достигнут или копия закрыта терминально"
 _HANDLED_ITEM_STATUSES = (
     *generator_runs.GENERATION_DONE_STATUSES,
     generator_runs.QC_PENDING,
@@ -328,6 +339,7 @@ def _take_resumable(
         item=item,
         run_id=run_id,
         owner=owner,
+        now=now,
         stamp=stamp,
         lease_until=lease_until,
         attempt_root=attempt_root,
@@ -341,6 +353,7 @@ def _resume_claim(
     item: str,
     run_id: str,
     owner: str,
+    now: datetime,
     stamp: str,
     lease_until: str,
     attempt_root: Path,
@@ -352,6 +365,7 @@ def _resume_claim(
         source_path=claim.source_path,
         source_sha256=claim.source_sha256,
     ):
+        _close_exhausted_claim(connection, claim, now=now, stamp=stamp)
         return None
     attempt = min(claim.attempt + 1, 3)
     attempt_dir = _attempt_dir(attempt_root, attempt)
@@ -675,6 +689,7 @@ def _resumable(
         ).fetchall()
         if not rows:
             return None
+        closed = 0
         for row in rows:
             claim = claim_from_row(row)
             if claim.source_path in exclude:
@@ -687,11 +702,72 @@ def _resumable(
                 source_path=claim.source_path,
                 source_sha256=claim.source_sha256,
             ):
+                if _close_exhausted_claim(connection, claim, now=now, stamp=stamp):
+                    closed += 1
                 continue
             return claim
         if len(rows) < _SCAN_LIMIT:
             return None
-        offset += len(rows)
+        # Closed rows dropped out of the queue, so the next page starts earlier.
+        offset += len(rows) - closed
+
+
+def _close_exhausted_claim(
+    connection: Connection,
+    claim: UniqClaim,
+    *,
+    now: datetime,
+    stamp: str,
+) -> bool:
+    """Close a retry or expired running claim of an already exhausted source."""
+    reason = _EXHAUSTED_ERROR
+    connection.begin()
+    try:
+        changed = connection.execute(
+            _CLOSE_EXHAUSTED,
+            (
+                FAILED,
+                reason,
+                stamp,
+                stamp,
+                claim.profile_id,
+                claim.source_path,
+                claim.copy_index,
+                claim.source_sha256,
+                RETRY,
+                RUNNING,
+                stamp,
+            ),
+        ).rowcount
+        if changed == 0:
+            connection.rollback()
+            return False
+        uniq_qc.fail_exhausted(
+            connection,
+            profile_id=claim.profile_id,
+            source_path=claim.source_path,
+            copy_index=claim.copy_index,
+            reason=reason,
+            now=now,
+        )
+        generator_runs.fail_qc_item(
+            connection,
+            run_id=claim.run_id,
+            profile=claim.profile_id,
+            file=claim.item,
+            error=reason,
+            now=stamp,
+        )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    logger.bind(
+        profile_id=claim.profile_id,
+        source=claim.source_path,
+        copy_index=claim.copy_index,
+    ).warning("Uniq закрыл claim исчерпанного источника: {}", reason)
+    return True
 
 
 def _new_source(

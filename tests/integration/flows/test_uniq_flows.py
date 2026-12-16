@@ -6,7 +6,7 @@ import hashlib
 import json
 import shutil
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -63,6 +63,7 @@ from content_factory.services.generator import publish as generator_publish
 from content_factory.services.incidents import list_incidents
 from content_factory.services.production import uniq as uniq_production
 from content_factory.services.production import uniq_qc as uniq_qc_service
+from content_factory.services.production import uniq_retention
 from content_factory.services.steps import service
 from content_factory.services.stock import sync_stock
 
@@ -2187,3 +2188,156 @@ def test_qc_copy_limit_rejects_fourth_copy_waiting_with_third_in_queue(
     assert fourth_qc.reason and "лимит" in fourth_qc.reason
     assert fourth_claim is not None and fourth_claim.status == uniq.FAILED
     assert list_incidents(settings=get_settings()) == []
+
+
+def test_exhausted_source_closes_waiting_retry_claim_and_allows_attempt_retention(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    source = _seed_source(tmp_path)
+    relative = source.relative_to(tmp_path).as_posix()
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    for _ in range(2):
+        _outcome(uniq_batch.fn(_PROFILE, 1))
+        assert "passed=1" in _run_qc()
+
+    third = _outcome(uniq_batch.fn(_PROFILE, 1))
+    _outcome(uniq_batch.fn(_PROFILE, 1))
+    third_published = _published_path(tmp_path, third["run"])
+    monkeypatch.setenv(
+        "FAKE_CONTENT_ID_MAP",
+        json.dumps({str(third_published): 0.9, "*": 0.1}),
+    )
+
+    result = _run_qc()
+    assert "retried=1" in result
+    assert "passed=1" in result
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        qc3 = uniq_qc_store.read_qc(connection, _PROFILE, relative, 3)
+        qc4 = uniq_qc_store.read_qc(connection, _PROFILE, relative, 4)
+        now = datetime.now(UTC)
+        before_active = uniq.count_active_claims(connection, _PROFILE, now)
+        before_resumable = uniq.count_resumable_claims(connection, _PROFILE, now)
+    finally:
+        connection.close()
+    assert qc3 is not None and qc3.status == uniq_qc_store.RETRY
+    assert qc4 is not None and qc4.status == uniq_qc_store.PASSED
+    assert before_active == 1
+    assert before_resumable == 1
+
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        next_claim = uniq.claim_next(
+            connection,
+            language="ru",
+            profile_id=_PROFILE,
+            owner="producer",
+            now=datetime.now(UTC),
+            lease_seconds=600,
+            item="next_1.mp4",
+            run_id="next-run",
+            attempt_root=tmp_path / "uniq-work" / "attempts",
+        )
+        claim3 = uniq.read_claim(connection, _PROFILE, relative, 3)
+        qc3 = uniq_qc_store.read_qc(connection, _PROFILE, relative, 3)
+        item3 = generator_runs.list_items(connection, third["run"])[0]
+        now = datetime.now(UTC)
+        after_active = uniq.count_active_claims(connection, _PROFILE, now)
+        after_resumable = uniq.count_resumable_claims(connection, _PROFILE, now)
+    finally:
+        connection.close()
+    assert next_claim is None
+    assert claim3 is not None and claim3.status == uniq.FAILED
+    assert claim3.error and "исчерпан" in claim3.error
+    assert qc3 is not None and qc3.status == uniq_qc_store.FAILED
+    assert qc3.reason and "исчерпан" in qc3.reason
+    assert item3.status == generator_runs.ITEM_FAILED
+    assert after_active == 0
+    assert after_resumable == 0
+    assert [(row.attempt, row.status) for row in _attempt_rows(tmp_path, relative, 3)] == [
+        (1, "failed"),
+    ]
+    attempt_dirs = list((tmp_path / "uniq-work" / "attempts").glob("*/attempt-1"))
+    assert attempt_dirs
+
+    deleted = uniq_retention.cleanup(
+        tmp_path / DB_DIR / DB_FILENAME,
+        datetime.now(UTC) + timedelta(days=8),
+        work_dir=tmp_path / "uniq-work",
+    )
+    assert deleted >= 1
+    assert _attempt_rows(tmp_path, relative, 3) == []
+    assert list((tmp_path / "uniq-work" / "attempts").glob("*/attempt-1")) == []
+
+
+def test_qc_copy_limit_is_checked_before_content_id_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        upsert_settings(
+            connection,
+            StepSettings(
+                profile_id=_PROFILE,
+                step=StepName.UNIQ_QC,
+                mode=StepMode.AUTO,
+                target=0,
+                refill_at=0,
+                limit=1,
+                max_errors=3,
+                max_idle_ticks=6,
+            ),
+            _NOW,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    source = _seed_source(tmp_path)
+    relative = source.relative_to(tmp_path).as_posix()
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    for _ in range(2):
+        _outcome(uniq_batch.fn(_PROFILE, 1))
+        assert "passed=1" in _run_qc()
+
+    _outcome(uniq_batch.fn(_PROFILE, 1))
+    fourth = _outcome(uniq_batch.fn(_PROFILE, 1))
+    fourth_published = _published_path(tmp_path, fourth["run"])
+    monkeypatch.setenv(
+        "FAKE_CONTENT_ID_MAP",
+        json.dumps({str(fourth_published): 0.9, "*": 0.1}),
+    )
+    monkeypatch.setattr(uniq_qc_service, "_QUEUE_LIMIT", 1)
+    assert "passed=1" in _run_qc()
+    monkeypatch.setattr(uniq_qc_service, "_QUEUE_LIMIT", 50)
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Content ID не должен вызываться сверх лимита копий")
+
+    monkeypatch.setattr(uniq_qc_service, "check_content_id", forbidden)
+    assert "failed=1" in _run_qc()
+
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        fourth_qc = uniq_qc_store.read_qc(connection, _PROFILE, relative, 4)
+        fourth_claim = uniq.read_claim(connection, _PROFILE, relative, 4)
+        item = generator_runs.list_items(connection, fourth["run"])[0]
+        settings_row = read_step_settings(connection, _PROFILE, StepName.UNIQ_QC, _CONFIG)
+        state = get_state(connection, _PROFILE, StepName.UNIQ_QC)
+    finally:
+        connection.close()
+    assert fourth_qc is not None and fourth_qc.status == uniq_qc_store.FAILED
+    assert fourth_qc.reason and "лимит" in fourth_qc.reason
+    assert fourth_claim is not None and fourth_claim.status == uniq.FAILED
+    assert item.status == generator_runs.ITEM_FAILED
+    assert _attempt_rows(tmp_path, relative, 4) == []
+    assert list_incidents(settings=get_settings()) == []
+    assert settings_row.mode is StepMode.AUTO
+    assert state.tripped_at is None
