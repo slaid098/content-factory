@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -335,5 +336,157 @@ def test_terminal_failed_claim_stops_the_source_in_uniq_layer(tmp_path: Path) ->
         connection.commit()
 
         assert _claim(connection, profile_id=profile, tmp_path=tmp_path) is None
+    finally:
+        connection.close()
+
+
+def _failed_claim(
+    connection: Connection,
+    *,
+    profile_id: str,
+    source_path: str,
+    source_sha256: str,
+    copy_index: int = 1,
+) -> None:
+    key = source_path.replace("/", "_")
+    item = f"{key}_{copy_index}.mp4"
+    connection.execute(
+        """
+        INSERT INTO uniq_claims (
+            language, profile_id, source_path, copy_index, source_sha256,
+            attempt, status, item, run_id, owner, lease_until, journaled,
+            error, created_at, updated_at
+        ) VALUES ('ru', ?, ?, ?, ?, 1, ?, ?, ?, 'owner',
+                  '2099-01-01T00:00:00+00:00', 1, 'failed', ?, ?)
+        """,
+        (
+            profile_id,
+            source_path,
+            copy_index,
+            source_sha256,
+            uniq.FAILED,
+            item,
+            f"run-{key}-{copy_index}",
+            _STAMP,
+            _STAMP,
+        ),
+    )
+
+
+def test_claim_next_pages_past_more_than_scan_limit_exhausted_sources(
+    tmp_path: Path,
+) -> None:
+    connection = connect(_db(tmp_path))
+    try:
+        profile = "uniq/shorts_ru"
+        paths = [
+            _source(
+                connection,
+                profile_id=profile,
+                name=f"clip_{index:02d}",
+                sha256=hashlib.sha256(f"clip_{index}".encode()).hexdigest(),
+            )
+            for index in range(55)
+        ]
+        shas = [hashlib.sha256(f"clip_{index}".encode()).hexdigest() for index in range(55)]
+        for path, sha in zip(paths[:52], shas[:52], strict=False):
+            _failed_claim(
+                connection,
+                profile_id=profile,
+                source_path=path,
+                source_sha256=sha,
+            )
+        connection.commit()
+
+        claim = _claim(connection, profile_id=profile, tmp_path=tmp_path)
+        assert claim is not None
+        assert claim.source_path == paths[52]
+        assert claim.copy_index == 1
+    finally:
+        connection.close()
+
+
+def test_claim_next_wraps_when_cursor_sits_before_an_exhausted_tail(
+    tmp_path: Path,
+) -> None:
+    connection = connect(_db(tmp_path))
+    try:
+        profile = "uniq/shorts_ru"
+        shas = [hashlib.sha256(f"clip_{index}".encode()).hexdigest() for index in range(55)]
+        paths = [
+            _source(
+                connection,
+                profile_id=profile,
+                name=f"clip_{index:02d}",
+                sha256=shas[index],
+            )
+            for index in range(55)
+        ]
+        for path, sha in zip(paths[1:], shas[1:], strict=False):
+            _failed_claim(
+                connection,
+                profile_id=profile,
+                source_path=path,
+                source_sha256=sha,
+            )
+        connection.execute(
+            """
+            INSERT INTO uniq_cursors (language, profile_id, last_path, updated_at)
+            VALUES ('ru', ?, ?, ?)
+            """,
+            (profile, paths[1], _STAMP),
+        )
+        connection.commit()
+
+        claim = _claim(connection, profile_id=profile, tmp_path=tmp_path)
+        assert claim is not None
+        assert claim.source_path == paths[0]
+    finally:
+        connection.close()
+
+
+def test_new_source_version_clears_old_attempts_and_restarts_attempts(
+    tmp_path: Path,
+) -> None:
+    connection = connect(_db(tmp_path))
+    try:
+        profile = "uniq/shorts_ru"
+        source = _source(connection, profile_id=profile, name="clip", sha256=_SHA_A)
+        _claim_and_qc(
+            connection,
+            profile_id=profile,
+            source_path=source,
+            source_sha256=_SHA_A,
+            copy_index=1,
+            claim_status=uniq.RETRY,
+            qc_status=uniq_qc.RETRY,
+            content_id_status="rejected",
+        )
+        connection.execute("UPDATE uniq_claims SET attempt = 2 WHERE profile_id = ?", (profile,))
+        for attempt in (1, 2):
+            uniq_qc.record_attempt(
+                connection,
+                profile_id=profile,
+                source_path=source,
+                copy_index=1,
+                attempt=attempt,
+                status="failed",
+                reason="old version rejected",
+                similarity_original=0.9,
+                similarity_max_sibling=None,
+                now=_NOW,
+            )
+        connection.execute(
+            "UPDATE source_items SET sha256 = ?, use_count = 0 WHERE path = ?",
+            (_SHA_B, source),
+        )
+        connection.commit()
+
+        claim = _claim(connection, profile_id=profile, tmp_path=tmp_path)
+        assert claim is not None
+        assert claim.source_sha256 == _SHA_B
+        assert claim.copy_index == 1
+        assert claim.attempt == 1
+        assert uniq_qc.list_attempts(connection, profile, source, 1) == []
     finally:
         connection.close()

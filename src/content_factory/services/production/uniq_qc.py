@@ -395,15 +395,6 @@ def _check(
             similarity_original=gate.similarity_original,
             similarity_max_sibling=gate.similarity_max_sibling,
         )
-    _record_passed_attempt(
-        connection,
-        qc,
-        content_id_status=gate.status,
-        content_id_reason=gate.reason,
-        similarity_original=gate.similarity_original,
-        similarity_max_sibling=gate.similarity_max_sibling,
-        now=now,
-    )
     return _PASSED
 
 
@@ -488,6 +479,7 @@ def _release_checked(
         if PipelineBlock.TEXT not in profile.pipeline
         else generator_runs.DOWNLOADED
     )
+    attempt_status = "not_checked" if content_id_status == CONTENT_ID_NOT_CHECKED else "passed"
     if not uniq_qc.pass_qc(
         connection,
         qc,
@@ -505,6 +497,8 @@ def _release_checked(
         content_id_reason=content_id_reason,
         similarity_original=similarity_original,
         similarity_max_sibling=similarity_max_sibling,
+        attempt=_attempt_number(claim, qc),
+        attempt_status=attempt_status,
     ):
         return False
     logger.bind(
@@ -640,8 +634,7 @@ def _quality(
         similarity_original=similarity_original,
         similarity_max_sibling=similarity_max_sibling,
     )
-    failed = uniq_qc.failed_attempt_count(connection, qc.profile_id, qc.source_path, qc.copy_index)
-    attempt = failed + 1
+    attempt = _attempt_number(claim, qc)
     if attempt >= _ATTEMPT_LIMIT:
         if not uniq_qc.fail_qc(
             connection,
@@ -654,17 +647,10 @@ def _quality(
             claim_status=uniq.FAILED,
             reason=reason,
             now=now,
+            attempt=attempt,
             **content,
         ):
             return _retry_check(connection, qc, "claim uniq сменил item во время QC", now)
-        _record_failed_attempt(
-            connection,
-            qc,
-            attempt=attempt,
-            reason=reason,
-            content=content,
-            now=now,
-        )
         logger.bind(
             profile_id=qc.profile_id,
             source=qc.source_path,
@@ -684,17 +670,10 @@ def _quality(
         claim_published_path=claim.published_path or "",
         reason=reason,
         now=now,
+        attempt=attempt,
         **content,
     ):
         return _retry_check(connection, qc, "claim uniq сменил item во время QC", now)
-    _record_failed_attempt(
-        connection,
-        qc,
-        attempt=attempt,
-        reason=reason,
-        content=content,
-        now=now,
-    )
     logger.bind(
         profile_id=qc.profile_id,
         source=qc.source_path,
@@ -827,90 +806,10 @@ def _similarity_rejection(
     return None
 
 
-def _record_passed_attempt(
-    connection: Connection,
-    qc: uniq_qc.UniqQc,
-    *,
-    content_id_status: str | None,
-    content_id_reason: str | None,
-    similarity_original: float | None,
-    similarity_max_sibling: float | None,
-    now: datetime,
-) -> None:
-    """Store the compact attempt record of an accepted copy, best effort."""
-    status = CONTENT_ID_NOT_CHECKED if content_id_status == CONTENT_ID_NOT_CHECKED else "passed"
-    try:
-        failed = uniq_qc.failed_attempt_count(
-            connection, qc.profile_id, qc.source_path, qc.copy_index
-        )
-        uniq_qc.record_attempt(
-            connection,
-            profile_id=qc.profile_id,
-            source_path=qc.source_path,
-            copy_index=qc.copy_index,
-            attempt=failed + 1,
-            status=status,
-            reason=content_id_reason,
-            similarity_original=similarity_original,
-            similarity_max_sibling=similarity_max_sibling,
-            now=now,
-        )
-    except DatabaseError as ex:
-        logger.bind(
-            profile_id=qc.profile_id,
-            source=qc.source_path,
-            copy_index=qc.copy_index,
-            error=ex,
-            error_type=type(ex).__name__,
-        ).warning("Не удалось записать попытку uniq: {}", ex)
-
-
-def _record_failed_attempt(
-    connection: Connection,
-    qc: uniq_qc.UniqQc,
-    *,
-    attempt: int,
-    reason: str,
-    content: dict[str, object],
-    now: datetime,
-) -> None:
-    """Store the compact attempt record of a rejected copy, best effort."""
-    similarity_original = _similarity_value(
-        content.get("similarity_original", _ABSENT), qc.similarity_original
-    )
-    similarity_max_sibling = _similarity_value(
-        content.get("similarity_max_sibling", _ABSENT), qc.similarity_max_sibling
-    )
-    try:
-        uniq_qc.record_attempt(
-            connection,
-            profile_id=qc.profile_id,
-            source_path=qc.source_path,
-            copy_index=qc.copy_index,
-            attempt=attempt,
-            status="failed",
-            reason=reason,
-            similarity_original=similarity_original,
-            similarity_max_sibling=similarity_max_sibling,
-            now=now,
-        )
-    except DatabaseError as ex:
-        logger.bind(
-            profile_id=qc.profile_id,
-            source=qc.source_path,
-            copy_index=qc.copy_index,
-            error=ex,
-            error_type=type(ex).__name__,
-        ).warning("Не удалось записать попытку uniq: {}", ex)
-
-
-def _similarity_value(value: object, fallback: float | None) -> float | None:
-    """Return a stored similarity value or the QC row fallback."""
-    if value is _ABSENT:
-        return fallback
-    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None if value is None else fallback
-    return float(value)
+def _attempt_number(claim: uniq.UniqClaim, qc: uniq_qc.UniqQc) -> int:
+    """Return the current copy attempt from the claim or QC row, clamped to 1..3."""
+    value = claim.attempt if claim.attempt > 0 else qc.attempt
+    return min(max(value, 1), _ATTEMPT_LIMIT)
 
 
 def _record_terminal_incident(

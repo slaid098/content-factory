@@ -754,7 +754,7 @@ def test_reused_claim_closes_the_old_qc_pending_item(tmp_path: Path) -> None:
         connection.close()
 
     assert claim is not None
-    assert claim.attempt == 2
+    assert claim.attempt == 1
     assert claim.run_id == next_run
     assert claim.item == next_item
     assert old_item.status == generator_runs.ITEM_FAILED

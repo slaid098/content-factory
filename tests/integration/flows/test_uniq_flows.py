@@ -2026,3 +2026,70 @@ def test_qc_similarity_thresholds_and_sibling_max_then_terminal_fail(
     assert len(alerts) == 1
     assert _PROFILE in alerts[0]
     assert "3 попыток" in alerts[0]
+
+
+def test_qc_failed_attempt_write_is_atomic_with_quality_transition(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(
+        tmp_path / PROFILES_DIR,
+        extra={"content_id": {"max_similarity": 0.5, "max_copy_similarity": 0.5}},
+    )
+    _set_step(tmp_path)
+    source = _seed_source(tmp_path)
+    relative = source.relative_to(tmp_path).as_posix()
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    monkeypatch.setenv("FAKE_CONTENT_ID_MAP", json.dumps({str(source): 0.9}))
+
+    _outcome(uniq_batch.fn(_PROFILE, 1))
+    assert "retried=1" in _run_qc()
+    _outcome(uniq_batch.fn(_PROFILE, 1))
+    assert "retried=1" in _run_qc()
+    _outcome(uniq_batch.fn(_PROFILE, 1))
+
+    original = uniq_qc_store._write_attempt
+
+    def broken(*args: Any, **kwargs: Any) -> None:
+        raise DatabaseError("attempt write failed")
+
+    monkeypatch.setattr(uniq_qc_store, "_write_attempt", broken)
+    assert "retried=1" in _run_qc()
+
+    qc = _qc_row(tmp_path, relative, 1)
+    assert qc is not None
+    assert qc.status == uniq_qc_store.RETRY
+    assert [(row.attempt, row.status) for row in _attempt_rows(tmp_path, relative, 1)] == [
+        (1, "failed"),
+        (2, "failed"),
+    ]
+    assert list_incidents(settings=get_settings()) == []
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        claim = uniq.read_claim(connection, _PROFILE, relative, 1)
+    finally:
+        connection.close()
+    assert claim is not None
+    assert claim.status == uniq.COMPLETED
+    assert claim.attempt == 3
+
+    monkeypatch.setattr(uniq_qc_store, "_write_attempt", original)
+    assert "failed=1" in _run_qc()
+    qc = _qc_row(tmp_path, relative, 1)
+    assert qc is not None
+    assert qc.status == uniq_qc_store.FAILED
+    assert [(row.attempt, row.status) for row in _attempt_rows(tmp_path, relative, 1)] == [
+        (1, "failed"),
+        (2, "failed"),
+        (3, "failed"),
+    ]
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        claim = uniq.read_claim(connection, _PROFILE, relative, 1)
+    finally:
+        connection.close()
+    assert claim is not None
+    assert claim.status == uniq.FAILED
+    incidents = list_incidents(settings=get_settings())
+    assert len(incidents) == 1
+    assert incidents[0].meta.metadata["attempts"] == 3

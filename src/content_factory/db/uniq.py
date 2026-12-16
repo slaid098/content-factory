@@ -37,7 +37,7 @@ from content_factory.db.uniq_claims import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator
 
     from content_factory.db.connection import Connection
     from content_factory.schemas.generator.uniqueizer import SourceItem
@@ -800,21 +800,40 @@ def _candidates(
     language: str,
     profile_id: str,
     cursor: str | None,
-) -> Sequence[SourceItem]:
-    """Return sources after *cursor*, wrapping once to the beginning."""
-    sources = list_next_sources(connection, language, profile_id, cursor, _SCAN_LIMIT)
-    if not sources and cursor is not None:
-        sources = list_next_sources(connection, language, profile_id, None, _SCAN_LIMIT)
-    return [
-        source
-        for source in sources
-        if not _source_exhausted(
-            connection,
-            profile_id=profile_id,
-            source_path=source.path,
-            source_sha256=source.sha256,
-        )
-    ]
+) -> Iterator[SourceItem]:
+    """Yield non-exhausted sources after *cursor*, wrapping once to the beginning."""
+    yield from _scan_candidates(connection, language, profile_id, cursor)
+    if cursor is None:
+        return
+    for source in _scan_candidates(connection, language, profile_id, None):
+        if source.path > cursor:
+            return
+        yield source
+
+
+def _scan_candidates(
+    connection: Connection,
+    language: str,
+    profile_id: str,
+    after: str | None,
+) -> Iterator[SourceItem]:
+    """Page through sources after *after* and yield the non-exhausted ones."""
+    position = after
+    while True:
+        page = list_next_sources(connection, language, profile_id, position, _SCAN_LIMIT)
+        if not page:
+            return
+        for source in page:
+            if not _source_exhausted(
+                connection,
+                profile_id=profile_id,
+                source_path=source.path,
+                source_sha256=source.sha256,
+            ):
+                yield source
+        if len(page) < _SCAN_LIMIT:
+            return
+        position = page[-1].path
 
 
 def _source_exhausted(
@@ -907,6 +926,7 @@ def _reset_reused_claim(
             profile_id=claim.profile_id,
             source_path=claim.source_path,
             copy_index=claim.copy_index,
+            clear_attempts=claim.source_sha256 != source_sha256,
         )
         connection.commit()
     except IntegrityError:
@@ -946,7 +966,8 @@ def _reuse_claim(
         return None
     if claim.status == RUNNING and claim.lease_until >= stamp:
         return None
-    attempt = min(claim.attempt + 1, 3)
+    version_changed = claim.source_sha256 != source.sha256
+    attempt = 1 if version_changed else min(claim.attempt + 1, 3)
     attempt_dir = _attempt_dir(attempt_root, attempt)
     if not _reset_reused_claim(
         connection,

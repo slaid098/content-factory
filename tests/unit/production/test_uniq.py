@@ -829,7 +829,7 @@ def test_reimported_source_version_is_claimed_again(
     assert second[0].path.is_file()
     _, claims = _db_rows(data_dir)
     assert claims[0].copy_index == 1
-    assert claims[0].attempt == 2
+    assert claims[0].attempt == 1
     assert claims[0].status == uniq.COMPLETED
     assert claims[0].source_sha256 == hashlib.sha256(content).hexdigest()
     assert _source_row(data_dir, source).use_count == 1

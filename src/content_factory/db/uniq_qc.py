@@ -143,6 +143,11 @@ DELETE FROM uniq_qc
 WHERE profile_id = ? AND source_path = ? AND copy_index = ?
 """
 
+_CLEAR_ATTEMPTS = """
+DELETE FROM uniq_attempts
+WHERE profile_id = ? AND source_path = ? AND copy_index = ?
+"""
+
 _CLAIM_COMPLETED = """
 UPDATE uniq_claims
 SET status = ?, error = ?, lease_until = ?, journaled = 0,
@@ -297,6 +302,36 @@ def attempt_from_row(row: Row) -> UniqAttempt:
     )
 
 
+def _write_attempt(
+    connection: Connection,
+    *,
+    profile_id: str,
+    source_path: str,
+    copy_index: int,
+    attempt: int,
+    status: str,
+    reason: str | None,
+    similarity_original: float | None,
+    similarity_max_sibling: float | None,
+    stamp: str,
+) -> None:
+    """Write or update one compact attempt record without committing."""
+    connection.execute(
+        _INSERT_ATTEMPT,
+        (
+            profile_id,
+            source_path,
+            copy_index,
+            attempt,
+            status,
+            reason,
+            similarity_original,
+            similarity_max_sibling,
+            stamp,
+        ),
+    )
+
+
 def record_attempt(
     connection: Connection,
     *,
@@ -311,19 +346,17 @@ def record_attempt(
     now: datetime,
 ) -> None:
     """Write or update one compact attempt record of a copy."""
-    connection.execute(
-        _INSERT_ATTEMPT,
-        (
-            profile_id,
-            source_path,
-            copy_index,
-            attempt,
-            status,
-            reason,
-            similarity_original,
-            similarity_max_sibling,
-            _stamp(now),
-        ),
+    _write_attempt(
+        connection,
+        profile_id=profile_id,
+        source_path=source_path,
+        copy_index=copy_index,
+        attempt=attempt,
+        status=status,
+        reason=reason,
+        similarity_original=similarity_original,
+        similarity_max_sibling=similarity_max_sibling,
+        stamp=_stamp(now),
     )
     connection.commit()
 
@@ -628,6 +661,18 @@ def _journal_checked_claim(
     return changed > 0
 
 
+def _attempt_similarity(value: object) -> float | None:
+    """Return a stored similarity as a float, ignoring non-numeric values."""
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _attempt_text(value: object) -> str | None:
+    """Return a stored attempt reason only when it is a string."""
+    return value if isinstance(value, str) else None
+
+
 def pass_qc(
     connection: Connection,
     qc: UniqQc,
@@ -646,6 +691,8 @@ def pass_qc(
     content_id_reason: object = _KEEP,
     similarity_original: object = _KEEP,
     similarity_max_sibling: object = _KEEP,
+    attempt: int | None = None,
+    attempt_status: str = "passed",
 ) -> bool:
     """Mark the check passed and release its item in one transaction.
 
@@ -660,6 +707,9 @@ def pass_qc(
         an adopted item, or the release failed. The caller requeues the check.
     """
     stamp = _stamp(now)
+    resolved_reason = _pick(content_id_reason, qc.content_id_reason)
+    resolved_original = _pick(similarity_original, qc.similarity_original)
+    resolved_sibling = _pick(similarity_max_sibling, qc.similarity_max_sibling)
     connection.begin()
     try:
         if not _complete_check(
@@ -697,6 +747,19 @@ def pass_qc(
         ):
             connection.rollback()
             return False
+        if attempt is not None:
+            _write_attempt(
+                connection,
+                profile_id=qc.profile_id,
+                source_path=qc.source_path,
+                copy_index=qc.copy_index,
+                attempt=attempt,
+                status=attempt_status,
+                reason=_attempt_text(resolved_reason),
+                similarity_original=_attempt_similarity(resolved_original),
+                similarity_max_sibling=_attempt_similarity(resolved_sibling),
+                stamp=stamp,
+            )
         connection.commit()
         return True
     except BaseException:
@@ -822,6 +885,7 @@ def retry_quality(
     content_id_reason: object = _KEEP,
     similarity_original: object = _KEEP,
     similarity_max_sibling: object = _KEEP,
+    attempt: int | None = None,
 ) -> bool:
     """Retry a poor copy: QC, claim and the old item move to ``retry`` together.
 
@@ -832,6 +896,10 @@ def retry_quality(
     leaves the QC row for the next tick.
     """
     stamp = _stamp(now)
+    resolved_status = _pick(content_id_status, qc.content_id_status)
+    resolved_reason = _pick(content_id_reason, qc.content_id_reason)
+    resolved_original = _pick(similarity_original, qc.similarity_original)
+    resolved_sibling = _pick(similarity_max_sibling, qc.similarity_max_sibling)
     connection.begin()
     try:
         changed = connection.execute(
@@ -842,10 +910,10 @@ def retry_quality(
                 reason,
                 stamp,
                 stamp,
-                _pick(content_id_status, qc.content_id_status),
-                _pick(content_id_reason, qc.content_id_reason),
-                _pick(similarity_original, qc.similarity_original),
-                _pick(similarity_max_sibling, qc.similarity_max_sibling),
+                resolved_status,
+                resolved_reason,
+                resolved_original,
+                resolved_sibling,
                 qc.profile_id,
                 qc.source_path,
                 qc.copy_index,
@@ -877,6 +945,19 @@ def retry_quality(
         ):
             connection.rollback()
             return False
+        if attempt is not None:
+            _write_attempt(
+                connection,
+                profile_id=qc.profile_id,
+                source_path=qc.source_path,
+                copy_index=qc.copy_index,
+                attempt=attempt,
+                status="failed",
+                reason=reason,
+                similarity_original=_attempt_similarity(resolved_original),
+                similarity_max_sibling=_attempt_similarity(resolved_sibling),
+                stamp=stamp,
+            )
         connection.commit()
         return True
     except BaseException:
@@ -934,6 +1015,7 @@ def fail_qc(
     content_id_reason: object = _KEEP,
     similarity_original: object = _KEEP,
     similarity_max_sibling: object = _KEEP,
+    attempt: int | None = None,
 ) -> bool:
     """Close a check permanently and stop its claim from an automatic retry.
 
@@ -943,6 +1025,10 @@ def fail_qc(
     rolls the whole transaction back and leaves the QC row for the next tick.
     """
     stamp = _stamp(now)
+    resolved_status = _pick(content_id_status, qc.content_id_status)
+    resolved_reason = _pick(content_id_reason, qc.content_id_reason)
+    resolved_original = _pick(similarity_original, qc.similarity_original)
+    resolved_sibling = _pick(similarity_max_sibling, qc.similarity_max_sibling)
     connection.begin()
     try:
         changed = connection.execute(
@@ -953,10 +1039,10 @@ def fail_qc(
                 reason,
                 stamp,
                 stamp,
-                _pick(content_id_status, qc.content_id_status),
-                _pick(content_id_reason, qc.content_id_reason),
-                _pick(similarity_original, qc.similarity_original),
-                _pick(similarity_max_sibling, qc.similarity_max_sibling),
+                resolved_status,
+                resolved_reason,
+                resolved_original,
+                resolved_sibling,
                 qc.profile_id,
                 qc.source_path,
                 qc.copy_index,
@@ -988,6 +1074,19 @@ def fail_qc(
         ):
             connection.rollback()
             return False
+        if attempt is not None:
+            _write_attempt(
+                connection,
+                profile_id=qc.profile_id,
+                source_path=qc.source_path,
+                copy_index=qc.copy_index,
+                attempt=attempt,
+                status="failed",
+                reason=reason,
+                similarity_original=_attempt_similarity(resolved_original),
+                similarity_max_sibling=_attempt_similarity(resolved_sibling),
+                stamp=stamp,
+            )
         connection.commit()
         return True
     except BaseException:
@@ -1036,13 +1135,18 @@ def reset_for_claim(
     profile_id: str,
     source_path: str,
     copy_index: int,
+    clear_attempts: bool = False,
 ) -> None:
     """Drop the check of a claim reused for a new source version.
 
     A new source version must never inherit the pass of the old bytes. The next
-    completion creates a fresh pending row in the same transaction.
+    completion creates a fresh pending row in the same transaction. With
+    ``clear_attempts`` the terminal attempt records of the old source version
+    are dropped as well, so its failure count never affects the new bytes.
     """
     connection.execute(_RESET, (profile_id, source_path, copy_index))
+    if clear_attempts:
+        connection.execute(_CLEAR_ATTEMPTS, (profile_id, source_path, copy_index))
 
 
 def _due_rows(
