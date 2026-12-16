@@ -953,3 +953,45 @@ def test_create_profile_accepts_checks_and_rejects_engine_keys_in_checks(
     ]
     rejected = client.post(_PREFIX, json=bad, headers=_headers())
     assert rejected.status_code == 422
+
+
+def test_profile_check_secrets_in_params_thresholds_and_model_are_rejected(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit.common.profile_helpers import seed_catalog
+
+    secret = "sk-api-param-secret"
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    seed_catalog(data_dir, themes=("uniq",), languages=("ru",))
+    base: dict[str, Any] = {
+        "profile_type": "shorts",
+        "method": "uniqueization",
+        "pipeline": ["uniq", "qc", "assembly"],
+        "language": "ru",
+        "theme": "uniq",
+        "engine_profile": "uniq/segment-speed-v1",
+    }
+    cases: tuple[dict[str, Any], ...] = (
+        {"params": {"meta": {"token": secret}}},
+        {"params": {secret: "value"}},
+        {"thresholds": {secret: 0.4}},
+        {"model": secret},
+        {"params": {"model": secret}},
+    )
+    client = _client()
+
+    for index, fields in enumerate(cases):
+        profile_id = f"uniq/profile_secret_{index}"
+        payload = dict(
+            base,
+            profile_id=profile_id,
+            checks=[{"id": "clef_profile", "kind": "clef", "stage": "qc"} | fields],
+        )
+        response = client.post(_PREFIX, json=payload, headers=_headers())
+
+        assert response.status_code == 422
+        assert secret not in response.text
+        detail = _get(client, f"{_PREFIX}/uniq/profile_secret_{index}")
+        assert detail.status_code == 404
+        assert secret not in detail.text

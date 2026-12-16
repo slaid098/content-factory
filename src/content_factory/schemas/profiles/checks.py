@@ -126,6 +126,7 @@ class CheckContext:
     data_dir: Path
     now: datetime
     attempt: int = 0
+    artifact_text: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -129,7 +129,7 @@ def _run_one(
 ) -> None:
     """Dispatch one check to its adapter."""
     if check.kind == "deterministic":
-        _run_deterministic(check, context)
+        _run_deterministic(check, context, settings)
         return
     if check.kind == "clef":
         _run_clef(check, context, settings)
@@ -146,7 +146,11 @@ def _run_one(
     raise _PermanentFailure(f"неизвестный вид проверки {check.kind!r}")
 
 
-def _run_deterministic(check: ProfileCheck, context: CheckContext) -> None:
+def _run_deterministic(
+    check: ProfileCheck,
+    context: CheckContext,
+    settings: GeneratorSettings,
+) -> None:
     """Reuse the deterministic QA functions for one copy."""
     output = context.output_path
     params = check.params
@@ -199,7 +203,10 @@ def _run_deterministic(check: ProfileCheck, context: CheckContext) -> None:
         if reason is not None:
             raise _QualityFailure(reason)
         return
-    if check.id in {"safety", "source"}:
+    if check.id == "safety":
+        _run_deterministic_safety(check, context, settings)
+        return
+    if check.id == "source":
         if not context.source_path:
             raise _QualityFailure("у копии нет исходника")
         return
@@ -212,7 +219,26 @@ def _run_clef(
     settings: GeneratorSettings,
 ) -> None:
     """Run Clef with the profile questions and thresholds on the copy."""
-    questions = dict(check.questions) or dict(generator_clef.QUESTIONS)
+    _verify_clef(check, context, settings, dict(check.questions))
+
+
+def _run_deterministic_safety(
+    check: ProfileCheck,
+    context: CheckContext,
+    settings: GeneratorSettings,
+) -> None:
+    """Check the copy frames with Clef; ``safety`` never passes without frames."""
+    _verify_clef(check, context, settings, {})
+
+
+def _verify_clef(
+    check: ProfileCheck,
+    context: CheckContext,
+    settings: GeneratorSettings,
+    configured: Mapping[str, str],
+) -> None:
+    """Build the Clef client and verify the copy frames fail-closed."""
+    questions = configured or dict(generator_clef.QUESTIONS)
     thresholds = _clef_thresholds(check, settings, tuple(questions))
     state = check.params.get("state")
     state_text = (
@@ -226,6 +252,7 @@ def _run_clef(
         questions=questions,
         state=state_text,
         model=check.model,
+        timeout=timeout,
         attempts=attempts,
     )
     reason = verify_video(
@@ -273,8 +300,10 @@ def _run_llm(
     verdict_settings = _jade_settings(check, settings)
     rubric = check.rubric or _default_rubric(check)
     if artifact in {"text", "card"}:
+        text = (context.artifact_text or "").strip()
+        if not text:
+            raise _QualityFailure("у копии нет текстового артефакта для LLM-проверки")
         rules = str(check.params.get("rules") or "")
-        text = str(check.params.get("text") or context.published_path)
         judge = text_client or TextClient(
             settings,
             model=verdict_settings.model,
@@ -518,6 +547,7 @@ def check_context(
     data_dir: Path,
     now: datetime,
     attempt: int = 0,
+    artifact_text: str | None = None,
 ) -> CheckContext:
     """Build the runtime context of one copy from a claim row."""
     return CheckContext(
@@ -534,6 +564,7 @@ def check_context(
         data_dir=data_dir,
         now=now,
         attempt=attempt,
+        artifact_text=artifact_text,
     )
 
 

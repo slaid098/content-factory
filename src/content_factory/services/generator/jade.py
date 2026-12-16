@@ -209,7 +209,11 @@ def default_check_rubric(criteria: tuple[str, ...]) -> str:
         "Ты — независимый судья качества. Оцени артефакт по критериям: "
         f"{names}, каждый от 0 до 10.\n"
         "Верни строго один JSON без пояснений вокруг:\n"
-        f'{{{{"scores": {{{score_keys}}}, "reasons": {{{reason_keys}}}}}}}'
+        '{"scores": {'
+        f"{score_keys}"
+        '}, "reasons": {'
+        f"{reason_keys}"
+        "}}"
     )
 
 

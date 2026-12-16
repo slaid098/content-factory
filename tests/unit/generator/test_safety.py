@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import random
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -488,8 +489,14 @@ def test_profile_clef_adapter_uses_profile_questions_thresholds_and_model(
     captured: dict[str, Any] = {}
 
     class _FakeClef:
-        def __init__(self, settings, *, questions, state, model, attempts) -> None:
-            captured.update(questions=questions, state=state, model=model, attempts=attempts)
+        def __init__(self, settings, *, questions, state, model, attempts, timeout) -> None:
+            captured.update(
+                questions=questions,
+                state=state,
+                model=model,
+                attempts=attempts,
+                timeout=timeout,
+            )
 
         def scores(self, png: bytes) -> dict[str, float]:
             return {"glitch": 0.8, "blur": 0.1}
@@ -518,6 +525,7 @@ def test_profile_clef_adapter_uses_profile_questions_thresholds_and_model(
         thresholds={"glitch": 0.7},
         frames=2,
         attempts=3,
+        timeout_seconds=12,
         model="clef-custom",
     )
 
@@ -530,8 +538,116 @@ def test_profile_clef_adapter_uses_profile_questions_thresholds_and_model(
         "state": "Кадр из вертикального видео.",
         "model": "clef-custom",
         "attempts": 3,
+        "timeout": 12.0,
     }
     assert json.loads(run.results_json() or "[]")[0]["status"] == "failed"
+
+
+def test_profile_deterministic_safety_never_passes_without_clef(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from content_factory.schemas.profiles.checks import ProfileCheck
+    from content_factory.services.generator import profile_checks
+
+    (tmp_path / "copy.mp4").write_bytes(b"video")
+
+    class _FailingClef:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def scores(self, png: bytes) -> dict[str, float]:
+            raise SafetyError("Clef недоступен")
+
+    monkeypatch.setattr(profile_checks, "ClefClient", _FailingClef)
+    monkeypatch.setattr(
+        media,
+        "probe",
+        lambda path, *, timeout=20.0: media._MediaInfo(
+            path=path,
+            duration=4.0,
+            width=512,
+            height=896,
+            has_video=True,
+            has_audio=False,
+            size=20_000,
+        ),
+    )
+    monkeypatch.setattr(media, "frame_png", lambda path, seconds, *, timeout=20.0: b"png")
+    check = ProfileCheck(id="safety", kind="deterministic", enabled=True, stage="qc")
+
+    run = profile_checks.run_profile_checks([check], _check_context(tmp_path), settings=_settings())
+
+    assert run.passed is False and run.transient is True
+    assert "Clef" in (run.reason or "")
+
+
+def test_profile_llm_text_check_judges_actual_artifact_text(tmp_path: Path) -> None:
+    from content_factory.schemas.profiles.checks import ProfileCheck
+    from content_factory.services.generator import profile_checks
+
+    captured: dict[str, str] = {}
+    answer = json.dumps(
+        {"scores": {"clarity": 9}, "reasons": {"clarity": "ясно"}},
+        ensure_ascii=False,
+    )
+
+    class _Judge:
+        def write(self, system_prompt: str, user_prompt: str = "") -> str:
+            captured.update(system=system_prompt, user=user_prompt)
+            return answer
+
+    context = replace(_check_context(tmp_path), artifact_text="Основной текст карточки")
+    check = ProfileCheck(
+        id="text_qc",
+        kind="llm",
+        enabled=True,
+        stage="qc",
+        criteria=("clarity",),
+        criteria_prompts={"clarity": "текст читается"},
+        pass_score=80,
+        params={"artifact": "text", "rules": "ПРАВИЛА ПРОФИЛЯ"},
+    )
+
+    run = profile_checks.run_profile_checks(
+        [check],
+        context,
+        settings=_settings(),
+        text_client=_Judge(),
+    )
+
+    assert run.passed is True
+    assert "ПРАВИЛА ПРОФИЛЯ" in captured["user"]
+    assert "Основной текст карточки" in captured["user"]
+    assert context.published_path not in captured["user"]
+
+
+def test_profile_llm_text_check_fails_closed_without_artifact(tmp_path: Path) -> None:
+    from content_factory.schemas.profiles.checks import ProfileCheck
+    from content_factory.services.generator import profile_checks
+
+    class _NoJudge:
+        def write(self, system_prompt: str, user_prompt: str = "") -> str:
+            raise AssertionError("судья не должен вызываться без текста")
+
+    check = ProfileCheck(
+        id="text_qc",
+        kind="llm",
+        enabled=True,
+        stage="qc",
+        criteria=("clarity",),
+        pass_score=80,
+        params={"artifact": "card", "rules": "ПРАВИЛА ПРОФИЛЯ"},
+    )
+
+    run = profile_checks.run_profile_checks(
+        [check],
+        _check_context(tmp_path),
+        settings=_settings(),
+        text_client=_NoJudge(),
+    )
+
+    assert run.passed is False and run.transient is False and run.permanent is False
+    assert "текстов" in (run.reason or "")
 
 
 def test_profile_clef_adapter_fails_closed_on_client_error(tmp_path: Path, monkeypatch) -> None:

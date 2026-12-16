@@ -6,6 +6,7 @@ import hashlib
 import os
 import shutil
 import uuid
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -332,9 +333,10 @@ def release_checked(
     similarity_max_sibling: float | None = None,
     check_results: str | None = None,
     check_reason: str | None = None,
+    probe: Callable[[Path], Any] | None = None,
 ) -> bool:
     """Release the checked item to the next queue and log the pass."""
-    output_info = probe_media(output)
+    output_info = (probe or probe_media)(output)
     frames = None if output_info is None else output_info.frames
     release = (
         generator_runs.TEXT_READY
@@ -379,17 +381,22 @@ def probe_problem(
     output: Path,
     claim: uniq.UniqClaim,
     data_dir: Path,
+    *,
+    probe: Callable[[Path], Any] | None = None,
+    ffprobe_available: Callable[[], bool] | None = None,
 ) -> tuple[bool, str] | None:
     """Read the output and source with ffprobe and compare their facts."""
-    if not _ffprobe_available():
+    available = ffprobe_available or _ffprobe_available
+    probe_fn = probe or probe_media
+    if not available():
         return True, "ffprobe недоступен для QC uniq"
-    output_info = probe_media(output)
+    output_info = probe_fn(output)
     if output_info is None:
         return False, "output uniq не читается ffprobe"
     source = claim_source_path(data_dir, claim)
     if source is None:
         return False, "файл источника uniq пропал после render"
-    source_info = probe_media(source)
+    source_info = probe_fn(source)
     if source_info is None:
         return True, "источник uniq не читается ffprobe"
     problems = probe_problems(output_info, source_info)

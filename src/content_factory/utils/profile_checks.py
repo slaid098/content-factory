@@ -278,6 +278,7 @@ def _check_mapping(
 
 def _validate_check_params(params: Mapping[str, object], check_id: str, label: str) -> None:
     """Validate the known typed parameters of a check."""
+    _reject_check_secrets_deep(params, check_id, label, "params")
     if "frames" in params:
         _check_optional_int(params["frames"], check_id, label, "params.frames", 1, 48)
     if "attempts" in params:
@@ -291,8 +292,25 @@ def _validate_check_params(params: Mapping[str, object], check_id: str, label: s
         raise ProfileError(
             f"проверка {check_id} в профиле {label}: params.state должен быть непустой строкой"
         )
-    if "state" in params:
-        _reject_check_secret(str(params["state"]), check_id, label, "params.state")
+
+
+def _reject_check_secrets_deep(
+    value: object,
+    check_id: str,
+    label: str,
+    field: str,
+) -> None:
+    """Reject credentials in every key and string value of a nested check value."""
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            name = str(key)
+            _reject_check_secret(name, check_id, label, field)
+            _reject_check_secrets_deep(item, check_id, label, f"{field}.{name}")
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _reject_check_secrets_deep(item, check_id, label, field)
+    elif isinstance(value, str):
+        _reject_check_secret(value, check_id, label, field)
 
 
 def _check_thresholds(value: object, check_id: str, label: str) -> Mapping[str, float]:
@@ -300,6 +318,7 @@ def _check_thresholds(value: object, check_id: str, label: str) -> Mapping[str, 
     raw = _check_mapping(value, check_id, label, "thresholds")
     result: dict[str, float] = {}
     for name, item in raw.items():
+        _reject_check_secret(name, check_id, label, "thresholds")
         if isinstance(item, bool) or not isinstance(item, (int, float)):
             raise ProfileError(
                 f"проверка {check_id} в профиле {label}: порог thresholds.{name} должен быть 0..1"
@@ -609,7 +628,9 @@ def _check_model(value: object, check_id: str, label: str) -> str | None:
         raise ProfileError(
             f"проверка {check_id} в профиле {label}: model должен быть непустой строкой"
         )
-    return value.strip()
+    model = value.strip()
+    _reject_check_secret(model, check_id, label, "model")
+    return model
 
 
 def _check_optional_int(

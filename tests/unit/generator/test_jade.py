@@ -16,7 +16,11 @@ from content_factory.schemas.generator.jade import (
     JadeSettings,
     JadeVerdict,
 )
-from content_factory.services.generator.jade import judge_card, parse_verdict
+from content_factory.services.generator.jade import (
+    default_check_rubric,
+    judge_card,
+    parse_verdict,
+)
 from content_factory.services.generator.profiles import load_profile
 from content_factory.services.generator.texts import _Overlay, _TextBlock
 
@@ -212,3 +216,12 @@ def test_custom_llm_criteria_floors_and_rubric_work_without_breaking_jade() -> N
     assert verdict.passed is False and verdict.failed == ("branding", "total")
     assert verdict.criteria == ("clarity", "branding")
     assert verdict.score == 70
+
+
+def test_default_check_rubric_contains_valid_json_example() -> None:
+    rubric = default_check_rubric(("clarity", "branding"))
+
+    example = json.loads(rubric.splitlines()[-1])
+
+    assert set(example["scores"]) == {"clarity", "branding"}
+    assert set(example["reasons"]) == {"clarity", "branding"}

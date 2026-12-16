@@ -94,6 +94,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0026",
             "0027",
             "0028",
+            "0029",
         )
     finally:
         first.close()
@@ -130,6 +131,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0026",
             "0027",
             "0028",
+            "0029",
         )
     finally:
         second.close()
@@ -358,7 +360,8 @@ def test_profile_registry_migration_upgrades_a_populated_database(
         connection.execute("DROP TABLE IF EXISTS themes CASCADE")
         connection.execute("DROP TABLE IF EXISTS languages CASCADE")
         connection.execute(
-            "DELETE FROM schema_migrations WHERE version IN (?, ?, ?)", ("0026", "0027", "0028")
+            "DELETE FROM schema_migrations WHERE version IN (?, ?, ?, ?)",
+            ("0026", "0027", "0028", "0029"),
         )
         now = "2026-05-01T12:00:00+00:00"
         connection.execute(
@@ -374,8 +377,8 @@ def test_profile_registry_migration_upgrades_a_populated_database(
 
         applied = apply_migrations(connection, db_path=pg)
 
-        assert applied == ("0026", "0027", "0028")
-        assert applied_versions(connection)[-1] == "0028"
+        assert applied == ("0026", "0027", "0028", "0029")
+        assert applied_versions(connection)[-1] == "0029"
         assert connection.has_table("themes")
         assert connection.has_table("languages")
         assert connection.has_table("profiles")

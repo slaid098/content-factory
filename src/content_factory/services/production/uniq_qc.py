@@ -52,6 +52,7 @@ from content_factory.services.generator import (
     load_uniq_profile,
     parse_names,
 )
+from content_factory.services.generator import probe as probe_media
 from content_factory.services.production.profile_checks import (
     CheckRun,
     check_context,
@@ -78,6 +79,9 @@ from content_factory.services.production.uniq_qc_support import (
 )
 from content_factory.services.production.uniq_qc_support import (
     COPY_LIMIT as _COPY_LIMIT,
+)
+from content_factory.services.production.uniq_qc_support import (
+    _ffprobe_available as _ffprobe_available,
 )
 from content_factory.services.production.uniq_qc_support import (
     attempt_number as _attempt_number,
@@ -412,7 +416,13 @@ def _artifact_gate(
     now: datetime,
 ) -> str | None:
     """Check the output file and its media facts against the claim."""
-    problem = _output_problem(output, claim) or _probe_problem(output, claim, context.data_dir)
+    problem = _output_problem(output, claim) or _probe_problem(
+        output,
+        claim,
+        context.data_dir,
+        probe=probe_media,
+        ffprobe_available=_ffprobe_available,
+    )
     if problem is None:
         return None
     transient, reason = problem
@@ -506,6 +516,7 @@ def _finish_checked(
         similarity_max_sibling=gate.similarity_max_sibling,
         check_results=check_results,
         check_reason=check_reason,
+        probe=probe_media,
     ):
         return _retry_check(
             connection,

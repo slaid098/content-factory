@@ -1067,6 +1067,54 @@ def test_profile_reads_declarative_checks_with_inline_and_file_prompts(tmp_path:
             [{"id": "a", "kind": "llm", "stage": "qc", "rubric": "Bearer abcdefgh12345678"}],
             "секрет",
         ),
+        (
+            [
+                {
+                    "id": "a",
+                    "kind": "clef",
+                    "stage": "qc",
+                    "params": {"meta": {"token": "sk-1234567890abcdef"}},
+                }
+            ],
+            "секрет",
+        ),
+        (
+            [
+                {
+                    "id": "a",
+                    "kind": "clef",
+                    "stage": "qc",
+                    "params": {"sk-1234567890abcdef": "value"},
+                }
+            ],
+            "секрет",
+        ),
+        (
+            [
+                {
+                    "id": "a",
+                    "kind": "clef",
+                    "stage": "qc",
+                    "thresholds": {"sk-1234567890abcdef": 0.5},
+                }
+            ],
+            "секрет",
+        ),
+        (
+            [{"id": "a", "kind": "clef", "stage": "qc", "model": "sk-1234567890abcdef"}],
+            "секрет",
+        ),
+        (
+            [
+                {
+                    "id": "a",
+                    "kind": "clef",
+                    "stage": "qc",
+                    "params": {"model": "sk-1234567890abcdef"},
+                }
+            ],
+            "секрет",
+        ),
     ],
 )
 def test_invalid_profile_checks_fail_before_rent(
