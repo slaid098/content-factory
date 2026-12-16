@@ -114,6 +114,19 @@ describe("source invariants", () => {
       expect(source, `${relativeName(path)}: external URL`).not.toMatch(/https?:\/\//);
     }
   });
+
+  it("keeps the UI generic and drops the queries section", () => {
+    const pages = [...sourceFiles(), PAGE];
+    expect(sourceFiles().map(relativeName)).not.toContain("queries.ts");
+    for (const path of pages) {
+      const source = text(path);
+      const name = path === PAGE ? "index.html" : relativeName(path);
+      expect(source, name).not.toContain("/content/queries");
+      expect(source, name).not.toContain("tab-queries");
+      expect(source, name).not.toContain("panel-queries");
+      expect(source, name).not.toMatch(/["'`](?:dating|psychology)\/profile_/);
+    }
+  });
 });
 
 describe("design system styles", () => {
@@ -134,7 +147,10 @@ describe("design system styles", () => {
       ".stat-card",
       ".segmented-option",
       ".archive-table",
-      ".query-table",
+      ".profile-preview-box",
+      ".pipeline-stage",
+      ".prompt-body",
+      ".settings-overview",
     ];
 
     expect(STYLES).toContain("@layer components");

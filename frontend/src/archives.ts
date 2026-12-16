@@ -67,7 +67,7 @@ export function createArchivesView(elements: ArchivesElements): ArchivesView {
     const bytes = local.reduce((sum, item) => sum + (Number(item.size) || 0), 0);
     elements.summary.textContent =
       local.length === 0 ? "0" : `${formatCount(local.length)} · ${formatBytes(bytes)}`;
-    elements.summary.title = "локальные архивы; удалённые в Filebin диск не занимают";
+    elements.summary.title = "локальные архивы; удалённые в Litterbox диск не занимают";
   }
 
   function buildRow(item: Record<string, unknown>, fresh: boolean): HTMLTableRowElement {

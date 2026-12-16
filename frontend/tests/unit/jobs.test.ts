@@ -59,7 +59,9 @@ describe("createJobsView", () => {
     expect(node("job-title").textContent).toBe("delivery-req-1.zip");
     expect(node("job-state").textContent).toBe("готово");
     expect(node("job-state").className).toBe("badge accent");
-    expect(node("job-message").textContent).toBe("Архив залит на Litterbox. Ссылка живёт 24 часа.");
+    expect(node("job-message").textContent).toBe(
+      "Архив залит на Litterbox. Скачайте его по ссылке до истечения срока.",
+    );
     const link = node<HTMLAnchorElement>("job-link");
     expect(link.hidden).toBe(false);
     expect(link.getAttribute("href")).toBe("https://filebin.example/req-1.zip");

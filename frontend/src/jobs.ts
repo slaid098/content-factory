@@ -215,7 +215,10 @@ export function createJobsView(elements: JobElements, options: JobViewOptions): 
     if (status === "ready" && typeof current.url === "string" && current.url) {
       elements.link.href = current.url;
       elements.link.textContent = "Скачать архив";
-      setMessage(elements.message, "Архив залит на Litterbox. Ссылка живёт 24 часа.");
+      setMessage(
+        elements.message,
+        "Архив залит на Litterbox. Скачайте его по ссылке до истечения срока.",
+      );
       toggle(elements.link, true);
       toggle(elements.timer, true);
       updateTimer();

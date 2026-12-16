@@ -2,9 +2,18 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import { node, resetPage } from "./helpers";
 
-const TABS = ["delivery", "queries", "profiles", "settings"];
-const MESSAGES = ["stock", "archives", "queries", "settings", "profiles", "profiles-stock"];
-const EMPTY = ["archives", "queries", "profiles"];
+const TABS = ["profiles", "delivery", "settings"];
+const MESSAGES = [
+  "stock",
+  "archives",
+  "settings",
+  "profiles",
+  "profiles-stock",
+  "profile-view",
+  "profile-prompts",
+  "profile-pipeline",
+];
+const EMPTY = ["archives", "profiles"];
 
 beforeEach(() => {
   resetPage();
@@ -20,15 +29,21 @@ describe("design system markup", () => {
 
     const tabs = Array.from(document.querySelectorAll<HTMLElement>('[role="tab"]'));
     expect(tabs.map((tab) => tab.id)).toEqual([
-      "tab-delivery",
-      "tab-queries",
       "tab-profiles",
+      "tab-delivery",
       "tab-settings",
+      "profile-tab-overview",
+      "profile-tab-prompts",
+      "profile-tab-pipeline",
     ]);
     for (const tab of tabs) {
-      expect(tab.classList.contains("tab")).toBe(true);
-      expect(tab.getAttribute("aria-controls")).toMatch(/^panel-/);
+      expect(tab.getAttribute("aria-controls")).toMatch(/^panel-|^profile-panel-/);
       expect(tab.getAttribute("aria-selected")).toMatch(/^(true|false)$/);
+    }
+    for (const name of TABS) {
+      const tab = node(`tab-${name}`);
+      expect(tab.classList.contains("tab")).toBe(true);
+      expect(tab.getAttribute("aria-controls")).toBe(`panel-${name}`);
     }
     expect(document.querySelector('nav[role="tablist"]')?.classList.contains("tabs")).toBe(true);
   });
@@ -83,11 +98,13 @@ describe("design system markup", () => {
     expect(node("job-state").classList.contains("badge")).toBe(true);
   });
 
-  it("wraps long tables in a scroll container", () => {
-    for (const id of ["queries-list", "archives"]) {
+  it("wraps long tables in a scroll container and has no queries table", () => {
+    for (const id of ["archives"]) {
       const wrap = node(id).closest(".table-wrap");
       expect(wrap, id).not.toBeNull();
     }
+    expect(document.getElementById("tab-queries")).toBeNull();
+    expect(document.getElementById("queries-list")).toBeNull();
   });
 
   it("keeps the delivery source segmented and the table headers explicit", () => {
@@ -95,7 +112,7 @@ describe("design system markup", () => {
     expect(source.getAttribute("role")).toBe("group");
     expect(source.querySelectorAll(".segmented-option")).toHaveLength(2);
 
-    for (const id of ["queries-list", "archives"]) {
+    for (const id of ["archives"]) {
       const table = node(id).closest("table");
       expect(table, id).not.toBeNull();
       expect(table?.querySelector("thead th"), id).not.toBeNull();

@@ -41,21 +41,22 @@ def test_root_returns_partner_page(client: TestClient) -> None:
     assert 'id="profiles-stock"' in html
 
 
-def test_root_page_has_four_tabs_and_panels(client: TestClient) -> None:
+def test_root_page_has_three_tabs_and_panels(client: TestClient) -> None:
     html = client.get("/").text
 
     assert 'role="tablist"' in html
     assert re.findall(r'id="tab-([a-z]+)"', html) == [
-        "delivery",
-        "queries",
         "profiles",
+        "delivery",
         "settings",
     ]
-    for name in ("delivery", "queries", "profiles", "settings"):
+    for name in ("profiles", "delivery", "settings"):
         assert f'id="tab-{name}"' in html
         assert f'id="panel-{name}"' in html
         assert f'aria-controls="panel-{name}"' in html
         assert f'aria-labelledby="tab-{name}"' in html
+    assert 'id="tab-queries"' not in html
+    assert 'id="panel-queries"' not in html
 
 
 def test_root_page_has_no_hero_or_footer(client: TestClient) -> None:
@@ -66,16 +67,27 @@ def test_root_page_has_no_hero_or_footer(client: TestClient) -> None:
     assert 'class="eyebrow"' not in html
 
 
-def test_delivery_panel_is_open_by_default(client: TestClient) -> None:
+def test_profiles_panel_is_open_by_default(client: TestClient) -> None:
     html = client.get("/").text
 
-    delivery = re.search(r'<section[^>]*id="panel-delivery"[^>]*>', html)
-    assert delivery is not None
-    assert "hidden" not in delivery.group(0)
-    for name in ("queries", "settings", "profiles"):
+    profiles = re.search(r'<section[^>]*id="panel-profiles"[^>]*>', html)
+    assert profiles is not None
+    assert "hidden" not in profiles.group(0)
+    for name in ("delivery", "settings"):
         panel = re.search(rf'<section[^>]*id="panel-{name}"[^>]*>', html)
         assert panel is not None
         assert "hidden" in panel.group(0)
+
+
+def test_profile_deep_link_serves_the_same_page(client: TestClient) -> None:
+    page = client.get("/?profile=profile_1")
+    root = client.get("/")
+
+    assert page.status_code == 200
+    assert page.headers["content-type"].startswith("text/html")
+    assert page.text == root.text
+    assert 'id="profile-view"' in page.text
+    assert 'id="settings-overview"' in page.text
 
 
 def test_root_page_does_not_require_token(

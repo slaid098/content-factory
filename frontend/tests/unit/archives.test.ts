@@ -68,7 +68,7 @@ describe("createArchivesView", () => {
     expect(list.children.length).toBe(2);
     expect(node("archives-summary").textContent).toBe("1 · 2,0 КБ");
     expect(node("archives-summary").title).toBe(
-      "локальные архивы; удалённые в Filebin диск не занимают",
+      "локальные архивы; удалённые в Litterbox диск не занимают",
     );
 
     const generalRow = list.children[0];

@@ -1,4 +1,4 @@
-/** Partner delivery page: stock counters, archive build, queries and archives. */
+/** Content Factory admin UI: profiles, delivery and read-only settings. */
 
 import "./styles.css";
 
@@ -10,12 +10,13 @@ import { errorMessage } from "./lib/errors";
 import { formatCount } from "./lib/format";
 import { MESSAGES, requestJson } from "./lib/http";
 import { createProfilesView } from "./profiles";
-import { createQueriesView } from "./queries";
+import { profileDeepLink } from "./profiles-model";
 import { createSettingsView } from "./settings";
 import { createTabs } from "./tabs";
 
 const REFRESH_MS = 60000;
 const MAX_COUNT_FALLBACK = 100;
+const POPSTATE_KEY = "__contentFactoryPopState";
 
 interface LanguageRow {
   language: string;
@@ -66,8 +67,7 @@ const ui = {
   available: byId("available"),
   deliveryStatus: byId("delivery-status"),
   refresh: byId<HTMLButtonElement>("refresh"),
-  queriesLanguage: byId<HTMLSelectElement>("queries-language"),
-  settingsMessage: byId("settings-message"),
+  archivesRetention: byId("archives-retention"),
 };
 
 const archives = createArchivesView({
@@ -91,31 +91,25 @@ const jobs = createJobsView(
   { onFinished: (job) => void refreshAfterJob(job) },
 );
 
-const queries = createQueriesView({
-  language: ui.queriesLanguage,
-  search: byId<HTMLInputElement>("queries-search"),
-  summary: byId("queries-summary"),
-  message: byId("queries-message"),
-  list: byId("queries-list"),
-  empty: byId("queries-empty"),
-  form: byId<HTMLFormElement>("query-form"),
-  input: byId<HTMLInputElement>("new-query"),
-  add: byId<HTMLButtonElement>("query-add"),
-  status: byId("query-status"),
-  refresh: byId<HTMLButtonElement>("queries-refresh"),
+const settingsView = createSettingsView({
+  onOverview: applyOverview,
 });
 
-const profilesView = createProfilesView();
-const settingsView = createSettingsView({ onLimits: applyRuntimeLimits });
+const profilesView = createProfilesView({
+  onOpen: (id) => {
+    const next = profileDeepLink(id);
+    if (`${window.location.pathname}${window.location.search}` !== next) {
+      window.history.pushState({ cfProfile: id }, "", next);
+    }
+  },
+  onBack: () => {
+    leaveProfile();
+  },
+});
 
 const tabs = createTabs({
-  tabs: [byId("tab-delivery"), byId("tab-queries"), byId("tab-profiles"), byId("tab-settings")],
-  panels: [
-    byId("panel-delivery"),
-    byId("panel-queries"),
-    byId("panel-profiles"),
-    byId("panel-settings"),
-  ],
+  tabs: [byId("tab-profiles"), byId("tab-delivery"), byId("tab-settings")],
+  panels: [byId("panel-profiles"), byId("panel-delivery"), byId("panel-settings")],
   onChange: onTabChange,
 });
 
@@ -129,7 +123,6 @@ const state = {
   maxCount: MAX_COUNT_FALLBACK,
   busy: false,
   refreshing: false,
-  queriesLoaded: false,
 };
 
 async function loadStock(): Promise<void> {
@@ -157,8 +150,8 @@ async function loadStock(): Promise<void> {
     syncLanguageSelects();
     setMessage(ui.stockMessage, "");
     setText(ui.stockUpdated, `обновлено ${formatDateTime(String(data.generated_at))}`);
-    if (state.language !== previous && state.queriesLoaded && state.language !== null) {
-      void queries.load(state.language);
+    if (state.language !== previous) {
+      renderProfilesStockHint();
     }
   } catch (error) {
     setMessage(ui.stockMessage, errorMessage(error));
@@ -168,7 +161,7 @@ async function loadStock(): Promise<void> {
   }
 }
 
-async function loadProfiles(): Promise<void> {
+async function loadDeliveryProfiles(): Promise<void> {
   try {
     const data = asObject(await requestJson("/api/v1/content/profiles"));
     state.profiles = rows(data.profiles).map((item) => ({
@@ -187,21 +180,21 @@ async function loadProfiles(): Promise<void> {
   }
 }
 
-async function loadSettings(): Promise<void> {
-  try {
-    const data = asObject(await requestJson("/api/v1/content/settings"));
-    applyRuntimeLimits(data);
-    setMessage(ui.settingsMessage, "");
-  } catch (error) {
-    setMessage(ui.settingsMessage, errorMessage(error));
-  }
-  updateAvailability();
-}
-
-function applyRuntimeLimits(settings: Record<string, unknown>): void {
-  const delivery = asObject(settings.delivery);
-  const raw = Number(delivery.max_count);
-  state.maxCount = Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : MAX_COUNT_FALLBACK;
+function applyOverview(overview: Record<string, unknown>): void {
+  const delivery = asObject(overview.delivery);
+  const config = asObject(overview.config);
+  const runtime = asObject(overview.runtime);
+  const maxCount = firstFinite([
+    delivery.max_count,
+    asObject(config.delivery).max_count,
+    asObject(runtime.delivery).max_count,
+  ]);
+  state.maxCount = maxCount !== null && maxCount >= 1 ? Math.floor(maxCount) : MAX_COUNT_FALLBACK;
+  const retention = firstFinite([overview.delivery_retention_hours, delivery.retention_hours]);
+  setText(
+    ui.archivesRetention,
+    retention !== null ? `Срок хранения: ${formatCount(retention)} ч` : "Срок хранения: —",
+  );
   updateAvailability();
 }
 
@@ -226,7 +219,7 @@ function renderProfiles(): void {
     ui.profilesStatHint,
     state.profiles.length === 0
       ? "Профилей пока нет."
-      : `Профилей: ${formatCount(state.profiles.length)} · видео: ${formatCount(total)}.`,
+      : `Профилей: ${formatCount(state.profiles.length)} · файлов: ${formatCount(total)}.`,
   );
   const items = state.profiles.map((row) => {
     const item = el("li", "mini-row");
@@ -241,7 +234,20 @@ function renderProfiles(): void {
   });
   ui.profilesStock.replaceChildren(...items);
   toggle(ui.profilesStock, items.length !== 0);
+  renderProfilesStockHint();
   updateAvailability();
+}
+
+function renderProfilesStockHint(): void {
+  const total = state.profiles.reduce((sum, row) => sum + row.stock, 0);
+  if (state.profiles.length === 0) {
+    setText(ui.profilesStatHint, "Профилей пока нет.");
+  } else {
+    setText(
+      ui.profilesStatHint,
+      `Профилей: ${formatCount(state.profiles.length)} · файлов: ${formatCount(total)}.`,
+    );
+  }
 }
 
 function setBar(
@@ -261,7 +267,6 @@ function setBar(
 
 function syncLanguageSelects(): void {
   fillLanguageSelect(ui.language);
-  fillLanguageSelect(ui.queriesLanguage);
   updateAvailability();
 }
 
@@ -334,8 +339,8 @@ function updateAvailability(): void {
   }
 
   if (stock === 0) {
-    setText(ui.available, "видео пока нет");
-    setText(ui.countHint, "Видео этого источника пока нет.");
+    setText(ui.available, "файлов пока нет");
+    setText(ui.countHint, "Файлов этого источника пока нет.");
   } else {
     setText(ui.available, `доступно ${formatCount(stock)}`);
     const suffix = state.maxCount < stock ? " (лимит из настроек)" : "";
@@ -349,7 +354,7 @@ function updateAvailability(): void {
     state.source === "profile" && state.profiles.length === 0
       ? "Нет доступных профилей"
       : stock === 0
-        ? "В стоке выбранного источника нет видео"
+        ? "В стоке выбранного источника нет файлов"
         : "";
 }
 
@@ -385,9 +390,6 @@ function selectLanguage(code: string): void {
   state.language = code;
   renderGeneral();
   syncLanguageSelects();
-  if (state.queriesLoaded) {
-    void queries.load(code);
-  }
 }
 
 function selectProfile(id: string): void {
@@ -420,7 +422,7 @@ async function submitDelivery(event: SubmitEvent): Promise<void> {
   const count = clampCount(ui.count.value, stock);
   ui.count.value = String(count);
   setBusy(true);
-  setStatus(`Собираем ${formatCount(count)} видео. Это может занять несколько минут.`, false);
+  setStatus(`Собираем ${formatCount(count)} файлов. Это может занять несколько минут.`, false);
   try {
     const job = await jobs.start({ address, count, requestId: createRequestId() });
     if (job.status === "building") {
@@ -457,22 +459,12 @@ async function refreshAfterJob(job: Record<string, unknown>): Promise<void> {
   );
   await loadStock();
   await Promise.allSettled([
-    loadProfiles(),
+    loadDeliveryProfiles(),
     archives.load(status === "ready" || status === "ready_local" ? String(job.request_id) : null),
-    loadSettings(),
   ]);
-  if (state.queriesLoaded && state.language !== null) {
-    await queries.load(state.language);
-  }
 }
 
 function onTabChange(panelId: string): void {
-  if (panelId === "panel-queries" && !state.queriesLoaded) {
-    state.queriesLoaded = true;
-    if (state.language !== null) {
-      void queries.load(state.language);
-    }
-  }
   if (panelId === "panel-profiles") {
     void profilesView.load();
   }
@@ -488,16 +480,12 @@ async function refreshAll(): Promise<void> {
   state.refreshing = true;
   try {
     await loadStock();
-    await Promise.allSettled([loadProfiles(), archives.load(), loadSettings()]);
-    if (state.queriesLoaded && state.language !== null) {
-      await queries.load(state.language);
-    }
-    if (!byId("panel-profiles").hidden) {
-      await profilesView.load();
-    }
-    if (!byId("panel-settings").hidden) {
-      await settingsView.load(true);
-    }
+    await Promise.allSettled([
+      loadDeliveryProfiles(),
+      archives.load(),
+      settingsView.load(true),
+      profilesView.load(true),
+    ]);
   } finally {
     state.refreshing = false;
   }
@@ -521,12 +509,54 @@ function createRequestId(): string {
   ].join("-");
 }
 
+function profileFromQuery(): string {
+  const value = new URLSearchParams(window.location.search).get("profile");
+  return value === null ? "" : value.trim();
+}
+
+function clearProfileUrl(): string {
+  const url = new URL(window.location.href);
+  url.search = "";
+  url.hash = "";
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
+function leaveProfile(): void {
+  window.history.replaceState({}, "", clearProfileUrl());
+  profilesView.close();
+}
+
+async function syncDeepLinkFromLocation(): Promise<void> {
+  const id = profileFromQuery();
+  if (id === "") {
+    return;
+  }
+  window.history.replaceState({ cfProfile: id }, "", profileDeepLink(id));
+  await profilesView.open(id);
+}
+
+function onPopState(): void {
+  const id = profileFromQuery();
+  if (id === "") {
+    profilesView.close({ restoreFocus: false });
+    return;
+  }
+  tabs.show("panel-profiles");
+  void profilesView.open(id);
+}
+
+function installPopState(): void {
+  const previous = Reflect.get(window, POPSTATE_KEY);
+  if (typeof previous === "function") {
+    window.removeEventListener("popstate", previous as EventListener);
+  }
+  window.addEventListener("popstate", onPopState);
+  Reflect.set(window, POPSTATE_KEY, onPopState);
+}
+
 function bindEvents(): void {
   ui.language.addEventListener("change", () => {
     selectLanguage(ui.language.value);
-  });
-  ui.queriesLanguage.addEventListener("change", () => {
-    selectLanguage(ui.queriesLanguage.value);
   });
   ui.profileSelect.addEventListener("change", () => {
     selectProfile(ui.profileSelect.value);
@@ -544,14 +574,22 @@ function bindEvents(): void {
     void refreshAll();
   });
   ui.count.addEventListener("change", updateAvailability);
+  installPopState();
 }
 
 async function init(): Promise<void> {
   bindEvents();
   setSource("general");
-  tabs.show("panel-delivery");
-  await loadStock();
-  await Promise.allSettled([loadProfiles(), archives.load(), loadSettings()]);
+  tabs.show("panel-profiles");
+  const bootLoads = Promise.allSettled([
+    loadStock(),
+    loadDeliveryProfiles(),
+    archives.load(),
+    settingsView.load(),
+  ]);
+  await profilesView.load();
+  await syncDeepLinkFromLocation();
+  await bootLoads;
   window.setInterval(() => {
     void refreshAll();
   }, REFRESH_MS);
@@ -569,6 +607,19 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 function asObject(value: unknown): Record<string, unknown> {
   return isObject(value) ? value : {};
+}
+
+function firstFinite(values: unknown[]): number | null {
+  for (const value of values) {
+    if (value === null || value === undefined || value === "") {
+      continue;
+    }
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  return null;
 }
 
 void init();

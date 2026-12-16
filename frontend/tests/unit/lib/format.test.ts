@@ -1,6 +1,19 @@
 import { describe, expect, it } from "vitest";
 
-import { formatBytes, formatCount, languageName, statusLabel } from "../../../src/lib/format";
+import {
+  contentTypeLabel,
+  formatBytes,
+  formatCount,
+  formatSetting,
+  languageName,
+  methodLabel,
+  modeLabel,
+  modeWithRaw,
+  profileTypeLabel,
+  roleLabel,
+  rotationLabel,
+  statusLabel,
+} from "../../../src/lib/format";
 
 describe("formatCount", () => {
   it("formats thousands with a non-breaking space", () => {
@@ -38,5 +51,36 @@ describe("statusLabel", () => {
     expect(statusLabel("building")).toBe("сборка");
     expect(statusLabel("ready_local")).toBe("локально");
     expect(statusLabel("custom")).toBe("custom");
+  });
+});
+
+describe("profile contract labels", () => {
+  it("translates types, methods, modes, roles and rotations", () => {
+    expect(profileTypeLabel("shorts")).toBe("Шортсы");
+    expect(profileTypeLabel("posts")).toBe("Посты");
+    expect(methodLabel("generation")).toBe("Генерация");
+    expect(methodLabel("programmatic")).toBe("Программная");
+    expect(methodLabel("uniqueization")).toBe("Уникализация");
+    expect(modeLabel("auto")).toBe("Авто");
+    expect(modeLabel("manual")).toBe("Пауза");
+    expect(modeWithRaw("auto")).toBe("Авто (auto)");
+    expect(modeWithRaw("manual")).toBe("Пауза (manual)");
+    expect(modeWithRaw("")).toBe("");
+    expect(rotationLabel("round_robin")).toBe("по кругу");
+    expect(rotationLabel("fixed")).toBe("фиксированная");
+    expect(rotationLabel("none")).toBe("нет");
+    expect(roleLabel("qa")).toBe("QA");
+    expect(roleLabel("custom")).toBe("custom");
+    expect(contentTypeLabel("photo")).toBe("Фото");
+  });
+
+  it("formats arbitrary read-only API values", () => {
+    expect(formatSetting(null)).toBe("—");
+    expect(formatSetting(true)).toBe("да");
+    expect(formatSetting(false)).toBe("нет");
+    expect(formatSetting([])).toBe("—");
+    expect(formatSetting(["a", "b"])).toBe("a, b");
+    expect(formatSetting({ width: 544, audio: true })).toBe("width: 544 · audio: да");
+    expect(formatSetting(0.35)).toBe("0.35");
   });
 });
