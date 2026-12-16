@@ -108,7 +108,7 @@ SELECT {columns} FROM uniq_claims
 WHERE language = ? AND profile_id = ? AND status IN (?, ?)
   AND (status = ? OR lease_until < ?)
 ORDER BY updated_at, source_path, copy_index
-LIMIT ?
+LIMIT ? OFFSET ?
 """
 
 _UNFINISHED = """
@@ -666,25 +666,32 @@ def _resumable(
     now: datetime,
 ) -> UniqClaim | None:
     """Return an expired running claim or a retry claim outside *exclude*."""
-    rows = connection.execute(
-        _RESUMABLE.format(columns=_CLAIM_COLUMNS),
-        (language, profile_id, RUNNING, RETRY, RETRY, _stamp(now), _SCAN_LIMIT),
-    ).fetchall()
-    for row in rows:
-        claim = claim_from_row(row)
-        if claim.source_path in exclude:
-            continue
-        if not _source_version_available(connection, claim):
-            continue
-        if _source_exhausted(
-            connection,
-            profile_id=profile_id,
-            source_path=claim.source_path,
-            source_sha256=claim.source_sha256,
-        ):
-            continue
-        return claim
-    return None
+    stamp = _stamp(now)
+    offset = 0
+    while True:
+        rows = connection.execute(
+            _RESUMABLE.format(columns=_CLAIM_COLUMNS),
+            (language, profile_id, RUNNING, RETRY, RETRY, stamp, _SCAN_LIMIT, offset),
+        ).fetchall()
+        if not rows:
+            return None
+        for row in rows:
+            claim = claim_from_row(row)
+            if claim.source_path in exclude:
+                continue
+            if not _source_version_available(connection, claim):
+                continue
+            if _source_exhausted(
+                connection,
+                profile_id=profile_id,
+                source_path=claim.source_path,
+                source_sha256=claim.source_sha256,
+            ):
+                continue
+            return claim
+        if len(rows) < _SCAN_LIMIT:
+            return None
+        offset += len(rows)
 
 
 def _new_source(

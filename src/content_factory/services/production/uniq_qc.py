@@ -77,6 +77,7 @@ _PASSED = "passed"
 _RETRY = "retry"
 _FAILED = "failed"
 _ATTEMPT_LIMIT = 3
+_COPY_LIMIT = 3
 _INCIDENT_CLASS = "uniq_qc_failed"
 _ABSENT = object()
 
@@ -370,6 +371,17 @@ def _check(
             similarity_original=gate.similarity_original,
             similarity_max_sibling=gate.similarity_max_sibling,
         )
+    if (
+        uniq_qc.count_passed(
+            connection,
+            profile_id=qc.profile_id,
+            source_path=qc.source_path,
+            source_sha256=claim.source_sha256,
+            exclude_copy_index=qc.copy_index,
+        )
+        >= _COPY_LIMIT
+    ):
+        return _reject_copy_limit(connection, qc, claim, gate, now)
     if not _release_checked(
         connection,
         qc,
@@ -493,11 +505,12 @@ def _release_checked(
         release_status=release,
         frames=frames,
         now=now,
+        source_sha256=claim.source_sha256,
         content_id_status=content_id_status,
         content_id_reason=content_id_reason,
         similarity_original=similarity_original,
         similarity_max_sibling=similarity_max_sibling,
-        attempt=_attempt_number(claim, qc),
+        attempt=_attempt_number(connection, qc),
         attempt_status=attempt_status,
     ):
         return False
@@ -634,7 +647,7 @@ def _quality(
         similarity_original=similarity_original,
         similarity_max_sibling=similarity_max_sibling,
     )
-    attempt = _attempt_number(claim, qc)
+    attempt = _attempt_number(connection, qc)
     if attempt >= _ATTEMPT_LIMIT:
         if not uniq_qc.fail_qc(
             connection,
@@ -806,10 +819,49 @@ def _similarity_rejection(
     return None
 
 
-def _attempt_number(claim: uniq.UniqClaim, qc: uniq_qc.UniqQc) -> int:
-    """Return the current copy attempt from the claim or QC row, clamped to 1..3."""
-    value = claim.attempt if claim.attempt > 0 else qc.attempt
-    return min(max(value, 1), _ATTEMPT_LIMIT)
+def _attempt_number(connection: Connection, qc: uniq_qc.UniqQc) -> int:
+    """Return the quality attempt number from recorded failures, clamped to 1..3."""
+    failed = uniq_qc.failed_attempt_count(connection, qc.profile_id, qc.source_path, qc.copy_index)
+    return min(failed + 1, _ATTEMPT_LIMIT)
+
+
+def _reject_copy_limit(
+    connection: Connection,
+    qc: uniq_qc.UniqQc,
+    claim: uniq.UniqClaim,
+    gate: _ContentIdGate,
+    now: datetime,
+) -> str:
+    """Close a copy that would exceed the three accepted copies of its source."""
+    reason = f"лимит {_COPY_LIMIT} QC-passed копий исходника исчерпан"
+    content = _content_kwargs(
+        content_id_status=gate.status,
+        content_id_reason=gate.reason,
+        similarity_original=gate.similarity_original,
+        similarity_max_sibling=gate.similarity_max_sibling,
+    )
+    if not uniq_qc.fail_qc(
+        connection,
+        qc,
+        owner=qc.owner,
+        claim_run_id=claim.run_id,
+        claim_profile=claim.profile_id,
+        claim_item=claim.item,
+        claim_published_path=claim.published_path or "",
+        claim_status=uniq.FAILED,
+        reason=reason,
+        now=now,
+        attempt=_attempt_number(connection, qc),
+        **content,
+    ):
+        return _retry_check(connection, qc, "claim uniq сменил item во время QC", now)
+    logger.bind(
+        profile_id=qc.profile_id,
+        source=qc.source_path,
+        copy_index=qc.copy_index,
+        reason=reason,
+    ).warning("QC uniq отклонил копию сверх лимита: {}", reason)
+    return _FAILED
 
 
 def _record_terminal_incident(

@@ -2093,3 +2093,97 @@ def test_qc_failed_attempt_write_is_atomic_with_quality_transition(
     incidents = list_incidents(settings=get_settings())
     assert len(incidents) == 1
     assert incidents[0].meta.metadata["attempts"] == 3
+
+
+def test_qc_quality_attempts_ignore_transient_engine_retries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(
+        tmp_path / PROFILES_DIR,
+        extra={"content_id": {"max_similarity": 0.5, "max_copy_similarity": 0.5}},
+    )
+    _set_step(tmp_path)
+    source = _seed_source(tmp_path)
+    relative = source.relative_to(tmp_path).as_posix()
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py", scenario="failed")
+
+    first = uniq_batch.fn(_PROFILE, 1)
+    assert "status=retry" in first
+
+    monkeypatch.setenv("FAKE_UNIQ_SCENARIO", "success")
+    monkeypatch.setenv("FAKE_CONTENT_ID_MAP", json.dumps({str(source): 0.9}))
+
+    _outcome(uniq_batch.fn(_PROFILE, 1))
+    assert "retried=1" in _run_qc()
+    assert [(row.attempt, row.status) for row in _attempt_rows(tmp_path, relative, 1)] == [
+        (1, "failed"),
+    ]
+    assert list_incidents(settings=get_settings()) == []
+
+    _outcome(uniq_batch.fn(_PROFILE, 1))
+    assert "retried=1" in _run_qc()
+    assert [(row.attempt, row.status) for row in _attempt_rows(tmp_path, relative, 1)] == [
+        (1, "failed"),
+        (2, "failed"),
+    ]
+    assert list_incidents(settings=get_settings()) == []
+
+    _outcome(uniq_batch.fn(_PROFILE, 1))
+    assert "failed=1" in _run_qc()
+    assert [(row.attempt, row.status) for row in _attempt_rows(tmp_path, relative, 1)] == [
+        (1, "failed"),
+        (2, "failed"),
+        (3, "failed"),
+    ]
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        claim = uniq.read_claim(connection, _PROFILE, relative, 1)
+    finally:
+        connection.close()
+    assert claim is not None
+    assert claim.status == uniq.FAILED
+    incidents = list_incidents(settings=get_settings())
+    assert len(incidents) == 1
+    assert incidents[0].meta.metadata["attempts"] == 3
+
+
+def test_qc_copy_limit_rejects_fourth_copy_waiting_with_third_in_queue(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    source = _seed_source(tmp_path)
+    relative = source.relative_to(tmp_path).as_posix()
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+
+    for _ in range(2):
+        _outcome(uniq_batch.fn(_PROFILE, 1))
+        assert "passed=1" in _run_qc()
+
+    _outcome(uniq_batch.fn(_PROFILE, 1))
+    _outcome(uniq_batch.fn(_PROFILE, 1))
+    result = _run_qc()
+    assert "passed=1" in result
+    assert "failed=1" in result
+
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        passed = uniq_qc_store.count_passed(
+            connection,
+            profile_id=_PROFILE,
+            source_path=relative,
+            source_sha256=hashlib.sha256(b"clip_01.mp4").hexdigest(),
+        )
+        third_qc = uniq_qc_store.read_qc(connection, _PROFILE, relative, 3)
+        fourth_qc = uniq_qc_store.read_qc(connection, _PROFILE, relative, 4)
+        fourth_claim = uniq.read_claim(connection, _PROFILE, relative, 4)
+    finally:
+        connection.close()
+    assert passed == 3
+    assert third_qc is not None and third_qc.status == uniq_qc_store.PASSED
+    assert fourth_qc is not None and fourth_qc.status == uniq_qc_store.FAILED
+    assert fourth_qc.reason and "лимит" in fourth_qc.reason
+    assert fourth_claim is not None and fourth_claim.status == uniq.FAILED
+    assert list_incidents(settings=get_settings()) == []

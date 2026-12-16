@@ -11,6 +11,7 @@ existing daily cleanup entry.
 from __future__ import annotations
 
 import shutil
+import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -241,16 +242,26 @@ def _cleanup_directories(
     cutoff_ts: float,
 ) -> int:
     """Remove old terminal ``attempt-N`` directories, skipping active paths."""
-    attempts_root = Path(work_dir) / "attempts"
-    if not attempts_root.is_dir():
+    work_path = Path(work_dir)
+    if not _is_real_directory(work_path):
         return 0
+    attempts_root = work_path / "attempts"
+    if not _is_real_directory(attempts_root):
+        return 0
+    root_resolved = attempts_root.resolve()
     protected = _protected_paths(connection)
     removed = 0
     for file_dir in _child_directories(attempts_root):
         for attempt_dir in _child_directories(file_dir):
             if not attempt_dir.name.startswith("attempt-"):
                 continue
-            if attempt_dir.resolve() in protected:
+            resolved = attempt_dir.resolve()
+            if not resolved.is_relative_to(root_resolved):
+                logger.bind(path=str(attempt_dir)).warning(
+                    "Каталог попытки uniq выходит за корень уборки, пропущен"
+                )
+                continue
+            if resolved in protected:
                 continue
             if not _is_old(attempt_dir, cutoff_ts):
                 continue
@@ -280,8 +291,7 @@ def _protected_paths(connection: Connection) -> set[Path]:
         ):
             value = row[column]
             if value:
-                paths.add(Path(str(value)).resolve())
-                paths.add(Path(str(value)).resolve().parent)
+                _add_with_ancestors(paths, Path(str(value)).resolve())
     # Accepted stock and published copy artifacts are never retention targets.
     published = connection.execute(
         "SELECT published_path, published_result_path FROM uniq_claims "
@@ -291,16 +301,29 @@ def _protected_paths(connection: Connection) -> set[Path]:
         for column in ("published_path", "published_result_path"):
             value = row[column]
             if value:
-                path = Path(str(value)).resolve()
-                paths.add(path)
-                paths.add(path.parent)
+                _add_with_ancestors(paths, Path(str(value)).resolve())
     return paths
 
 
-def _child_directories(root: Path) -> tuple[Path, ...]:
-    """Return subdirectories of *root* in deterministic order."""
+def _add_with_ancestors(paths: set[Path], path: Path) -> None:
+    """Add *path* and all its parent directories to the protected set."""
+    for ancestor in (path, *path.parents):
+        paths.add(ancestor)
+
+
+def _is_real_directory(path: Path) -> bool:
+    """Return whether *path* is a real directory and not a symlink."""
     try:
-        return tuple(sorted(path for path in root.iterdir() if path.is_dir()))
+        info = path.lstat()
+    except OSError:
+        return False
+    return not stat.S_ISLNK(info.st_mode) and stat.S_ISDIR(info.st_mode)
+
+
+def _child_directories(root: Path) -> tuple[Path, ...]:
+    """Return real subdirectories of *root* in deterministic order, skipping links."""
+    try:
+        return tuple(sorted(path for path in root.iterdir() if _is_real_directory(path)))
     except OSError as ex:
         logger.bind(path=str(root), error=ex, error_type=type(ex).__name__).warning(
             "Не удалось прочитать каталог попыток uniq: {}",

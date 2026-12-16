@@ -101,6 +101,19 @@ SET status = 'passed', owner = ?, lease_until = ?, output_sha256 = ?,
     similarity_max_sibling = ?
 WHERE profile_id = ? AND source_path = ? AND copy_index = ?
   AND status = 'running' AND owner = ?
+  AND (
+      SELECT COUNT(*)
+      FROM uniq_qc AS q
+      JOIN uniq_claims AS c
+        ON c.profile_id = q.profile_id
+       AND c.source_path = q.source_path
+       AND c.copy_index = q.copy_index
+      WHERE c.profile_id = ?
+        AND c.source_path = ?
+        AND c.source_sha256 = ?
+        AND q.status = 'passed'
+        AND c.copy_index <> ?
+  ) < 3
 """
 
 _CHECKED_CLAIM = """
@@ -254,6 +267,8 @@ WHERE c.profile_id = ? AND c.source_path = ? AND c.source_sha256 = ?
   AND q.status = 'passed'
 """
 
+_PASSED_COUNT_EXCLUDING = _PASSED_COUNT + "  AND c.copy_index <> ?\n"
+
 _PASSED_SIBLINGS = """
 SELECT c.published_path
 FROM uniq_qc q
@@ -401,9 +416,14 @@ def count_passed(
     profile_id: str,
     source_path: str,
     source_sha256: str,
+    exclude_copy_index: int | None = None,
 ) -> int:
     """Return the number of QC-passed copies of one source version."""
-    row = connection.execute(_PASSED_COUNT, (profile_id, source_path, source_sha256)).fetchone()
+    params: tuple[object, ...] = (profile_id, source_path, source_sha256)
+    if exclude_copy_index is None:
+        row = connection.execute(_PASSED_COUNT, params).fetchone()
+    else:
+        row = connection.execute(_PASSED_COUNT_EXCLUDING, (*params, exclude_copy_index)).fetchone()
     return 0 if row is None else int(row[0])
 
 
@@ -601,6 +621,7 @@ def _complete_check(
     output_sha256: str,
     result_sha256: str,
     stamp: str,
+    source_sha256: str | None,
     content_id_status: object = _KEEP,
     content_id_reason: object = _KEEP,
     similarity_original: object = _KEEP,
@@ -624,6 +645,10 @@ def _complete_check(
             qc.source_path,
             qc.copy_index,
             owner,
+            qc.profile_id,
+            qc.source_path,
+            source_sha256,
+            qc.copy_index,
         ),
     ).rowcount
     return changed > 0
@@ -687,6 +712,7 @@ def pass_qc(
     release_status: str,
     frames: int | None,
     now: datetime,
+    source_sha256: str | None = None,
     content_id_status: object = _KEEP,
     content_id_reason: object = _KEEP,
     similarity_original: object = _KEEP,
@@ -712,6 +738,15 @@ def pass_qc(
     resolved_sibling = _pick(similarity_max_sibling, qc.similarity_max_sibling)
     connection.begin()
     try:
+        if source_sha256 is None:
+            row = connection.execute(
+                """
+                SELECT source_sha256 FROM uniq_claims
+                WHERE profile_id = ? AND source_path = ? AND copy_index = ?
+                """,
+                (qc.profile_id, qc.source_path, qc.copy_index),
+            ).fetchone()
+            source_sha256 = None if row is None else str(row["source_sha256"])
         if not _complete_check(
             connection,
             qc,
@@ -719,6 +754,7 @@ def pass_qc(
             output_sha256=output_sha256,
             result_sha256=result_sha256,
             stamp=stamp,
+            source_sha256=source_sha256,
             content_id_status=content_id_status,
             content_id_reason=content_id_reason,
             similarity_original=similarity_original,

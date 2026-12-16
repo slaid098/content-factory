@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from content_factory.db import uniq, uniq_qc
@@ -488,5 +488,75 @@ def test_new_source_version_clears_old_attempts_and_restarts_attempts(
         assert claim.copy_index == 1
         assert claim.attempt == 1
         assert uniq_qc.list_attempts(connection, profile, source, 1) == []
+    finally:
+        connection.close()
+
+
+def test_resumable_pages_past_more_than_scan_limit_exhausted_retry_claims(
+    tmp_path: Path,
+) -> None:
+    connection = connect(_db(tmp_path))
+    try:
+        profile = "uniq/shorts_ru"
+        shas = [hashlib.sha256(f"retry_{index}".encode()).hexdigest() for index in range(53)]
+        paths = [
+            _source(
+                connection,
+                profile_id=profile,
+                name=f"clip_{index:02d}",
+                sha256=shas[index],
+            )
+            for index in range(53)
+        ]
+        for index, path in enumerate(paths[:52]):
+            key = f"retry_{index}"
+            item = f"{key}_1.mp4"
+            connection.execute(
+                """
+                INSERT INTO uniq_claims (
+                    language, profile_id, source_path, copy_index, source_sha256,
+                    attempt, status, item, run_id, owner, lease_until, journaled,
+                    created_at, updated_at
+                ) VALUES ('ru', ?, ?, 1, ?, 1, ?, ?, ?, 'owner',
+                          '2099-01-01T00:00:00+00:00', 1, ?, ?)
+                """,
+                (
+                    profile,
+                    path,
+                    shas[index],
+                    uniq.RETRY,
+                    item,
+                    f"run-{key}",
+                    _STAMP,
+                    _STAMP,
+                ),
+            )
+            _failed_claim(
+                connection,
+                profile_id=profile,
+                source_path=path,
+                source_sha256=shas[index],
+                copy_index=2,
+            )
+        valid = paths[52]
+        later = (_NOW + timedelta(hours=1)).isoformat()
+        connection.execute(
+            """
+            INSERT INTO uniq_claims (
+                language, profile_id, source_path, copy_index, source_sha256,
+                attempt, status, item, run_id, owner, lease_until, journaled,
+                created_at, updated_at
+            ) VALUES ('ru', ?, ?, 1, ?, 1, ?, 'valid_1.mp4', 'run-valid',
+                      'owner', '2099-01-01T00:00:00+00:00', 1, ?, ?)
+            """,
+            (profile, valid, shas[52], uniq.RETRY, later, later),
+        )
+        connection.commit()
+
+        claim = _claim(connection, profile_id=profile, tmp_path=tmp_path)
+        assert claim is not None
+        assert claim.source_path == valid
+        assert claim.copy_index == 1
+        assert claim.attempt == 2
     finally:
         connection.close()

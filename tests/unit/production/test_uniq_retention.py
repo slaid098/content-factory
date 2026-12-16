@@ -287,3 +287,72 @@ def test_cleanup_safely_returns_zero_for_a_broken_database(tmp_path: Path) -> No
 
     assert cleanup_safely(db_path, _NOW) == 0
     assert uniq_retention.ATTEMPT_TTL_DAYS == 7
+
+
+def test_cleanup_keeps_old_attempt_with_nested_published_artifacts(tmp_path: Path) -> None:
+    db_path = tmp_path / _DB
+    work_dir = tmp_path / "work"
+    attempt_dir = work_dir / "attempts" / "clip.mp4" / "attempt-1"
+    published = attempt_dir / "published" / "deep" / "copy.mp4"
+    published.parent.mkdir(parents=True, exist_ok=True)
+    published.write_bytes(b"video")
+    published_result = published.with_name("copy.mp4.json")
+    published_result.write_text("{}", encoding="utf-8")
+    old_stamp = (_NOW - timedelta(days=8)).timestamp()
+    os.utime(published, (old_stamp, old_stamp))
+    os.utime(published_result, (old_stamp, old_stamp))
+    os.utime(attempt_dir, (old_stamp, old_stamp))
+    connection = connect(db_path)
+    try:
+        _claim(
+            connection,
+            copy_index=1,
+            status="completed",
+            attempt_dir=attempt_dir,
+            published_path=published,
+            published_result_path=published_result,
+        )
+        _qc(connection, copy_index=1, status="passed")
+        _attempt(connection, copy_index=1, attempt=1, status="passed", days=8)
+        connection.commit()
+    finally:
+        connection.close()
+
+    cleanup(db_path, _NOW, work_dir=work_dir)
+
+    assert attempt_dir.is_dir()
+    assert published.is_file()
+    assert published_result.is_file()
+
+
+def test_cleanup_skips_symlinked_file_directory_and_attempts_root(tmp_path: Path) -> None:
+    db_path = tmp_path / _DB
+    connection = connect(db_path)
+    connection.commit()
+    connection.close()
+
+    external = tmp_path / "external"
+    external_attempt = _old(external / "attempt-1")
+    (external_attempt / "keep.txt").write_text("external", encoding="utf-8")
+    old_stamp = (_NOW - timedelta(days=8)).timestamp()
+    os.utime(external_attempt, (old_stamp, old_stamp))
+
+    work_dir = tmp_path / "work"
+    (work_dir / "attempts").mkdir(parents=True)
+    (work_dir / "attempts" / "clip.mp4").symlink_to(external, target_is_directory=True)
+
+    assert cleanup(db_path, _NOW, work_dir=work_dir) == 0
+    assert external_attempt.is_dir()
+    assert (external_attempt / "keep.txt").is_file()
+
+    real_attempts = tmp_path / "real_attempts"
+    real_file = _old(real_attempts / "clip.mp4" / "attempt-1")
+    (real_file / "keep.txt").write_text("external", encoding="utf-8")
+    os.utime(real_file, (old_stamp, old_stamp))
+    symlink_work = tmp_path / "symlink_work"
+    symlink_work.mkdir()
+    (symlink_work / "attempts").symlink_to(real_attempts, target_is_directory=True)
+
+    assert cleanup(db_path, _NOW, work_dir=symlink_work) == 0
+    assert real_file.is_dir()
+    assert (real_file / "keep.txt").is_file()
