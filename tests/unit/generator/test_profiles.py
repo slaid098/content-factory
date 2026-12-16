@@ -1029,6 +1029,64 @@ def test_profile_reads_declarative_checks_with_inline_and_file_prompts(tmp_path:
     assert llm.floors == {"branding": 7} and llm.pass_score == 75
 
 
+def test_profile_check_inline_texts_with_slashes_stay_inline(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(
+        root,
+        extra={
+            "checks": [
+                {
+                    "id": "llm_inline",
+                    "kind": "llm",
+                    "stage": "qc",
+                    "prompt": "Оцени по шкале 0/10",
+                    "rubric": "Оценка 0/10",
+                    "questions": "blur: да/нет",
+                    "criteria": "clarity: да/нет",
+                }
+            ]
+        },
+    )
+
+    profile = load_profile("dating/profile_2", root)
+    check = profile.checks[0]
+
+    assert check.prompt == "Оцени по шкале 0/10"
+    assert check.rubric == "Оценка 0/10"
+    assert check.prompt_link == "profile.yaml#checks.llm_inline.prompt"
+    assert check.rubric_link == "profile.yaml#checks.llm_inline.rubric"
+    assert check.questions_link == "profile.yaml#checks.llm_inline.questions"
+    assert dict(check.questions) == {"blur": "да/нет"}
+    assert check.criteria == ("clarity",)
+    assert dict(check.criteria_prompts) == {"clarity": "да/нет"}
+
+
+def test_profile_check_existing_path_without_suffix_is_still_a_file(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(
+        root,
+        extra={
+            "checks": [
+                {
+                    "id": "llm_file",
+                    "kind": "llm",
+                    "stage": "qc",
+                    "rubric": "prompts/rubric",
+                }
+            ]
+        },
+    )
+    directory = root / "dating" / "profile_2"
+    (directory / "prompts").mkdir()
+    (directory / "prompts" / "rubric").write_text("Текст из файла", encoding="utf-8")
+
+    profile = load_profile("dating/profile_2", root)
+    check = profile.checks[0]
+
+    assert check.rubric == "Текст из файла"
+    assert check.rubric_link == "prompts/rubric"
+
+
 @pytest.mark.parametrize(
     ("checks", "message"),
     [

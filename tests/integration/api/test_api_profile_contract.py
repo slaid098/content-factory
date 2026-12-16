@@ -995,3 +995,49 @@ def test_profile_check_secrets_in_params_thresholds_and_model_are_rejected(
         detail = _get(client, f"{_PREFIX}/uniq/profile_secret_{index}")
         assert detail.status_code == 404
         assert secret not in detail.text
+
+
+def test_profile_check_secrets_in_fields_and_path_like_texts_do_not_leak(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    log_records: list[dict[str, Any]],
+) -> None:
+    from tests.unit.common.profile_helpers import seed_catalog
+
+    secret = "sk-field-secret-123"
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    seed_catalog(data_dir, themes=("uniq",), languages=("ru",))
+    base: dict[str, Any] = {
+        "profile_type": "shorts",
+        "method": "uniqueization",
+        "pipeline": ["uniq", "qc", "assembly"],
+        "language": "ru",
+        "theme": "uniq",
+        "engine_profile": "uniq/segment-speed-v1",
+    }
+    cases: tuple[dict[str, Any], ...] = (
+        {"rubric": f"/v1 {secret}"},
+        {"prompt": f"{secret}.txt"},
+        {"floors": {secret: 5}},
+        {secret: "value"},
+        {"id": secret},
+        {"kind": secret},
+        {"stage": secret},
+    )
+    client = _client()
+
+    for index, fields in enumerate(cases):
+        check = {"id": "clef_profile", "kind": "clef", "stage": "qc"} | fields
+        payload = dict(base, profile_id=f"uniq/profile_leak_{index}", checks=[check])
+        response = client.post(_PREFIX, json=payload, headers=_headers())
+
+        assert response.status_code == 422
+        assert secret not in response.text
+        detail = _get(client, f"{_PREFIX}/uniq/profile_leak_{index}")
+        assert detail.status_code == 404
+        assert secret not in detail.text
+    logged = "\n".join(
+        f"{record['message']} {record.get('extra')!r} {record.get('exception')!r}"
+        for record in log_records
+    )
+    assert secret not in logged

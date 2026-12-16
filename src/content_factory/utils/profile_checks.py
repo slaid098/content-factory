@@ -116,6 +116,7 @@ def _read_profile_check(
     """Validate one entry of the ``checks`` list."""
     if not isinstance(item, Mapping):
         raise ProfileError(f"проверка checks[{index}] в профиле {label} должна быть словарём")
+    _reject_check_secrets_deep(item, f"checks[{index}]", label, "checks")
     check_id, kind, stage, enabled = _read_check_header(item, index, label, seen)
     params = _check_mapping(item.get("params"), check_id, label, "params")
     _validate_check_params(params, check_id, label)
@@ -138,31 +139,36 @@ def _read_check_header(
 ) -> tuple[str, str, str, bool]:
     """Validate the identity, kind, stage and enabled flag of one check."""
     found = sorted(str(key) for key in item if str(key) not in _CHECK_KEYS)
+    for key in found:
+        _reject_check_secret(key, f"checks[{index}]", label, "checks")
     if found:
         raise ProfileError(f"неизвестные ключи проверки checks[{index}]: {', '.join(found)}")
     _reject_check_engine_keys(item, label, f"checks[{index}]")
     check_id = item.get("id")
+    if isinstance(check_id, str):
+        _reject_check_secret(check_id, f"checks[{index}]", label, "id")
     if not isinstance(check_id, str) or not _CHECK_ID_RE.fullmatch(check_id.strip()):
-        raise ProfileError(
-            f"некорректный id проверки checks[{index}] в профиле {label}: {item.get('id')!r}"
-        )
+        raise ProfileError(f"некорректный id проверки checks[{index}] в профиле {label}")
     check_id = check_id.strip()
     if check_id in seen:
         raise ProfileError(f"повтор id проверки {check_id} в профиле {label}")
     seen.add(check_id)
     kind = item.get("kind")
+    if isinstance(kind, str):
+        _reject_check_secret(kind, check_id, label, "kind")
     if not isinstance(kind, str) or kind.strip() not in CHECK_KINDS:
         allowed = ", ".join(CHECK_KINDS)
         raise ProfileError(
-            f"неизвестный kind проверки {check_id} в профиле {label}: {kind!r}; допустимы {allowed}"
+            f"неизвестный kind проверки {check_id} в профиле {label}; допустимы {allowed}"
         )
     kind = kind.strip()
     stage = item.get("stage")
+    if isinstance(stage, str):
+        _reject_check_secret(stage, check_id, label, "stage")
     if not isinstance(stage, str) or stage.strip() not in CHECK_STAGES:
         allowed = ", ".join(CHECK_STAGES)
         raise ProfileError(
-            f"неизвестный этап проверки {check_id} в профиле {label}: "
-            f"{stage!r}; допустимы {allowed}"
+            f"неизвестный этап проверки {check_id} в профиле {label}; допустимы {allowed}"
         )
     stage = stage.strip()
     enabled = item.get("enabled", True)
@@ -364,10 +370,11 @@ def _check_text(
         raise ProfileError(
             f"проверка {check_id} в профиле {label}: {field} содержит недопустимые символы"
         )
-    if not _looks_like_check_file(value):
-        _reject_check_secret(value, check_id, label, field)
+    _reject_check_secret(value, check_id, label, field)
+    if not _looks_like_check_file(value, directory):
         return value.strip(), f"profile.yaml#checks.{check_id}.{field}", False
     relative = _safe_relative_path(value, check_id, label, field)
+    _reject_check_secret(relative.as_posix(), check_id, label, field)
     if directory is None:
         return value.strip(), relative.as_posix(), True
     path = _resolve_check_file(directory, relative, check_id, label, field)
@@ -375,17 +382,15 @@ def _check_text(
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as ex:
         raise ProfileError(
-            f"проверка {check_id} в профиле {label}: не удалось прочитать {field} {path.name}: {ex}"
+            f"проверка {check_id} в профиле {label}: не удалось прочитать {field}"
         ) from ex
     if not text.strip():
-        raise ProfileError(
-            f"проверка {check_id} в профиле {label}: пустой файл {field} {path.name}"
-        )
-    _reject_check_secret(text, check_id, label, f"{field} {path.name}")
+        raise ProfileError(f"проверка {check_id} в профиле {label}: пустой файл {field}")
+    _reject_check_secret(text, check_id, label, field)
     return text.strip(), relative.as_posix(), True
 
 
-def _looks_like_check_file(value: str) -> bool:
+def _looks_like_check_file(value: str, directory: Path | None) -> bool:
     """Return whether a check string names a relative file rather than inline text."""
     if "\n" in value or "\r" in value:
         return False
@@ -395,9 +400,31 @@ def _looks_like_check_file(value: str) -> bool:
     path = Path(stripped)
     if path.is_absolute() or ".." in path.parts:
         return True
-    if "/" in stripped or "\\" in stripped:
+    if stripped.startswith(("./", "../", ".\\", "..\\")):
         return True
-    return path.suffix.lower() in _CHECK_FILE_SUFFIXES
+    if path.suffix.lower() in _CHECK_FILE_SUFFIXES:
+        return True
+    if directory is None:
+        return False
+    return _check_path_entry_exists(directory, path)
+
+
+def _check_path_entry_exists(directory: Path, relative: Path) -> bool:
+    """Return whether *relative* names an existing or symlink entry under *directory*."""
+    current = directory
+    for part in relative.parts:
+        if part in ("", "."):
+            continue
+        current = current / part
+        try:
+            if current.is_symlink():
+                return True
+        except OSError:
+            return False
+    try:
+        return current.exists() or current.is_symlink()
+    except OSError:
+        return False
 
 
 def _safe_relative_path(value: str, check_id: str, label: str, field: str) -> Path:
@@ -410,8 +437,7 @@ def _safe_relative_path(value: str, check_id: str, label: str, field: str) -> Pa
     relative = Path(name)
     if relative.is_absolute() or ".." in relative.parts:
         raise ProfileError(
-            f"проверка {check_id} в профиле {label}: {field} должен быть "
-            f"внутри каталога профиля: {name}"
+            f"проверка {check_id} в профиле {label}: {field} должен быть внутри каталога профиля"
         )
     if not relative.parts:
         raise ProfileError(f"проверка {check_id} в профиле {label}: пустой путь {field}")
@@ -434,24 +460,21 @@ def _resolve_check_file(
         if current.is_symlink():
             raise ProfileError(
                 f"проверка {check_id} в профиле {label}: {field} не может быть "
-                f"символической ссылкой: {relative.as_posix()}"
+                "символической ссылкой"
             )
     root = directory.resolve()
     try:
         resolved = current.resolve()
     except (OSError, RuntimeError) as ex:
         raise ProfileError(
-            f"проверка {check_id} в профиле {label}: не удалось разрешить {field}: {ex}"
+            f"проверка {check_id} в профиле {label}: не удалось разрешить {field}"
         ) from ex
     if not resolved.is_relative_to(root):
         raise ProfileError(
-            f"проверка {check_id} в профиле {label}: {field} выходит за каталог "
-            f"профиля: {relative.as_posix()}"
+            f"проверка {check_id} в профиле {label}: {field} выходит за каталог профиля"
         )
     if not current.is_file():
-        raise ProfileError(
-            f"проверка {check_id} в профиле {label}: нет файла {field} {relative.as_posix()}"
-        )
+        raise ProfileError(f"проверка {check_id} в профиле {label}: нет файла {field}")
     return resolved
 
 
@@ -493,12 +516,12 @@ def _check_questions(
         name = str(key).strip()
         if not name:
             raise ProfileError(f"проверка {check_id} в профиле {label}: пустой вопрос")
+        _reject_check_secret(name, check_id, label, "questions")
         if not isinstance(item, str) or not item.strip():
             raise ProfileError(
                 f"проверка {check_id} в профиле {label}: вопрос {name} должен быть непустой строкой"
             )
         _reject_check_secret(item, check_id, label, f"questions.{name}")
-        _reject_check_secret(name, check_id, label, "questions")
         questions[name] = item.strip()
     if not questions:
         raise ProfileError(f"проверка {check_id} в профиле {label}: questions пуст")
@@ -524,11 +547,11 @@ def _check_criteria(
             name = str(key).strip()
             if not name:
                 raise ProfileError(f"проверка {check_id} в профиле {label}: пустой критерий")
+            _reject_check_secret(name, check_id, label, "criteria")
             if not isinstance(item, str):
                 raise ProfileError(
                     f"проверка {check_id} в профиле {label}: критерий {name} должен быть строкой"
                 )
-            _reject_check_secret(name, check_id, label, "criteria")
             if item.strip():
                 _reject_check_secret(item, check_id, label, f"criteria.{name}")
                 prompts[name] = item.strip()
@@ -595,6 +618,7 @@ def _check_floors(
         name = str(key).strip()
         if not name:
             raise ProfileError(f"проверка {check_id} в профиле {label}: пустой критерий floors")
+        _reject_check_secret(name, check_id, label, "floors")
         if isinstance(item, bool) or not isinstance(item, int) or not 0 <= item <= 10:
             raise ProfileError(
                 f"проверка {check_id} в профиле {label}: floors.{name} должен быть целым 0..10"
