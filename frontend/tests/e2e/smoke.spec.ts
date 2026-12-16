@@ -79,6 +79,14 @@ const POSTS_PROFILE = {
 
 const PROFILES = [SHORTS_PROFILE, POSTS_PROFILE];
 
+const SHORTS_DETAIL = {
+  ...SHORTS_PROFILE,
+  stages: [],
+  pipeline_stages: [],
+  production: [],
+  settings: { video: {}, rent: {}, text: {}, delivery: {} },
+};
+
 const PROFILE_DETAIL = {
   ...POSTS_PROFILE,
   stages: [
@@ -268,17 +276,17 @@ async function mockApi(page: Page): Promise<void> {
         },
       });
     }
-    if (path === "/api/v1/content/profiles/profile_2/prompts") {
+    if (
+      path === "/api/v1/content/profiles/profile_2/prompts" ||
+      path === "/api/v1/content/profiles/profile_1/prompts"
+    ) {
       return route.fulfill({ json: PROMPTS });
     }
     if (path === "/api/v1/content/profiles/profile_2") {
       return route.fulfill({ json: PROFILE_DETAIL });
     }
-    if (
-      path === "/api/v1/content/profiles/profile_1" ||
-      path === "/api/v1/content/profiles/profile_1/prompts"
-    ) {
-      return route.fulfill({ status: 404, json: { detail: "profile not found" } });
+    if (path === "/api/v1/content/profiles/profile_1") {
+      return route.fulfill({ json: SHORTS_DETAIL });
     }
     if (path === "/api/v1/content/profiles/profile_2/preview") {
       return route.fulfill({ contentType: "image/png", body: PREVIEW_PNG });
