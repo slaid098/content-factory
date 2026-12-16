@@ -4,19 +4,25 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
-from content_factory.db import uniq, uniq_qc
+from content_factory.db import generator_runs, uniq, uniq_qc
 from content_factory.db.sources import get_source
 from content_factory.schemas.generator.qc_tick_report import QcTickReport
-from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.profiles.registry import PipelineBlock, ProfileInfo
+from content_factory.schemas.steps.settings import StepName
+from content_factory.services.generator import probe as probe_media
+from content_factory.services.incidents import record_incident
 from content_factory.services.production.uniq import claim_source_path
+from content_factory.services.production.uniq_content_id import CONTENT_ID_NOT_CHECKED
 from content_factory.services.production.uniq_engine import sha256_file
+from content_factory.services.steps import pause_step
 
 if TYPE_CHECKING:
     from content_factory.schemas.database.port import Connection
@@ -24,6 +30,7 @@ if TYPE_CHECKING:
 ATTEMPT_LIMIT = 3
 COPY_LIMIT = 3
 ABSENT = object()
+_INCIDENT_CLASS = "uniq_qc_failed"
 
 
 def output_problem(output: Path, claim: uniq.UniqClaim) -> tuple[bool, str] | None:
@@ -308,6 +315,257 @@ def owner_id() -> str:
     return f"qc:{os.getpid()}:{uuid.uuid4().hex[:8]}"
 
 
+def release_checked(
+    connection: Connection,
+    qc: uniq_qc.UniqQc,
+    claim: uniq.UniqClaim,
+    profile: ProfileInfo,
+    *,
+    published_path: str,
+    output: Path,
+    output_sha256: str,
+    result_sha256: str,
+    now: datetime,
+    content_id_status: str | None = None,
+    content_id_reason: str | None = None,
+    similarity_original: float | None = None,
+    similarity_max_sibling: float | None = None,
+    check_results: str | None = None,
+    check_reason: str | None = None,
+) -> bool:
+    """Release the checked item to the next queue and log the pass."""
+    output_info = probe_media(output)
+    frames = None if output_info is None else output_info.frames
+    release = (
+        generator_runs.TEXT_READY
+        if PipelineBlock.TEXT not in profile.pipeline
+        else generator_runs.DOWNLOADED
+    )
+    attempt_status = "not_checked" if content_id_status == CONTENT_ID_NOT_CHECKED else "passed"
+    if not uniq_qc.pass_qc(
+        connection,
+        qc,
+        owner=qc.owner,
+        output_sha256=output_sha256,
+        result_sha256=result_sha256,
+        run_id=claim.run_id,
+        profile=claim.profile_id,
+        file=claim.item,
+        source_path=published_path,
+        release_status=release,
+        frames=frames,
+        now=now,
+        source_sha256=claim.source_sha256,
+        content_id_status=content_id_status,
+        content_id_reason=content_id_reason,
+        similarity_original=similarity_original,
+        similarity_max_sibling=similarity_max_sibling,
+        check_results=check_results,
+        check_reason=check_reason,
+        attempt=attempt_number(connection, qc),
+        attempt_status=attempt_status,
+    ):
+        return False
+    logger.bind(
+        profile_id=qc.profile_id,
+        source=qc.source_path,
+        copy_index=qc.copy_index,
+        file=claim.item,
+    ).info("QC uniq пройден, item освобождён")
+    return True
+
+
+def probe_problem(
+    output: Path,
+    claim: uniq.UniqClaim,
+    data_dir: Path,
+) -> tuple[bool, str] | None:
+    """Read the output and source with ffprobe and compare their facts."""
+    if not _ffprobe_available():
+        return True, "ffprobe недоступен для QC uniq"
+    output_info = probe_media(output)
+    if output_info is None:
+        return False, "output uniq не читается ffprobe"
+    source = claim_source_path(data_dir, claim)
+    if source is None:
+        return False, "файл источника uniq пропал после render"
+    source_info = probe_media(source)
+    if source_info is None:
+        return True, "источник uniq не читается ffprobe"
+    problems = probe_problems(output_info, source_info)
+    if problems:
+        return False, "; ".join(problems)
+    return None
+
+
+def _ffprobe_available() -> bool:
+    """Return whether the host has ffprobe for the light QC read."""
+    return shutil.which("ffprobe") is not None
+
+
+def quality_terminal(
+    connection: Connection,
+    context: Any,
+    qc: uniq_qc.UniqQc,
+    claim: uniq.UniqClaim,
+    reason: str,
+    attempt: int,
+    now: datetime,
+    content: dict[str, object],
+) -> str:
+    """Fail a copy permanently after the last allowed quality attempt."""
+    if not uniq_qc.fail_qc(
+        connection,
+        qc,
+        owner=qc.owner,
+        claim_run_id=claim.run_id,
+        claim_profile=claim.profile_id,
+        claim_item=claim.item,
+        claim_published_path=claim.published_path or "",
+        claim_status=uniq.FAILED,
+        reason=reason,
+        now=now,
+        attempt=attempt,
+        **content,
+    ):
+        return retry_check(connection, qc, "claim uniq сменил item во время QC", now)
+    logger.bind(
+        profile_id=qc.profile_id,
+        source=qc.source_path,
+        copy_index=qc.copy_index,
+        attempt=attempt,
+        reason=reason,
+    ).error("QC uniq окончательно отклонил копию после {} попыток: {}", attempt, reason)
+    _record_terminal_incident(connection, context, qc, reason, attempt, now)
+    return "failed"
+
+
+def quality_retry(
+    connection: Connection,
+    qc: uniq_qc.UniqQc,
+    claim: uniq.UniqClaim,
+    reason: str,
+    attempt: int,
+    now: datetime,
+    content: dict[str, object],
+) -> str:
+    """Return a rejected copy to the producer queue for another attempt."""
+    if not uniq_qc.retry_quality(
+        connection,
+        qc,
+        owner=qc.owner,
+        claim_run_id=claim.run_id,
+        claim_profile=claim.profile_id,
+        claim_item=claim.item,
+        claim_published_path=claim.published_path or "",
+        reason=reason,
+        now=now,
+        attempt=attempt,
+        **content,
+    ):
+        return retry_check(connection, qc, "claim uniq сменил item во время QC", now)
+    logger.bind(
+        profile_id=qc.profile_id,
+        source=qc.source_path,
+        copy_index=qc.copy_index,
+        attempt=attempt,
+        reason=reason,
+    ).warning("QC uniq отклонил копию: {}", reason)
+    return "retry"
+
+
+def profile_permanent(
+    connection: Connection,
+    qc: uniq_qc.UniqQc,
+    claim: uniq.UniqClaim,
+    reason: str,
+    now: datetime,
+    gate: Any,
+    check_results: str | None,
+) -> str:
+    """Close a copy whose profile check failed permanently."""
+    attempt = attempt_number(connection, qc)
+    if not uniq_qc.fail_qc(
+        connection,
+        qc,
+        owner=qc.owner,
+        claim_run_id=claim.run_id,
+        claim_profile=claim.profile_id,
+        claim_item=claim.item,
+        claim_published_path=claim.published_path or "",
+        claim_status=uniq.FAILED,
+        reason=reason,
+        now=now,
+        content_id_status=gate.status,
+        content_id_reason=gate.reason,
+        similarity_original=gate.similarity_original,
+        similarity_max_sibling=gate.similarity_max_sibling,
+        check_results=check_results,
+        check_reason=reason,
+        attempt=attempt,
+    ):
+        return retry_check(connection, qc, "claim uniq сменил item во время QC", now)
+    logger.bind(
+        profile_id=qc.profile_id,
+        source=qc.source_path,
+        copy_index=qc.copy_index,
+        reason=reason,
+    ).error("QC uniq окончательно отклонил копию проверкой: {}", reason)
+    return "failed"
+
+
+def _record_terminal_incident(
+    connection: Connection,
+    context: Any,
+    qc: uniq_qc.UniqQc,
+    reason: str,
+    attempts: int,
+    now: datetime,
+) -> None:
+    """Record one incident, alert once and pause the profile QC step."""
+    metadata = {
+        "profile_id": qc.profile_id,
+        "source_path": qc.source_path,
+        "copy_index": qc.copy_index,
+        "attempts": attempts,
+        "reason": reason,
+    }
+    try:
+        record_incident(
+            error=reason,
+            error_class=_INCIDENT_CLASS,
+            profile_id=qc.profile_id,
+            metadata=metadata,
+        )
+    except Exception as ex:  # pragma: no cover - record_incident is best effort
+        logger.bind(error=ex, error_type=type(ex).__name__).warning(
+            "Не удалось записать инцидент QC uniq: {}", ex
+        )
+    if context is None:
+        return
+    pause_reason = (
+        f"копия {qc.copy_index} исходника {qc.source_path} не принята "
+        f"за {attempts} попыток: {reason}"
+    )
+    try:
+        pause_step(
+            context.data_dir,
+            context.profile.id,
+            StepName.UNIQ_QC,
+            pause_reason,
+            config=context.config,
+            now=now,
+        )
+    except Exception as ex:
+        logger.bind(
+            profile_id=qc.profile_id,
+            source=qc.source_path,
+            copy_index=qc.copy_index,
+            error=ex,
+            error_type=type(ex).__name__,
+        ).warning("Не удалось остановить шаг uniq_qc: {}", ex)
+
+
 __all__ = [
     "ABSENT",
     "ATTEMPT_LIMIT",
@@ -318,8 +576,13 @@ __all__ = [
     "output_problem",
     "owner_id",
     "permanent",
+    "probe_problem",
     "probe_problems",
+    "profile_permanent",
+    "quality_retry",
+    "quality_terminal",
     "reject_copy_limit",
+    "release_checked",
     "retry_check",
     "sha256_text",
     "similarity_rejection",

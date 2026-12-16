@@ -8,8 +8,12 @@ to the adapters and the read-only API contract.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
 
 CHECK_KINDS: tuple[str, ...] = ("deterministic", "clef", "llm")
 """Kinds of a declarative profile check."""
@@ -105,6 +109,63 @@ class ProfileCheck:
         return tuple(links)
 
 
+@dataclass(frozen=True, slots=True)
+class CheckContext:
+    """Everything a profile check may read about one checked copy."""
+
+    profile: Any
+    profile_id: str
+    source_path: str
+    copy_index: int
+    run_id: str
+    item: str
+    published_path: str
+    output_sha256: str
+    source_sha256: str
+    output_path: Path
+    data_dir: Path
+    now: datetime
+    attempt: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class CheckResult:
+    """Compact outcome of one profile check."""
+
+    id: str
+    kind: str
+    status: str
+    reason: str | None = None
+
+    def as_dict(self) -> dict[str, str]:
+        """Return the compact stored representation."""
+        data = {"id": self.id, "kind": self.kind, "status": self.status}
+        if self.reason:
+            data["reason"] = self.reason
+        return data
+
+
+@dataclass(frozen=True, slots=True)
+class CheckRun:
+    """Aggregate decision of every selected profile check of one copy."""
+
+    passed: bool
+    transient: bool = False
+    permanent: bool = False
+    reason: str | None = None
+    results: tuple[CheckResult, ...] = field(default_factory=tuple)
+
+    def results_json(self) -> str | None:
+        """Serialize check results compactly for the QC row and attempt."""
+        if not self.results:
+            return None
+        return json.dumps(
+            [result.as_dict() for result in self.results],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+
+
 def _param_int(params: Mapping[str, object], key: str) -> int | None:
     """Read one positive integer from check params."""
     value = params.get(key)
@@ -118,5 +179,8 @@ __all__ = [
     "CHECK_STAGES",
     "DETERMINISTIC_IDS",
     "MANDATORY_DETERMINISTIC_IDS",
+    "CheckContext",
+    "CheckResult",
+    "CheckRun",
     "ProfileCheck",
 ]

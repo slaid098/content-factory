@@ -482,7 +482,7 @@ def test_profile_clef_adapter_uses_profile_questions_thresholds_and_model(
     tmp_path: Path, monkeypatch
 ) -> None:
     from content_factory.schemas.profiles.checks import ProfileCheck
-    from content_factory.services.production import profile_checks
+    from content_factory.services.generator import profile_checks
 
     (tmp_path / "copy.mp4").write_bytes(b"video")
     captured: dict[str, Any] = {}
@@ -536,7 +536,7 @@ def test_profile_clef_adapter_uses_profile_questions_thresholds_and_model(
 
 def test_profile_clef_adapter_fails_closed_on_client_error(tmp_path: Path, monkeypatch) -> None:
     from content_factory.schemas.profiles.checks import ProfileCheck
-    from content_factory.services.production import profile_checks
+    from content_factory.services.generator import profile_checks
 
     (tmp_path / "copy.mp4").write_bytes(b"video")
 
@@ -574,7 +574,7 @@ def test_profile_vision_adapter_sends_frames_and_parses_custom_verdict(
     tmp_path: Path, monkeypatch
 ) -> None:
     from content_factory.schemas.profiles.checks import ProfileCheck
-    from content_factory.services.production import profile_checks
+    from content_factory.services.generator import profile_checks
 
     (tmp_path / "copy.mp4").write_bytes(b"video")
     monkeypatch.setattr(
@@ -647,7 +647,7 @@ def test_profile_vision_adapter_rejects_bad_verdict_and_http_errors(
     tmp_path: Path, monkeypatch
 ) -> None:
     from content_factory.schemas.profiles.checks import ProfileCheck
-    from content_factory.services.production import profile_checks
+    from content_factory.services.generator import profile_checks
 
     (tmp_path / "copy.mp4").write_bytes(b"video")
     monkeypatch.setattr(
@@ -702,7 +702,7 @@ def test_profile_vision_adapter_rejects_bad_verdict_and_http_errors(
 
 def test_profile_check_combinations_run_in_declaration_order(tmp_path: Path, monkeypatch) -> None:
     from content_factory.schemas.profiles.checks import ProfileCheck
-    from content_factory.services.production import profile_checks
+    from content_factory.services.generator import profile_checks
 
     context = _check_context(tmp_path)
     clef = ProfileCheck(id="clef_qc", kind="clef", enabled=True, stage="qc")
@@ -730,7 +730,7 @@ def test_profile_check_combinations_run_in_declaration_order(tmp_path: Path, mon
 
 def test_uniq_qc_profile_combinations_select_only_enabled_stage_checks(tmp_path: Path) -> None:
     from content_factory.schemas.profiles.checks import ProfileCheck
-    from content_factory.services.production import profile_checks
+    from content_factory.services.generator import profile_checks
 
     checks = (
         ProfileCheck(id="clef_off", kind="clef", enabled=False, stage="qc"),

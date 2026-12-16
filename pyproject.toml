@@ -384,6 +384,11 @@ check_id = "dead_module"
 path = "src/content_factory/db/migrations/0028_uniq_content_id.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
 
+[[tool.audit.ignore]]
+check_id = "dead_module"
+path = "src/content_factory/db/migrations/0029_uniq_profile_checks.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
 # Producer теневого прогона — адаптер внешнего движка, как и UniqProducer:
 # источники и публикация идут через db-порт (connection/sources), ORM-моделей
 # в капсуле нет. Вынести доступ в отдельный repository ради проверки значило

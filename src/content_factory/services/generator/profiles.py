@@ -250,9 +250,7 @@ def load_profile(name: str, root: Path) -> _Profile:
         missing = [key for key in _REQUIRED_KEYS if key not in data]
         if missing:
             raise ProfileError(f"в профиле {name} нет обязательных ключей: {missing}")
-    renderer = str(data.get("renderer") or "default").strip().lower()
-    if renderer not in _SUPPORTED_RENDERERS:
-        raise ProfileError(f"renderer={renderer!r} не поддержан в v0: допустим только default")
+    renderer = _read_renderer(data, name)
     profile_name = _profile_name(directory, root)
     wants_text = PipelineBlock.TEXT in identity.pipeline
     font, footer_font, width, height, video_source = _read_media_assets(
@@ -360,6 +358,18 @@ def profile_identity(name: str, root: Path) -> ProfileIdentity:
     directory = profile_dir(name, root)
     data = _read_yaml(directory / "profile.yaml")
     return read_profile_identity(data, _profile_name(directory, root))
+
+
+def _read_renderer(data: Mapping[str, Any], name: str) -> str:
+    """Return the supported renderer name of a profile.
+
+    Raises:
+        ProfileError: The renderer is not supported in v0.
+    """
+    renderer = str(data.get("renderer") or "default").strip().lower()
+    if renderer not in _SUPPORTED_RENDERERS:
+        raise ProfileError(f"renderer={renderer!r} не поддержан в v0: допустим только default")
+    return renderer
 
 
 def _require_method_fields(
