@@ -761,6 +761,41 @@ describe("profile detail", () => {
     expect(urls).toContain("/api/v1/content/profiles/profile_1");
   });
 
+  it("switches detail tabs with arrow, Home and End keys and moves focus", async () => {
+    await openDetail({ details: { profile_1: detailFor() } });
+    const overview = node<HTMLButtonElement>("profile-tab-overview");
+    const prompts = node<HTMLButtonElement>("profile-tab-prompts");
+    const pipeline = node<HTMLButtonElement>("profile-tab-pipeline");
+
+    overview.focus();
+    overview.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    expect(prompts.getAttribute("aria-selected")).toBe("true");
+    expect(prompts.tabIndex).toBe(0);
+    expect(overview.tabIndex).toBe(-1);
+    expect(document.activeElement).toBe(prompts);
+    expect(node("profile-panel-prompts").hidden).toBe(false);
+    expect(node("profile-panel-overview").hidden).toBe(true);
+
+    prompts.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    expect(pipeline.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(pipeline);
+    expect(node("profile-panel-pipeline").hidden).toBe(false);
+
+    pipeline.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    expect(overview.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(overview);
+    expect(node("profile-panel-overview").hidden).toBe(false);
+
+    pipeline.focus();
+    pipeline.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+    expect(overview.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(overview);
+
+    overview.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    expect(pipeline.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(pipeline);
+  });
+
   it("renders the overview, posts format and settings from the API detail", async () => {
     const posts = summary({
       id: "profile_2",

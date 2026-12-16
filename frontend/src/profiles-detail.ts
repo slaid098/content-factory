@@ -18,6 +18,7 @@ import { type OverviewElements, renderOverview } from "./profiles-overview";
 import { type PipelineElements, renderPipeline, renderPipelineMessage } from "./profiles-pipeline";
 import { createPreview, type PreviewElements } from "./profiles-preview";
 import { type PromptsElements, renderPrompts, renderPromptsMessage } from "./profiles-prompts";
+import { createTabs } from "./tabs";
 
 export type DetailTab = "overview" | "prompts" | "pipeline";
 
@@ -68,6 +69,19 @@ export function createDetail(ui: DetailElements, options: DetailOptions = {}): D
   let tab: DetailTab = "overview";
   let token = 0;
   let open = false;
+  const tabs = createTabs({
+    tabs: [ui.tabOverview, ui.tabPrompts, ui.tabPipeline],
+    panels: [ui.panelOverview, ui.panelPrompts, ui.panelPipeline],
+    onChange: (panelId) => {
+      if (panelId === "profile-panel-overview") {
+        tab = "overview";
+      } else if (panelId === "profile-panel-prompts") {
+        tab = "prompts";
+      } else if (panelId === "profile-panel-pipeline") {
+        tab = "pipeline";
+      }
+    },
+  });
 
   async function showProfile(id: string, summary: ProfileSummary | null): Promise<void> {
     open = true;
@@ -179,7 +193,7 @@ export function createDetail(ui: DetailElements, options: DetailOptions = {}): D
     preview.show(detail.previewUrl, detail.id);
     renderRefill(detail);
     renderTrip(detail);
-    selectTab(tab);
+    tabs.show(`profile-panel-${tab}`);
   }
 
   function renderRefill(detail: ProfileDetail): void {
@@ -197,22 +211,6 @@ export function createDetail(ui: DetailElements, options: DetailOptions = {}): D
     setText(ui.tripReason, detail.tripReason);
     toggle(ui.trip, detail.tripReason !== "");
     ui.tripReset.disabled = pending.has(detail.id);
-  }
-
-  function selectTab(next: DetailTab): void {
-    tab = next;
-    const entries: Array<[DetailTab, HTMLButtonElement, HTMLElement]> = [
-      ["overview", ui.tabOverview, ui.panelOverview],
-      ["prompts", ui.tabPrompts, ui.panelPrompts],
-      ["pipeline", ui.tabPipeline, ui.panelPipeline],
-    ];
-    for (const [name, button, panel] of entries) {
-      const active = name === next;
-      button.classList.toggle("is-active", active);
-      button.setAttribute("aria-selected", String(active));
-      button.tabIndex = active ? 0 : -1;
-      toggle(panel, active);
-    }
   }
 
   async function toggleMode(): Promise<void> {
@@ -302,9 +300,6 @@ export function createDetail(ui: DetailElements, options: DetailOptions = {}): D
   ui.back.addEventListener("click", () => {
     options.onBack?.();
   });
-  ui.tabOverview.addEventListener("click", () => selectTab("overview"));
-  ui.tabPrompts.addEventListener("click", () => selectTab("prompts"));
-  ui.tabPipeline.addEventListener("click", () => selectTab("pipeline"));
   ui.refill.addEventListener("click", () => {
     void toggleMode();
   });
