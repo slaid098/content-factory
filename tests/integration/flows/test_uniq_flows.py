@@ -1840,6 +1840,43 @@ def test_qc_stub_is_retried_and_canary_flag_accepts_not_checked(
     assert passed == 1
 
 
+def test_qc_resolves_relative_published_path_with_separate_uniq_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(
+        tmp_path / PROFILES_DIR,
+        extra={"content_id": {"max_similarity": 0.5, "max_copy_similarity": 0.5}},
+    )
+    _set_step(tmp_path)
+    source = _seed_source(tmp_path)
+    relative = source.relative_to(tmp_path).as_posix()
+    engine_cwd = tmp_path / "engine-cwd"
+    engine_cwd.mkdir()
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GENERATOR_UNIQ_OUTPUT_DIR", "./uniq")
+    monkeypatch.setenv("GENERATOR_UNIQ_CWD", str(engine_cwd))
+    monkeypatch.setenv("FAKE_CONTENT_ID_REQUIRE_FILES", "1")
+    get_settings.cache_clear()
+
+    outcome = _outcome(uniq_batch.fn(_PROFILE, 1))
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        claim = uniq.read_claim(connection, _PROFILE, relative, 1)
+    finally:
+        connection.close()
+    assert claim is not None and claim.published_path
+    assert not Path(claim.published_path).is_absolute()
+    assert _published_path(tmp_path, outcome["run"]).is_file()
+
+    assert _run_qc().startswith("qc:passed=1")
+    qc = _qc_row(tmp_path, relative, 1)
+    assert qc is not None
+    assert qc.status == uniq_qc_store.PASSED
+    assert qc.content_id_status == "checked"
+
+
 def test_qc_content_id_failure_is_transient_retry_without_attempt_or_incident(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -194,6 +194,11 @@ if scenario == "invalid_contract":
         )
     )
     raise SystemExit(0)
+if os.environ.get("FAKE_CONTENT_ID_REQUIRE_FILES"):
+    for option in (original, candidate):
+        if not Path(option).is_file():
+            print(f"missing file: {option}", file=sys.stderr)
+            raise SystemExit(3)
 mapping = os.environ.get("FAKE_CONTENT_ID_MAP")
 if mapping:
     values = json.loads(mapping)

@@ -498,6 +498,22 @@ def test_profile_create_content_id_rejects_out_of_range_thresholds(
         _request(_uniq_payload(content_id=content_id))
 
 
+@pytest.mark.parametrize(
+    "content_id",
+    [
+        {"max_similarity": True},
+        {"max_similarity": False},
+        {"max_copy_similarity": True},
+        {"max_copy_similarity": False},
+    ],
+)
+def test_profile_create_content_id_rejects_bool_thresholds(
+    content_id: dict[str, Any],
+) -> None:
+    with pytest.raises(ValidationError, match="порог content_id"):
+        _request(_uniq_payload(content_id=content_id))
+
+
 def test_profile_create_rejects_content_id_for_non_uniq_profile(
     tmp_path: Path,
 ) -> None:

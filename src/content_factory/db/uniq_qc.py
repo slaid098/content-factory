@@ -290,6 +290,13 @@ WHERE c.profile_id = ? AND c.source_path = ? AND c.source_sha256 = ?
 ORDER BY c.copy_index
 """
 
+_LOCK_SOURCE_VERSION = """
+SELECT 1 FROM uniq_claims
+WHERE profile_id = ? AND source_path = ? AND source_sha256 = ?
+ORDER BY copy_index
+{lock}
+"""
+
 
 @dataclass(frozen=True, slots=True)
 class UniqAttempt:
@@ -621,6 +628,27 @@ def _release_item(
     )
 
 
+def _lock_source_version(
+    connection: Connection,
+    qc: UniqQc,
+    source_sha256: str | None,
+) -> None:
+    """Serialize copy-limit checks of one source version on PostgreSQL.
+
+    SQLite already serializes writers with ``BEGIN IMMEDIATE``; PostgreSQL
+    runs ``pass_qc`` at READ COMMITTED, so a plain ``COUNT(*) < 3`` can let two
+    concurrent passes both see two accepted copies. Locking every claim row of
+    the same source version in a stable order makes the second pass wait for
+    the first commit and recount under a fresh statement snapshot.
+    """
+    if connection.dialect != "postgres":
+        return
+    connection.execute(
+        _LOCK_SOURCE_VERSION.format(lock="FOR UPDATE"),
+        (qc.profile_id, qc.source_path, source_sha256),
+    ).fetchall()
+
+
 def _complete_check(
     connection: Connection,
     qc: UniqQc,
@@ -755,6 +783,7 @@ def pass_qc(
                 (qc.profile_id, qc.source_path, qc.copy_index),
             ).fetchone()
             source_sha256 = None if row is None else str(row["source_sha256"])
+        _lock_source_version(connection, qc, source_sha256)
         if not _complete_check(
             connection,
             qc,

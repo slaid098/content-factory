@@ -143,7 +143,10 @@ def validate_verdict(data: Any) -> ContentIdVerdict:
 
 
 def _path_text(path: Path, label: str) -> str:
-    """Return one validated non-empty path argument without NUL bytes.
+    """Return one validated absolute path argument without NUL bytes.
+
+    The CLI runs with its own working directory, so a relative stored path
+    must be resolved against the service process before it becomes argv.
 
     Raises:
         UniqRetryableError: The path is empty or contains a NUL byte.
@@ -151,7 +154,7 @@ def _path_text(path: Path, label: str) -> str:
     text = str(path)
     if not text.strip() or "\x00" in text:
         raise UniqRetryableError(f"content-id: недопустимый путь {label}")
-    return text
+    return str(path.resolve())
 
 
 def _output(process: subprocess.CompletedProcess[bytes]) -> str:

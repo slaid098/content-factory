@@ -118,7 +118,7 @@ UPDATE uniq_claims
 SET status = ?, error = ?, lease_until = ?, journaled = 1, updated_at = ?
 WHERE profile_id = ? AND source_path = ? AND copy_index = ?
   AND source_sha256 = ?
-  AND (status = ? OR (status = ? AND lease_until < ?))
+  AND (status = ? OR (status IN (?, ?) AND lease_until < ?))
 """
 
 _UNFINISHED = """
@@ -252,6 +252,15 @@ def _take_adoptable(
         if claim is None:
             return None
         if _already_journaled(connection, claim, now):
+            exclude = exclude | {claim.source_path}
+            continue
+        if _source_exhausted(
+            connection,
+            profile_id=profile_id,
+            source_path=claim.source_path,
+            source_sha256=claim.source_sha256,
+        ):
+            _close_exhausted_claim(connection, claim, now=now, stamp=stamp)
             exclude = exclude | {claim.source_path}
             continue
         key = (claim.source_path, claim.copy_index)
@@ -719,7 +728,7 @@ def _close_exhausted_claim(
     now: datetime,
     stamp: str,
 ) -> bool:
-    """Close a retry or expired running claim of an already exhausted source."""
+    """Close an active or adoptable claim of an already exhausted source."""
     reason = _EXHAUSTED_ERROR
     connection.begin()
     try:
@@ -736,6 +745,7 @@ def _close_exhausted_claim(
                 claim.source_sha256,
                 RETRY,
                 RUNNING,
+                COMPLETED,
                 stamp,
             ),
         ).rowcount

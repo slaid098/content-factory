@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -559,6 +561,126 @@ def test_invalidate_claim_closes_the_adopted_qc_pending_item(tmp_path: Path) -> 
     assert closed is not None and closed.status == uniq.SOURCE_FAILED
     assert item.status == generator_runs.ITEM_FAILED
     assert _in_flight(tmp_path) == 0
+
+
+def test_parallel_pass_qc_keeps_the_three_copy_limit(tmp_path: Path) -> None:
+    """Two concurrent passes cannot both accept a third copy of one source."""
+    connection = _connect(tmp_path)
+    try:
+        generator_runs.insert_run(
+            connection,
+            run_id=_RUN_ID,
+            profiles=(_PROFILE,),
+            count=4,
+            content_type="video",
+            now=_NOW.isoformat(),
+            run_kind=RUN_KIND_UNIQ,
+        )
+        for copy_index in range(1, 5):
+            item = f"clip_{copy_index}.mp4"
+            published = f"{_PUBLISHED}.{copy_index}"
+            if copy_index <= 2:
+                claim_status = uniq.COMPLETED
+                journaled = 1
+                qc_status = uniq_qc.PASSED
+                owner = ""
+            else:
+                claim_status = uniq.COMPLETED
+                journaled = 0
+                qc_status = uniq_qc.RUNNING
+                owner = f"qc-{copy_index}"
+            connection.execute(
+                """
+                INSERT INTO uniq_claims (
+                    language, profile_id, source_path, copy_index, source_sha256,
+                    attempt, status, item, run_id, owner, lease_until, journaled,
+                    published_path, published_result_path, output_sha256, result_json,
+                    created_at, updated_at
+                ) VALUES ('ru', ?, ?, ?, 'source-hash', 1, ?, ?, ?, 'producer',
+                          '2099-01-01T00:00:00+00:00', ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _PROFILE,
+                    _SOURCE,
+                    copy_index,
+                    claim_status,
+                    item,
+                    _RUN_ID,
+                    journaled,
+                    published,
+                    published + ".json",
+                    _OUTPUT_SHA,
+                    _RESULT,
+                    _NOW.isoformat(),
+                    _NOW.isoformat(),
+                ),
+            )
+            connection.execute(
+                """
+                INSERT INTO uniq_qc (
+                    profile_id, source_path, copy_index, status, owner, lease_until,
+                    attempt, result_sha256, output_sha256, reason, checked_at,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, '2099-01-01T00:00:00+00:00', 1, ?, ?, NULL,
+                          NULL, ?, ?)
+                """,
+                (
+                    _PROFILE,
+                    _SOURCE,
+                    copy_index,
+                    qc_status,
+                    owner,
+                    _RESULT_SHA,
+                    _OUTPUT_SHA,
+                    _NOW.isoformat(),
+                    _NOW.isoformat(),
+                ),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    barrier = threading.Barrier(2)
+
+    def pass_copy(copy_index: int) -> bool:
+        worker = _connect(tmp_path)
+        try:
+            qc = uniq_qc.read_qc(worker, _PROFILE, _SOURCE, copy_index)
+            assert qc is not None
+            barrier.wait()
+            return uniq_qc.pass_qc(
+                worker,
+                qc,
+                owner=f"qc-{copy_index}",
+                output_sha256=_OUTPUT_SHA,
+                result_sha256=_RESULT_SHA,
+                run_id=_RUN_ID,
+                profile=_PROFILE,
+                file=f"clip_{copy_index}.mp4",
+                source_path=f"{_PUBLISHED}.{copy_index}",
+                release_status=generator_runs.DOWNLOADED,
+                frames=119,
+                now=_NOW,
+                source_sha256="source-hash",
+            )
+        finally:
+            worker.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(pass_copy, (3, 4)))
+
+    assert sorted(results) == [False, True]
+    connection = _connect(tmp_path)
+    try:
+        passed = uniq_qc.count_passed(
+            connection,
+            profile_id=_PROFILE,
+            source_path=_SOURCE,
+            source_sha256="source-hash",
+        )
+    finally:
+        connection.close()
+    assert passed == 3
 
 
 def test_retry_check_keeps_the_item_at_qc_pending(tmp_path: Path) -> None:

@@ -54,6 +54,39 @@ def test_content_id_passes_special_paths_as_argv_and_validates_verdict(
     ]
 
 
+def test_content_id_resolves_relative_paths_against_service_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executable = uniq_fake.install_content_id(tmp_path / "content-id.py")
+    original, candidate = _files(tmp_path)
+    engine_cwd = tmp_path / "engine-cwd"
+    engine_cwd.mkdir()
+    argv_log = tmp_path / "argv.json"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FAKE_CONTENT_ID_ARGV", str(argv_log))
+    monkeypatch.setenv("FAKE_CONTENT_ID_SCENARIO", "checked")
+    monkeypatch.setenv("FAKE_CONTENT_ID_REQUIRE_FILES", "1")
+
+    verdict = check_content_id(
+        str(executable),
+        original=Path(original.name),
+        candidate=Path(candidate.name),
+        timeout=5,
+        cwd=engine_cwd,
+    )
+
+    assert verdict.checked is True
+    assert json.loads(argv_log.read_text(encoding="utf-8")) == [
+        "check",
+        "--original",
+        str(original.resolve()),
+        "--candidate",
+        str(candidate.resolve()),
+        "--json",
+    ]
+
+
 def test_content_id_stub_returns_not_checked_with_reason(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

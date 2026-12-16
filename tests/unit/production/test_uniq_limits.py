@@ -378,6 +378,103 @@ def _failed_claim(
     )
 
 
+def _adoptable_completed_claim(
+    connection: Connection,
+    *,
+    profile_id: str,
+    source_path: str,
+    source_sha256: str,
+    copy_index: int,
+) -> None:
+    _claim_and_qc(
+        connection,
+        profile_id=profile_id,
+        source_path=source_path,
+        source_sha256=source_sha256,
+        copy_index=copy_index,
+        claim_status=uniq.COMPLETED,
+        qc_status=uniq_qc.PENDING,
+        content_id_status=None,
+    )
+    connection.execute(
+        """
+        UPDATE uniq_claims SET journaled = 0, lease_until = ?
+        WHERE profile_id = ? AND source_path = ? AND copy_index = ?
+        """,
+        ("2020-01-01T00:00:00+00:00", profile_id, source_path, copy_index),
+    )
+
+
+def test_claim_next_closes_adoptable_claim_after_third_passed_copy(tmp_path: Path) -> None:
+    connection = connect(_db(tmp_path))
+    try:
+        profile = "uniq/shorts_ru"
+        source = _source(connection, profile_id=profile, name="clip", sha256=_SHA_A)
+        for copy_index in (1, 2, 3):
+            _claim_and_qc(
+                connection,
+                profile_id=profile,
+                source_path=source,
+                source_sha256=_SHA_A,
+                copy_index=copy_index,
+            )
+        _adoptable_completed_claim(
+            connection,
+            profile_id=profile,
+            source_path=source,
+            source_sha256=_SHA_A,
+            copy_index=4,
+        )
+        connection.commit()
+
+        assert _claim(connection, profile_id=profile, tmp_path=tmp_path) is None
+        closed = uniq.read_claim(connection, profile, source, 4)
+        assert closed is not None and closed.status == uniq.FAILED
+        assert closed.journaled is True
+        assert closed.error and "исчерпан" in closed.error
+        closed_qc = uniq_qc.read_qc(connection, profile, source, 4)
+        assert closed_qc is not None and closed_qc.status == uniq_qc.FAILED
+    finally:
+        connection.close()
+
+
+def test_claim_next_closes_adoptable_claim_after_terminal_failed_version(
+    tmp_path: Path,
+) -> None:
+    connection = connect(_db(tmp_path))
+    try:
+        profile = "uniq/shorts_ru"
+        source = _source(connection, profile_id=profile, name="clip", sha256=_SHA_A)
+        _claim_and_qc(
+            connection,
+            profile_id=profile,
+            source_path=source,
+            source_sha256=_SHA_A,
+            copy_index=1,
+            claim_status=uniq.FAILED,
+            qc_status=uniq_qc.FAILED,
+            content_id_status="rejected",
+        )
+        _adoptable_completed_claim(
+            connection,
+            profile_id=profile,
+            source_path=source,
+            source_sha256=_SHA_A,
+            copy_index=2,
+        )
+        connection.commit()
+
+        assert _claim(connection, profile_id=profile, tmp_path=tmp_path) is None
+        closed = uniq.read_claim(connection, profile, source, 2)
+        assert closed is not None and closed.status == uniq.FAILED
+        assert closed.journaled is True
+        assert closed.error and "исчерпан" in closed.error
+        closed_qc = uniq_qc.read_qc(connection, profile, source, 2)
+        assert closed_qc is not None and closed_qc.status == uniq_qc.FAILED
+    finally:
+        connection.close()
+
+
 def test_claim_next_pages_past_more_than_scan_limit_exhausted_sources(
     tmp_path: Path,
 ) -> None:
