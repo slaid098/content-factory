@@ -559,6 +559,10 @@ def test_uniq_qc_migration_creates_the_queue_table_and_index(tmp_path: Path) -> 
             "checked_at",
             "created_at",
             "updated_at",
+            "content_id_status",
+            "content_id_reason",
+            "similarity_original",
+            "similarity_max_sibling",
         }
         indexes = {
             str(row["name"])
@@ -961,7 +965,9 @@ def test_profile_registry_migration_upgrades_a_populated_database(
     before_0026 = tuple(
         name
         for name in runner.MIGRATION_MODULES
-        if not name.endswith(("0026_profile_registry", "0027_profile_identity"))
+        if not name.endswith(
+            ("0026_profile_registry", "0027_profile_identity", "0028_uniq_content_id")
+        )
     )
     monkeypatch.setattr(runner, "MIGRATION_MODULES", before_0026)
     connection_module._ready.clear()
@@ -984,8 +990,8 @@ def test_profile_registry_migration_upgrades_a_populated_database(
         monkeypatch.undo()
         applied = runner.apply_migrations(connection, db_path=db_path)
 
-        assert applied == ("0026", "0027")
-        assert applied_versions(connection)[-1] == "0027"
+        assert applied == ("0026", "0027", "0028")
+        assert applied_versions(connection)[-1] == "0028"
         assert connection.has_table("themes")
         assert connection.has_table("languages")
         assert connection.has_table("profiles")

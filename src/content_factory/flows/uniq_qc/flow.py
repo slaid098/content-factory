@@ -19,7 +19,11 @@ from content_factory.services.production.uniq_qc import (
 
 
 @flow(name="uniq_qc")
-def uniq_qc(profiles: str = "", scheduled_tick: bool | None = None) -> str:
+def uniq_qc(
+    profiles: str = "",
+    scheduled_tick: bool | None = None,
+    allow_unchecked_content_id: bool = False,
+) -> str:
     """Run one QC tick of the uniq copies and return its outcome code.
 
     A scheduled tick checks only profiles whose QC step is ``auto``; a manual
@@ -33,6 +37,8 @@ def uniq_qc(profiles: str = "", scheduled_tick: bool | None = None) -> str:
         profiles: Comma-separated profile ids of a manual run.
         scheduled_tick: Explicit schedule flag for tests; ``None`` — detect
             the current Prefect flow run with :func:`scheduled_run`.
+        allow_unchecked_content_id: Explicit manual canary flag; when true a
+            stub Content ID verdict is accepted with the ``not_checked`` mark.
 
     Returns:
         A short outcome code for the Prefect run.
@@ -57,6 +63,7 @@ def uniq_qc(profiles: str = "", scheduled_tick: bool | None = None) -> str:
         config=runtime.generator,
         now=datetime.now(UTC),
         scheduled=scheduled,
+        allow_unchecked_content_id=allow_unchecked_content_id,
     )
     logger.bind(
         flow="uniq_qc",

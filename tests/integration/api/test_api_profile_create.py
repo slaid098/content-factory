@@ -320,6 +320,29 @@ def test_create_several_uniqueization_profiles(data_dir: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    "content_id",
+    [
+        {"max_similarity": True},
+        {"max_similarity": False},
+        {"max_copy_similarity": True},
+        {"max_copy_similarity": False},
+    ],
+)
+def test_create_rejects_bool_content_id_thresholds(
+    data_dir: Path,
+    content_id: dict[str, Any],
+) -> None:
+    payload = _uniq_payload("bad_bool")
+    payload["content_id"] = content_id
+
+    response = _post(_client(), payload)
+
+    assert response.status_code == 422
+    assert "порог content_id" in response.text
+    assert not _profile_dir(data_dir, "uniq/bad_bool").exists()
+
+
+@pytest.mark.parametrize(
     ("payload", "message"),
     [
         (

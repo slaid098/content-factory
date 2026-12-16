@@ -14,6 +14,7 @@ from content_factory.schemas.profiles.api import (
     LanguageOption,
     ProductionCheck,
     ProductionStep,
+    ProfileContentIdSettings,
     ProfileDeliverySettings,
     ProfileOverlayStyle,
     ProfileRentSettings,
@@ -187,6 +188,10 @@ def _view(
         width=profile.width,
         height=profile.height,
         audio=profile.audio,
+        content_id=ProfileContentIdSettings(
+            max_similarity=profile.content_id.max_similarity,
+            max_copy_similarity=profile.content_id.max_copy_similarity,
+        ),
         outputs=tuple(
             cast(Literal["video", "photo"], content_type.value)
             for content_type in (ContentType.VIDEO, ContentType.PHOTO)

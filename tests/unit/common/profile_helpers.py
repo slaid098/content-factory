@@ -119,6 +119,7 @@ def make_uniq_profile(
         "language": "ru",
         "niche": category,
         "engine_profile": engine_profile,
+        "content_id": {"max_similarity": 0.5, "max_copy_similarity": 0.5},
     }
     data.update(values)
     (directory / "profile.yaml").write_text(

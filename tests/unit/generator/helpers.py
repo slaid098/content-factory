@@ -223,6 +223,7 @@ def make_uniq_profile(
         "language": "ru",
         "niche": "dating",
         "engine_profile": engine_profile,
+        "content_id": {"max_similarity": 0.5, "max_copy_similarity": 0.5},
     }
     if text:
         (directory / "text_prompt.txt").write_text("Сгенерируй текст карточки.", encoding="utf-8")

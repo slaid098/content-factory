@@ -620,3 +620,22 @@ def test_update_stores_the_step_pair(tmp_path: Path) -> None:
 
     assert view.target == 10
     assert view.refill_at == 4
+
+
+def test_profile_views_expose_content_id_thresholds(tmp_path: Path) -> None:
+    add_profile(tmp_path, "dating", "profile_1")
+    make_uniq_profile(
+        tmp_path,
+        "uniq",
+        "shorts_ru",
+        content_id={"max_similarity": 0.4, "max_copy_similarity": 0.3},
+    )
+
+    views = _views(tmp_path)
+
+    assert len(views) == 2
+    by_method = {view.method.value: view for view in views}
+    assert by_method["generation"].content_id.max_similarity is None
+    assert by_method["generation"].content_id.max_copy_similarity is None
+    assert by_method["uniqueization"].content_id.max_similarity == 0.4
+    assert by_method["uniqueization"].content_id.max_copy_similarity == 0.3

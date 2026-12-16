@@ -11,19 +11,18 @@ failure returns both the claim and the item to the producer's retry queue.
 from __future__ import annotations
 
 import hashlib
-import os
 import shutil
-import uuid
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 from loguru import logger
 
+from content_factory.config.settings import GeneratorSettings, load_generator_settings
 from content_factory.constants import DB_DIR, DB_FILENAME
 from content_factory.db import generator_runs, uniq, uniq_qc
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
-from content_factory.db.sources import get_source
 from content_factory.db.steps import list_settings
 from content_factory.exceptions.generator import (
     ProfileError,
@@ -49,13 +48,72 @@ from content_factory.schemas.steps.settings import (
 )
 from content_factory.services.generator import parse_names
 from content_factory.services.generator import probe as probe_media
+from content_factory.services.incidents import record_incident
 from content_factory.services.production.uniq import claim_source_path
+from content_factory.services.production.uniq_content_id import (
+    CONTENT_ID_CHECKED,
+    CONTENT_ID_ERROR,
+    CONTENT_ID_NOT_CHECKED,
+    CONTENT_ID_REJECTED,
+    check_content_id,
+)
 from content_factory.services.production.uniq_engine import (
     read_result,
-    sha256_file,
     validate_completed,
 )
+from content_factory.services.production.uniq_qc_support import (
+    ABSENT as _ABSENT,
+)
+from content_factory.services.production.uniq_qc_support import (
+    ATTEMPT_LIMIT as _ATTEMPT_LIMIT,
+)
+from content_factory.services.production.uniq_qc_support import (
+    COPY_LIMIT as _COPY_LIMIT,
+)
+from content_factory.services.production.uniq_qc_support import (
+    attempt_number as _attempt_number,
+)
+from content_factory.services.production.uniq_qc_support import (
+    content_kwargs as _content_kwargs,
+)
+from content_factory.services.production.uniq_qc_support import (
+    fail_check as _fail_check,
+)
+from content_factory.services.production.uniq_qc_support import (
+    output_problem as _output_problem,
+)
+from content_factory.services.production.uniq_qc_support import (
+    owner_id as _owner,
+)
+from content_factory.services.production.uniq_qc_support import (
+    permanent as _permanent,
+)
+from content_factory.services.production.uniq_qc_support import (
+    probe_problems as _probe_problems,
+)
+from content_factory.services.production.uniq_qc_support import (
+    reject_copy_limit as _reject_copy_limit,
+)
+from content_factory.services.production.uniq_qc_support import (
+    retry_check as _retry_check,
+)
+from content_factory.services.production.uniq_qc_support import (
+    sha256_text as _sha256_text,
+)
+from content_factory.services.production.uniq_qc_support import (
+    similarity_rejection as _similarity_rejection,
+)
+from content_factory.services.production.uniq_qc_support import (
+    source_failed as _source_failed,
+)
+from content_factory.services.production.uniq_qc_support import (
+    source_problem as _source_problem,
+)
+from content_factory.services.production.uniq_qc_support import (
+    with_counts as _with,
+)
 from content_factory.services.profiles import list_profiles, resolve_profile_name
+from content_factory.services.steps import pause_step
 from content_factory.services.steps.service import record_tick
 
 QC_LEASE_SECONDS = 600
@@ -65,6 +123,46 @@ _QUEUE_LIMIT = 50
 _PASSED = "passed"
 _RETRY = "retry"
 _FAILED = "failed"
+_INCIDENT_CLASS = "uniq_qc_failed"
+
+
+@dataclass(frozen=True, slots=True)
+class _ContentIdGate:
+    """Decision of the Content ID gate for one checked copy."""
+
+    accepted: bool
+    transient: bool
+    status: str | None
+    reason: str | None
+    similarity_original: float | None = None
+    similarity_max_sibling: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ClaimCheck:
+    """Claim of one row and the immediate transition when the claim is unusable."""
+
+    claim: uniq.UniqClaim | None
+    transition: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Similarity:
+    """Measured similarity of one copy against its source version."""
+
+    original: float
+    reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _CheckContext:
+    """Runtime dependencies shared by every check of one QC run."""
+
+    data_dir: Path
+    profile: ProfileInfo
+    config: GeneratorConfig
+    settings: GeneratorSettings
+    allow_unchecked_content_id: bool
 
 
 def is_qc_profile(profile: ProfileInfo) -> bool:
@@ -138,6 +236,8 @@ def run_qc(
     config: GeneratorConfig,
     now: datetime,
     scheduled: bool,
+    allow_unchecked_content_id: bool = False,
+    generator_settings: GeneratorSettings | None = None,
 ) -> QcBatchReport:
     """Claim and check the due rows of *profiles*.
 
@@ -159,6 +259,7 @@ def run_qc(
     if not profiles:
         return batch
     owner = _owner()
+    generator = generator_settings or load_generator_settings()
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
         settings = list_settings(
@@ -168,6 +269,13 @@ def run_qc(
             config,
         )
         for profile in profiles:
+            context = _CheckContext(
+                data_dir=data_dir,
+                profile=profile,
+                config=config,
+                settings=generator,
+                allow_unchecked_content_id=allow_unchecked_content_id,
+            )
             try:
                 due = uniq_qc.claim_due(
                     connection,
@@ -179,7 +287,7 @@ def run_qc(
                 )
                 report = QcTickReport(profile_id=profile.id, due=len(due))
                 for qc in due:
-                    status = _check_one(connection, data_dir, qc, profile, now)
+                    status = _check_one(connection, context, qc, now)
                     if status == _PASSED:
                         report = _with(report, passed=1)
                     elif status == _FAILED:
@@ -231,14 +339,13 @@ def _record_failed(
 
 def _check_one(
     connection: Connection,
-    data_dir: Path,
+    context: _CheckContext,
     qc: uniq_qc.UniqQc,
-    profile: ProfileInfo,
     now: datetime,
 ) -> str:
     """Check one claimed row and apply its transition."""
     try:
-        return _check(connection, data_dir, qc, profile, now)
+        return _check(connection, context, qc, now)
     except (OSError, DatabaseError) as ex:
         logger.bind(
             profile_id=qc.profile_id,
@@ -250,70 +357,205 @@ def _check_one(
         return _retry_check(connection, qc, str(ex), now)
 
 
-def _check(
+def _claim_check(
     connection: Connection,
-    data_dir: Path,
     qc: uniq_qc.UniqQc,
-    profile: ProfileInfo,
     now: datetime,
-) -> str:
-    """Run the contract, hash, identity and probe checks of one row."""
+) -> _ClaimCheck:
+    """Validate the claim and its published result metadata for one QC row."""
     claim = uniq.read_claim(connection, qc.profile_id, qc.source_path, qc.copy_index)
     if claim is None:
-        return _retry_check(connection, qc, "claim uniq не найден", now)
+        return _ClaimCheck(None, _retry_check(connection, qc, "claim uniq не найден", now))
     if claim.status in (uniq.FAILED, uniq.SOURCE_FAILED):
         _fail_check(connection, qc, f"claim uniq уже закрыт: {claim.status}", now)
-        return _FAILED
+        return _ClaimCheck(None, _FAILED)
     if claim.status != uniq.COMPLETED:
-        return _retry_check(connection, qc, f"claim uniq в статусе {claim.status}", now)
-    published_path, published_result_path = claim.published_path, claim.published_result_path
-    if not published_path or not published_result_path:
-        return _retry_check(connection, qc, "claim uniq без опубликованного артефакта", now)
-    output_sha256 = claim.output_sha256
-    result_json = claim.result_json
-    if not output_sha256 or result_json is None:
-        return _retry_check(connection, qc, "claim uniq без хешей результата", now)
-    output = Path(published_path)
-    ok, value = _checked_result(
+        return _ClaimCheck(
+            None, _retry_check(connection, qc, f"claim uniq в статусе {claim.status}", now)
+        )
+    if not claim.published_path or not claim.published_result_path:
+        return _ClaimCheck(
+            None, _retry_check(connection, qc, "claim uniq без опубликованного артефакта", now)
+        )
+    if not claim.output_sha256 or claim.result_json is None:
+        return _ClaimCheck(
+            None, _retry_check(connection, qc, "claim uniq без хешей результата", now)
+        )
+    return _ClaimCheck(claim, None)
+
+
+def _artifact_gate(
+    connection: Connection,
+    context: _CheckContext,
+    qc: uniq_qc.UniqQc,
+    claim: uniq.UniqClaim,
+    output: Path,
+    now: datetime,
+) -> str | None:
+    """Check the output file and its media facts against the claim."""
+    problem = _output_problem(output, claim) or _probe_problem(output, claim, context.data_dir)
+    if problem is None:
+        return None
+    transient, reason = problem
+    if transient:
+        return _retry_check(connection, qc, reason, now)
+    return _quality(connection, qc, claim, reason, now, context=context)
+
+
+def _source_gate(
+    connection: Connection,
+    context: _CheckContext,
+    qc: uniq_qc.UniqQc,
+    claim: uniq.UniqClaim,
+    now: datetime,
+) -> str | None:
+    """Check the source identity and close it without retry when it moved."""
+    problem = _source_problem(connection, context.data_dir, claim)
+    if problem is None:
+        return None
+    transient, reason = problem
+    if transient:
+        return _retry_check(connection, qc, reason, now)
+    return _source_failed(connection, qc, claim, reason, now)
+
+
+def _content_id_transition(
+    connection: Connection,
+    context: _CheckContext,
+    qc: uniq_qc.UniqQc,
+    claim: uniq.UniqClaim,
+    gate: _ContentIdGate,
+    now: datetime,
+) -> str | None:
+    """Return the retry/rejection transition of a rejected Content ID gate."""
+    if gate.accepted:
+        return None
+    reason = gate.reason or "content_id не принял копию"
+    if gate.transient:
+        return _retry_check(
+            connection,
+            qc,
+            reason,
+            now,
+            content_id_status=gate.status,
+            content_id_reason=reason,
+            similarity_original=gate.similarity_original,
+            similarity_max_sibling=gate.similarity_max_sibling,
+        )
+    return _quality(
         connection,
         qc,
         claim,
-        output=output,
-        result_path=Path(published_result_path),
-        result_json=result_json,
-        now=now,
+        reason,
+        now,
+        context=context,
+        content_id_status=gate.status,
+        content_id_reason=reason,
+        similarity_original=gate.similarity_original,
+        similarity_max_sibling=gate.similarity_max_sibling,
     )
-    if not ok:
-        return value
-    problem = _output_problem(output, claim) or _probe_problem(output, claim, data_dir)
-    if problem is not None:
-        transient, reason = problem
-        if transient:
-            return _retry_check(connection, qc, reason, now)
-        return _quality(connection, qc, claim, reason, now)
-    source_problem = _source_problem(connection, data_dir, claim)
-    if source_problem is not None:
-        transient, reason = source_problem
-        if transient:
-            return _retry_check(connection, qc, reason, now)
-        return _source_failed(connection, qc, claim, reason, now)
+
+
+def _finish_checked(
+    connection: Connection,
+    context: _CheckContext,
+    qc: uniq_qc.UniqQc,
+    claim: uniq.UniqClaim,
+    *,
+    output: Path,
+    result_sha256: str,
+    gate: _ContentIdGate,
+    now: datetime,
+) -> str:
+    """Release the item of an accepted copy or retry when the release failed."""
     if not _release_checked(
         connection,
         qc,
         claim,
-        profile,
-        published_path=published_path,
+        context.profile,
+        published_path=claim.published_path or "",
         output=output,
-        output_sha256=output_sha256,
-        result_sha256=value,
+        output_sha256=claim.output_sha256 or "",
+        result_sha256=result_sha256,
         now=now,
+        content_id_status=gate.status,
+        content_id_reason=gate.reason,
+        similarity_original=gate.similarity_original,
+        similarity_max_sibling=gate.similarity_max_sibling,
     ):
-        return _retry_check(connection, qc, "не удалось освободить item QC", now)
+        return _retry_check(
+            connection,
+            qc,
+            "не удалось освободить item QC",
+            now,
+            content_id_status=gate.status,
+            content_id_reason=gate.reason,
+            similarity_original=gate.similarity_original,
+            similarity_max_sibling=gate.similarity_max_sibling,
+        )
     return _PASSED
+
+
+def _check(
+    connection: Connection,
+    context: _CheckContext,
+    qc: uniq_qc.UniqQc,
+    now: datetime,
+) -> str:
+    """Run the contract, hash, identity, probe and Content ID checks of one row."""
+    checked = _claim_check(connection, qc, now)
+    if checked.claim is None:
+        return checked.transition or _FAILED
+    claim = checked.claim
+    output = Path(claim.published_path or "")
+    ok, value = _checked_result(
+        connection,
+        context,
+        qc,
+        claim,
+        output=output,
+        result_path=Path(claim.published_result_path or ""),
+        result_json=claim.result_json or "",
+        now=now,
+    )
+    if not ok:
+        return value
+    for transition in (
+        _artifact_gate(connection, context, qc, claim, output, now),
+        _source_gate(connection, context, qc, claim, now),
+    ):
+        if transition is not None:
+            return transition
+    if (
+        uniq_qc.count_passed(
+            connection,
+            profile_id=qc.profile_id,
+            source_path=qc.source_path,
+            source_sha256=claim.source_sha256,
+            exclude_copy_index=qc.copy_index,
+        )
+        >= _COPY_LIMIT
+    ):
+        return _reject_copy_limit(connection, qc, claim, now)
+    gate = _content_id_gate(connection, context, qc, claim, output)
+    transition = _content_id_transition(connection, context, qc, claim, gate, now)
+    if transition is not None:
+        return transition
+    return _finish_checked(
+        connection,
+        context,
+        qc,
+        claim,
+        output=output,
+        result_sha256=value,
+        gate=gate,
+        now=now,
+    )
 
 
 def _checked_result(
     connection: Connection,
+    context: _CheckContext,
     qc: uniq_qc.UniqQc,
     claim: uniq.UniqClaim,
     *,
@@ -329,29 +571,42 @@ def _checked_result(
         return False, _retry_check(connection, qc, f"result uniq не читается: {ex}", now)
     result_sha256 = hashlib.sha256(raw).hexdigest()
     if qc.result_sha256 is not None and qc.result_sha256 != result_sha256:
-        return False, _quality(connection, qc, claim, "result uniq заменён после commit", now)
+        return False, _quality(
+            connection, qc, claim, "result uniq заменён после commit", now, context=context
+        )
     if _sha256_text(result_json) != result_sha256:
-        return False, _quality(connection, qc, claim, "result uniq не совпадает с claim", now)
+        return False, _quality(
+            connection, qc, claim, "result uniq не совпадает с claim", now, context=context
+        )
     try:
         model, _raw = read_result(result_path)
     except UniqPermanentError as ex:
         return False, _permanent(connection, qc, claim, str(ex), now)
     except UniqRetryableError as ex:
-        return False, _quality(connection, qc, claim, str(ex), now)
+        return False, _quality(connection, qc, claim, str(ex), now, context=context)
     if qc.output_sha256 is not None and qc.output_sha256 != claim.output_sha256:
-        return False, _quality(connection, qc, claim, "output_sha256 QC не совпадает с claim", now)
+        return False, _quality(
+            connection, qc, claim, "output_sha256 QC не совпадает с claim", now, context=context
+        )
     try:
         validate_completed(model, output)
     except UniqPermanentError as ex:
         return False, _permanent(connection, qc, claim, str(ex), now)
     except UniqRetryableError as ex:
-        return False, _quality(connection, qc, claim, str(ex), now)
+        return False, _quality(connection, qc, claim, str(ex), now, context=context)
     if model.status is not UniqStatus.COMPLETED:
         return False, _quality(
-            connection, qc, claim, "движок uniq вернул незавершённый результат", now
+            connection,
+            qc,
+            claim,
+            "движок uniq вернул незавершённый результат",
+            now,
+            context=context,
         )
     if not qc_passed(model):
-        return False, _quality(connection, qc, claim, "QC движка uniq не пройден", now)
+        return False, _quality(
+            connection, qc, claim, "QC движка uniq не пройден", now, context=context
+        )
     return True, result_sha256
 
 
@@ -366,6 +621,10 @@ def _release_checked(
     output_sha256: str,
     result_sha256: str,
     now: datetime,
+    content_id_status: str | None = None,
+    content_id_reason: str | None = None,
+    similarity_original: float | None = None,
+    similarity_max_sibling: float | None = None,
 ) -> bool:
     """Release the checked item to the next queue and log the pass."""
     output_info = probe_media(output)
@@ -375,6 +634,7 @@ def _release_checked(
         if PipelineBlock.TEXT not in profile.pipeline
         else generator_runs.DOWNLOADED
     )
+    attempt_status = "not_checked" if content_id_status == CONTENT_ID_NOT_CHECKED else "passed"
     if not uniq_qc.pass_qc(
         connection,
         qc,
@@ -388,6 +648,13 @@ def _release_checked(
         release_status=release,
         frames=frames,
         now=now,
+        source_sha256=claim.source_sha256,
+        content_id_status=content_id_status,
+        content_id_reason=content_id_reason,
+        similarity_original=similarity_original,
+        similarity_max_sibling=similarity_max_sibling,
+        attempt=_attempt_number(connection, qc),
+        attempt_status=attempt_status,
     ):
         return False
     logger.bind(
@@ -397,49 +664,6 @@ def _release_checked(
         file=claim.item,
     ).info("QC uniq пройден, item освобождён")
     return True
-
-
-def _output_problem(output: Path, claim: uniq.UniqClaim) -> tuple[bool, str] | None:
-    """Return ``(transient, reason)`` when the published MP4 is not the one committed."""
-    try:
-        if not output.is_file():
-            return False, "output uniq пропал после commit"
-        if output.stat().st_size <= 0:
-            return False, "output uniq пуст"
-        digest = sha256_file(output)
-    except OSError as ex:
-        return True, f"output uniq не читается: {ex}"
-    if digest != claim.output_sha256:
-        return False, "output_sha256 не совпадает с MP4"
-    return None
-
-
-def _source_problem(
-    connection: Connection,
-    data_dir: Path,
-    claim: uniq.UniqClaim,
-) -> tuple[bool, str] | None:
-    """Return ``(transient, reason)`` when the source identity moved."""
-    try:
-        source_row = get_source(connection, claim.source_path)
-    except ValueError as ex:
-        return False, str(ex)
-    if source_row is None or source_row.missing_at is not None:
-        return False, "источник uniq пропал после render"
-    if source_row.sha256 != claim.source_sha256:
-        return False, "sha256 источника uniq изменился после render"
-    if source_row.use_count < claim.copy_index:
-        return False, "use_count источника uniq изменился после render"
-    source = claim_source_path(data_dir, claim)
-    if source is None or not source.is_file():
-        return False, "файл источника uniq пропал после render"
-    try:
-        digest = sha256_file(source)
-    except OSError as ex:
-        return True, f"файл источника uniq не читается: {ex}"
-    if digest != claim.source_sha256:
-        return False, "sha256 файла источника uniq изменился после render"
-    return None
 
 
 def _probe_problem(
@@ -470,106 +694,17 @@ def _ffprobe_available() -> bool:
     return shutil.which("ffprobe") is not None
 
 
-def _probe_problems(output: object, source: object) -> list[str]:
-    """Return the lightweight media inconsistencies of one copy."""
-    problems: list[str] = []
-    if not bool(getattr(output, "has_video", False)):
-        problems.append("output uniq без видео")
-    duration = float(getattr(output, "duration", 0.0) or 0.0)
-    if duration <= 0:
-        problems.append("output uniq без длительности")
-    width = int(getattr(output, "width", 0) or 0)
-    height = int(getattr(output, "height", 0) or 0)
-    if width <= 0 or height <= 0:
-        problems.append("output uniq без разрешения")
-    frames = getattr(output, "frames", None)
-    if frames is None or int(frames) <= 0:
-        problems.append("output uniq без числа кадров")
-    elif duration > 0:
-        fps = int(frames) / duration
-        if not 1.0 <= fps <= 240.0:
-            problems.append(f"output uniq с неправдоподобным fps {fps:.1f}")
-    source_duration = float(getattr(source, "duration", 0.0) or 0.0)
-    if source_duration > 0 and duration > 0:
-        ratio = duration / source_duration
-        if not 0.25 <= ratio <= 4.0:
-            problems.append(f"длительность output uniq не согласуется с исходником: {ratio:.2f}")
-    if width != int(getattr(source, "width", 0) or 0) or height != int(
-        getattr(source, "height", 0) or 0
-    ):
-        problems.append("разрешение output uniq не совпадает с исходником")
-    if bool(getattr(output, "has_audio", False)) != bool(getattr(source, "has_audio", False)):
-        problems.append("наличие audio output uniq не совпадает с исходником")
-    return problems
-
-
-def _quality(
+def _quality_terminal(
     connection: Connection,
+    context: _CheckContext | None,
     qc: uniq_qc.UniqQc,
     claim: uniq.UniqClaim,
     reason: str,
+    attempt: int,
     now: datetime,
+    content: dict[str, object],
 ) -> str:
-    """Return a poor copy to the producer with a new engine attempt."""
-    if not uniq_qc.retry_quality(
-        connection,
-        qc,
-        owner=qc.owner,
-        claim_run_id=claim.run_id,
-        claim_profile=claim.profile_id,
-        claim_item=claim.item,
-        claim_published_path=claim.published_path or "",
-        reason=reason,
-        now=now,
-    ):
-        return _retry_check(connection, qc, "claim uniq сменил item во время QC", now)
-    logger.bind(
-        profile_id=qc.profile_id,
-        source=qc.source_path,
-        copy_index=qc.copy_index,
-        reason=reason,
-    ).warning("QC uniq отклонил копию: {}", reason)
-    return _RETRY
-
-
-def _source_failed(
-    connection: Connection,
-    qc: uniq_qc.UniqQc,
-    claim: uniq.UniqClaim,
-    reason: str,
-    now: datetime,
-) -> str:
-    """Close the check of a vanished or replaced source without a retry."""
-    if not uniq_qc.fail_qc(
-        connection,
-        qc,
-        owner=qc.owner,
-        claim_run_id=claim.run_id,
-        claim_profile=claim.profile_id,
-        claim_item=claim.item,
-        claim_published_path=claim.published_path or "",
-        claim_status=uniq.SOURCE_FAILED,
-        reason=reason,
-        now=now,
-    ):
-        return _retry_check(connection, qc, "claim uniq сменил item во время QC", now)
-    logger.bind(
-        profile_id=qc.profile_id,
-        source=qc.source_path,
-        copy_index=qc.copy_index,
-        reason=reason,
-    ).warning("QC uniq закрыл копию источника: {}", reason)
-    return _FAILED
-
-
-def _permanent(
-    connection: Connection,
-    qc: uniq_qc.UniqQc,
-    claim: uniq.UniqClaim,
-    reason: str,
-    now: datetime,
-) -> str:
-    """Close an unsupported profile/recipe/schema without an automatic retry."""
+    """Fail a copy permanently after the last allowed quality attempt."""
     if not uniq_qc.fail_qc(
         connection,
         qc,
@@ -581,58 +716,262 @@ def _permanent(
         claim_status=uniq.FAILED,
         reason=reason,
         now=now,
+        attempt=attempt,
+        **content,
     ):
         return _retry_check(connection, qc, "claim uniq сменил item во время QC", now)
     logger.bind(
         profile_id=qc.profile_id,
         source=qc.source_path,
         copy_index=qc.copy_index,
+        attempt=attempt,
         reason=reason,
-    ).error("QC uniq закрыл копию навсегда: {}", reason)
+    ).error("QC uniq окончательно отклонил копию после {} попыток: {}", attempt, reason)
+    _record_terminal_incident(connection, context, qc, reason, attempt, now)
     return _FAILED
 
 
-def _retry_check(
+def _quality_retry(
     connection: Connection,
     qc: uniq_qc.UniqQc,
+    claim: uniq.UniqClaim,
     reason: str,
+    attempt: int,
     now: datetime,
+    content: dict[str, object],
 ) -> str:
-    """Keep the item at ``qc_pending`` and recheck the same artifact later."""
-    uniq_qc.retry_check(connection, qc, owner=qc.owner, reason=reason, now=now)
+    """Return a rejected copy to the producer queue for another attempt."""
+    if not uniq_qc.retry_quality(
+        connection,
+        qc,
+        owner=qc.owner,
+        claim_run_id=claim.run_id,
+        claim_profile=claim.profile_id,
+        claim_item=claim.item,
+        claim_published_path=claim.published_path or "",
+        reason=reason,
+        now=now,
+        attempt=attempt,
+        **content,
+    ):
+        return _retry_check(connection, qc, "claim uniq сменил item во время QC", now)
     logger.bind(
         profile_id=qc.profile_id,
         source=qc.source_path,
         copy_index=qc.copy_index,
+        attempt=attempt,
         reason=reason,
-    ).info("QC uniq повторит проверку: {}", reason)
+    ).warning("QC uniq отклонил копию: {}", reason)
     return _RETRY
 
 
-def _fail_check(connection: Connection, qc: uniq_qc.UniqQc, reason: str, now: datetime) -> None:
-    """Close a QC row whose claim is already terminal."""
-    uniq_qc.fail_check(connection, qc, owner=qc.owner, reason=reason, now=now)
+def _quality(
+    connection: Connection,
+    qc: uniq_qc.UniqQc,
+    claim: uniq.UniqClaim,
+    reason: str,
+    now: datetime,
+    *,
+    context: _CheckContext | None = None,
+    content_id_status: object = _ABSENT,
+    content_id_reason: object = _ABSENT,
+    similarity_original: object = _ABSENT,
+    similarity_max_sibling: object = _ABSENT,
+) -> str:
+    """Count a rejected copy attempt and retry or fail it after the third."""
+    content = _content_kwargs(
+        content_id_status=content_id_status,
+        content_id_reason=content_id_reason,
+        similarity_original=similarity_original,
+        similarity_max_sibling=similarity_max_sibling,
+    )
+    attempt = _attempt_number(connection, qc)
+    if attempt >= _ATTEMPT_LIMIT:
+        return _quality_terminal(connection, context, qc, claim, reason, attempt, now, content)
+    return _quality_retry(connection, qc, claim, reason, attempt, now, content)
 
 
-def _sha256_text(value: str) -> str:
-    """Return the SHA-256 of one stored result document."""
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+def _original_similarity(
+    context: _CheckContext,
+    output: Path,
+    source: Path,
+) -> _Similarity | _ContentIdGate:
+    """Measure the copy similarity to its source or return a gate decision."""
+    settings = context.settings
+    try:
+        verdict = check_content_id(
+            settings.content_id_executable,
+            original=source,
+            candidate=output,
+            timeout=settings.content_id_timeout,
+            cwd=settings.uniq_cwd,
+        )
+    except UniqRetryableError as ex:
+        return _ContentIdGate(False, True, CONTENT_ID_ERROR, str(ex))
+    if not verdict.checked:
+        reason = verdict.reason or "content_id_engine_not_connected"
+        if context.allow_unchecked_content_id:
+            return _ContentIdGate(True, False, CONTENT_ID_NOT_CHECKED, reason)
+        return _ContentIdGate(False, True, CONTENT_ID_NOT_CHECKED, reason)
+    similarity_original = verdict.similarity
+    if similarity_original is None:  # pragma: no cover - validate_verdict guarantees it
+        return _ContentIdGate(False, True, CONTENT_ID_ERROR, "content-id не вернул similarity")
+    return _Similarity(similarity_original, verdict.reason)
 
 
-def _with(report: QcTickReport, **counts: int) -> QcTickReport:
-    """Return a copy of *report* with one counter increased."""
-    return QcTickReport(
-        profile_id=report.profile_id,
-        due=report.due,
-        passed=report.passed + counts.get("passed", 0),
-        retried=report.retried + counts.get("retried", 0),
-        failed=report.failed + counts.get("failed", 0),
+def _max_sibling_similarity(
+    connection: Connection,
+    context: _CheckContext,
+    qc: uniq_qc.UniqQc,
+    claim: uniq.UniqClaim,
+    output: Path,
+    original: float,
+) -> tuple[float | None, _ContentIdGate | None]:
+    """Measure the highest similarity among already accepted siblings."""
+    siblings = uniq_qc.passed_siblings(
+        connection,
+        profile_id=qc.profile_id,
+        source_path=qc.source_path,
+        source_sha256=claim.source_sha256,
+        copy_index=qc.copy_index,
+    )
+    settings = context.settings
+    similarity_max_sibling: float | None = None
+    for sibling in siblings:
+        try:
+            sibling_verdict = check_content_id(
+                settings.content_id_executable,
+                original=Path(sibling),
+                candidate=output,
+                timeout=settings.content_id_timeout,
+                cwd=settings.uniq_cwd,
+            )
+        except UniqRetryableError as ex:
+            return similarity_max_sibling, _ContentIdGate(
+                False,
+                True,
+                CONTENT_ID_ERROR,
+                str(ex),
+                similarity_original=original,
+                similarity_max_sibling=similarity_max_sibling,
+            )
+        if not sibling_verdict.checked or sibling_verdict.similarity is None:
+            return similarity_max_sibling, _ContentIdGate(
+                False,
+                True,
+                CONTENT_ID_NOT_CHECKED,
+                sibling_verdict.reason or "content-id не проверил соседнюю копию",
+                similarity_original=original,
+                similarity_max_sibling=similarity_max_sibling,
+            )
+        if similarity_max_sibling is None or sibling_verdict.similarity > similarity_max_sibling:
+            similarity_max_sibling = sibling_verdict.similarity
+    return similarity_max_sibling, None
+
+
+def _content_id_gate(
+    connection: Connection,
+    context: _CheckContext,
+    qc: uniq_qc.UniqQc,
+    claim: uniq.UniqClaim,
+    output: Path,
+) -> _ContentIdGate:
+    """Compare the copy with its source and accepted siblings via Content ID."""
+    source = claim_source_path(context.data_dir, claim)
+    if source is None or not source.is_file():
+        return _ContentIdGate(
+            False,
+            True,
+            CONTENT_ID_ERROR,
+            "файл источника uniq недоступен для Content ID",
+        )
+    measured = _original_similarity(context, output, source)
+    if isinstance(measured, _ContentIdGate):
+        return measured
+    similarity_max_sibling, failure = _max_sibling_similarity(
+        connection,
+        context,
+        qc,
+        claim,
+        output,
+        measured.original,
+    )
+    if failure is not None:
+        return failure
+    rejection = _similarity_rejection(
+        measured.original,
+        similarity_max_sibling,
+        context.profile,
+    )
+    if rejection is not None:
+        return _ContentIdGate(
+            False,
+            False,
+            CONTENT_ID_REJECTED,
+            rejection,
+            measured.original,
+            similarity_max_sibling,
+        )
+    return _ContentIdGate(
+        True,
+        False,
+        CONTENT_ID_CHECKED,
+        measured.reason,
+        measured.original,
+        similarity_max_sibling,
     )
 
 
-def _owner() -> str:
-    """Return a process-local QC worker identifier."""
-    return f"qc:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+def _record_terminal_incident(
+    connection: Connection,
+    context: _CheckContext | None,
+    qc: uniq_qc.UniqQc,
+    reason: str,
+    attempts: int,
+    now: datetime,
+) -> None:
+    """Record one incident, alert once and pause the profile QC step."""
+    metadata = {
+        "profile_id": qc.profile_id,
+        "source_path": qc.source_path,
+        "copy_index": qc.copy_index,
+        "attempts": attempts,
+        "reason": reason,
+    }
+    try:
+        record_incident(
+            error=reason,
+            error_class=_INCIDENT_CLASS,
+            profile_id=qc.profile_id,
+            metadata=metadata,
+        )
+    except Exception as ex:  # pragma: no cover - record_incident is best effort
+        logger.bind(error=ex, error_type=type(ex).__name__).warning(
+            "Не удалось записать инцидент QC uniq: {}", ex
+        )
+    if context is None:
+        return
+    pause_reason = (
+        f"копия {qc.copy_index} исходника {qc.source_path} не принята "
+        f"за {attempts} попыток: {reason}"
+    )
+    try:
+        pause_step(
+            context.data_dir,
+            context.profile.id,
+            StepName.UNIQ_QC,
+            pause_reason,
+            config=context.config,
+            now=now,
+        )
+    except Exception as ex:
+        logger.bind(
+            profile_id=qc.profile_id,
+            source=qc.source_path,
+            copy_index=qc.copy_index,
+            error=ex,
+            error_type=type(ex).__name__,
+        ).warning("Не удалось остановить шаг uniq_qc: {}", ex)
 
 
 __all__ = [

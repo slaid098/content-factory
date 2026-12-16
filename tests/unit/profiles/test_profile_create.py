@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 import yaml
 from pydantic import ValidationError
-from tests.unit.common.profile_helpers import seed_catalog
+from tests.unit.common.profile_helpers import make_uniq_profile, seed_catalog
 from tests.unit.generator.helpers import SHARED_WORKFLOW
 
 from content_factory.constants import DB_DIR, DB_FILENAME
@@ -20,6 +20,7 @@ from content_factory.exceptions.errors import (
     ProfileStorageError,
     ProfileValidationError,
 )
+from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.profiles.api import ProfileCreateRequest
 from content_factory.schemas.profiles.delivery import TitleMode
 from content_factory.schemas.profiles.registry import ProfileType
@@ -441,3 +442,155 @@ def test_generation_requires_its_method_fields(tmp_path: Path, field: str) -> No
         create_profile(tmp_path, _request(payload))
 
     assert _staging_directories(tmp_path) == []
+
+
+def test_creates_uniq_profile_with_content_id_thresholds(tmp_path: Path) -> None:
+    info = create_profile(
+        tmp_path,
+        _request(
+            _uniq_payload(
+                content_id={"max_similarity": 0.4, "max_copy_similarity": 0.3},
+            )
+        ),
+    )
+
+    assert info.content_id.max_similarity == 0.4
+    assert info.content_id.max_copy_similarity == 0.3
+    data = _profile_data(tmp_path, "uniq/profile_new")
+    assert data["content_id"] == {
+        "max_similarity": 0.4,
+        "max_copy_similarity": 0.3,
+    }
+    loaded = load_uniq_profile("uniq/profile_new", tmp_path / _PROFILES)
+    assert loaded.content_id.max_similarity == 0.4
+    assert loaded.content_id.max_copy_similarity == 0.3
+
+
+def test_uniq_profile_without_content_id_block_is_fail_closed(tmp_path: Path) -> None:
+    payload = _uniq_payload()
+    payload.pop("content_id", None)
+    create_profile(tmp_path, _request(payload))
+
+    loaded = load_uniq_profile("uniq/profile_new", tmp_path / _PROFILES)
+    assert loaded.content_id.max_similarity is None
+    assert loaded.content_id.max_copy_similarity is None
+    assert loaded.content_id.configured is False
+
+
+def test_profile_create_content_id_rejects_unknown_nested_key() -> None:
+    with pytest.raises(ValidationError, match="unknown_key"):
+        _request(_uniq_payload(content_id={"max_similarity": 0.4, "unknown_key": 1}))
+
+
+@pytest.mark.parametrize(
+    "content_id",
+    [
+        {"max_similarity": -0.1},
+        {"max_similarity": 1.1},
+        {"max_copy_similarity": -1},
+        {"max_copy_similarity": 2},
+    ],
+)
+def test_profile_create_content_id_rejects_out_of_range_thresholds(
+    content_id: dict[str, Any],
+) -> None:
+    with pytest.raises(ValidationError):
+        _request(_uniq_payload(content_id=content_id))
+
+
+@pytest.mark.parametrize(
+    "content_id",
+    [
+        {"max_similarity": True},
+        {"max_similarity": False},
+        {"max_copy_similarity": True},
+        {"max_copy_similarity": False},
+    ],
+)
+def test_profile_create_content_id_rejects_bool_thresholds(
+    content_id: dict[str, Any],
+) -> None:
+    with pytest.raises(ValidationError, match="порог content_id"):
+        _request(_uniq_payload(content_id=content_id))
+
+
+def test_profile_create_rejects_content_id_for_non_uniq_profile(
+    tmp_path: Path,
+) -> None:
+    _shared_assets(tmp_path)
+
+    with pytest.raises(ProfileValidationError, match="content_id допустим только"):
+        create_profile(
+            tmp_path,
+            _request(
+                _generation_payload(content_id={"max_similarity": 0.4, "max_copy_similarity": 0.3})
+            ),
+        )
+
+
+def test_uniq_profile_ignores_unknown_yaml_keys(tmp_path: Path) -> None:
+    make_uniq_profile(
+        tmp_path,
+        "uniq",
+        "extra_keys",
+        content_id={
+            "max_similarity": 0.5,
+            "max_copy_similarity": 0.5,
+            "future_threshold": 0.7,
+        },
+        future_profile_key={"anything": True},
+    )
+
+    loaded = load_uniq_profile("uniq/extra_keys", tmp_path / _PROFILES)
+    assert loaded.content_id.max_similarity == 0.5
+    assert loaded.content_id.max_copy_similarity == 0.5
+
+
+@pytest.mark.parametrize(
+    "content_id",
+    [
+        "bad",
+        [],
+        0.5,
+        {"max_similarity": "0.5"},
+        {"max_similarity": True},
+        {"max_similarity": -0.01},
+        {"max_similarity": 1.01},
+        {"max_similarity": float("nan")},
+        {"max_similarity": float("inf")},
+        {"max_copy_similarity": "0.5"},
+        {"max_copy_similarity": False},
+        {"max_copy_similarity": -1},
+        {"max_copy_similarity": 1.5},
+        {"max_copy_similarity": float("inf")},
+    ],
+)
+def test_uniq_profile_rejects_invalid_content_id_thresholds(
+    tmp_path: Path,
+    content_id: Any,
+) -> None:
+    make_uniq_profile(tmp_path, "uniq", "bad_cid", content_id=content_id)
+
+    with pytest.raises(ProfileError, match="content_id"):
+        load_uniq_profile("uniq/bad_cid", tmp_path / _PROFILES)
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        ("width", 512, "запрещены генераторные ключи"),
+        ("seed", 7, "ключи движка uniq"),
+        ("effects", [], "ключи движка uniq"),
+        ("production", [], "production"),
+    ],
+)
+def test_uniq_profile_rejects_banned_generator_and_engine_keys(
+    tmp_path: Path,
+    key: str,
+    value: Any,
+    message: str,
+) -> None:
+    make_uniq_profile(tmp_path, "uniq", "banned", **{key: value})
+
+    with pytest.raises(ProfileError, match=message):
+        load_uniq_profile("uniq/banned", tmp_path / _PROFILES)

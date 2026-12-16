@@ -134,4 +134,112 @@ def install(path: Path, scenario: str) -> Path:
     return path
 
 
-__all__ = ["install"]
+_CONTENT_ID_SCRIPT = r"""#!@@PYTHON@@
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+argv_log = os.environ.get("FAKE_CONTENT_ID_ARGV")
+if argv_log:
+    Path(argv_log).write_text(json.dumps(args), encoding="utf-8")
+if not args or args[0] != "check":
+    raise SystemExit(f"unexpected command: {args!r}")
+options = {}
+index = 1
+while index < len(args):
+    if args[index] == "--json":
+        index += 1
+        continue
+    if index + 1 < len(args):
+        options[args[index]] = args[index + 1]
+        index += 2
+    else:
+        index += 1
+original = options.get("--original", "")
+candidate = options.get("--candidate", "")
+scenario = os.environ.get("FAKE_CONTENT_ID_SCENARIO", "checked")
+if scenario == "stub":
+    print(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "available": False,
+                "checked": False,
+                "similarity": None,
+                "reason": "content_id_engine_not_connected",
+            }
+        )
+    )
+    raise SystemExit(0)
+if scenario == "exit":
+    print("content-id failed", file=sys.stderr)
+    raise SystemExit(2)
+if scenario == "bad_json":
+    print("{not-json")
+    raise SystemExit(0)
+if scenario == "invalid_contract":
+    print(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "available": True,
+                "checked": False,
+                "similarity": None,
+                "reason": "broken",
+            }
+        )
+    )
+    raise SystemExit(0)
+if os.environ.get("FAKE_CONTENT_ID_REQUIRE_FILES"):
+    for option in (original, candidate):
+        if not Path(option).is_file():
+            print(f"missing file: {option}", file=sys.stderr)
+            raise SystemExit(3)
+mapping = os.environ.get("FAKE_CONTENT_ID_MAP")
+if mapping:
+    values = json.loads(mapping)
+    key = original if original in values else candidate
+    if key in values:
+        similarity = values[key]
+    else:
+        similarity = values.get("*", 0.1)
+else:
+    similarity = float(os.environ.get("FAKE_CONTENT_ID_SIMILARITY", "0.1"))
+print(
+    json.dumps(
+        {
+            "schema_version": 1,
+            "available": True,
+            "checked": True,
+            "similarity": similarity,
+            "reason": None,
+        }
+    )
+)
+"""
+
+
+def install_content_id(path: Path, scenario: str = "checked") -> Path:
+    """Write the fake ``content-id`` executable and return its path.
+
+    Args:
+        path: Destination of the executable.
+        scenario: Scenario selected through ``FAKE_CONTENT_ID_SCENARIO``.
+
+    Returns:
+        The executable path with the execute bit set.
+    """
+    del scenario
+    path.write_text(
+        _CONTENT_ID_SCRIPT.replace("@@PYTHON@@", sys.executable),
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+__all__ = ["install", "install_content_id"]

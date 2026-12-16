@@ -5,7 +5,14 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from content_factory.constants import LANGUAGE_CODE_RE, NICHE_CODE_RE
 from content_factory.schemas.generator.run import RunStatus
@@ -52,6 +59,32 @@ class LanguageOption(BaseModel):
     label: str
 
 
+class ProfileCreateContentId(BaseModel):
+    """Content ID thresholds of a uniqueization profile sent by the client."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    max_similarity: float | None = Field(default=None, ge=0, le=1)
+    max_copy_similarity: float | None = Field(default=None, ge=0, le=1)
+
+    @field_validator("max_similarity", "max_copy_similarity", mode="before")
+    @classmethod
+    def _reject_bool_threshold(cls, value: object) -> object:
+        """Reject booleans instead of coercing them to ``0`` or ``1``."""
+        if isinstance(value, bool):
+            raise ValueError("порог content_id должен быть числом 0..1")
+        return value
+
+
+class ProfileContentIdSettings(BaseModel):
+    """Read-only Content ID thresholds of one profile."""
+
+    model_config = ConfigDict(frozen=True)
+
+    max_similarity: float | None = None
+    max_copy_similarity: float | None = None
+
+
 class ProfileBaseResponse(BaseModel):
     """Shared safe fields of a profile list row and a profile detail."""
 
@@ -74,6 +107,7 @@ class ProfileBaseResponse(BaseModel):
     width: int | None = Field(default=None, ge=0)
     height: int | None = Field(default=None, ge=0)
     audio: bool
+    content_id: ProfileContentIdSettings = Field(default_factory=ProfileContentIdSettings)
     outputs: tuple[Literal["video", "photo"], ...]
     stock: int = Field(ge=0)
     target: int = Field(ge=0)
@@ -364,6 +398,7 @@ class ProfileCreateRequest(BaseModel):
     language: _LANGUAGE_CODE
     theme: _NICHE_CODE
     engine_profile: _ENGINE_PROFILE | None = None
+    content_id: ProfileCreateContentId | None = None
     title: str | None = None
     summary: str | None = None
     delivery: ProfileCreateDelivery | None = None
@@ -437,6 +472,8 @@ __all__ = [
     "PipelineStageContract",
     "ProductionCheck",
     "ProductionStep",
+    "ProfileContentIdSettings",
+    "ProfileCreateContentId",
     "ProfileCreateDelivery",
     "ProfileCreateRequest",
     "ProfileCreateTitle",

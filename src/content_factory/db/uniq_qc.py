@@ -11,13 +11,53 @@ stale owner cannot complete the check twice.
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from content_factory.db import generator_runs
+from content_factory.db.uniq_attempts import (
+    UniqAttempt,
+    attempt_from_row,
+    failed_attempt_count,
+    list_attempts,
+    record_attempt,
+)
+from content_factory.db.uniq_attempts import (
+    attempt_similarity as _attempt_similarity,
+)
+from content_factory.db.uniq_attempts import (
+    attempt_text as _attempt_text,
+)
+from content_factory.db.uniq_attempts import (
+    write_attempt as _write_attempt,
+)
 from content_factory.db.uniq_claims import COMPLETED, RETRY
+from content_factory.db.uniq_qc_sql import (
+    _CHECKED_CLAIM,
+    _CLAIM,
+    _CLAIM_CLOSED,
+    _CLAIM_COMPLETED,
+    _DUE,
+    _FAIL,
+    _FAIL_CHECK,
+    _LOCK_SOURCE_VERSION,
+    _PASS,
+    _READ,
+    _RETRY,
+)
+from content_factory.db.uniq_qc_state import (
+    count_passed,
+    ensure_pending,
+    fail_exhausted,
+    invalidate_passed,
+    passed_siblings,
+    reset_for_claim,
+    reset_pending,
+)
+from content_factory.db.uniq_qc_state import (
+    transition as _transition,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -28,130 +68,6 @@ PENDING = "pending"
 RUNNING = "running"
 PASSED = "passed"
 FAILED = "failed"
-
-_QC_COLUMNS = (
-    "profile_id, source_path, copy_index, status, owner, lease_until, attempt, "
-    "result_sha256, output_sha256, reason, checked_at, created_at, updated_at"
-)
-
-_PENDING = """
-INSERT INTO uniq_qc (
-    profile_id, source_path, copy_index, status, owner, lease_until, attempt,
-    result_sha256, output_sha256, reason, checked_at, created_at, updated_at
-) VALUES (?, ?, ?, 'pending', '', ?, 0, ?, ?, NULL, NULL, ?, ?)
-ON CONFLICT(profile_id, source_path, copy_index) DO UPDATE SET
-    status = 'pending',
-    owner = '',
-    lease_until = excluded.lease_until,
-    attempt = 0,
-    result_sha256 = excluded.result_sha256,
-    output_sha256 = excluded.output_sha256,
-    reason = NULL,
-    checked_at = NULL,
-    updated_at = excluded.updated_at
-"""
-
-_ENSURE_PENDING = """
-INSERT INTO uniq_qc (
-    profile_id, source_path, copy_index, status, owner, lease_until, attempt,
-    result_sha256, output_sha256, reason, checked_at, created_at, updated_at
-) VALUES (?, ?, ?, 'pending', '', ?, 0, ?, ?, NULL, NULL, ?, ?)
-ON CONFLICT(profile_id, source_path, copy_index) DO NOTHING
-"""
-
-_DUE = """
-SELECT q.*
-FROM uniq_qc q
-JOIN uniq_claims c
-  ON c.profile_id = q.profile_id
- AND c.source_path = q.source_path
- AND c.copy_index = q.copy_index
-WHERE c.status = 'completed'
-  AND (
-    q.status IN ('pending', 'retry')
-    OR (q.status = 'running' AND q.lease_until < ?)
-  )
-{profiles}
-ORDER BY q.updated_at, q.profile_id, q.source_path, q.copy_index
-LIMIT ?
-"""
-
-_CLAIM = """
-UPDATE uniq_qc
-SET status = 'running', owner = ?, lease_until = ?, attempt = attempt + 1,
-    reason = NULL, updated_at = ?
-WHERE profile_id = ? AND source_path = ? AND copy_index = ?
-  AND (
-    status IN ('pending', 'retry')
-    OR (status = 'running' AND lease_until < ?)
-  )
-"""
-
-_PASS = """
-UPDATE uniq_qc
-SET status = 'passed', owner = ?, lease_until = ?, output_sha256 = ?,
-    result_sha256 = ?, reason = NULL, checked_at = ?, updated_at = ?
-WHERE profile_id = ? AND source_path = ? AND copy_index = ?
-  AND status = 'running' AND owner = ?
-"""
-
-_CHECKED_CLAIM = """
-UPDATE uniq_claims
-SET journaled = 1, updated_at = ?
-WHERE profile_id = ? AND source_path = ? AND copy_index = ?
-  AND status = ? AND run_id = ? AND item = ?
-"""
-
-_RETRY = """
-UPDATE uniq_qc
-SET status = 'retry', owner = ?, lease_until = ?, reason = ?, checked_at = ?,
-    updated_at = ?
-WHERE profile_id = ? AND source_path = ? AND copy_index = ?
-  AND status = 'running' AND owner = ?
-"""
-
-_FAIL = """
-UPDATE uniq_qc
-SET status = 'failed', owner = ?, lease_until = ?, reason = ?, checked_at = ?,
-    updated_at = ?
-WHERE profile_id = ? AND source_path = ? AND copy_index = ?
-  AND status = 'running' AND owner = ?
-"""
-
-_FAIL_CHECK = _FAIL
-
-_INVALIDATE = """
-UPDATE uniq_qc
-SET status = 'retry', owner = '', lease_until = ?, reason = ?, checked_at = ?,
-    updated_at = ?
-WHERE profile_id = ? AND source_path = ? AND copy_index = ? AND status = 'passed'
-"""
-
-_RESET = """
-DELETE FROM uniq_qc
-WHERE profile_id = ? AND source_path = ? AND copy_index = ?
-"""
-
-_CLAIM_COMPLETED = """
-UPDATE uniq_claims
-SET status = ?, error = ?, lease_until = ?, journaled = 0,
-    published_path = NULL, published_result_path = NULL, output_sha256 = NULL,
-    result_json = NULL, updated_at = ?
-WHERE profile_id = ? AND source_path = ? AND copy_index = ? AND status = ?
-  AND run_id = ? AND item = ?
-"""
-
-_CLAIM_CLOSED = """
-UPDATE uniq_claims
-SET status = ?, error = ?, lease_until = ?, journaled = 1, updated_at = ?
-WHERE profile_id = ? AND source_path = ? AND copy_index = ? AND status = ?
-  AND run_id = ? AND item = ?
-"""
-
-_READ = f"""
-SELECT {_QC_COLUMNS} FROM uniq_qc
-WHERE profile_id = ? AND source_path = ? AND copy_index = ?
-"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +87,10 @@ class UniqQc:
     checked_at: str | None
     created_at: str
     updated_at: str
+    content_id_status: str | None = None
+    content_id_reason: str | None = None
+    similarity_original: float | None = None
+    similarity_max_sibling: float | None = None
 
 
 def qc_from_row(row: Row) -> UniqQc:
@@ -189,66 +109,22 @@ def qc_from_row(row: Row) -> UniqQc:
         checked_at=None if row["checked_at"] is None else str(row["checked_at"]),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
-    )
-
-
-def reset_pending(
-    connection: Connection,
-    *,
-    profile_id: str,
-    source_path: str,
-    copy_index: int,
-    result_json: bytes | str,
-    output_sha256: str,
-    now: datetime,
-) -> None:
-    """Create or reset the pending check of one freshly completed claim.
-
-    The call is part of the claim-completion transaction: a render that replaced
-    the artifact starts a new QC attempt, and an old pass can never leak to the
-    new bytes.
-    """
-    stamp = _stamp(now)
-    connection.execute(
-        _PENDING,
-        (
-            profile_id,
-            source_path,
-            copy_index,
-            stamp,
-            _result_sha256(result_json),
-            output_sha256,
-            stamp,
-            stamp,
+        content_id_status=(
+            None if row["content_id_status"] is None else str(row["content_id_status"])
+        ),
+        content_id_reason=(
+            None if row["content_id_reason"] is None else str(row["content_id_reason"])
+        ),
+        similarity_original=(
+            None if row["similarity_original"] is None else float(row["similarity_original"])
+        ),
+        similarity_max_sibling=(
+            None if row["similarity_max_sibling"] is None else float(row["similarity_max_sibling"])
         ),
     )
 
 
-def ensure_pending(
-    connection: Connection,
-    *,
-    profile_id: str,
-    source_path: str,
-    copy_index: int,
-    result_json: str | None,
-    output_sha256: str | None,
-    now: datetime,
-) -> None:
-    """Heal a completed-but-unjournaled claim whose QC row is missing."""
-    stamp = _stamp(now)
-    connection.execute(
-        _ENSURE_PENDING,
-        (
-            profile_id,
-            source_path,
-            copy_index,
-            stamp,
-            None if result_json is None else _result_sha256(result_json),
-            output_sha256,
-            stamp,
-            stamp,
-        ),
-    )
+_KEEP = object()
 
 
 def read_qc(
@@ -316,7 +192,7 @@ def claim_due(
                         status=RUNNING,
                         owner=owner,
                         lease_until=lease_until,
-                        attempt=qc.attempt + 1,
+                        attempt=min(qc.attempt + 1, 3),
                         reason=None,
                         updated_at=stamp,
                     )
@@ -362,6 +238,27 @@ def _release_item(
     )
 
 
+def _lock_source_version(
+    connection: Connection,
+    qc: UniqQc,
+    source_sha256: str | None,
+) -> None:
+    """Serialize copy-limit checks of one source version on PostgreSQL.
+
+    SQLite already serializes writers with ``BEGIN IMMEDIATE``; PostgreSQL
+    runs ``pass_qc`` at READ COMMITTED, so a plain ``COUNT(*) < 3`` can let two
+    concurrent passes both see two accepted copies. Locking every claim row of
+    the same source version in a stable order makes the second pass wait for
+    the first commit and recount under a fresh statement snapshot.
+    """
+    if connection.dialect != "postgres":
+        return
+    connection.execute(
+        _LOCK_SOURCE_VERSION.format(lock="FOR UPDATE"),
+        (qc.profile_id, qc.source_path, source_sha256),
+    ).fetchall()
+
+
 def _complete_check(
     connection: Connection,
     qc: UniqQc,
@@ -370,6 +267,11 @@ def _complete_check(
     output_sha256: str,
     result_sha256: str,
     stamp: str,
+    source_sha256: str | None,
+    content_id_status: object = _KEEP,
+    content_id_reason: object = _KEEP,
+    similarity_original: object = _KEEP,
+    similarity_max_sibling: object = _KEEP,
 ) -> bool:
     """Move the leased QC row to ``passed`` with the checked hashes."""
     changed = connection.execute(
@@ -381,10 +283,18 @@ def _complete_check(
             result_sha256,
             stamp,
             stamp,
+            _pick(content_id_status, qc.content_id_status),
+            _pick(content_id_reason, qc.content_id_reason),
+            _pick(similarity_original, qc.similarity_original),
+            _pick(similarity_max_sibling, qc.similarity_max_sibling),
             qc.profile_id,
             qc.source_path,
             qc.copy_index,
             owner,
+            qc.profile_id,
+            qc.source_path,
+            source_sha256,
+            qc.copy_index,
         ),
     ).rowcount
     return changed > 0
@@ -422,6 +332,171 @@ def _journal_checked_claim(
     return changed > 0
 
 
+@dataclass(frozen=True, slots=True)
+class _PassRequest:
+    """Everything one QC pass needs to transition the row and its item."""
+
+    owner: str
+    output_sha256: str
+    result_sha256: str
+    run_id: str
+    profile: str
+    file: str
+    source_path: str
+    release_status: str
+    frames: int | None
+    source_sha256: str | None
+    content_id_status: object
+    content_id_reason: object
+    similarity_original: object
+    similarity_max_sibling: object
+    attempt: int | None
+    attempt_status: str
+    stamp: str
+
+
+def _resolved_fields(
+    qc: UniqQc,
+    *,
+    content_id_status: object,
+    content_id_reason: object,
+    similarity_original: object,
+    similarity_max_sibling: object,
+) -> tuple[object, object, object, object]:
+    """Return the four Content ID fields, keeping the stored values by default."""
+    return (
+        _pick(content_id_status, qc.content_id_status),
+        _pick(content_id_reason, qc.content_id_reason),
+        _pick(similarity_original, qc.similarity_original),
+        _pick(similarity_max_sibling, qc.similarity_max_sibling),
+    )
+
+
+def _record_attempt(
+    connection: Connection,
+    qc: UniqQc,
+    attempt: int | None,
+    *,
+    status: str,
+    reason: object,
+    similarity_original: object,
+    similarity_max_sibling: object,
+    stamp: str,
+) -> None:
+    """Write the optional attempt record of one copy."""
+    if attempt is None:
+        return
+    _write_attempt(
+        connection,
+        profile_id=qc.profile_id,
+        source_path=qc.source_path,
+        copy_index=qc.copy_index,
+        attempt=attempt,
+        status=status,
+        reason=_attempt_text(reason),
+        similarity_original=_attempt_similarity(similarity_original),
+        similarity_max_sibling=_attempt_similarity(similarity_max_sibling),
+        stamp=stamp,
+    )
+
+
+def _resolve_source_sha(
+    connection: Connection,
+    qc: UniqQc,
+    source_sha256: str | None,
+) -> str | None:
+    """Return the claim source hash, reading it when the caller omitted it."""
+    if source_sha256 is not None:
+        return source_sha256
+    row = connection.execute(
+        """
+        SELECT source_sha256 FROM uniq_claims
+        WHERE profile_id = ? AND source_path = ? AND copy_index = ?
+        """,
+        (qc.profile_id, qc.source_path, qc.copy_index),
+    ).fetchone()
+    return None if row is None else str(row["source_sha256"])
+
+
+def _complete_pass(
+    connection: Connection,
+    qc: UniqQc,
+    request: _PassRequest,
+    *,
+    status: object,
+    reason: object,
+    original: object,
+    sibling: object,
+) -> bool:
+    """Lock the source version and mark the leased row passed."""
+    source_sha256 = _resolve_source_sha(connection, qc, request.source_sha256)
+    _lock_source_version(connection, qc, source_sha256)
+    return _complete_check(
+        connection,
+        qc,
+        owner=request.owner,
+        output_sha256=request.output_sha256,
+        result_sha256=request.result_sha256,
+        stamp=request.stamp,
+        source_sha256=source_sha256,
+        content_id_status=status,
+        content_id_reason=reason,
+        similarity_original=original,
+        similarity_max_sibling=sibling,
+    )
+
+
+def _apply_pass(connection: Connection, qc: UniqQc, request: _PassRequest) -> bool:
+    """Apply the whole pass transition inside the caller's transaction."""
+    status, reason, original, sibling = _resolved_fields(
+        qc,
+        content_id_status=request.content_id_status,
+        content_id_reason=request.content_id_reason,
+        similarity_original=request.similarity_original,
+        similarity_max_sibling=request.similarity_max_sibling,
+    )
+    if not _complete_pass(
+        connection,
+        qc,
+        request,
+        status=status,
+        reason=reason,
+        original=original,
+        sibling=sibling,
+    ):
+        return False
+    if not _journal_checked_claim(
+        connection,
+        qc,
+        run_id=request.run_id,
+        file=request.file,
+        stamp=request.stamp,
+    ):
+        return False
+    if not _release_item(
+        connection,
+        run_id=request.run_id,
+        profile=request.profile,
+        file=request.file,
+        source_path=request.source_path,
+        release_status=request.release_status,
+        frames=request.frames,
+        stamp=request.stamp,
+    ):
+        return False
+    _record_attempt(
+        connection,
+        qc,
+        request.attempt,
+        status=request.attempt_status,
+        reason=reason,
+        similarity_original=original,
+        similarity_max_sibling=sibling,
+        stamp=request.stamp,
+    )
+    return True
+
+
 def pass_qc(
     connection: Connection,
     qc: UniqQc,
@@ -436,6 +511,13 @@ def pass_qc(
     release_status: str,
     frames: int | None,
     now: datetime,
+    source_sha256: str | None = None,
+    content_id_status: object = _KEEP,
+    content_id_reason: object = _KEEP,
+    similarity_original: object = _KEEP,
+    similarity_max_sibling: object = _KEEP,
+    attempt: int | None = None,
+    attempt_status: str = "passed",
 ) -> bool:
     """Mark the check passed and release its item in one transaction.
 
@@ -450,37 +532,28 @@ def pass_qc(
         an adopted item, or the release failed. The caller requeues the check.
     """
     stamp = _stamp(now)
+    request = _PassRequest(
+        owner=owner,
+        output_sha256=output_sha256,
+        result_sha256=result_sha256,
+        run_id=run_id,
+        profile=profile,
+        file=file,
+        source_path=source_path,
+        release_status=release_status,
+        frames=frames,
+        source_sha256=source_sha256,
+        content_id_status=content_id_status,
+        content_id_reason=content_id_reason,
+        similarity_original=similarity_original,
+        similarity_max_sibling=similarity_max_sibling,
+        attempt=attempt,
+        attempt_status=attempt_status,
+        stamp=stamp,
+    )
     connection.begin()
     try:
-        if not _complete_check(
-            connection,
-            qc,
-            owner=owner,
-            output_sha256=output_sha256,
-            result_sha256=result_sha256,
-            stamp=stamp,
-        ):
-            connection.rollback()
-            return False
-        if not _journal_checked_claim(
-            connection,
-            qc,
-            run_id=run_id,
-            file=file,
-            stamp=stamp,
-        ):
-            connection.rollback()
-            return False
-        if not _release_item(
-            connection,
-            run_id=run_id,
-            profile=profile,
-            file=file,
-            source_path=source_path,
-            release_status=release_status,
-            frames=frames,
-            stamp=stamp,
-        ):
+        if not _apply_pass(connection, qc, request):
             connection.rollback()
             return False
         connection.commit()
@@ -497,6 +570,10 @@ def retry_check(
     owner: str,
     reason: str,
     now: datetime,
+    content_id_status: object = _KEEP,
+    content_id_reason: object = _KEEP,
+    similarity_original: object = _KEEP,
+    similarity_max_sibling: object = _KEEP,
 ) -> bool:
     """Return a transiently failed check to the queue of the same artifact."""
     return _transition(
@@ -508,6 +585,10 @@ def retry_check(
             reason,
             _stamp(now),
             _stamp(now),
+            _pick(content_id_status, qc.content_id_status),
+            _pick(content_id_reason, qc.content_id_reason),
+            _pick(similarity_original, qc.similarity_original),
+            _pick(similarity_max_sibling, qc.similarity_max_sibling),
             qc.profile_id,
             qc.source_path,
             qc.copy_index,
@@ -585,6 +666,125 @@ def _settle_item(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _QualityRequest:
+    """Everything one quality rejection needs to move QC, claim and item."""
+
+    statement: str
+    owner: str
+    reason: str
+    claim_run_id: str
+    claim_profile: str
+    claim_item: str
+    claim_published_path: str
+    content_id_status: object
+    content_id_reason: object
+    similarity_original: object
+    similarity_max_sibling: object
+    attempt: int | None
+    claim_statement: str
+    claim_params: tuple[object, ...]
+    retry: bool
+    stamp: str
+
+
+def _update_quality(
+    connection: Connection,
+    qc: UniqQc,
+    request: _QualityRequest,
+    *,
+    status: object,
+    reason: object,
+    original: object,
+    sibling: object,
+) -> bool:
+    """Move the leased QC row to retry or failed."""
+    changed = connection.execute(
+        request.statement,
+        (
+            request.owner,
+            request.stamp,
+            request.reason,
+            request.stamp,
+            request.stamp,
+            status,
+            reason,
+            original,
+            sibling,
+            qc.profile_id,
+            qc.source_path,
+            qc.copy_index,
+            request.owner,
+        ),
+    ).rowcount
+    return changed > 0
+
+
+def _settle_quality(connection: Connection, qc: UniqQc, request: _QualityRequest) -> bool:
+    """Move the checked claim and its journal item after a quality rejection."""
+    if not _claim_checked(
+        connection,
+        qc,
+        request.claim_statement,
+        request.claim_params,
+        claim_run_id=request.claim_run_id,
+        claim_item=request.claim_item,
+    ):
+        return False
+    return _settle_item(
+        connection,
+        run_id=request.claim_run_id,
+        profile=request.claim_profile,
+        file=request.claim_item,
+        source_path=request.claim_published_path,
+        reason=request.reason,
+        retry=request.retry,
+        stamp=request.stamp,
+    )
+
+
+def _run_quality(connection: Connection, qc: UniqQc, request: _QualityRequest) -> bool:
+    """Apply one retry or permanent quality rejection in a transaction."""
+    status, reason, original, sibling = _resolved_fields(
+        qc,
+        content_id_status=request.content_id_status,
+        content_id_reason=request.content_id_reason,
+        similarity_original=request.similarity_original,
+        similarity_max_sibling=request.similarity_max_sibling,
+    )
+    connection.begin()
+    try:
+        if not _update_quality(
+            connection,
+            qc,
+            request,
+            status=status,
+            reason=reason,
+            original=original,
+            sibling=sibling,
+        ):
+            connection.rollback()
+            return False
+        if not _settle_quality(connection, qc, request):
+            connection.rollback()
+            return False
+        _record_attempt(
+            connection,
+            qc,
+            request.attempt,
+            status="failed",
+            reason=request.reason,
+            similarity_original=original,
+            similarity_max_sibling=sibling,
+            stamp=request.stamp,
+        )
+        connection.commit()
+        return True
+    except BaseException:
+        connection.rollback()
+        raise
+
+
 def retry_quality(
     connection: Connection,
     qc: UniqQc,
@@ -596,6 +796,11 @@ def retry_quality(
     claim_published_path: str,
     reason: str,
     now: datetime,
+    content_id_status: object = _KEEP,
+    content_id_reason: object = _KEEP,
+    similarity_original: object = _KEEP,
+    similarity_max_sibling: object = _KEEP,
+    attempt: int | None = None,
 ) -> bool:
     """Retry a poor copy: QC, claim and the old item move to ``retry`` together.
 
@@ -606,52 +811,25 @@ def retry_quality(
     leaves the QC row for the next tick.
     """
     stamp = _stamp(now)
-    connection.begin()
-    try:
-        changed = connection.execute(
-            _RETRY,
-            (
-                owner,
-                stamp,
-                reason,
-                stamp,
-                stamp,
-                qc.profile_id,
-                qc.source_path,
-                qc.copy_index,
-                owner,
-            ),
-        ).rowcount
-        if changed == 0:
-            connection.rollback()
-            return False
-        if not _claim_checked(
-            connection,
-            qc,
-            _CLAIM_COMPLETED,
-            (RETRY, reason, stamp, stamp),
-            claim_run_id=claim_run_id,
-            claim_item=claim_item,
-        ):
-            connection.rollback()
-            return False
-        if not _settle_item(
-            connection,
-            run_id=claim_run_id,
-            profile=claim_profile,
-            file=claim_item,
-            source_path=claim_published_path,
-            reason=reason,
-            retry=True,
-            stamp=stamp,
-        ):
-            connection.rollback()
-            return False
-        connection.commit()
-        return True
-    except BaseException:
-        connection.rollback()
-        raise
+    request = _QualityRequest(
+        statement=_RETRY,
+        owner=owner,
+        reason=reason,
+        claim_run_id=claim_run_id,
+        claim_profile=claim_profile,
+        claim_item=claim_item,
+        claim_published_path=claim_published_path,
+        content_id_status=content_id_status,
+        content_id_reason=content_id_reason,
+        similarity_original=similarity_original,
+        similarity_max_sibling=similarity_max_sibling,
+        attempt=attempt,
+        claim_statement=_CLAIM_COMPLETED,
+        claim_params=(RETRY, reason, stamp, stamp),
+        retry=True,
+        stamp=stamp,
+    )
+    return _run_quality(connection, qc, request)
 
 
 def fail_check(
@@ -661,6 +839,10 @@ def fail_check(
     owner: str,
     reason: str,
     now: datetime,
+    content_id_status: object = _KEEP,
+    content_id_reason: object = _KEEP,
+    similarity_original: object = _KEEP,
+    similarity_max_sibling: object = _KEEP,
 ) -> bool:
     """Close a check whose producer claim is already terminal."""
     return _transition(
@@ -672,6 +854,10 @@ def fail_check(
             reason,
             _stamp(now),
             _stamp(now),
+            _pick(content_id_status, qc.content_id_status),
+            _pick(content_id_reason, qc.content_id_reason),
+            _pick(similarity_original, qc.similarity_original),
+            _pick(similarity_max_sibling, qc.similarity_max_sibling),
             qc.profile_id,
             qc.source_path,
             qc.copy_index,
@@ -692,6 +878,11 @@ def fail_qc(
     claim_status: str,
     reason: str,
     now: datetime,
+    content_id_status: object = _KEEP,
+    content_id_reason: object = _KEEP,
+    similarity_original: object = _KEEP,
+    similarity_max_sibling: object = _KEEP,
+    attempt: int | None = None,
 ) -> bool:
     """Close a check permanently and stop its claim from an automatic retry.
 
@@ -701,102 +892,25 @@ def fail_qc(
     rolls the whole transaction back and leaves the QC row for the next tick.
     """
     stamp = _stamp(now)
-    connection.begin()
-    try:
-        changed = connection.execute(
-            _FAIL,
-            (
-                owner,
-                stamp,
-                reason,
-                stamp,
-                stamp,
-                qc.profile_id,
-                qc.source_path,
-                qc.copy_index,
-                owner,
-            ),
-        ).rowcount
-        if changed == 0:
-            connection.rollback()
-            return False
-        if not _claim_checked(
-            connection,
-            qc,
-            _CLAIM_CLOSED,
-            (claim_status, reason, stamp, stamp),
-            claim_run_id=claim_run_id,
-            claim_item=claim_item,
-        ):
-            connection.rollback()
-            return False
-        if not _settle_item(
-            connection,
-            run_id=claim_run_id,
-            profile=claim_profile,
-            file=claim_item,
-            source_path=claim_published_path,
-            reason=reason,
-            retry=False,
-            stamp=stamp,
-        ):
-            connection.rollback()
-            return False
-        connection.commit()
-        return True
-    except BaseException:
-        connection.rollback()
-        raise
-
-
-def invalidate_passed(
-    connection: Connection,
-    *,
-    profile_id: str,
-    source_path: str,
-    copy_index: int,
-    reason: str,
-    now: datetime,
-) -> bool:
-    """Return a passed check to the queue after its artifact changed.
-
-    The stock gate re-hashes the published MP4 and its result sidecar before a
-    copy leaves the workflow. When either no longer matches the bytes the check
-    passed, the pass is withdrawn and the next QC tick inspects the artifact
-    again; the quality failure then returns the claim to the producer.
-
-    Returns:
-        ``True`` when a passed row was withdrawn.
-    """
-    stamp = _stamp(now)
-    return _transition(
-        connection,
-        _INVALIDATE,
-        (
-            stamp,
-            reason,
-            stamp,
-            stamp,
-            profile_id,
-            source_path,
-            copy_index,
-        ),
+    request = _QualityRequest(
+        statement=_FAIL,
+        owner=owner,
+        reason=reason,
+        claim_run_id=claim_run_id,
+        claim_profile=claim_profile,
+        claim_item=claim_item,
+        claim_published_path=claim_published_path,
+        content_id_status=content_id_status,
+        content_id_reason=content_id_reason,
+        similarity_original=similarity_original,
+        similarity_max_sibling=similarity_max_sibling,
+        attempt=attempt,
+        claim_statement=_CLAIM_CLOSED,
+        claim_params=(claim_status, reason, stamp, stamp),
+        retry=False,
+        stamp=stamp,
     )
-
-
-def reset_for_claim(
-    connection: Connection,
-    *,
-    profile_id: str,
-    source_path: str,
-    copy_index: int,
-) -> None:
-    """Drop the check of a claim reused for a new source version.
-
-    A new source version must never inherit the pass of the old bytes. The next
-    completion creates a fresh pending row in the same transaction.
-    """
-    connection.execute(_RESET, (profile_id, source_path, copy_index))
+    return _run_quality(connection, qc, request)
 
 
 def _due_rows(
@@ -816,25 +930,9 @@ def _due_rows(
     return [qc_from_row(row) for row in connection.execute(sql, params).fetchall()]
 
 
-def _transition(
-    connection: Connection,
-    statement: str,
-    params: tuple[object, ...],
-) -> bool:
-    """Run one conditional transition and commit it."""
-    try:
-        changed = connection.execute(statement, params).rowcount
-        connection.commit()
-    except BaseException:
-        connection.rollback()
-        raise
-    return changed > 0
-
-
-def _result_sha256(result_json: bytes | str) -> str:
-    """Return the SHA-256 of the exact stored result document."""
-    raw = result_json.encode("utf-8") if isinstance(result_json, str) else result_json
-    return hashlib.sha256(raw).hexdigest()
+def _pick(value: object, fallback: object) -> object:
+    """Return *value* unless the caller left the previous field untouched."""
+    return fallback if value is _KEEP else value
 
 
 def _stamp(value: datetime) -> str:
@@ -848,15 +946,23 @@ __all__ = [
     "PENDING",
     "RETRY",
     "RUNNING",
+    "UniqAttempt",
     "UniqQc",
+    "attempt_from_row",
     "claim_due",
+    "count_passed",
     "ensure_pending",
     "fail_check",
+    "fail_exhausted",
     "fail_qc",
+    "failed_attempt_count",
     "invalidate_passed",
+    "list_attempts",
     "pass_qc",
+    "passed_siblings",
     "qc_from_row",
     "read_qc",
+    "record_attempt",
     "reset_for_claim",
     "reset_pending",
     "retry_check",
