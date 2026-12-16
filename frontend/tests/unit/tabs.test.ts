@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { createTabs } from "../../src/tabs";
 
-const ORDER = ["delivery", "queries", "profiles", "settings"];
+const ORDER = ["profiles", "delivery", "settings"];
 
 function fixture(): {
   tabs: HTMLElement[];
@@ -19,7 +19,7 @@ function fixture(): {
   const panels = ORDER.map((name) => {
     const panel = document.createElement("section");
     panel.id = `panel-${name}`;
-    panel.hidden = name !== "delivery";
+    panel.hidden = name !== "profiles";
     return panel;
   });
   document.body.replaceChildren(...tabs, ...panels);
@@ -40,7 +40,7 @@ describe("createTabs", () => {
     expect(tabs[0]?.tabIndex).toBe(-1);
     expect(panels[1]?.hidden).toBe(false);
     expect(panels[0]?.hidden).toBe(true);
-    expect(onChange).toHaveBeenCalledWith("panel-queries");
+    expect(onChange).toHaveBeenCalledWith("panel-delivery");
   });
 
   it("moves with arrows from edge to edge and focuses the tab", () => {
@@ -48,10 +48,10 @@ describe("createTabs", () => {
     createTabs({ tabs, panels, onChange });
 
     tabs[0]?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
-    expect(tabs[3]?.getAttribute("aria-selected")).toBe("true");
-    expect(document.activeElement).toBe(tabs[3]);
+    expect(tabs[2]?.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(tabs[2]);
 
-    tabs[3]?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    tabs[2]?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
     expect(tabs[0]?.getAttribute("aria-selected")).toBe("true");
 
     tabs[0]?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
@@ -64,9 +64,9 @@ describe("createTabs", () => {
     createTabs({ tabs, panels, onChange });
 
     tabs[1]?.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
-    expect(tabs[3]?.getAttribute("aria-selected")).toBe("true");
+    expect(tabs[2]?.getAttribute("aria-selected")).toBe("true");
 
-    tabs[3]?.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+    tabs[2]?.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
     expect(tabs[0]?.getAttribute("aria-selected")).toBe("true");
 
     onChange.mockClear();
@@ -79,10 +79,10 @@ describe("createTabs", () => {
     const view = createTabs({ tabs, panels, onChange });
 
     view.show("panel-settings");
-    expect(panels[3]?.hidden).toBe(false);
+    expect(panels[2]?.hidden).toBe(false);
     expect(onChange).toHaveBeenCalledWith("panel-settings");
 
     view.show("panel-missing");
-    expect(panels[3]?.hidden).toBe(false);
+    expect(panels[2]?.hidden).toBe(false);
   });
 });

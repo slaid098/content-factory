@@ -1,736 +1,440 @@
-/** Global settings: read-only generator panel and the editable runtime form. */
+/** Read-only settings overview grouped by production area; secrets stay hidden. */
 
-import { byId, el, setMessage, toggle } from "./dom";
+import { byId, el, setMessage, setText, toggle } from "./dom";
 import { errorMessage } from "./lib/errors";
-import { ApiError, MESSAGES, request, requestJson } from "./lib/http";
+import { formatSetting } from "./lib/format";
+import { ApiError, MESSAGES, requestJson } from "./lib/http";
 
-const SETTINGS_URL = "/api/v1/content/settings";
-const GENERATOR_URL = "/api/v1/content/settings/generator";
-const PREVIEW_URL = "/api/v1/content/settings/preview";
-const THEMES_URL = "/api/v1/content/settings/themes";
-const LANGUAGES_URL = "/api/v1/content/settings/languages";
-const LANGUAGE_CATALOG_URL = "/api/v1/content/settings/languages/catalog";
+const READONLY_URL = "/api/v1/content/settings/readonly";
+const OVERVIEW_URL = "/api/v1/content/settings/overview";
 
-const GENERATOR_FIELDS: Array<[string, string]> = [
-  ["rent_pool_size", "Пул аренды"],
-  ["max_servers", "Максимум серверов"],
-  ["videos_per_server", "Видео на сервер"],
-  ["offer_refresh_seconds", "Обновление предложений, с"],
-  ["server_ready_timeout", "Готовность сервера, с"],
-  ["comfy_health_timeout", "Comfy health, с"],
-  ["comfy_job_timeout", "Comfy задание, с"],
-  ["comfy_health_interval", "Comfy интервал, с"],
-  ["stale_instance_hours", "Устаревший инстанс, ч"],
-  ["safety_enabled", "Проверка безопасности"],
-  ["safety_frames", "Кадров проверки"],
-  ["safety_threshold", "Порог безопасности"],
-  ["safety_nude_threshold", "Порог наготы"],
-  ["safety_frame_attempts", "Попыток кадра"],
-  ["max_cost_per_hour", "Максимальная цена, $/ч"],
-  ["model", "Модель"],
-];
+const PATH_LABELS: Record<string, string> = {
+  "run.batch": "Партия (run.batch)",
+  "run.interval": "Интервал (run.interval)",
+  "run.max_duration": "Макс. длительность (run.max_duration)",
+  "run.pause_between_languages": "Пауза между языками (run.pause_between_languages)",
+  "session.queries": "Запросов за сессию (session.queries)",
+  "session.duration": "Длительность сессии (session.duration)",
+  "search.max_queries": "Максимум запросов (search.max_queries)",
+  "search.scrolls": "Прокруток (search.scrolls)",
+  "filter.max": "Максимум фильтра (filter.max)",
+  "download.workers": "Потоков загрузки (download.workers)",
+  "delivery.max_count": "Максимум за выдачу (delivery.max_count)",
+  "delivery.retention_hours": "Срок хранения, ч (delivery.retention_hours)",
+  "delivery.retention_seconds": "Срок хранения, с (delivery.retention_seconds)",
+  delivery_retention_hours: "Срок хранения, ч (delivery_retention_hours)",
+  device_gate_enabled: "Проверка устройства (device_gate_enabled)",
+  link_ttl_hours: "Срок ссылки доступа, ч (link_ttl_hours)",
+  link_ttl_seconds: "Срок ссылки доступа, с (link_ttl_seconds)",
+  device_ttl_days: "Срок устройства, дн (device_ttl_days)",
+  device_ttl_days_value: "Срок устройства, дн (device_ttl_days_value)",
+  "device.gate_enabled": "Проверка устройства (device.gate_enabled)",
+  "device.link_ttl_hours": "Срок ссылки доступа, ч (device.link_ttl_hours)",
+  "device.link_ttl_seconds": "Срок ссылки доступа, с (device.link_ttl_seconds)",
+  "device.ttl_days": "Срок устройства, дн (device.ttl_days)",
+  "generator.target": "Цель стока (generator.target)",
+  "generator.refill_at": "Порог добора (generator.refill_at)",
+  "generator.rent_pool_size": "Пул аренды (generator.rent_pool_size)",
+  "generator.videos_per_server": "Видео на сервер (generator.videos_per_server)",
+  "generator.max_servers": "Максимум серверов (generator.max_servers)",
+  "generator.offer_refresh_seconds": "Обновление предложений, с (generator.offer_refresh_seconds)",
+  "generator.server_ready_timeout": "Готовность сервера, с (generator.server_ready_timeout)",
+  "generator.comfy_health_timeout": "Comfy health, с (generator.comfy_health_timeout)",
+  "generator.comfy_job_timeout": "Comfy задание, с (generator.comfy_job_timeout)",
+  "generator.comfy_health_interval": "Comfy интервал, с (generator.comfy_health_interval)",
+  "generator.max_cost_per_hour": "Максимальная цена, $/ч (generator.max_cost_per_hour)",
+  "generator.stale_instance_hours": "Устаревший инстанс, ч (generator.stale_instance_hours)",
+  "generator.safety_enabled": "Проверка безопасности (generator.safety_enabled)",
+  "generator.safety_frames": "Кадров проверки (generator.safety_frames)",
+  "generator.safety_threshold": "Порог безопасности (generator.safety_threshold)",
+  "generator.safety_nude_threshold": "Порог наготы (generator.safety_nude_threshold)",
+  "generator.safety_frame_attempts": "Попыток кадра (generator.safety_frame_attempts)",
+  "generator.model": "Модель (generator.model)",
+  "generator.judge_model": "Модель судьи (generator.judge_model)",
+  "safety.enabled": "Проверка безопасности (safety.enabled)",
+  "safety.frames": "Кадров проверки (safety.frames)",
+  "safety.threshold": "Порог безопасности (safety.threshold)",
+  "safety.nude_threshold": "Порог наготы (safety.nude_threshold)",
+  "safety.frame_attempts": "Попыток кадра (safety.frame_attempts)",
+  "prefect.available": "Prefect доступен (prefect.available)",
+  "prefect.status": "Статус Prefect (prefect.status)",
+};
+
+const SECRET_KEY =
+  /(token|secret|password|passwd|api[_-]?key|authorization|database_url|dsn|private|telegram.*key|bot.*key)/i;
 
 export interface SettingsViewOptions {
-  onLimits: (settings: Record<string, unknown>) => void;
+  onOverview?: (overview: Record<string, unknown>) => void;
 }
 
 export interface SettingsView {
   load: (force?: boolean) => Promise<Record<string, unknown> | null>;
 }
 
-interface ThemeEntry {
-  code: string;
-  title: string;
+interface Ui {
+  container: HTMLElement;
+  message: HTMLElement;
+  refresh: HTMLButtonElement;
+  loading: HTMLElement;
 }
 
-interface LanguageEntry {
-  code: string;
-  title: string;
-  stock_target: number;
-}
-
-interface CatalogLanguage {
-  code: string;
-  title: string;
-}
-
-function settingsUi() {
-  return {
-    form: byId<HTMLFormElement>("settings-form"),
-    themes: byId("settings-themes"),
-    themeForm: byId<HTMLFormElement>("settings-theme-form"),
-    themeCode: byId<HTMLInputElement>("settings-theme-code"),
-    themeTitle: byId<HTMLInputElement>("settings-theme-title"),
-    themeAdd: byId<HTMLButtonElement>("settings-theme-add"),
-    themeMessage: byId("settings-themes-message"),
-    languages: byId("settings-languages"),
-    languageForm: byId<HTMLFormElement>("settings-language-form"),
-    languageCatalog: byId<HTMLSelectElement>("settings-language-catalog"),
-    languageTarget: byId<HTMLInputElement>("settings-language-target"),
-    languageAdd: byId<HTMLButtonElement>("settings-language-add"),
-    languageMessage: byId("settings-languages-message"),
-    batch: byId<HTMLInputElement>("settings-batch"),
-    interval: byId<HTMLInputElement>("settings-interval"),
-    maxDuration: byId<HTMLInputElement>("settings-max-duration"),
-    sessionQueries: byId<HTMLInputElement>("settings-session-queries"),
-    sessionDuration: byId<HTMLInputElement>("settings-session-duration"),
-    maxQueries: byId<HTMLInputElement>("settings-max-queries"),
-    scrolls: byId<HTMLInputElement>("settings-search-scrolls"),
-    filterMax: byId<HTMLInputElement>("settings-filter-max"),
-    workers: byId<HTMLInputElement>("settings-workers"),
-    deliveryMax: byId<HTMLInputElement>("settings-delivery-max"),
-    preview: byId<HTMLButtonElement>("settings-preview"),
-    apply: byId<HTMLButtonElement>("settings-apply"),
-    status: byId("settings-status"),
-    diff: byId("settings-diff"),
-    diffText: byId("settings-diff-text"),
-    backup: byId("settings-backup"),
+/** Build the settings tab: a grouped read-only projection of the API overview. */
+export function createSettingsView(options: SettingsViewOptions = {}): SettingsView {
+  const ui: Ui = {
+    container: byId("settings-overview"),
     message: byId("settings-message"),
     refresh: byId<HTMLButtonElement>("settings-refresh"),
-    generator: byId("settings-generator"),
-    generatorMessage: byId("settings-generator-message"),
+    loading: byId("settings-loading"),
   };
-}
-
-/**
- * Build the settings tab: the read-only generator facts and the runtime form.
- */
-export function createSettingsView(options: SettingsViewOptions): SettingsView {
-  const ui = settingsUi();
   let loaded = false;
-  let busy = false;
-  let catalogBusy = false;
-  let catalog: CatalogLanguage[] = [];
-  let added: LanguageEntry[] = [];
-  let previewValid = false;
-  let previewPayload: string | null = null;
+  let loadingPromise: Promise<Record<string, unknown> | null> | null = null;
 
   async function load(force = false): Promise<Record<string, unknown> | null> {
-    if (busy) {
-      return null;
+    if (loadingPromise !== null) {
+      return loadingPromise;
     }
     if (loaded && !force) {
       return null;
     }
+    loadingPromise = runLoad().finally(() => {
+      loadingPromise = null;
+    });
+    return loadingPromise;
+  }
+
+  async function runLoad(): Promise<Record<string, unknown> | null> {
     ui.refresh.disabled = true;
     ui.refresh.classList.add("is-busy");
-    ui.form.setAttribute("aria-busy", "true");
+    ui.container.setAttribute("aria-busy", "true");
+    setText(ui.loading, "Загружаем настройки…");
+    toggle(ui.loading, true);
     setMessage(ui.message, "");
-    setMessage(ui.generatorMessage, "");
-    setMessage(ui.themeMessage, "");
-    setMessage(ui.languageMessage, "");
-    setStatus("Загружаем настройки…", false);
+    let firstError: unknown = null;
     try {
-      const [settingsResult, generatorResult, themesResult, languagesResult, catalogResult] =
-        await Promise.allSettled([
-          requestJson(SETTINGS_URL),
-          requestJson(GENERATOR_URL),
-          requestJson(THEMES_URL),
-          requestJson(LANGUAGES_URL),
-          requestJson(LANGUAGE_CATALOG_URL),
-        ]);
-      if (generatorResult.status === "fulfilled") {
-        renderGenerator(generatorResult.value);
-      } else {
-        setMessage(ui.generatorMessage, errorMessage(generatorResult.reason));
-      }
-      renderThemes(themesResult);
-      renderLanguages(languagesResult);
-      renderLanguageCatalog(catalogResult);
-      if (settingsResult.status === "rejected") {
-        loaded = false;
-        setMessage(ui.message, errorMessage(settingsResult.reason));
-        setStatus("Настройки недоступны.", true);
-        return null;
-      }
-      let settings: Record<string, unknown>;
+      let data: unknown;
       try {
-        settings = asSettings(settingsResult.value);
+        data = await requestJson(READONLY_URL);
       } catch (error) {
-        loaded = false;
-        setMessage(ui.message, errorMessage(error));
-        setStatus("Настройки недоступны.", true);
-        return null;
+        firstError = error;
+        data = await requestJson(OVERVIEW_URL);
       }
-      fillForm(settings);
-      resetDiff();
-      setStatus("", false);
+      if (!isRecord(data)) {
+        throw new ApiError(MESSAGES.badResponse, 0);
+      }
+      renderOverview(ui.container, data);
       loaded = true;
-      options.onLimits(settings);
-      return settings;
-    } finally {
-      ui.refresh.disabled = busy;
-      ui.refresh.classList.remove("is-busy");
-      ui.form.setAttribute("aria-busy", String(busy));
-    }
-  }
-
-  function renderGenerator(value: unknown): void {
-    const generator = asObject(value);
-    const nodes = GENERATOR_FIELDS.map(([key, label]) => {
-      const row = el("div", "settings-row");
-      row.append(el("dt", "", label), el("dd", "", formatValue(generator[key])));
-      return row;
-    });
-    ui.generator.replaceChildren(...nodes);
-  }
-
-  function renderThemes(result: PromiseSettledResult<unknown>): void {
-    if (result.status === "rejected") {
-      setMessage(ui.themeMessage, catalogError(result.reason));
-      ui.themes.replaceChildren();
-      return;
-    }
-    const entries = asThemes(result.value);
-    const nodes = entries.map((theme) => {
-      const row = el("div", "settings-catalog-row");
-      const name = el("div", "settings-catalog-name");
-      name.append(el("span", "", theme.title), el("span", "settings-catalog-code", theme.code));
-      const remove = el("button", "button ghost", "Удалить");
-      remove.type = "button";
-      remove.setAttribute("aria-label", `Удалить тему ${theme.title}`);
-      remove.addEventListener("click", () => {
-        void removeTheme(theme.code);
-      });
-      const actions = el("div", "settings-catalog-actions");
-      actions.append(remove);
-      row.append(name, actions);
-      return row;
-    });
-    if (nodes.length === 0) {
-      ui.themes.replaceChildren(el("p", "empty", "Тем пока нет."));
-      return;
-    }
-    ui.themes.replaceChildren(...nodes);
-  }
-
-  function renderLanguages(result: PromiseSettledResult<unknown>): void {
-    if (result.status === "rejected") {
-      setMessage(ui.languageMessage, catalogError(result.reason));
-      ui.languages.replaceChildren();
-      return;
-    }
-    added = asLanguages(result.value);
-    const nodes = added.map((language) => {
-      const row = el("div", "settings-catalog-row");
-      const name = el("div", "settings-catalog-name");
-      name.append(
-        el("span", "", language.title),
-        el("span", "settings-catalog-code", language.code),
-      );
-      const target = el("input", "settings-catalog-target");
-      target.type = "number";
-      target.inputMode = "numeric";
-      target.min = "0";
-      target.max = "100000";
-      target.step = "1";
-      target.value = String(language.stock_target);
-      target.setAttribute("aria-label", `Цель General: ${language.title}`);
-      const save = el("button", "button secondary", "Сохранить");
-      save.type = "button";
-      save.addEventListener("click", () => {
-        void saveLanguageTarget(language.code, language.title, target);
-      });
-      const remove = el("button", "button ghost", "Удалить");
-      remove.type = "button";
-      remove.setAttribute("aria-label", `Удалить язык ${language.title}`);
-      remove.addEventListener("click", () => {
-        void removeLanguage(language.code);
-      });
-      const actions = el("div", "settings-catalog-actions");
-      actions.append(target, save, remove);
-      row.append(name, actions);
-      return row;
-    });
-    if (nodes.length === 0) {
-      ui.languages.replaceChildren(el("p", "empty", "Языки не добавлены."));
-    } else {
-      ui.languages.replaceChildren(...nodes);
-    }
-    fillLanguageCatalog();
-  }
-
-  function renderLanguageCatalog(result: PromiseSettledResult<unknown>): void {
-    if (result.status === "rejected") {
-      catalog = [];
-      setMessage(ui.languageMessage, catalogError(result.reason));
-    } else {
-      catalog = asCatalog(result.value);
-    }
-    fillLanguageCatalog();
-  }
-
-  function fillLanguageCatalog(): void {
-    const taken = new Set(added.map((language) => language.code));
-    const options = catalog.filter((language) => !taken.has(language.code));
-    const nodes = options.map((language) => {
-      const option = el("option", "", language.title);
-      option.value = language.code;
-      return option;
-    });
-    if (nodes.length === 0) {
-      const option = el("option", "", "Все языки добавлены");
-      option.value = "";
-      ui.languageCatalog.replaceChildren(option);
-      ui.languageCatalog.disabled = true;
-      ui.languageAdd.disabled = true;
-      return;
-    }
-    ui.languageCatalog.replaceChildren(...nodes);
-    ui.languageCatalog.disabled = false;
-    ui.languageAdd.disabled = catalogBusy;
-  }
-
-  async function addTheme(event: SubmitEvent): Promise<void> {
-    event.preventDefault();
-    if (busy || catalogBusy) {
-      return;
-    }
-    const code = ui.themeCode.value.trim();
-    const title = ui.themeTitle.value.trim();
-    if (!code || !title) {
-      setMessage(ui.themeMessage, "Укажите код и название темы.");
-      return;
-    }
-    setCatalogBusy(true);
-    setMessage(ui.themeMessage, "");
-    try {
-      await requestJson(THEMES_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code, title }),
-      });
-      ui.themeCode.value = "";
-      ui.themeTitle.value = "";
-      await refreshCatalogs();
+      options.onOverview?.(data);
+      return data;
     } catch (error) {
-      setMessage(ui.themeMessage, catalogError(error));
-    } finally {
-      setCatalogBusy(false);
-    }
-  }
-
-  async function removeTheme(code: string): Promise<void> {
-    if (busy || catalogBusy) {
-      return;
-    }
-    setCatalogBusy(true);
-    setMessage(ui.themeMessage, "");
-    try {
-      await request(`${THEMES_URL}/${encodeURIComponent(code)}`, { method: "DELETE" });
-      await refreshCatalogs();
-    } catch (error) {
-      setMessage(ui.themeMessage, catalogError(error));
-    } finally {
-      setCatalogBusy(false);
-    }
-  }
-
-  async function addLanguage(event: SubmitEvent): Promise<void> {
-    event.preventDefault();
-    if (busy || catalogBusy) {
-      return;
-    }
-    const code = ui.languageCatalog.value;
-    if (!code) {
-      setMessage(ui.languageMessage, "Выберите язык из каталога.");
-      return;
-    }
-    let target: number;
-    try {
-      target = readInt(ui.languageTarget, "Цель General", 0, 100000);
-    } catch (error) {
-      setMessage(ui.languageMessage, errorMessage(error));
-      return;
-    }
-    setCatalogBusy(true);
-    setMessage(ui.languageMessage, "");
-    try {
-      await requestJson(LANGUAGES_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code, stock_target: target }),
-      });
-      await refreshCatalogs();
-    } catch (error) {
-      setMessage(ui.languageMessage, catalogError(error));
-    } finally {
-      setCatalogBusy(false);
-    }
-  }
-
-  async function saveLanguageTarget(
-    code: string,
-    title: string,
-    input: HTMLInputElement,
-  ): Promise<void> {
-    if (busy || catalogBusy) {
-      return;
-    }
-    let target: number;
-    try {
-      target = readInt(input, `Цель General (${title})`, 0, 100000);
-    } catch (error) {
-      setMessage(ui.languageMessage, errorMessage(error));
-      return;
-    }
-    setCatalogBusy(true);
-    setMessage(ui.languageMessage, "");
-    try {
-      await requestJson(`${LANGUAGES_URL}/${encodeURIComponent(code)}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ stock_target: target }),
-      });
-      await refreshCatalogs();
-    } catch (error) {
-      setMessage(ui.languageMessage, catalogError(error));
-    } finally {
-      setCatalogBusy(false);
-    }
-  }
-
-  async function removeLanguage(code: string): Promise<void> {
-    if (busy || catalogBusy) {
-      return;
-    }
-    setCatalogBusy(true);
-    setMessage(ui.languageMessage, "");
-    try {
-      await request(`${LANGUAGES_URL}/${encodeURIComponent(code)}`, { method: "DELETE" });
-      await refreshCatalogs();
-    } catch (error) {
-      setMessage(ui.languageMessage, catalogError(error));
-    } finally {
-      setCatalogBusy(false);
-    }
-  }
-
-  async function refreshCatalogs(): Promise<void> {
-    const [themesResult, languagesResult, catalogResult] = await Promise.allSettled([
-      requestJson(THEMES_URL),
-      requestJson(LANGUAGES_URL),
-      requestJson(LANGUAGE_CATALOG_URL),
-    ]);
-    renderThemes(themesResult);
-    renderLanguages(languagesResult);
-    renderLanguageCatalog(catalogResult);
-  }
-
-  function setCatalogBusy(value: boolean): void {
-    catalogBusy = value;
-    ui.themeForm.setAttribute("aria-busy", String(value));
-    ui.languageForm.setAttribute("aria-busy", String(value));
-    ui.themeAdd.disabled = value;
-    ui.languageAdd.disabled = value || ui.languageCatalog.disabled;
-  }
-
-  async function apply(event: SubmitEvent): Promise<void> {
-    event.preventDefault();
-    if (!previewValid || busy) {
-      if (!previewValid) {
-        setStatus("Сначала нажмите «Проверить».", true);
-      }
-      return;
-    }
-    let payload: Record<string, unknown>;
-    let current: string;
-    try {
-      payload = buildPayload();
-      current = JSON.stringify(payload);
-    } catch (error) {
-      resetDiff();
-      setStatus(errorMessage(error), true);
-      return;
-    }
-    if (current !== previewPayload) {
-      resetDiff();
-      setStatus("Настройки изменены. Нажмите «Проверить» заново.", false);
-      return;
-    }
-    setBusy(true, "apply");
-    setMessage(ui.message, "");
-    setStatus("Применяем настройки…", false);
-    try {
-      const response = await requestJson(SETTINGS_URL, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const body = asObject(response);
-      const settings = asSettings(body.settings);
-      fillForm(settings);
-      previewValid = false;
-      previewPayload = null;
-      const changed = Boolean(body.changed);
-      if (changed) {
-        const diff = typeof body.diff === "string" ? body.diff : "";
-        showDiff(diff);
-        setStatus("Настройки применены.", false);
-        const backup = typeof body.backup === "string" ? body.backup : "";
-        if (backup) {
-          ui.backup.textContent = `Бэкап: ${backup}`;
-          toggle(ui.backup, true);
-        } else {
-          toggle(ui.backup, false);
-        }
-        options.onLimits(settings);
-      } else {
-        resetDiff();
-        setStatus("Изменений нет. Файл не изменён.", false);
-        toggle(ui.backup, false);
-      }
-    } catch (error) {
-      setStatus("Применить не удалось.", true);
-      setMessage(ui.message, errorMessage(error));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function preview(): Promise<void> {
-    if (busy) {
-      return;
-    }
-    let payload: Record<string, unknown>;
-    try {
-      payload = buildPayload();
-    } catch (error) {
-      setStatus(errorMessage(error), true);
-      resetDiff();
-      return;
-    }
-    setBusy(true, "preview");
-    setMessage(ui.message, "");
-    setStatus("Проверяем изменения…", false);
-    const sent = JSON.stringify(payload);
-    try {
-      const response = await requestJson(PREVIEW_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: sent,
-      });
-      const body = asObject(response);
-      const current = serializedForm();
-      if (current === null || current !== sent) {
-        resetDiff();
-        setStatus("Настройки изменены. Нажмите «Проверить» заново.", false);
-        return;
-      }
-      previewPayload = sent;
-      const changed = Boolean(body.changed);
-      const diff = typeof body.diff === "string" ? body.diff : "";
-      if (changed && diff) {
-        previewValid = true;
-        showDiff(diff);
-        setStatus("Есть изменения. Проверьте diff и нажмите «Применить».", false);
-      } else {
-        resetDiff();
-        setStatus("Изменений нет.", false);
-      }
-    } catch (error) {
-      resetDiff();
-      setStatus("Проверка не удалась.", true);
-      setMessage(ui.message, errorMessage(error));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function fillForm(settings: Record<string, unknown>): void {
-    const run = asObject(settings.run);
-    const session = asObject(settings.session);
-    const search = asObject(settings.search);
-    const filter = asObject(settings.filter);
-    const download = asObject(settings.download);
-    const delivery = asObject(settings.delivery);
-    ui.batch.value = String(Number(run.batch) || 1);
-    ui.interval.value = String(run.interval ?? "");
-    ui.maxDuration.value = String(run.max_duration ?? "");
-    ui.sessionQueries.value = String(Number(session.queries) || 1);
-    ui.sessionDuration.value = String(session.duration ?? "");
-    ui.maxQueries.value = String(Number(search.max_queries) || 1);
-    ui.scrolls.value = String(Number(search.scrolls) || 1);
-    ui.filterMax.value = String(Number(filter.max) || 1);
-    ui.workers.value = String(Number(download.workers) || 1);
-    ui.deliveryMax.value = String(Number(delivery.max_count) || 1);
-  }
-
-  function buildPayload(): Record<string, unknown> {
-    return {
-      run: {
-        batch: readInt(ui.batch, "run.batch", 1, 1000),
-        interval: readText(ui.interval, "run.interval"),
-        max_duration: readText(ui.maxDuration, "run.max_duration"),
-      },
-      session: {
-        queries: readInt(ui.sessionQueries, "session.queries", 1, 500),
-        duration: readText(ui.sessionDuration, "session.duration"),
-      },
-      search: {
-        max_queries: readInt(ui.maxQueries, "search.max_queries", 1, 500),
-        scrolls: readInt(ui.scrolls, "search.scrolls", 1, 50),
-      },
-      filter: { max: readInt(ui.filterMax, "filter.max", 1, 10000) },
-      download: { workers: readInt(ui.workers, "download.workers", 1, 8) },
-      delivery: { max_count: readInt(ui.deliveryMax, "delivery.max_count", 1, 300) },
-    };
-  }
-
-  function serializedForm(): string | null {
-    try {
-      return JSON.stringify(buildPayload());
-    } catch {
+      loaded = false;
+      setMessage(ui.message, errorMessage(firstError ?? error));
       return null;
+    } finally {
+      ui.refresh.disabled = false;
+      ui.refresh.classList.remove("is-busy");
+      ui.container.setAttribute("aria-busy", "false");
+      toggle(ui.loading, false);
     }
   }
 
-  function resetDiff(): void {
-    previewValid = false;
-    previewPayload = null;
-    hideDiff();
-    ui.apply.disabled = true;
-  }
-
-  function setBusy(value: boolean, action: "preview" | "apply" | null = null): void {
-    busy = value;
-    ui.preview.disabled = value;
-    ui.refresh.disabled = value;
-    ui.apply.disabled = value || !previewValid;
-    ui.preview.classList.toggle("is-busy", value && action === "preview");
-    ui.apply.classList.toggle("is-busy", value && action === "apply");
-    ui.form.setAttribute("aria-busy", String(value));
-  }
-
-  function showDiff(diff: string): void {
-    ui.diffText.textContent = diff;
-    toggle(ui.diff, true);
-  }
-
-  function hideDiff(): void {
-    ui.diffText.textContent = "";
-    toggle(ui.diff, false);
-  }
-
-  function setStatus(text: string, isError: boolean): void {
-    ui.status.textContent = text;
-    ui.status.classList.toggle("is-error", isError);
-  }
-
-  ui.preview.addEventListener("click", () => {
-    void preview();
-  });
-  ui.form.addEventListener("submit", (event) => {
-    void apply(event);
-  });
-  ui.form.addEventListener("input", () => {
-    if (busy || !previewValid) {
-      return;
-    }
-    previewValid = false;
-    previewPayload = null;
-    ui.apply.disabled = true;
-    setStatus("Настройки изменены. Нажмите «Проверить» заново.", false);
-  });
   ui.refresh.addEventListener("click", () => {
     void load(true);
-  });
-  ui.themeForm.addEventListener("submit", (event) => {
-    void addTheme(event);
-  });
-  ui.languageForm.addEventListener("submit", (event) => {
-    void addLanguage(event);
   });
 
   return { load };
 }
 
-function readInt(input: HTMLInputElement, label: string, min: number, max: number): number {
-  const value = Number(input.value);
-  if (!Number.isInteger(value)) {
-    throw new Error(`Поле «${label}» должно быть целым числом.`);
+function renderOverview(container: HTMLElement, data: Record<string, unknown>): void {
+  const nodes: HTMLElement[] = [
+    buildProductionGroup(data),
+    buildDeliveryGroup(data),
+    buildGeneratorGroup(data),
+    buildStepsGroup(data),
+    buildPrefectGroup(data),
+  ];
+  container.replaceChildren(...nodes);
+}
+
+function buildProductionGroup(data: Record<string, unknown>): HTMLElement {
+  const group = groupSection("Производство", "production");
+  for (const key of ["run", "session", "search", "filter", "download"]) {
+    appendSubsection(group, key, data[key]);
   }
-  if (value < min || value > max) {
-    throw new Error(`Поле «${label}» должно быть от ${min} до ${max}.`);
+  if (isRecord(data.languages)) {
+    const rows: Row[] = [];
+    flattenInto(rows, data.languages, "languages");
+    group.append(buildList(rows, "Языки"));
+  }
+  if (isEmptyGroup(group)) {
+    group.append(el("p", "empty", "Нет данных."));
+  }
+  return group;
+}
+
+function buildDeliveryGroup(data: Record<string, unknown>): HTMLElement {
+  const group = groupSection("Выдача и доступ", "delivery");
+  const deliveryRows: Row[] = [];
+  if (isRecord(data.delivery) && Object.keys(data.delivery).length > 0) {
+    flattenInto(deliveryRows, data.delivery, "delivery");
+  } else if ("delivery_retention_hours" in data) {
+    deliveryRows.push({
+      label: labelFor("delivery_retention_hours"),
+      value: sanitizeValue(data.delivery_retention_hours),
+    });
+  }
+  const deviceRows: Row[] = [];
+  if (isRecord(data.device) && Object.keys(data.device).length > 0) {
+    flattenInto(deviceRows, data.device, "device");
+  } else {
+    for (const key of [
+      "device_gate_enabled",
+      "link_ttl_hours",
+      "link_ttl_seconds",
+      "device_ttl_days",
+      "device_ttl_days_value",
+    ]) {
+      if (key in data) {
+        deviceRows.push({ label: labelFor(key), value: sanitizeValue(data[key]) });
+      }
+    }
+  }
+  group.append(buildListOrEmpty([...deliveryRows, ...deviceRows]));
+  return group;
+}
+
+function buildGeneratorGroup(data: Record<string, unknown>): HTMLElement {
+  const group = groupSection("Генератор и QA", "generator");
+  const generatorRows: Row[] = [];
+  flattenInto(generatorRows, data.generator, "generator");
+  const safetyRows: Row[] = [];
+  flattenInto(safetyRows, data.safety, "safety");
+  if (generatorRows.length === 0) {
+    for (const key of [
+      "rent_pool_size",
+      "comfy_job_timeout",
+      "comfy_health_timeout",
+      "safety_frames",
+      "safety_threshold",
+      "safety_nude_threshold",
+      "safety_frame_attempts",
+    ]) {
+      if (key in data) {
+        generatorRows.push({ label: labelFor(key), value: sanitizeValue(data[key]) });
+      }
+    }
+  }
+  const rows = [...generatorRows, ...safetyRows];
+  if (rows.length > 0) {
+    group.append(buildList(rows));
+  }
+  if (isRecord(data.env)) {
+    const envRows: Row[] = [];
+    flattenInto(envRows, data.env, "env");
+    if (envRows.length > 0) {
+      group.append(buildList(envRows, "Окружение"));
+    }
+  }
+  if (isEmptyGroup(group)) {
+    group.append(el("p", "empty", "Нет данных."));
+  }
+  return group;
+}
+
+function buildStepsGroup(data: Record<string, unknown>): HTMLElement {
+  const group = groupSection("Шаги и предохранитель", "steps");
+  const steps = firstPopulated(data.steps, data.step_defaults, data.step_settings);
+  if (isRecord(steps)) {
+    for (const [name, value] of Object.entries(steps)) {
+      if (isRecord(value)) {
+        const rows: Row[] = [];
+        flattenInto(rows, value, name);
+        group.append(buildList(rows, name));
+      } else {
+        const rows: Row[] = [{ label: labelFor(name), value: sanitizeValue(value) }];
+        group.append(buildList(rows, name));
+      }
+    }
+  }
+  const profileSteps = Array.isArray(data.profile_steps) ? data.profile_steps : [];
+  if (profileSteps.length > 0) {
+    const subsection = el("div", "settings-subsection");
+    subsection.append(el("h4", "", "Шаги профилей"));
+    let rendered = false;
+    for (const item of profileSteps) {
+      if (!isRecord(item)) {
+        continue;
+      }
+      const profile = stringValue(item.profile_id) || stringValue(item.profileId) || "profile";
+      const step = stringValue(item.step) || "step";
+      const rows: Row[] = [];
+      flattenInto(rows, item, `${profile}.${step}`);
+      subsection.append(buildList(rows, `${profile} · ${step}`));
+      rendered = true;
+    }
+    if (rendered) {
+      group.append(subsection);
+    }
+  }
+  if (isEmptyGroup(group)) {
+    group.append(el("p", "empty", "Нет данных."));
+  }
+  return group;
+}
+
+function buildPrefectGroup(data: Record<string, unknown>): HTMLElement {
+  const group = groupSection("Расписания Prefect", "prefect");
+  const prefect = isRecord(data.prefect) ? data.prefect : {};
+  const prefectRows: Row[] = [];
+  for (const key of ["available", "status"]) {
+    if (key in prefect) {
+      prefectRows.push({ label: labelFor(`prefect.${key}`), value: sanitizeValue(prefect[key]) });
+    }
+  }
+  if (prefectRows.length > 0) {
+    group.append(buildList(prefectRows));
+  }
+  const schedules = firstPopulated(
+    data.prefect_schedules,
+    data.schedules,
+    isRecord(prefect) ? prefect.schedules : undefined,
+  );
+  if (schedules !== undefined && schedules !== null) {
+    const rows: Row[] = [];
+    flattenInto(rows, schedules, "prefect_schedules");
+    if (rows.length > 0) {
+      group.append(buildList(rows));
+    }
+  }
+  if (prefectRows.length === 0 && isEmptyGroup(group) && isRecord(prefect.deployments)) {
+    const rows: Row[] = [];
+    flattenInto(rows, prefect.deployments, "prefect.deployments");
+    group.append(buildListOrEmpty(rows));
+  }
+  if (isEmptyGroup(group)) {
+    group.append(el("p", "empty", "Нет данных."));
+  }
+  return group;
+}
+
+interface Row {
+  label: string;
+  value: unknown;
+}
+
+function groupSection(title: string, group: string): HTMLElement {
+  const section = el("section", "settings-block settings-card");
+  section.dataset.group = group;
+  const heading = el("h3", "", title);
+  section.append(heading);
+  return section;
+}
+
+function appendSubsection(parent: HTMLElement, title: string, value: unknown): void {
+  if (!isRecord(value) || Object.keys(value).length === 0) {
+    return;
+  }
+  const rows: Row[] = [];
+  flattenInto(rows, value, title);
+  if (rows.length > 0) {
+    parent.append(buildList(rows));
+  }
+}
+
+function buildListOrEmpty(rows: Row[]): HTMLElement {
+  if (rows.length === 0) {
+    return el("p", "empty", "Нет данных.");
+  }
+  return buildList(rows);
+}
+
+function buildList(rows: Row[], title?: string): HTMLElement {
+  const wrapper = el("div", "settings-subsection");
+  if (title !== undefined && title !== "") {
+    wrapper.append(el("h4", "", title));
+  }
+  const list = el("dl", "settings-list");
+  for (const row of rows) {
+    const item = el("div", "settings-row");
+    item.append(el("dt", "", row.label), el("dd", "", formatSetting(row.value)));
+    list.append(item);
+  }
+  wrapper.append(list);
+  return wrapper;
+}
+
+function flattenInto(rows: Row[], value: unknown, path: string, depth = 0): void {
+  if (!isRecord(value)) {
+    if (value !== undefined) {
+      rows.push({ label: labelFor(path), value: sanitizeValue(value) });
+    }
+    return;
+  }
+  const entries = Object.entries(value).filter(([key]) => !SECRET_KEY.test(key));
+  if (entries.length === 0) {
+    if (Object.keys(value).length === 0) {
+      rows.push({ label: labelFor(path), value: "—" });
+    }
+    return;
+  }
+  for (const [key, entry] of entries) {
+    const childPath = path === "" ? key : `${path}.${key}`;
+    if (isRecord(entry) && Object.keys(entry).length > 0 && depth < 3) {
+      flattenInto(rows, entry, childPath, depth + 1);
+    } else {
+      rows.push({ label: labelFor(childPath), value: sanitizeValue(entry) });
+    }
+  }
+}
+
+function sanitizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(sanitizeValue);
+  }
+  if (isRecord(value)) {
+    const cleaned: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (!SECRET_KEY.test(key)) {
+        cleaned[key] = sanitizeValue(entry);
+      }
+    }
+    return cleaned;
   }
   return value;
 }
 
-function readText(input: HTMLInputElement, label: string): string {
-  const value = input.value.trim();
-  if (!value) {
-    throw new Error(`Поле «${label}» не может быть пустым.`);
+function labelFor(path: string): string {
+  const known = PATH_LABELS[path];
+  if (known !== undefined) {
+    return known;
   }
-  return value;
+  const last = path.split(".").pop() ?? path;
+  const lastKnown = PATH_LABELS[last];
+  if (lastKnown !== undefined) {
+    return `${lastKnown} · ${path}`;
+  }
+  return path;
 }
 
-function formatValue(value: unknown): string {
-  if (value === null || value === undefined) {
-    return "—";
-  }
-  if (typeof value === "boolean") {
-    return value ? "да" : "нет";
-  }
-  return String(value);
-}
-
-function asObject(value: unknown): Record<string, unknown> {
-  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
-}
-
-function asSettings(value: unknown): Record<string, unknown> {
-  const body = asObject(value);
-  const sections = ["run", "session", "search", "filter", "download", "delivery"];
-  if (sections.some((key) => Object.keys(asObject(body[key])).length === 0)) {
-    throw new ApiError(MESSAGES.badResponse, 0);
-  }
-  return body;
-}
-
-function asThemes(value: unknown): ThemeEntry[] {
-  const items = Array.isArray(asObject(value).themes) ? (asObject(value).themes as unknown[]) : [];
-  return items.flatMap((item) => {
-    const source = asObject(item);
-    if (typeof source.code !== "string" || typeof source.title !== "string") {
-      return [];
+function firstPopulated(...values: unknown[]): unknown {
+  for (const value of values) {
+    if (isRecord(value) && Object.keys(value).length > 0) {
+      return value;
     }
-    return [{ code: source.code, title: source.title }];
-  });
-}
-
-function asLanguages(value: unknown): LanguageEntry[] {
-  const items = Array.isArray(asObject(value).languages)
-    ? (asObject(value).languages as unknown[])
-    : [];
-  return items.flatMap((item) => {
-    const source = asObject(item);
-    if (
-      typeof source.code !== "string" ||
-      typeof source.title !== "string" ||
-      typeof source.stock_target !== "number"
-    ) {
-      return [];
+    if (Array.isArray(value) && value.length > 0) {
+      return value;
     }
-    return [{ code: source.code, title: source.title, stock_target: source.stock_target }];
-  });
-}
-
-function asCatalog(value: unknown): CatalogLanguage[] {
-  const items = Array.isArray(asObject(value).languages)
-    ? (asObject(value).languages as unknown[])
-    : [];
-  return items.flatMap((item) => {
-    const source = asObject(item);
-    if (typeof source.code !== "string" || typeof source.title !== "string") {
-      return [];
-    }
-    return [{ code: source.code, title: source.title }];
-  });
-}
-
-function catalogError(error: unknown): string {
-  if (error instanceof ApiError && error.detail) {
-    return error.detail;
   }
-  return errorMessage(error);
+  return undefined;
+}
+
+function isEmptyGroup(group: HTMLElement): boolean {
+  return group.children.length <= 1;
+}
+
+function stringValue(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

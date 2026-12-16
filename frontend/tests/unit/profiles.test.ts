@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { MESSAGES } from "../../src/lib/http";
 import { createProfilesView } from "../../src/profiles";
 import {
   bodyOf,
@@ -13,215 +14,379 @@ import {
 
 function summary(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    id: "dating/profile_1",
+    id: "profile_1",
+    canonical_id: "profile_1",
+    legacy_id: "dating/profile_1",
     category: "dating",
     name: "profile_1",
     language: "ru",
     language_label: "Русский",
     niche: "dating",
+    theme: "dating",
     title: "Знакомства",
     summary: "Профиль для знакомств",
-    width: 544,
-    height: 960,
-    audio: true,
+    cards: 2,
     profile_type: "shorts",
     method: "generation",
     pipeline: ["generation", "text", "assembly"],
+    width: 544,
+    height: 960,
+    audio: true,
     outputs: ["video"],
     stock: 8,
     target: 20,
     refill_at: 5,
     mode: "manual",
     trip_reason: null,
-    preview_url: "/api/v1/content/profiles/dating/profile_1/preview",
+    preview_url: "/api/v1/content/profiles/profile_1/preview",
     last_run: null,
     ...overrides,
   };
 }
 
-function detail(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+function check(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    ...summary(overrides),
-    production: [
-      {
-        producer: "vast",
-        type: "video",
-        checks: [
-          { name: "clef", stage: "source" },
-          { name: "mp4", stage: "final" },
-        ],
-      },
-    ],
-    settings: {
-      video: {
-        width: 544,
-        height: 960,
-        frames: 121,
-        frames_jitter: 0,
-        fps: 25,
-        renderer: "default",
-        image: "video-gen:test",
-        audio_tracks: 3,
-      },
-      rent: {
-        gpu: "RTX 4090",
-        max_cost: 0.35,
-        disk_space: 80,
-        gpu_ram: 30,
-        inet_down: 500,
-        inet_up_cost: 0.004,
-        inet_down_cost: 0.004,
-      },
-      text: {
-        font: "arialbd.ttf",
-        negative_prompt: null,
-        cfg: null,
-        style: { font_size: 0.06, text_color: "#000000" },
-      },
-      delivery: { title_mode: "generated", title: null, hashtags: [] },
-    },
+    id: "mp4",
+    name: "MP4",
+    description: "Файл читается",
+    kind: "check",
+    stage: "final",
+    flow: "qa_flow",
+    producer: "qa",
+    mode: "auto",
+    active: true,
+    rules: ["Длительность не меньше нормы"],
+    thresholds: { min_kib: 100 },
+    prompts: ["mp4_prompt"],
+    prompt_links: ["qa:mp4"],
+    rubric_links: [],
+    ...overrides,
   };
 }
 
-function prompts(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+function stage(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: "generation",
+    block: "generation",
+    step: "generation",
+    name: "Генерация видео",
+    description: "Сборка ролика",
+    kind: "stage",
+    producer: "vast",
+    producers: ["vast"],
+    flow: "generate_flow",
+    producer_flow: "producer_flow",
+    flows: ["generate_flow"],
+    engine: "comfy",
+    mode: "auto",
+    default_mode: "manual",
+    schedule: "6h",
+    cron: "0 */6 * * *",
+    timezone: "Europe/Berlin",
+    schedule_status: "known",
+    active: true,
+    prefect_deployment: "generation-deploy",
+    entrypoint: "generate.py",
+    rules: ["Без повторов сцен"],
+    thresholds: { max_errors: 3 },
+    prompts: ["video_prompt"],
+    prompt_links: ["prompt:video"],
+    rubric_links: ["rubric:video"],
+    settings: { max_videos: 5 },
+    producer_metadata: {
+      id: "vast",
+      name: "Vast producer",
+      description: "Арендует GPU",
+      rules: ["Один сервер за раз"],
+      prompts: ["video_prompt"],
+    },
+    checks: [check()],
+    ...overrides,
+  };
+}
+
+function settingsFixture(): Record<string, unknown> {
+  return {
+    video: {
+      width: 544,
+      height: 960,
+      frames: 121,
+      frames_jitter: 0,
+      fps: 25,
+      renderer: "default",
+      image: "video-gen:test",
+      audio_tracks: 3,
+    },
+    rent: {
+      gpu: "RTX 4090",
+      max_cost: 0.35,
+      disk_space: 80,
+      gpu_ram: 30,
+      inet_down: 500,
+      inet_up_cost: 0.004,
+      inet_down_cost: 0.004,
+    },
+    text: {
+      font: "arialbd.ttf",
+      negative_prompt: null,
+      cfg: null,
+      style: { font_size: 0.06, text_color: "#000000" },
+    },
+    delivery: { title_mode: "generated", title: null, hashtags: [] },
+  };
+}
+
+function detailFor(
+  summaryOverrides: Record<string, unknown> = {},
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    ...summary(summaryOverrides),
+    stages: [stage()],
+    pipeline_stages: [],
+    production: [{ producer: "vast", type: "video", checks: [{ name: "mp4", stage: "final" }] }],
+    settings: settingsFixture(),
+    ...overrides,
+  };
+}
+
+function libraryPrompts(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     template: { filename: "prompt_template.txt", text: "Сцена: {age}" },
     cards: [
       {
         id: "c01",
-        values: {
-          id: "c01",
-          age: 30,
-          hair_color_text: "dark brown",
-          place: "cafe",
-          season: "summer",
-          pose_text: "standing",
-        },
+        values: { id: "c01", age: 30 },
         prompt: "Женщина 30 лет",
         overridden: false,
       },
     ],
     photo: { filename: "text_prompt.txt", text: "Голос: спокойный" },
+    roles: {
+      text: {
+        role: "text",
+        count: 2,
+        rotation: "round_robin",
+        next: "c02",
+        message: null,
+        cards: [
+          {
+            id: "c01",
+            title: "Карточка 1",
+            description: "Первая",
+            body: "Текст первой карточки",
+          },
+          {
+            id: "c02",
+            title: "Карточка 2",
+            description: "Вторая",
+            body: "Текст второй карточки",
+          },
+        ],
+      },
+      video: {
+        role: "video",
+        count: 1,
+        rotation: "fixed",
+        next: null,
+        message: null,
+        cards: [{ id: "v01", title: "Видео 1", description: "", body: "Видео промпт" }],
+      },
+      image: {
+        role: "image",
+        count: 0,
+        rotation: "none",
+        next: null,
+        message: "Роль image пуста",
+        cards: [],
+      },
+      qa: {
+        role: "qa",
+        count: 1,
+        rotation: "none",
+        next: null,
+        message: null,
+        cards: [{ id: "q01", title: "QA 1", description: "", body: "QA промпт" }],
+      },
+    },
+    modifiers: [{ id: "jade", title: "Jade", description: "Стиль", body: "Негативный промпт" }],
     ...overrides,
   };
 }
 
-interface RouteOverride {
-  detail?: unknown;
-  prompts?: unknown;
-  detailStatus?: number;
-  promptsStatus?: number;
+interface RouteFailure {
+  status: number;
+  body: unknown;
 }
 
-interface HandlerOverrides {
-  detail?: unknown;
-  prompts?: unknown;
-  profiles?: unknown[];
+interface HandlerConfig {
+  profiles?: Record<string, unknown>[];
   total?: number;
-  routes?: Record<string, RouteOverride>;
+  languages?: Array<{ code: string; label: string }>;
+  niches?: string[];
+  catalogError?: RouteFailure;
+  details?: Record<string, unknown>;
+  detailErrors?: Record<string, RouteFailure>;
+  prompts?: unknown;
+  promptsByProfile?: Record<string, unknown>;
+  promptsErrors?: Record<string, RouteFailure>;
+  detailDefault?: unknown;
 }
 
-function handler(overrides: HandlerOverrides = {}): FetchHandler {
+function profileHandler(config: HandlerConfig = {}): FetchHandler {
+  const profiles = config.profiles ?? [summary()];
+  const languages = config.languages ?? [
+    { code: "de", label: "Немецкий" },
+    { code: "ru", label: "Русский" },
+  ];
+  const niches = config.niches ?? ["dating", "psychology"];
+
+  function resolveProfile(id: string): Record<string, unknown> | null {
+    const decoded = decodeURIComponent(id);
+    return (
+      profiles.find(
+        (item) =>
+          item.id === decoded ||
+          item.canonical_id === decoded ||
+          item.legacy_id === decoded ||
+          `${String(item.category)}/${String(item.name)}` === decoded,
+      ) ?? null
+    );
+  }
+
   return (input, init) => {
-    const url = String(input);
-    const path = url.split("?")[0] ?? url;
+    const url = new URL(String(input), "http://localhost");
+    const path = url.pathname;
     const method = init?.method ?? "GET";
+
     if (path === "/api/v1/content/profiles" && method === "GET") {
-      return jsonResponse({
-        profiles: overrides.profiles ?? [summary()],
-        languages: [
-          { code: "de", label: "Немецкий" },
-          { code: "ru", label: "Русский" },
-        ],
-        niches: ["dating", "general"],
-        total: overrides.total ?? (overrides.profiles ?? [summary()]).length,
-      });
-    }
-    if (path === "/api/v1/content/profiles/dating/profile_1" && method === "GET") {
-      return jsonResponse(overrides.detail ?? detail());
-    }
-    if (path === "/api/v1/content/profiles/dating/profile_1/prompts" && method === "GET") {
-      return jsonResponse(overrides.prompts ?? prompts());
-    }
-    if (path.startsWith("/api/v1/content/profiles/") && method === "GET") {
-      const parts = path.slice("/api/v1/content/profiles/".length).split("/");
-      if (parts.length === 2 || (parts.length === 3 && parts[2] === "prompts")) {
-        const category = decodeURIComponent(parts[0] ?? "");
-        const name = decodeURIComponent(parts[1] ?? "");
-        const route = overrides.routes?.[`${category}/${name}`];
-        if (route) {
-          const isPrompts = parts.length === 3;
-          const status = (isPrompts ? route.promptsStatus : route.detailStatus) ?? 200;
-          const body = isPrompts ? route.prompts : route.detail;
-          if (status !== 200) {
-            return jsonResponse(body ?? { detail: "profile not found" }, status);
-          }
-          return jsonResponse(body ?? (isPrompts ? prompts() : detail()));
-        }
+      if (config.catalogError) {
+        return jsonResponse(config.catalogError.body, config.catalogError.status);
       }
-    }
-    if (url.endsWith("/prompts/template") && method === "PUT") {
-      return jsonResponse({ filename: "prompt_template.txt", text: bodyOf(init).text });
-    }
-    if (url.endsWith("/prompts/cards/c01") && method === "PUT") {
-      const text = String(bodyOf(init).text ?? "");
-      const overridden = text.trim() !== "";
+      const language = url.searchParams.get("language");
+      const niche = url.searchParams.get("niche");
+      const profileType = url.searchParams.get("profile_type");
+      const methodFilter = url.searchParams.get("method");
+      const filtered = profiles.filter(
+        (item) =>
+          (language === null || item.language === language) &&
+          (niche === null || item.niche === niche) &&
+          (profileType === null || item.profile_type === profileType) &&
+          (methodFilter === null || item.method === methodFilter),
+      );
       return jsonResponse({
-        id: "c01",
-        prompt: overridden ? text : "Женщина 30 лет",
-        overridden,
+        profiles: filtered,
+        languages,
+        niches,
+        total: config.total ?? filtered.length,
       });
     }
-    if (url.endsWith("/prompts/text") && method === "PUT") {
-      return jsonResponse({ filename: "text_prompt.txt", text: bodyOf(init).text });
+
+    if (path.startsWith("/api/v1/content/profiles/") && method === "GET") {
+      const rest = path
+        .slice("/api/v1/content/profiles/".length)
+        .split("/")
+        .map(decodeURIComponent);
+      const isPrompts = rest.at(-1) === "prompts";
+      const id = (isPrompts ? rest.slice(0, -1) : rest).join("/");
+      const found = resolveProfile(id);
+      const canonical = typeof found?.id === "string" ? found.id : id;
+
+      if (isPrompts) {
+        const failure = config.promptsErrors?.[canonical] ?? config.promptsErrors?.[id];
+        if (failure) {
+          return jsonResponse(failure.body, failure.status);
+        }
+        return jsonResponse(
+          config.promptsByProfile?.[canonical] ?? config.prompts ?? libraryPrompts(),
+        );
+      }
+
+      const failure = config.detailErrors?.[canonical] ?? config.detailErrors?.[id];
+      if (failure) {
+        return jsonResponse(failure.body, failure.status);
+      }
+      if (config.details?.[canonical] !== undefined) {
+        return jsonResponse(config.details[canonical]);
+      }
+      if (config.details?.[id] !== undefined) {
+        return jsonResponse(config.details[id]);
+      }
+      if (config.detailDefault !== undefined) {
+        return jsonResponse(config.detailDefault);
+      }
+      if (found) {
+        return jsonResponse(detailFor(found));
+      }
+      return jsonResponse({ detail: "profile not found" }, 404);
     }
-    if (path === "/api/v1/production/profiles/dating/profile_1/mode" && method === "PUT") {
+
+    if (
+      path.startsWith("/api/v1/production/profiles/") &&
+      path.endsWith("/mode") &&
+      method === "PUT"
+    ) {
+      const id = decodeURIComponent(
+        path.slice("/api/v1/production/profiles/".length, -"/mode".length),
+      );
       return jsonResponse({
         steps: [
           {
-            profile_id: "dating/profile_1",
+            profile_id: id,
             step: "generation",
             mode: String(bodyOf(init).mode ?? "manual"),
           },
         ],
       });
     }
-    throw new Error(`unexpected ${method} ${url}`);
+
+    if (
+      path.startsWith("/api/v1/production/profiles/") &&
+      path.endsWith("/reset") &&
+      method === "POST"
+    ) {
+      const id = decodeURIComponent(
+        path.slice("/api/v1/production/profiles/".length, -"/reset".length),
+      );
+      return jsonResponse({
+        steps: [{ profile_id: id, step: "generation", mode: "auto", trip_reason: null }],
+      });
+    }
+
+    throw new Error(`unexpected ${method} ${url.pathname}${url.search}`);
   };
 }
 
-async function loadView(): Promise<ReturnType<typeof createProfilesView>> {
+async function loadView(
+  config: HandlerConfig = {},
+): Promise<ReturnType<typeof createProfilesView>> {
+  mockFetch(profileHandler(config));
   const view = createProfilesView();
   await view.load();
   return view;
 }
 
-async function openProfile(): Promise<ReturnType<typeof createProfilesView>> {
-  const view = await loadView();
-  const button = gear();
-  button.focus();
-  button.click();
-  await flush();
-  await flush();
-  return view;
-}
-
-function gear(): HTMLButtonElement {
-  const found = node("profiles-list").querySelector<HTMLButtonElement>(".profile-open");
-  if (!found) {
-    throw new Error("gear button missing");
-  }
-  return found;
-}
-
-function gearFor(id: string): HTMLButtonElement {
+function openButton(id: string): HTMLButtonElement {
   const found = node("profiles-list").querySelector<HTMLButtonElement>(
     `.profile-open[aria-label="Открыть профиль ${id}"]`,
   );
   if (!found) {
-    throw new Error(`gear button missing for ${id}`);
+    throw new Error(`profile open button missing for ${id}`);
   }
   return found;
+}
+
+async function openDetail(
+  config: HandlerConfig = {},
+  id = "profile_1",
+): Promise<ReturnType<typeof createProfilesView>> {
+  mockFetch(profileHandler(config));
+  const view = createProfilesView();
+  await view.load();
+  openButton(id).click();
+  await flush();
+  await flush();
+  return view;
 }
 
 function previewImage(): HTMLImageElement {
@@ -230,97 +395,6 @@ function previewImage(): HTMLImageElement {
 
 function lightboxImage(): HTMLImageElement {
   return node<HTMLImageElement>("profile-lightbox-image");
-}
-
-function dispatchPreviewLoad(): void {
-  previewImage().dispatchEvent(new Event("load"));
-}
-
-function dispatchPreviewError(): void {
-  previewImage().dispatchEvent(new Event("error"));
-}
-
-async function openProfileById(id: string): Promise<void> {
-  gearFor(id).click();
-  await flush();
-  await flush();
-}
-
-interface TwoProfilesOptions {
-  psychologyDetailStatus?: number;
-  psychologyDetail?: unknown;
-  psychologyPromptsStatus?: number;
-}
-
-function twoProfilesHandler(options: TwoProfilesOptions = {}): FetchHandler {
-  const datingSummary = summary();
-  const psychologySummary = summary({
-    id: "psychology/profile_9",
-    category: "psychology",
-    name: "profile_9",
-    niche: "psychology",
-    preview_url: "/api/v1/content/profiles/psychology/profile_9/preview",
-  });
-  const psychologyDetail = detail({
-    id: "psychology/profile_9",
-    category: "psychology",
-    name: "profile_9",
-    niche: "psychology",
-    preview_url: "/api/v1/content/profiles/psychology/profile_9/preview",
-  });
-  const detailFailed =
-    options.psychologyDetailStatus !== undefined && options.psychologyDetailStatus !== 200;
-  return handler({
-    profiles: [datingSummary, psychologySummary],
-    routes: {
-      "psychology/profile_9": {
-        detail: detailFailed
-          ? (options.psychologyDetail ?? { detail: "profile not found" })
-          : (options.psychologyDetail ?? psychologyDetail),
-        prompts: prompts(),
-        detailStatus: options.psychologyDetailStatus,
-        promptsStatus: options.psychologyPromptsStatus,
-      },
-    },
-  });
-}
-
-function refillButton(): HTMLButtonElement {
-  const found = node("profiles-list").querySelector<HTMLButtonElement>(".profile-refill");
-  if (!found) {
-    throw new Error("refill button missing");
-  }
-  return found;
-}
-
-function templateTextarea(): HTMLTextAreaElement {
-  const found = node("profile-video").querySelector<HTMLTextAreaElement>(".prompt-text");
-  if (!found) {
-    throw new Error("template textarea missing");
-  }
-  return found;
-}
-
-function cardBlock(): HTMLElement {
-  const found = node("profile-video").querySelector<HTMLElement>(".prompt-card");
-  if (!found) {
-    throw new Error("card block missing");
-  }
-  return found;
-}
-
-function cardTextarea(): HTMLTextAreaElement {
-  const found = cardBlock().querySelector<HTMLTextAreaElement>(".prompt-text");
-  if (!found) {
-    throw new Error("card textarea missing");
-  }
-  return found;
-}
-
-function chipTexts(container: HTMLElement): string[] {
-  return Array.from(container.querySelectorAll<HTMLElement>(".pipeline-chip"), (chip) => {
-    return chip.textContent ?? "";
-  });
 }
 
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
@@ -340,615 +414,774 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("createProfilesView", () => {
-  it("renders rows without previews and with source flags and counters", async () => {
-    mockFetch(handler());
+describe("profiles catalog", () => {
+  it("renders labeled cards grouped by type without a pile of badges", async () => {
+    const posts = summary({
+      id: "profile_2",
+      canonical_id: "profile_2",
+      legacy_id: "psychology/profile_2",
+      category: "psychology",
+      name: "profile_2",
+      niche: "psychology",
+      theme: "psychology",
+      title: "Психология",
+      profile_type: "posts",
+      method: "programmatic",
+      pipeline: ["generation", "text", "assembly"],
+      outputs: ["photo"],
+      preview_url: "/api/v1/content/profiles/profile_2/preview",
+    });
+    await loadView({
+      profiles: [summary(), posts],
+      details: {
+        profile_1: detailFor(),
+        profile_2: detailFor(
+          {
+            ...posts,
+          },
+          {
+            stages: [
+              stage({
+                id: "post_assembly",
+                name: "Сборка поста",
+                checks: [],
+                prompt_links: ["prompt:post"],
+              }),
+            ],
+            production: [],
+          },
+        ),
+      },
+    });
 
-    await loadView();
-
-    const row = node("profiles-list").querySelector(".profile-row");
+    expect(node("profiles-shorts-group").hidden).toBe(false);
+    expect(node("profiles-posts-group").hidden).toBe(false);
+    const row = node("profiles-shorts").querySelector(".profile-row");
     expect(row).not.toBeNull();
-    expect(row?.textContent).toContain("dating/profile_1");
-    const badges = row?.querySelectorAll(".profile-row-badges .badge") ?? [];
-    expect(Array.from(badges, (badge) => badge.textContent)).toEqual([
-      "шортсы",
-      "генерация",
-      "Русский",
-      "dating",
-    ]);
+    expect(row?.querySelector(".profile-card-kicker")?.textContent).toBe("Профиль 1");
     expect(row?.querySelector(".profile-title")?.textContent).toBe("Знакомства");
-    expect(row?.querySelector(".profile-summary")?.textContent).toBe("Профиль для знакомств");
-    expect(row?.textContent).toContain("музыка");
-    expect(row?.textContent).toContain("544×960");
-    expect(row?.querySelector<HTMLElement>(".profile-counts")?.title).toBe("Видео");
-    expect(row?.textContent).not.toContain("фото");
-    expect(row?.textContent).toContain("8 / 20");
-    expect(row?.querySelector(".profile-preview")).toBeNull();
-    expect(refillButton().getAttribute("aria-label")).toBe("Включить авто dating/profile_1");
-    expect(gear().getAttribute("aria-label")).toBe("Открыть профиль dating/profile_1");
+    expect(row?.querySelector(".profile-card-type")?.textContent).toBe("Шортсы");
+    expect(row?.querySelector(".badge")).toBeNull();
+
+    const fields = Array.from(row?.querySelectorAll(".profile-field") ?? [], (field) => [
+      field.querySelector("dt")?.textContent,
+      field.querySelector("dd")?.textContent,
+    ]);
+    expect(fields).toEqual([
+      ["Способ", "Генерация"],
+      ["Язык", "Русский"],
+      ["Тематика", "dating"],
+      ["Аудио", "да"],
+    ]);
+
+    const sections = Array.from(row?.querySelectorAll(".profile-card-section") ?? [], (section) => [
+      section.querySelector("h4")?.textContent,
+      section.querySelector(".profile-card-section-value")?.textContent,
+    ]);
+    expect(sections).toEqual([
+      ["Промпты", "prompt:video, video_prompt"],
+      ["Проверки", "MP4"],
+      ["Пайплайн", "Генерация видео"],
+    ]);
+    expect(row?.querySelector(".profile-counts")?.textContent).toBe("8 / 20");
+
+    const postsRow = node("profiles-posts").querySelector(".profile-row");
+    expect(postsRow?.querySelector(".profile-card-kicker")?.textContent).toBe("Профиль 2");
+    expect(postsRow?.querySelector(".profile-title")?.textContent).toBe("Психология");
+    expect(postsRow?.querySelector(".profile-card-type")?.textContent).toBe("Посты");
+    expect(postsRow?.textContent).toContain("Программная");
+    expect(postsRow?.querySelector(".profile-card-section-value")?.textContent).toBe(
+      "prompt:post, video_prompt",
+    );
   });
 
-  it("fills the filter selects from the response and shows the visible and total counts", async () => {
-    mockFetch(handler({ total: 5 }));
+  it("searches by title and profile number without another API call", async () => {
+    const profiles = [
+      summary(),
+      summary({
+        id: "profile_2",
+        canonical_id: "profile_2",
+        legacy_id: "psychology/profile_2",
+        category: "psychology",
+        name: "profile_2",
+        niche: "psychology",
+        title: "Психология",
+        summary: "Профиль о мышлении",
+        profile_type: "posts",
+        outputs: ["photo"],
+      }),
+      summary({
+        id: "profile_3",
+        canonical_id: "profile_3",
+        legacy_id: "travel/profile_3",
+        category: "travel",
+        name: "profile_3",
+        niche: "travel",
+        title: "Путешествия",
+      }),
+    ];
+    const fetched = mockFetch(profileHandler({ profiles }));
+    const view = createProfilesView();
+    await view.load();
+    const callsAfterLoad = fetched.calls().length;
+    const search = node<HTMLInputElement>("profiles-search");
 
-    await loadView();
+    search.value = "психолог";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(node("profiles-shorts").children.length).toBe(0);
+    expect(node("profiles-posts").children.length).toBe(1);
+    expect(node("profiles-posts").textContent).toContain("Психология");
+    expect(node("profiles-count").textContent).toBe("1 из 3");
 
+    search.value = "Профиль 3";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(node("profiles-shorts").children.length).toBe(1);
+    expect(node("profiles-shorts").textContent).toContain("Профиль 3");
+    expect(node("profiles-count").textContent).toBe("1 из 3");
+
+    search.value = "нет такого";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(node("profiles-list").hidden).toBe(true);
+    expect(node("profiles-empty").hidden).toBe(false);
+    expect(node("profiles-empty").textContent).toBe("Ничего не найдено.");
+    expect(fetched.calls().length).toBe(callsAfterLoad);
+  });
+
+  it("sends all four filters as backend query params from the collapsible panel", async () => {
+    const profiles = [
+      summary(),
+      summary({
+        id: "profile_2",
+        canonical_id: "profile_2",
+        legacy_id: "psychology/profile_2",
+        category: "psychology",
+        name: "profile_2",
+        language: "de",
+        language_label: "Немецкий",
+        niche: "psychology",
+        theme: "psychology",
+        title: "Psychologie",
+        profile_type: "posts",
+        method: "programmatic",
+        outputs: ["photo"],
+      }),
+    ];
+    const fetched = mockFetch(profileHandler({ profiles }));
+    const view = createProfilesView();
+    await view.load();
+
+    const filters = node<HTMLDetailsElement>("profiles-filters");
+    expect(filters.open).toBe(false);
+    const type = node<HTMLSelectElement>("profiles-type-filter");
+    const method = node<HTMLSelectElement>("profiles-method-filter");
     const language = node<HTMLSelectElement>("profiles-language-filter");
-    expect(Array.from(language.options, (option) => option.value)).toEqual(["", "de", "ru"]);
+    const niche = node<HTMLSelectElement>("profiles-niche-filter");
+    expect(Array.from(type.options, (option) => option.value)).toEqual(["", "shorts", "posts"]);
+    expect(Array.from(method.options, (option) => option.value)).toEqual([
+      "",
+      "generation",
+      "programmatic",
+      "uniqueization",
+    ]);
     expect(Array.from(language.options, (option) => option.textContent)).toEqual([
       "Все языки",
       "Немецкий",
       "Русский",
     ]);
-    const niche = node<HTMLSelectElement>("profiles-niche-filter");
-    expect(Array.from(niche.options, (option) => option.value)).toEqual(["", "dating", "general"]);
     expect(Array.from(niche.options, (option) => option.textContent)).toEqual([
       "Все тематики",
       "dating",
-      "general",
+      "psychology",
     ]);
-    expect(node("profiles-count").textContent).toBe("1 из 5");
-  });
 
-  it("requests the list with the selected language and niche together", async () => {
-    const fetched = mockFetch(handler());
-    await loadView();
-    const language = node<HTMLSelectElement>("profiles-language-filter");
-    const niche = node<HTMLSelectElement>("profiles-niche-filter");
+    function lastListUrl(): string {
+      return (
+        fetched
+          .calls()
+          .filter((call) => call.url.startsWith("/api/v1/content/profiles?"))
+          .at(-1)?.url ?? ""
+      );
+    }
 
     language.value = "de";
     language.dispatchEvent(new Event("change", { bubbles: true }));
     await flush();
+    expect(lastListUrl()).toBe("/api/v1/content/profiles?language=de");
 
-    expect(fetched.calls().at(-1)?.url).toBe("/api/v1/content/profiles?language=de");
-    expect(language.value).toBe("de");
+    type.value = "posts";
+    type.dispatchEvent(new Event("change", { bubbles: true }));
+    await flush();
+    expect(lastListUrl()).toBe("/api/v1/content/profiles?language=de&profile_type=posts");
 
-    niche.value = "dating";
+    method.value = "programmatic";
+    method.dispatchEvent(new Event("change", { bubbles: true }));
+    await flush();
+    expect(lastListUrl()).toBe(
+      "/api/v1/content/profiles?language=de&profile_type=posts&method=programmatic",
+    );
+
+    niche.value = "psychology";
     niche.dispatchEvent(new Event("change", { bubbles: true }));
     await flush();
-
-    expect(fetched.calls().at(-1)?.url).toBe("/api/v1/content/profiles?language=de&niche=dating");
-    expect(language.value).toBe("de");
-    expect(niche.value).toBe("dating");
-  });
-
-  it("disables the filters while a filtered request runs and shows an empty result", async () => {
-    const pending = deferred<Response>();
-    let calls = 0;
-    mockFetch((input, init) => {
-      if (String(input).startsWith("/api/v1/content/profiles")) {
-        calls += 1;
-        if (calls > 1) {
-          return pending.promise;
-        }
-      }
-      return handler()(input, init);
-    });
-    await loadView();
-    const language = node<HTMLSelectElement>("profiles-language-filter");
-    const niche = node<HTMLSelectElement>("profiles-niche-filter");
-
-    language.value = "de";
-    language.dispatchEvent(new Event("change", { bubbles: true }));
-    await flush();
-
-    expect(language.disabled).toBe(true);
-    expect(niche.disabled).toBe(true);
-
-    pending.resolve(
-      jsonResponse({
-        profiles: [],
-        languages: [
-          { code: "de", label: "Немецкий" },
-          { code: "ru", label: "Русский" },
-        ],
-        niches: ["dating", "general"],
-        total: 2,
-      }),
+    expect(lastListUrl()).toBe(
+      "/api/v1/content/profiles?language=de&niche=psychology&profile_type=posts&method=programmatic",
     );
-    await flush();
-
-    expect(language.disabled).toBe(false);
-    expect(niche.disabled).toBe(false);
-    expect(node("profiles-count").textContent).toBe("0 из 2");
-    expect(node("profiles-list").hidden).toBe(true);
-    expect(node("profiles-empty").hidden).toBe(false);
-  });
-
-  it("drops a filter that disappeared from the response and reloads without it", async () => {
-    const fetched = mockFetch((input, init) => {
-      if (String(input) === "/api/v1/content/profiles?language=de") {
-        return jsonResponse({
-          profiles: [],
-          languages: [{ code: "ru", label: "Русский" }],
-          niches: ["dating"],
-          total: 1,
-        });
-      }
-      return handler()(input, init);
-    });
-    await loadView();
-    const language = node<HTMLSelectElement>("profiles-language-filter");
-
-    language.value = "de";
-    language.dispatchEvent(new Event("change", { bubbles: true }));
-    await flush();
-
-    expect(fetched.calls().map((call) => call.url)).toEqual([
-      "/api/v1/content/profiles",
-      "/api/v1/content/profiles?language=de",
-      "/api/v1/content/profiles",
-    ]);
-    expect(language.value).toBe("");
+    expect(node("profiles-shorts").children.length).toBe(0);
+    expect(node("profiles-posts").textContent).toContain("Psychologie");
     expect(node("profiles-count").textContent).toBe("1 из 1");
   });
 
-  it("shows «Без названия» and no summary block for empty profile text", async () => {
-    mockFetch(handler({ profiles: [summary({ title: null, summary: null })] }));
+  it("shows empty states for an empty catalog and for a filter with no rows", async () => {
+    mockFetch(
+      profileHandler({
+        profiles: [],
+        total: 0,
+        details: {},
+      }),
+    );
+    const emptyView = createProfilesView();
+    await emptyView.load();
+    expect(node("profiles-list").hidden).toBe(true);
+    expect(node("profiles-empty").textContent).toBe("Профилей пока нет.");
+    expect(node("profiles-count").textContent).toBe("0 из 0");
 
-    await loadView();
-
-    const row = node("profiles-list").querySelector(".profile-row");
-    expect(row?.querySelector(".profile-title")?.textContent).toBe("Без названия");
-    expect(row?.querySelector(".profile-summary")).toBeNull();
+    resetPage();
+    const filteredFetched = mockFetch(profileHandler({ profiles: [summary()], total: 2 }));
+    const view = createProfilesView();
+    await view.load();
+    const language = node<HTMLSelectElement>("profiles-language-filter");
+    language.value = "de";
+    language.dispatchEvent(new Event("change", { bubbles: true }));
+    await flush();
+    const last = filteredFetched.calls().at(-1)?.url ?? "";
+    expect(last).toContain("language=de");
+    expect(node("profiles-list").hidden).toBe(true);
+    expect(node("profiles-empty").textContent).toBe("Профилей по фильтру нет.");
+    expect(node("profiles-count").textContent).toBe("0 из 2");
   });
 
-  it("switches the profile mode from the list, disables the button while saving and reports the result", async () => {
+  it("shows a catalog loading error without stale group headings", async () => {
+    mockFetch(
+      profileHandler({
+        catalogError: { status: 500, body: { detail: "profiles unavailable" } },
+      }),
+    );
+    const view = createProfilesView();
+
+    await view.load();
+
+    expect(node("profiles-message").hidden).toBe(false);
+    expect(node("profiles-message").textContent).toBe("profiles unavailable");
+    expect(node("profiles-list").hidden).toBe(true);
+    expect(node("profiles-shorts-group").hidden).toBe(true);
+    expect(node("profiles-posts-group").hidden).toBe(true);
+    expect(node("profiles-empty").hidden).toBe(true);
+  });
+
+  it("toggles the profile mode from the card and reports save state", async () => {
     const pending = deferred<Response>();
+    const base = profileHandler({ details: { profile_1: detailFor() } });
     const fetched = mockFetch((input, init) => {
       if (init?.method === "PUT") {
         return pending.promise;
       }
-      return handler()(input, init);
+      return base(input, init);
     });
+    const view = createProfilesView();
+    await view.load();
+    const refill = node("profiles-list").querySelector<HTMLButtonElement>(".profile-refill");
+    if (!refill) {
+      throw new Error("refill missing");
+    }
+    expect(refill.getAttribute("aria-label")).toBe("Включить авто profile_1");
 
-    await loadView();
-    refillButton().click();
+    refill.click();
     await flush();
 
     const put = fetched.calls().find((call) => call.init?.method === "PUT");
-    expect(put?.url).toBe("/api/v1/production/profiles/dating/profile_1/mode");
+    expect(put?.url).toBe("/api/v1/production/profiles/profile_1/mode");
     expect(bodyOf(put?.init)).toEqual({ mode: "auto" });
-    expect(refillButton().disabled).toBe(true);
+    expect(refill.disabled).toBe(true);
 
-    pending.resolve(jsonResponse({ steps: [{ mode: "auto" }] }));
-    await flush();
-
-    expect(refillButton().disabled).toBe(false);
-    expect(refillButton().getAttribute("aria-label")).toBe("Поставить на паузу dating/profile_1");
-  });
-
-  it("keeps a refill error visible inline", async () => {
-    mockFetch((input, init) =>
-      init?.method === "PUT"
-        ? jsonResponse({ detail: "настройки недоступны" }, 500)
-        : handler()(input, init),
+    pending.resolve(
+      jsonResponse({ steps: [{ profile_id: "profile_1", step: "generation", mode: "auto" }] }),
     );
-
-    await loadView();
-    refillButton().click();
     await flush();
 
-    const status = node("profiles-list").querySelector<HTMLElement>(".profile-row-status");
-    expect(status?.textContent).toBe("настройки недоступны");
-    expect(status?.classList.contains("is-error")).toBe(true);
-    expect(refillButton().disabled).toBe(false);
+    expect(refill.disabled).toBe(false);
+    expect(refill.getAttribute("aria-label")).toBe("Поставить на паузу profile_1");
+    expect(refill.closest(".profile-row")?.textContent).toContain("Сохранено.");
   });
+});
 
-  it("opens the detail with meta, output tabs and the recipe chips", async () => {
-    mockFetch(handler());
-
-    await openProfile();
+describe("profile detail", () => {
+  it("opens the detail with header and switches between overview, prompts and pipeline tabs", async () => {
+    const fetched = mockFetch(profileHandler({ details: { profile_1: detailFor() } }));
+    const view = createProfilesView();
+    await view.load();
+    openButton("profile_1").click();
+    await flush();
+    await flush();
 
     expect(node("profiles-list-view").hidden).toBe(true);
     expect(node("profile-view").hidden).toBe(false);
-    expect(node("profile-view-title").textContent).toBe("dating/profile_1");
+    expect(node("profile-view-title").textContent).toBe("Профиль 1");
     expect(node("profile-view-name").textContent).toBe("Знакомства");
-    expect(node<HTMLElement>("profile-view-name").hidden).toBe(false);
-    expect(node("profile-view-summary").textContent).toBe("Профиль для знакомств");
-    expect(node<HTMLElement>("profile-view-summary").hidden).toBe(false);
-    expect(node("profile-view-meta").textContent).toBe(
-      "шортсы · генерация · Русский · dating · 544×960 · видео",
-    );
-    expect(node("profile-tab-shorts").textContent).toBe("Шортсы · 8");
-    expect(node<HTMLElement>("profile-tab-posts").hidden).toBe(true);
-    expect(node("profile-tab-settings").textContent).toBe("Настройки");
-    expect(node("profile-panel-shorts").hidden).toBe(false);
-    expect(chipTexts(node("profile-video"))).toEqual([
-      "vast",
-      "проверка кадров",
-      "текст + музыка",
-      "проверка mp4",
-      "сток",
+    expect(node("profile-view-type").textContent).toBe("Шортсы");
+    expect(node("profile-view-stock").textContent).toBe("Остаток стока: 8 / 20");
+    expect(node("profile-view-meta").textContent).toContain("profile_1");
+    expect(node("profile-view-meta").textContent).toContain("dating/profile_1");
+
+    const overview = node<HTMLButtonElement>("profile-tab-overview");
+    const prompts = node<HTMLButtonElement>("profile-tab-prompts");
+    const pipeline = node<HTMLButtonElement>("profile-tab-pipeline");
+    expect([overview.textContent, prompts.textContent, pipeline.textContent]).toEqual([
+      "Обзор",
+      "Промпты",
+      "Пайплайн и проверки",
     ]);
-    expect(cardBlock().querySelector(".prompt-card-values")?.textContent).toBe(
-      "возраст: 30 · волосы: dark brown · место: cafe · сезон: summer · pose_text=standing",
-    );
+    expect(overview.getAttribute("aria-selected")).toBe("true");
+    expect(node("profile-panel-overview").hidden).toBe(false);
+    expect(node("profile-panel-prompts").hidden).toBe(true);
+    expect(node("profile-panel-pipeline").hidden).toBe(true);
+
+    prompts.click();
+    expect(prompts.getAttribute("aria-selected")).toBe("true");
+    expect(node("profile-panel-overview").hidden).toBe(true);
+    expect(node("profile-panel-prompts").hidden).toBe(false);
+    expect(node("profile-panel-pipeline").hidden).toBe(true);
+
+    pipeline.click();
+    expect(pipeline.getAttribute("aria-selected")).toBe("true");
+    expect(node("profile-panel-prompts").hidden).toBe(true);
+    expect(node("profile-panel-pipeline").hidden).toBe(false);
+
+    const urls = fetched.calls().map((call) => call.url);
+    expect(urls).toContain("/api/v1/content/profiles/profile_1/prompts");
+    expect(urls).toContain("/api/v1/content/profiles/profile_1");
   });
 
-  it("shows only the internal steps present in the pipeline", async () => {
-    mockFetch(
-      handler({
-        detail: {
-          ...detail(),
-          pipeline: ["generation", "assembly"],
+  it("switches detail tabs with arrow, Home and End keys and moves focus", async () => {
+    await openDetail({ details: { profile_1: detailFor() } });
+    const overview = node<HTMLButtonElement>("profile-tab-overview");
+    const prompts = node<HTMLButtonElement>("profile-tab-prompts");
+    const pipeline = node<HTMLButtonElement>("profile-tab-pipeline");
+
+    overview.focus();
+    overview.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    expect(prompts.getAttribute("aria-selected")).toBe("true");
+    expect(prompts.tabIndex).toBe(0);
+    expect(overview.tabIndex).toBe(-1);
+    expect(document.activeElement).toBe(prompts);
+    expect(node("profile-panel-prompts").hidden).toBe(false);
+    expect(node("profile-panel-overview").hidden).toBe(true);
+
+    prompts.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    expect(pipeline.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(pipeline);
+    expect(node("profile-panel-pipeline").hidden).toBe(false);
+
+    pipeline.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    expect(overview.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(overview);
+    expect(node("profile-panel-overview").hidden).toBe(false);
+
+    pipeline.focus();
+    pipeline.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+    expect(overview.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(overview);
+
+    overview.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    expect(pipeline.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(pipeline);
+  });
+
+  it("renders the overview, posts format and settings from the API detail", async () => {
+    const posts = summary({
+      id: "profile_2",
+      canonical_id: "profile_2",
+      legacy_id: "psychology/profile_2",
+      category: "psychology",
+      name: "profile_2",
+      niche: "psychology",
+      title: "Психология",
+      summary: "Посты о мышлении",
+      profile_type: "posts",
+      method: "programmatic",
+      outputs: ["photo"],
+      stock: 3,
+      target: 10,
+      mode: "auto",
+      preview_url: "/api/v1/content/profiles/profile_2/preview",
+    });
+    await openDetail(
+      {
+        profiles: [summary(), posts],
+        details: {
+          profile_1: detailFor(),
+          profile_2: detailFor(posts, {
+            stages: [
+              stage({ id: "post", name: "Сборка поста", flow: "post_flow", producer: "card" }),
+            ],
+          }),
         },
+      },
+      "profile_2",
+    );
+
+    expect(node("profile-view-title").textContent).toBe("Профиль 2");
+    expect(node("profile-overview-description").textContent).toBe("Посты о мышлении");
+    expect(node("profile-overview-pipeline").textContent).toContain("Сборка поста");
+    expect(node("profile-overview-pipeline").textContent).toContain("post_flow");
+    const params = node("profile-overview-params");
+    expect(params.textContent).toContain("Тип (profile_type)");
+    expect(params.textContent).toContain("Посты");
+    expect(params.textContent).toContain("Способ (method)");
+    expect(params.textContent).toContain("Программная");
+    expect(params.textContent).toContain("Язык (language)");
+    expect(params.textContent).toContain("Русский");
+    expect(params.textContent).toContain("Авто (auto)");
+    expect(params.textContent).toContain("RTX 4090");
+    expect(params.textContent).toContain("generated");
+
+    const format = node("profile-overview-format");
+    expect(format.hidden).toBe(false);
+    expect(format.textContent).toContain("обложка + подпись");
+    expect(format.textContent).toContain("только картинка");
+    expect(format.textContent).toContain("текст отдельно");
+  });
+
+  it("hides the posts format section for shorts", async () => {
+    await openDetail({ details: { profile_1: detailFor() } });
+    expect(node("profile-overview-format").hidden).toBe(true);
+    expect(
+      node("profile-overview-format").closest(".overview-section")?.hasAttribute("hidden"),
+    ).toBe(true);
+  });
+
+  it("shows the YouTube Kit copy block only when the API provides a link", async () => {
+    const linked = detailFor(
+      {
+        id: "profile_2",
+        canonical_id: "profile_2",
+        legacy_id: "dating/profile_2",
+        name: "profile_2",
+        title: "Ссылка",
+        preview_url: "/api/v1/content/profiles/profile_2/preview",
+      },
+      { youtube_kit: { link: "https://kit.example/card/profile_2" } },
+    );
+    mockFetch(
+      profileHandler({
+        profiles: [
+          summary(),
+          summary({
+            id: "profile_2",
+            canonical_id: "profile_2",
+            legacy_id: "dating/profile_2",
+            name: "profile_2",
+            title: "Ссылка",
+            preview_url: "/api/v1/content/profiles/profile_2/preview",
+          }),
+        ],
+        details: { profile_1: detailFor(), profile_2: linked },
       }),
     );
+    const view = createProfilesView();
+    await view.load();
 
-    await openProfile();
+    openButton("profile_1").click();
+    await flush();
+    await flush();
+    expect(node("profile-kit").hidden).toBe(true);
+    expect(node("profile-kit").textContent).toBe("");
 
-    expect(chipTexts(node("profile-video"))).toEqual([
-      "vast",
-      "проверка кадров",
-      "музыка",
-      "проверка mp4",
-      "сток",
-    ]);
-  });
-
-  it("shows unknown checks and producers without inventing internal steps", async () => {
-    mockFetch(
-      handler({
-        detail: {
-          ...detail(),
-          production: [
-            {
-              producer: "custom",
-              type: "video",
-              checks: [{ name: "custom-check", stage: "source" }],
-            },
-          ],
-        },
-      }),
-    );
-
-    await openProfile();
-
-    expect(chipTexts(node("profile-video"))).toEqual(["custom", "custom-check", "сток"]);
-  });
-
-  it("switches the profile mode from the header and syncs the list row", async () => {
-    const fetched = mockFetch(handler());
-    await openProfile();
-    const button = node<HTMLButtonElement>("profile-view-refill");
-
-    expect(button.getAttribute("aria-label")).toBe("Включить авто dating/profile_1");
-    button.click();
+    const writeText = vi.fn<(text: string) => Promise<void>>(() => Promise.resolve());
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    view.close();
+    openButton("profile_2").click();
+    await flush();
     await flush();
 
-    const put = fetched.calls().find((call) => call.init?.method === "PUT");
-    expect(put?.url).toBe("/api/v1/production/profiles/dating/profile_1/mode");
-    expect(bodyOf(put?.init)).toEqual({ mode: "auto" });
-    expect(node<HTMLButtonElement>("profile-view-refill").getAttribute("aria-label")).toBe(
-      "Поставить на паузу dating/profile_1",
-    );
-    expect(node("profiles-list").querySelector(".profile-refill")?.getAttribute("aria-label")).toBe(
-      "Поставить на паузу dating/profile_1",
-    );
+    expect(node("profile-kit").hidden).toBe(false);
+    expect(node("profile-kit-url").textContent).toBe("https://kit.example/card/profile_2");
+    const copy = node<HTMLButtonElement>("profile-kit-copy");
+    copy.click();
+    await flush();
+    expect(writeText).toHaveBeenCalledWith("https://kit.example/card/profile_2");
+    expect(node("profile-kit-status").textContent).toBe("Скопировано.");
   });
 
-  it("shows the trip reason and returns every pipeline step to auto", async () => {
-    const fetched = mockFetch((input, init) => {
-      if (init?.method === "POST") {
-        return jsonResponse({
-          steps: ["generation", "text", "assembly"].map((step) => ({
-            profile_id: "dating/profile_1",
-            step,
-            mode: "auto",
-            target: 20,
-            refill_at: 5,
-            limit: 1,
-            error_streak: 0,
-            idle_ticks: 0,
-            tripped_at: null,
-            trip_reason: null,
-            last_success_at: null,
-          })),
-        });
-      }
-      return handler({ detail: detail({ trip_reason: "ошибок подряд: 3 (порог 3)" }) })(
-        input,
-        init,
-      );
-    });
-    await openProfile();
+  it("toggles the detail mode and resets the guard", async () => {
+    const guarded = detailFor({ mode: "manual", trip_reason: "Слишком много ошибок" });
+    const fetched = mockFetch(profileHandler({ details: { profile_1: guarded } }));
+    const view = createProfilesView();
+    await view.load();
+    openButton("profile_1").click();
+    await flush();
+    await flush();
 
-    expect(node<HTMLElement>("profile-trip").hidden).toBe(false);
-    expect(node("profile-trip-reason").textContent).toBe("ошибок подряд: 3 (порог 3)");
+    const refill = node<HTMLButtonElement>("profile-view-refill");
+    expect(refill.textContent).toBe("Пауза");
+    expect(refill.getAttribute("aria-label")).toBe("Включить авто profile_1");
+    expect(node("profile-trip").hidden).toBe(false);
+    expect(node("profile-trip-reason").textContent).toBe("Слишком много ошибок");
+
+    refill.click();
+    await flush();
+    const put = fetched.calls().find((call) => call.init?.method === "PUT");
+    expect(put?.url).toBe("/api/v1/production/profiles/profile_1/mode");
+    expect(bodyOf(put?.init)).toEqual({ mode: "auto" });
+    expect(refill.textContent).toBe("Авто");
+    expect(refill.getAttribute("aria-label")).toBe("Поставить на паузу profile_1");
 
     node<HTMLButtonElement>("profile-trip-reset").click();
     await flush();
-
     const reset = fetched.calls().find((call) => call.init?.method === "POST");
-    expect(reset?.url).toBe("/api/v1/production/profiles/dating/profile_1/reset");
-    expect(node<HTMLElement>("profile-trip").hidden).toBe(true);
-    expect(node("profile-settings-composition").textContent).toContain("Авто");
+    expect(reset?.url).toBe("/api/v1/production/profiles/profile_1/reset");
+    expect(node("profile-trip").hidden).toBe(true);
   });
 
-  it("autosaves the template after 500 ms", async () => {
-    vi.useFakeTimers();
-    const fetched = mockFetch(handler());
-    await openProfile();
-
-    const textarea = templateTextarea();
-    textarea.value = "Новый шаблон";
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
-    await vi.advanceTimersByTimeAsync(499);
-    expect(fetched.calls().some((call) => call.init?.method === "PUT")).toBe(false);
-
-    await vi.advanceTimersByTimeAsync(1);
-    await flush();
-
-    const put = fetched.calls().find((call) => call.url.endsWith("/prompts/template"));
-    expect(put?.init?.method).toBe("PUT");
-    expect(bodyOf(put?.init)).toEqual({ text: "Новый шаблон" });
-    expect(node("profile-video").querySelector(".prompt-status")?.textContent).toBe("Сохранено.");
-  });
-
-  it("saves a card override and resets it when the text is cleared", async () => {
-    vi.useFakeTimers();
-    const fetched = mockFetch(handler());
-    await openProfile();
-
-    const textarea = cardTextarea();
-    textarea.value = "Мой промт";
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
-    await vi.advanceTimersByTimeAsync(500);
-    await flush();
-
-    const override = fetched.calls().find((call) => call.url.endsWith("/prompts/cards/c01"));
-    expect(bodyOf(override?.init)).toEqual({ text: "Мой промт" });
-    expect(cardBlock().textContent).toContain("Свой промт");
-
-    textarea.value = "   ";
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
-    await vi.advanceTimersByTimeAsync(500);
-    await flush();
-
-    const reset = fetched
-      .calls()
-      .filter((call) => call.url.endsWith("/prompts/cards/c01"))
-      .at(-1);
-    expect(bodyOf(reset?.init)).toEqual({ text: "   " });
-    expect(textarea.value).toBe("Женщина 30 лет");
-    expect(cardBlock().textContent).toContain("Из шаблона");
-  });
-
-  it("saves the text prompt from the video tab", async () => {
-    vi.useFakeTimers();
-    const fetched = mockFetch(handler());
-    await openProfile();
-
-    const textarea = node("profile-video").querySelector<HTMLTextAreaElement>(
-      ".prompt-photo .prompt-text",
-    );
-    expect(textarea?.value).toBe("Голос: спокойный");
-
-    if (!textarea) {
-      throw new Error("text textarea missing");
-    }
-    textarea.value = "Новый голос";
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
-    await vi.advanceTimersByTimeAsync(500);
-    await flush();
-
-    const put = fetched.calls().find((call) => call.url.endsWith("/prompts/text"));
-    expect(bodyOf(put?.init)).toEqual({ text: "Новый голос" });
-  });
-
-  it("shows that a profile without a text prompt has no editor", async () => {
-    mockFetch(handler({ prompts: prompts({ photo: null }) }));
-
-    await openProfile();
-
-    expect(node("profile-video").textContent).toContain("Промтов нет.");
-    expect(node("profile-video").querySelector(".prompt-photo textarea")).toBeNull();
-  });
-
-  it("renders the composition and settings read-only", async () => {
-    const fetched = mockFetch(handler());
-    await openProfile();
-    node<HTMLButtonElement>("profile-tab-settings").click();
-
-    expect(node("profile-settings-composition").textContent).toContain("шортсы");
-    expect(node("profile-settings-composition").textContent).toContain("генерация");
-    expect(node("profile-settings-composition").textContent).toContain(
-      "генерация → текст → сборка",
-    );
-    expect(node("profile-settings-composition").textContent).toContain("8");
-    expect(node("profile-settings-composition").textContent).toContain("20");
-    expect(node("profile-settings-composition").textContent).toContain("Пауза");
-    expect(node("profile-settings-video").textContent).toContain("Ширина");
-    expect(node("profile-settings-video").textContent).toContain("544");
-    expect(node("profile-settings-rent").textContent).toContain("RTX 4090");
-    expect(node("profile-settings-text").textContent).toContain("arialbd.ttf");
-    expect(node("profile-settings-delivery").textContent).toContain("generated");
-    expect(node("profile-panel-settings").querySelectorAll("input, select, textarea")).toHaveLength(
-      0,
-    );
-    expect(fetched.calls().some((call) => call.init?.method === "PATCH")).toBe(false);
-  });
-
-  it("shows cards in the photo tab of a posts profile", async () => {
+  it("shows the profile missing error for an unknown profile", async () => {
     mockFetch(
-      handler({
-        detail: detail({
-          profile_type: "posts",
-          method: "programmatic",
-          pipeline: ["generation", "text", "assembly"],
-          outputs: ["photo"],
-          production: [
-            {
-              producer: "card",
-              type: "photo",
-              checks: [{ name: "image", stage: "final" }],
-            },
-          ],
-        }),
+      profileHandler({
+        profiles: [],
+        detailErrors: { profile_999: { status: 404, body: { detail: "profile not found" } } },
       }),
     );
+    const view = createProfilesView();
+    await view.load();
 
-    await openProfile();
+    await view.open("profile_999");
 
-    expect(node("profile-tab-shorts").hidden).toBe(true);
-    expect(node<HTMLButtonElement>("profile-tab-posts").getAttribute("aria-pressed")).toBe("true");
-    expect(node("profile-panel-shorts").hidden).toBe(true);
-    expect(node("profile-panel-posts").hidden).toBe(false);
-    expect(node("profile-photo").querySelector(".prompt-card")).not.toBeNull();
+    expect(node("profile-view").hidden).toBe(false);
+    expect(node("profile-view-title").textContent).toBe("profile_999");
+    expect(node("profile-view-message").hidden).toBe(false);
+    expect(node("profile-view-message").textContent).toBe(MESSAGES.profileMissing);
+    expect(node("profile-view-message").textContent).not.toBe(MESSAGES.archiveGone);
+    expect(node("profile-tabs").hidden).toBe(true);
   });
+});
 
-  it("opens the lightbox, closes it on Escape and restores focus", async () => {
-    mockFetch(handler());
-    await openProfile();
-    dispatchPreviewLoad();
+describe("profile prompts", () => {
+  it("renders read-only roles, rotation, card switching and copy", async () => {
+    await openDetail({ details: { profile_1: detailFor() } });
+    node<HTMLButtonElement>("profile-tab-prompts").click();
+    const container = node("profile-prompts");
 
-    const preview = node<HTMLButtonElement>("profile-preview");
-    preview.click();
+    expect(container.querySelectorAll("textarea")).toHaveLength(0);
+    expect(container.querySelectorAll("input")).toHaveLength(0);
+    expect(container.textContent).toContain("Текст");
+    expect(container.textContent).toContain("Ротация: по кругу");
+    expect(container.textContent).toContain("Следующая: c02");
+    expect(container.textContent).toContain("Роль image пуста");
+    expect(container.textContent).toContain("Jade");
+    expect(container.textContent).toContain("Негативный промпт");
+    expect(container.textContent).not.toContain("Сцена: {age}");
 
-    const dialog = node<HTMLDialogElement>("profile-lightbox");
-    expect(dialog.open).toBe(true);
-    expect(lightboxImage().getAttribute("src")).toBe(
-      "/api/v1/content/profiles/dating/profile_1/preview",
+    const textRole = container.querySelector<HTMLElement>('[data-role="text"]');
+    expect(textRole).not.toBeNull();
+    const buttons = Array.from(
+      textRole?.querySelectorAll<HTMLButtonElement>(".prompt-card-option") ?? [],
     );
+    expect(buttons.map((button) => button.textContent)).toEqual(["Карточка 1", "Карточка 2"]);
+    expect(textRole?.querySelector(".prompt-body")?.textContent).toBe("Текст первой карточки");
+    expect(buttons[0]?.getAttribute("aria-pressed")).toBe("true");
 
-    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    buttons[1]?.click();
+    expect(buttons[1]?.getAttribute("aria-pressed")).toBe("true");
+    expect(buttons[0]?.getAttribute("aria-pressed")).toBe("false");
+    expect(textRole?.querySelector(".prompt-body")?.textContent).toBe("Текст второй карточки");
 
-    expect(dialog.open).toBe(false);
-    expect(document.activeElement).toBe(preview);
+    const writeText = vi.fn<(text: string) => Promise<void>>(() => Promise.resolve());
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    textRole?.querySelector<HTMLButtonElement>(".copy-button")?.click();
+    await flush();
+    expect(writeText).toHaveBeenCalledWith("Текст второй карточки");
+    expect(textRole?.querySelector(".copy-status")?.textContent).toBe("Скопировано.");
   });
 
-  it("closes the lightbox from the close button and the backdrop", async () => {
-    mockFetch(handler());
-    await openProfile();
-    dispatchPreviewLoad();
-    const preview = node<HTMLButtonElement>("profile-preview");
-    const dialog = node<HTMLDialogElement>("profile-lightbox");
+  it("falls back to legacy prompt files read-only when roles are empty", async () => {
+    await openDetail({
+      details: { profile_1: detailFor() },
+      prompts: libraryPrompts({ roles: {}, modifiers: [] }),
+    });
+    node<HTMLButtonElement>("profile-tab-prompts").click();
+    const container = node("profile-prompts");
+    expect(container.querySelectorAll("textarea")).toHaveLength(0);
+    expect(container.textContent).toContain("prompt_template.txt");
+    expect(container.textContent).toContain("Сцена: {age}");
+    expect(container.textContent).toContain("Женщина 30 лет");
+    expect(container.textContent).toContain("Голос: спокойный");
+  });
 
-    preview.click();
+  it("shows a prompts loading error without losing the detail", async () => {
+    await openDetail({
+      details: { profile_1: detailFor() },
+      promptsErrors: { profile_1: { status: 500, body: { detail: "prompt read failed" } } },
+    });
+    node<HTMLButtonElement>("profile-tab-prompts").click();
+    expect(node("profile-prompts-message").hidden).toBe(false);
+    expect(node("profile-prompts-message").textContent).toBe("prompt read failed");
+    expect(node("profile-prompts").children).toHaveLength(0);
+    expect(node("profile-view-title").textContent).toBe("Профиль 1");
+  });
+});
+
+describe("profile pipeline", () => {
+  it("renders stages and checks from the API including an unknown new check", async () => {
+    const customDetail = detailFor(
+      {},
+      {
+        stages: [
+          stage({
+            id: "audio_master",
+            block: "audio_master",
+            step: "audio",
+            name: "Аудиомастеринг",
+            description: "Новый этап из API",
+            flow: "audio_master_flow",
+            producer: "audio_producer",
+            producers: ["audio_producer"],
+            mode: "auto",
+            rules: ["Сохранить громкость"],
+            prompts: ["audio_prompt"],
+            prompt_links: ["prompt:audio"],
+            settings: { bitrate: 192 },
+            producer_metadata: {
+              id: "audio_producer",
+              name: "Audio Producer",
+              description: "Мастеринг звука",
+              rules: ["Без клиппинга"],
+              prompts: ["audio_prompt"],
+            },
+            checks: [
+              check(),
+              check({
+                id: "face_gate_v2",
+                name: "Новая проверка лица",
+                description: "Проверяет лицо на кадре",
+                rules: ["Одно лицо в кадре"],
+                thresholds: { min_score: 0.8 },
+                prompt_links: ["qa:face"],
+                questions: { q1: "Есть ли лицо?" },
+                floors: { main: 80 },
+                pass_score: 85,
+                future_extra: { enabled: true },
+              }),
+            ],
+          }),
+        ],
+      },
+    );
+    await openDetail({ details: { profile_1: customDetail } });
+    node<HTMLButtonElement>("profile-tab-pipeline").click();
+    const container = node("profile-pipeline");
+
+    const stageArticle = container.querySelector<HTMLElement>('[data-stage-id="audio_master"]');
+    expect(stageArticle).not.toBeNull();
+    expect(stageArticle?.textContent).toContain("Аудиомастеринг");
+    expect(stageArticle?.textContent).toContain("Новый этап из API");
+    expect(stageArticle?.textContent).toContain("audio_master_flow");
+    expect(stageArticle?.textContent).toContain("audio_producer");
+    expect(stageArticle?.textContent).toContain("Авто (auto)");
+    expect(stageArticle?.textContent).toContain("Сохранить громкость");
+    expect(stageArticle?.textContent).toContain("prompt:audio");
+    expect(stageArticle?.textContent).toContain("bitrate");
+    expect(stageArticle?.textContent).toContain("Audio Producer — Мастеринг звука");
+    expect(stageArticle?.textContent).toContain("Без клиппинга");
+    expect(stageArticle?.textContent).toContain("MP4");
+    expect(stageArticle?.textContent).toContain("Длительность не меньше нормы");
+
+    const checkNode = stageArticle?.querySelector<HTMLDetailsElement>(
+      '[data-check-id="face_gate_v2"]',
+    );
+    expect(checkNode).not.toBeNull();
+    expect(checkNode?.open).toBe(true);
+    expect(checkNode?.querySelector(".pipeline-check-name")?.textContent).toBe(
+      "Новая проверка лица",
+    );
+    expect(checkNode?.textContent).toContain("Проверяет лицо на кадре");
+    expect(checkNode?.textContent).toContain("Одно лицо в кадре");
+    expect(checkNode?.textContent).toContain("min_score");
+    expect(checkNode?.textContent).toContain("0.8");
+    expect(checkNode?.textContent).toContain("questions");
+    expect(checkNode?.textContent).toContain("Есть ли лицо?");
+    expect(checkNode?.textContent).toContain("floors");
+    expect(checkNode?.textContent).toContain("pass_score");
+    expect(checkNode?.textContent).toContain("85");
+    expect(checkNode?.textContent).toContain("future_extra");
+  });
+});
+
+describe("profile preview and navigation", () => {
+  it("shows only the current profile preview, opens the lightbox and clears on missing preview", async () => {
+    const second = summary({
+      id: "profile_2",
+      canonical_id: "profile_2",
+      legacy_id: "dating/profile_2",
+      name: "profile_2",
+      title: "Без превью",
+      preview_url: "",
+    });
+    const secondDetail = detailFor(second, { preview_url: "" });
+    mockFetch(
+      profileHandler({
+        profiles: [summary(), second],
+        details: { profile_1: detailFor(), profile_2: secondDetail },
+      }),
+    );
+    const view = createProfilesView();
+    await view.load();
+
+    openButton("profile_1").click();
+    await flush();
+    await flush();
+    const image = previewImage();
+    expect(image.getAttribute("src")).toBe("/api/v1/content/profiles/profile_1/preview");
+    expect(node<HTMLButtonElement>("profile-preview").disabled).toBe(true);
+    image.dispatchEvent(new Event("load"));
+    expect(node<HTMLButtonElement>("profile-preview").disabled).toBe(false);
+    expect(image.hidden).toBe(false);
+    expect(node("profile-preview-fallback").hidden).toBe(true);
+
+    node<HTMLButtonElement>("profile-preview").click();
+    expect(node("profile-lightbox").hasAttribute("open")).toBe(true);
+    expect(lightboxImage().getAttribute("src")).toBe("/api/v1/content/profiles/profile_1/preview");
     node<HTMLButtonElement>("profile-lightbox-close").click();
-    expect(dialog.open).toBe(false);
-
-    preview.click();
-    dialog.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    expect(dialog.open).toBe(false);
-  });
-
-  it("shows a preview only after load and ignores stale events after navigation", async () => {
-    mockFetch(twoProfilesHandler());
-    await openProfile();
-
-    const preview = node<HTMLButtonElement>("profile-preview");
-    const image = previewImage();
-    const fallback = node("profile-preview-fallback");
-    const dialog = node<HTMLDialogElement>("profile-lightbox");
-    expect(image.hidden).toBe(true);
-    expect(image.getAttribute("src")).toBe("/api/v1/content/profiles/dating/profile_1/preview");
-    expect(preview.disabled).toBe(true);
-    preview.click();
-    expect(dialog.open).toBe(false);
+    expect(node("profile-lightbox").hasAttribute("open")).toBe(false);
 
     node<HTMLButtonElement>("profile-back").click();
-    expect(image.hidden).toBe(true);
+    openButton("profile_2").click();
+    await flush();
+    await flush();
     expect(image.hasAttribute("src")).toBe(false);
-    expect(lightboxImage().hasAttribute("src")).toBe(false);
-    expect(preview.disabled).toBe(true);
-    dispatchPreviewLoad();
-    dispatchPreviewError();
     expect(image.hidden).toBe(true);
-    expect(image.hasAttribute("src")).toBe(false);
-    expect(fallback.hidden).toBe(false);
-
-    await openProfileById("psychology/profile_9");
-    expect(node("profile-view-title").textContent).toBe("psychology/profile_9");
-    expect(image.hidden).toBe(true);
-    expect(image.getAttribute("src")).toBe("/api/v1/content/profiles/psychology/profile_9/preview");
-    expect(preview.disabled).toBe(true);
-    preview.click();
-    expect(dialog.open).toBe(false);
-
-    dispatchPreviewLoad();
-    expect(image.hidden).toBe(false);
-    expect(fallback.hidden).toBe(true);
-    expect(preview.disabled).toBe(false);
-    expect(image.alt).toBe("Превью профиля psychology/profile_9");
-    dispatchPreviewError();
-    expect(image.hidden).toBe(false);
-
-    preview.click();
-    expect(dialog.open).toBe(true);
-    expect(lightboxImage().getAttribute("src")).toBe(
-      "/api/v1/content/profiles/psychology/profile_9/preview",
-    );
-  });
-
-  it("hides the previous frame and clears the lightbox before the next preview loads", async () => {
-    mockFetch(twoProfilesHandler());
-    await openProfile();
-    dispatchPreviewLoad();
-    expect(previewImage().hidden).toBe(false);
-    node<HTMLButtonElement>("profile-preview").click();
-    expect(node<HTMLDialogElement>("profile-lightbox").open).toBe(true);
-
-    await openProfileById("psychology/profile_9");
-
-    const image = previewImage();
-    expect(image.hidden).toBe(true);
-    expect(image.getAttribute("src")).toBe("/api/v1/content/profiles/psychology/profile_9/preview");
-    expect(lightboxImage().hasAttribute("src")).toBe(false);
-    expect(node<HTMLDialogElement>("profile-lightbox").open).toBe(false);
+    expect(node("profile-preview-fallback").hidden).toBe(false);
+    expect(node("profile-preview-fallback").textContent).toBe("Нет превью");
     expect(node<HTMLButtonElement>("profile-preview").disabled).toBe(true);
   });
 
-  it("shows the fallback and blocks the lightbox when the preview fails", async () => {
-    mockFetch(handler());
-    await openProfile();
+  it("reports a broken preview and restores focus on back", async () => {
+    const fetched = mockFetch(profileHandler({ details: { profile_1: detailFor() } }));
+    const view = createProfilesView();
+    await view.load();
+    const trigger = openButton("profile_1");
+    trigger.focus();
+    trigger.click();
+    await flush();
+    await flush();
 
-    dispatchPreviewError();
-
-    const image = previewImage();
-    const preview = node<HTMLButtonElement>("profile-preview");
-    const fallback = node("profile-preview-fallback");
-    expect(image.hidden).toBe(true);
-    expect(image.hasAttribute("src")).toBe(false);
-    expect(fallback.hidden).toBe(false);
-    expect(fallback.textContent).toBe("Нет превью");
-    expect(preview.disabled).toBe(true);
-    preview.click();
-    expect(node<HTMLDialogElement>("profile-lightbox").open).toBe(false);
-  });
-
-  it("clears the previous frame and lightbox when the next detail request fails", async () => {
-    mockFetch(twoProfilesHandler({ psychologyDetailStatus: 404 }));
-    await openProfile();
-    dispatchPreviewLoad();
-    expect(previewImage().hidden).toBe(false);
-    node<HTMLButtonElement>("profile-preview").click();
-    expect(node<HTMLDialogElement>("profile-lightbox").open).toBe(true);
-
-    await openProfileById("psychology/profile_9");
-
-    const image = previewImage();
-    expect(node("profile-view-message").textContent).toBe("Профиль не найден.");
-    expect(node("profile-view-message").textContent).not.toBe("Архив уже удалён.");
-    expect(image.hidden).toBe(true);
-    expect(image.hasAttribute("src")).toBe(false);
-    expect(lightboxImage().hasAttribute("src")).toBe(false);
-    expect(node<HTMLDialogElement>("profile-lightbox").open).toBe(false);
+    previewImage().dispatchEvent(new Event("error"));
+    expect(previewImage().hidden).toBe(true);
+    expect(previewImage().hasAttribute("src")).toBe(false);
+    expect(node("profile-preview-fallback").hidden).toBe(false);
     expect(node<HTMLButtonElement>("profile-preview").disabled).toBe(true);
-    node<HTMLButtonElement>("profile-preview").click();
-    expect(node<HTMLDialogElement>("profile-lightbox").open).toBe(false);
-  });
-
-  it("returns from the profile view to the list and restores the gear focus", async () => {
-    mockFetch(handler());
-    await openProfile();
-    const trigger = gear();
 
     node<HTMLButtonElement>("profile-back").click();
-
     expect(node("profile-view").hidden).toBe(true);
     expect(node("profiles-list-view").hidden).toBe(false);
     expect(document.activeElement).toBe(trigger);
+    expect(fetched.calls().some((call) => call.url.includes("/preview"))).toBe(false);
   });
 });

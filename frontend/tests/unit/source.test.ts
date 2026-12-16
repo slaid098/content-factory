@@ -9,6 +9,13 @@ import { describe, expect, it } from "vitest";
 const SOURCE = fileURLToPath(new URL("../../src", import.meta.url));
 const PAGE = fileURLToPath(new URL("../../index.html", import.meta.url));
 const STYLES = text(join(SOURCE, "styles.css"));
+const ALLOWED_EXTERNAL_URLS = new Set(["http://www.w3.org/2000/svg"]);
+
+function unexpectedExternalUrls(source: string): string[] {
+  return (source.match(/https?:\/\/[^\s"'`<>)]*/g) ?? []).filter(
+    (url) => !ALLOWED_EXTERNAL_URLS.has(url),
+  );
+}
 
 function files(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -111,7 +118,30 @@ describe("source invariants", () => {
       for (const needle of forbidden) {
         expect(source, `${relativeName(path)}: ${needle}`).not.toContain(needle);
       }
-      expect(source, `${relativeName(path)}: external URL`).not.toMatch(/https?:\/\//);
+      expect(unexpectedExternalUrls(source), `${relativeName(path)}: external URL`).toEqual([]);
+    }
+  });
+
+  it("allowlists only the SVG namespace and still catches real external URLs", () => {
+    expect(unexpectedExternalUrls('const namespace = "http://www.w3.org/2000/svg";')).toEqual([]);
+    expect(unexpectedExternalUrls('const api = "https://example.com/api";')).toEqual([
+      "https://example.com/api",
+    ]);
+    expect(unexpectedExternalUrls("http://www.w3.org/2000/svg.evil.test")).toEqual([
+      "http://www.w3.org/2000/svg.evil.test",
+    ]);
+  });
+
+  it("keeps the UI generic and drops the queries section", () => {
+    const pages = [...sourceFiles(), PAGE];
+    expect(sourceFiles().map(relativeName)).not.toContain("queries.ts");
+    for (const path of pages) {
+      const source = text(path);
+      const name = path === PAGE ? "index.html" : relativeName(path);
+      expect(source, name).not.toContain("/content/queries");
+      expect(source, name).not.toContain("tab-queries");
+      expect(source, name).not.toContain("panel-queries");
+      expect(source, name).not.toMatch(/["'`](?:dating|psychology)\/profile_/);
     }
   });
 });
@@ -134,7 +164,10 @@ describe("design system styles", () => {
       ".stat-card",
       ".segmented-option",
       ".archive-table",
-      ".query-table",
+      ".profile-preview-box",
+      ".pipeline-stage",
+      ".prompt-body",
+      ".settings-overview",
     ];
 
     expect(STYLES).toContain("@layer components");
