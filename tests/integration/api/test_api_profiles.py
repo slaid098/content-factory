@@ -163,6 +163,10 @@ def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path)
         "audio": True,
         "profile_type": "shorts",
         "method": "generation",
+        "content_id": {
+            "max_similarity": None,
+            "max_copy_similarity": None,
+        },
         "pipeline": ["generation", "text", "assembly"],
         "stock": 1,
         "target": 20,
