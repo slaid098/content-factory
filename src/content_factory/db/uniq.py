@@ -346,7 +346,14 @@ def _resume_claim(
     attempt_root: Path,
 ) -> UniqClaim | None:
     """Start the next attempt of an expired or retried claim."""
-    attempt = claim.attempt + 1
+    if _source_exhausted(
+        connection,
+        profile_id=claim.profile_id,
+        source_path=claim.source_path,
+        source_sha256=claim.source_sha256,
+    ):
+        return None
+    attempt = min(claim.attempt + 1, 3)
     attempt_dir = _attempt_dir(attempt_root, attempt)
     try:
         changed = connection.execute(
@@ -669,6 +676,13 @@ def _resumable(
             continue
         if not _source_version_available(connection, claim):
             continue
+        if _source_exhausted(
+            connection,
+            profile_id=profile_id,
+            source_path=claim.source_path,
+            source_sha256=claim.source_sha256,
+        ):
+            continue
         return claim
     return None
 
@@ -692,6 +706,13 @@ def _new_source(
     cursor = get_uniq_cursor(connection, language, profile_id)
     for source in _candidates(connection, language, profile_id, cursor):
         if source.path in exclude_sources:
+            continue
+        if _source_exhausted(
+            connection,
+            profile_id=profile_id,
+            source_path=source.path,
+            source_sha256=source.sha256,
+        ):
             continue
         copy_index = source.use_count + 1
         existing = read_claim(connection, profile_id, source.path, copy_index)
@@ -782,9 +803,54 @@ def _candidates(
 ) -> Sequence[SourceItem]:
     """Return sources after *cursor*, wrapping once to the beginning."""
     sources = list_next_sources(connection, language, profile_id, cursor, _SCAN_LIMIT)
-    if sources or cursor is None:
-        return sources
-    return list_next_sources(connection, language, profile_id, None, _SCAN_LIMIT)
+    if not sources and cursor is not None:
+        sources = list_next_sources(connection, language, profile_id, None, _SCAN_LIMIT)
+    return [
+        source
+        for source in sources
+        if not _source_exhausted(
+            connection,
+            profile_id=profile_id,
+            source_path=source.path,
+            source_sha256=source.sha256,
+        )
+    ]
+
+
+def _source_exhausted(
+    connection: Connection,
+    *,
+    profile_id: str,
+    source_path: str,
+    source_sha256: str,
+) -> bool:
+    """Return whether a source version reached its limit or failed terminally.
+
+    A source is exhausted after three QC-passed copies of the same profile and
+    source version. A terminal copy failure also stops the source in the uniq
+    layer: re-rendering the same defective copy would only repeat the incident.
+    Retry, failed-check and not_checked rows without a canary pass never count
+    as accepted copies.
+    """
+    if (
+        uniq_qc.count_passed(
+            connection,
+            profile_id=profile_id,
+            source_path=source_path,
+            source_sha256=source_sha256,
+        )
+        >= 3
+    ):
+        return True
+    row = connection.execute(
+        """
+        SELECT 1 FROM uniq_claims
+        WHERE profile_id = ? AND source_path = ? AND source_sha256 = ? AND status = ?
+        LIMIT 1
+        """,
+        (profile_id, source_path, source_sha256, FAILED),
+    ).fetchone()
+    return row is not None
 
 
 def _reset_reused_claim(
@@ -880,7 +946,7 @@ def _reuse_claim(
         return None
     if claim.status == RUNNING and claim.lease_until >= stamp:
         return None
-    attempt = claim.attempt + 1
+    attempt = min(claim.attempt + 1, 3)
     attempt_dir = _attempt_dir(attempt_root, attempt)
     if not _reset_reused_claim(
         connection,

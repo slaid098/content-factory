@@ -60,6 +60,7 @@ from content_factory.schemas.generator.uniqueizer import SourceCandidate
 from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings
 from content_factory.services.generator import postprocess
 from content_factory.services.generator import publish as generator_publish
+from content_factory.services.incidents import list_incidents
 from content_factory.services.production import uniq as uniq_production
 from content_factory.services.production import uniq_qc as uniq_qc_service
 from content_factory.services.steps import service
@@ -126,6 +127,8 @@ def _configure(
     *,
     scenario: str = "success",
     install: bool = True,
+    content_id: Path | None = None,
+    content_id_scenario: str = "checked",
 ) -> Path | None:
     """Point the process settings at an isolated data directory and engine."""
     monkeypatch.setenv("CONTENT_FACTORY_DATA_DIR", str(data_dir))
@@ -134,6 +137,13 @@ def _configure(
     monkeypatch.setenv("GENERATOR_UNIQ_SHADOW_DIR", str(data_dir / "shadow"))
     monkeypatch.setenv("GENERATOR_UNIQ_WORK_DIR", str(data_dir / "uniq-work"))
     monkeypatch.setenv("GENERATOR_UNIQ_TIMEOUT", "2")
+    if content_id is None:
+        content_id = uniq_fake.install_content_id(
+            data_dir / "fake-content-id.py",
+            content_id_scenario,
+        )
+    monkeypatch.setenv("GENERATOR_CONTENT_ID_EXECUTABLE", str(content_id))
+    monkeypatch.setenv("FAKE_CONTENT_ID_SCENARIO", content_id_scenario)
     if engine is None:
         monkeypatch.delenv("GENERATOR_UNIQ_EXECUTABLE", raising=False)
         get_settings.cache_clear()
@@ -264,9 +274,9 @@ def _outcome(result: str) -> dict[str, str]:
     return dict(part.split("=", 1) for part in result.split() if "=" in part)
 
 
-def _run_qc(profile: str = _PROFILE) -> str:
+def _run_qc(profile: str = _PROFILE, *, allow_unchecked: bool = False) -> str:
     """Run one manual QC tick for *profile*."""
-    return uniq_qc.fn(profile)
+    return uniq_qc.fn(profile, allow_unchecked_content_id=allow_unchecked)
 
 
 def _failed_item(data_dir: Path, *, profile_id: str = _PROFILE) -> None:
@@ -1752,3 +1762,267 @@ def test_next_tick_supersedes_a_retry_run_and_keeps_its_claim(
 
     assert second["status"] == "retry"
     assert second["run"] != run_id
+
+
+def _published_path(tmp_path: Path, run_id: str) -> Path:
+    """Return the published copy path of one rendered uniq run."""
+    return tmp_path / "uniq" / "ru" / _SLUG / run_id / "source" / f"{_SLUG}_{run_id}_001_uniq.mp4"
+
+
+def _qc_row(data_dir: Path, source_path: str, copy_index: int) -> Any:
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        return uniq_qc_store.read_qc(connection, _PROFILE, source_path, copy_index)
+    finally:
+        connection.close()
+
+
+def _attempt_rows(data_dir: Path, source_path: str, copy_index: int | None = None) -> Any:
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        return uniq_qc_store.list_attempts(connection, _PROFILE, source_path, copy_index)
+    finally:
+        connection.close()
+
+
+def test_qc_stub_is_retried_and_canary_flag_accepts_not_checked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    source = _seed_source(tmp_path)
+    relative = source.relative_to(tmp_path).as_posix()
+    _configure(
+        monkeypatch,
+        tmp_path,
+        tmp_path / "fake-engine.py",
+        content_id_scenario="stub",
+    )
+    outcome = _outcome(uniq_batch.fn(_PROFILE, 1))
+
+    assert "retried=1" in _run_qc()
+    qc = _qc_row(tmp_path, relative, 1)
+    assert qc is not None
+    assert qc.status == uniq_qc_store.RETRY
+    assert qc.content_id_status == "not_checked"
+    assert qc.content_id_reason == "content_id_engine_not_connected"
+    assert _attempt_rows(tmp_path, relative, 1) == []
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        item = generator_runs.list_items(connection, outcome["run"])[0]
+        still = uniq.read_claim(connection, _PROFILE, relative, 1)
+    finally:
+        connection.close()
+    assert item.status == generator_runs.QC_PENDING
+    assert still is not None and still.status == uniq.COMPLETED
+
+    assert _run_qc(allow_unchecked=True).startswith("qc:passed=1")
+    qc = _qc_row(tmp_path, relative, 1)
+    assert qc is not None
+    assert qc.status == uniq_qc_store.PASSED
+    assert qc.content_id_status == "not_checked"
+    attempts = _attempt_rows(tmp_path, relative, 1)
+    assert [(row.attempt, row.status) for row in attempts] == [(1, "not_checked")]
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        item = generator_runs.list_items(connection, outcome["run"])[0]
+        passed = uniq_qc_store.count_passed(
+            connection,
+            profile_id=_PROFILE,
+            source_path=relative,
+            source_sha256=hashlib.sha256(b"clip_01.mp4").hexdigest(),
+        )
+    finally:
+        connection.close()
+    assert item.status == generator_runs.TEXT_READY
+    assert passed == 1
+
+
+def test_qc_content_id_failure_is_transient_retry_without_attempt_or_incident(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR)
+    _set_step(tmp_path)
+    source = _seed_source(tmp_path)
+    relative = source.relative_to(tmp_path).as_posix()
+    _configure(
+        monkeypatch,
+        tmp_path,
+        tmp_path / "fake-engine.py",
+        content_id_scenario="exit",
+    )
+    outcome = _outcome(uniq_batch.fn(_PROFILE, 1))
+
+    assert "retried=1" in _run_qc()
+    qc = _qc_row(tmp_path, relative, 1)
+    assert qc is not None
+    assert qc.status == uniq_qc_store.RETRY
+    assert qc.content_id_status == "error"
+    assert qc.reason and "content-id" in qc.reason
+    assert _attempt_rows(tmp_path, relative, 1) == []
+    assert list_incidents(settings=get_settings()) == []
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        item = generator_runs.list_items(connection, outcome["run"])[0]
+        claim = uniq.read_claim(connection, _PROFILE, relative, 1)
+        state = get_state(connection, _PROFILE, StepName.UNIQ_QC)
+    finally:
+        connection.close()
+    assert item.status == generator_runs.QC_PENDING
+    assert claim is not None and claim.status == uniq.COMPLETED
+    assert state.tripped_at is None
+
+
+def test_qc_similarity_thresholds_and_sibling_max_then_terminal_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_uniq_profile(
+        tmp_path / PROFILES_DIR,
+        extra={"content_id": {"max_similarity": 0.5, "max_copy_similarity": 0.4}},
+    )
+    _set_step(tmp_path)
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        upsert_settings(
+            connection,
+            StepSettings(
+                profile_id=_PROFILE,
+                step=StepName.UNIQ_QC,
+                mode=StepMode.AUTO,
+                target=0,
+                refill_at=0,
+                limit=1,
+                max_errors=3,
+                max_idle_ticks=6,
+            ),
+            _NOW,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    source = _seed_source(tmp_path)
+    relative = source.relative_to(tmp_path).as_posix()
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    alerts: list[str] = []
+
+    def send_alert(_connection: Any, text: str, now: Any) -> Any:
+        alerts.append(text)
+        return now
+
+    monkeypatch.setattr(service, "_send_trip_alert", send_alert)
+
+    monkeypatch.setenv("FAKE_CONTENT_ID_MAP", json.dumps({str(source): 0.5}))
+    first = _outcome(uniq_batch.fn(_PROFILE, 1))
+    assert _run_qc().startswith("qc:passed=1")
+    first_qc = _qc_row(tmp_path, relative, 1)
+    assert first_qc is not None
+    assert first_qc.status == uniq_qc_store.PASSED
+    assert first_qc.similarity_original == 0.5
+    assert first_qc.similarity_max_sibling is None
+    first_published = _published_path(tmp_path, first["run"])
+
+    monkeypatch.setenv(
+        "FAKE_CONTENT_ID_MAP",
+        json.dumps({str(source): 0.2, str(first_published): 0.4}),
+    )
+    second = _outcome(uniq_batch.fn(_PROFILE, 1))
+    assert _run_qc().startswith("qc:passed=1")
+    second_qc = _qc_row(tmp_path, relative, 2)
+    assert second_qc is not None
+    assert second_qc.status == uniq_qc_store.PASSED
+    assert second_qc.similarity_original == 0.2
+    assert second_qc.similarity_max_sibling == 0.4
+    second_published = _published_path(tmp_path, second["run"])
+
+    monkeypatch.setenv(
+        "FAKE_CONTENT_ID_MAP",
+        json.dumps(
+            {
+                str(source): 0.2,
+                str(first_published): 0.1,
+                str(second_published): 0.41,
+            }
+        ),
+    )
+    third = _outcome(uniq_batch.fn(_PROFILE, 1))
+    assert "retried=1" in _run_qc()
+    third_qc = _qc_row(tmp_path, relative, 3)
+    assert third_qc is not None
+    assert third_qc.status == uniq_qc_store.RETRY
+    assert third_qc.similarity_original == 0.2
+    assert third_qc.similarity_max_sibling == 0.41
+    assert third_qc.reason and "соседн" in third_qc.reason
+    first_attempt = _attempt_rows(tmp_path, relative, 3)
+    assert [
+        (row.attempt, row.status, row.similarity_original, row.similarity_max_sibling)
+        for row in first_attempt
+    ] == [(1, "failed", 0.2, 0.41)]
+
+    monkeypatch.setenv(
+        "FAKE_CONTENT_ID_MAP",
+        json.dumps(
+            {
+                str(source): 0.51,
+                str(first_published): 0.1,
+                str(second_published): 0.1,
+            }
+        ),
+    )
+    second_run = _outcome(uniq_batch.fn(_PROFILE, 1))
+    assert second_run["run"] != third["run"]
+    assert "retried=1" in _run_qc()
+    second_attempt = _attempt_rows(tmp_path, relative, 3)
+    assert [(row.attempt, row.status) for row in second_attempt] == [
+        (1, "failed"),
+        (2, "failed"),
+    ]
+    assert "оригинал" in (second_attempt[1].reason or "")
+
+    monkeypatch.setenv(
+        "FAKE_CONTENT_ID_MAP",
+        json.dumps(
+            {
+                str(source): 0.9,
+                str(first_published): 0.1,
+                str(second_published): 0.1,
+            }
+        ),
+    )
+    _outcome(uniq_batch.fn(_PROFILE, 1))
+    assert "failed=1" in _run_qc()
+    third_qc = _qc_row(tmp_path, relative, 3)
+    assert third_qc is not None
+    assert third_qc.status == uniq_qc_store.FAILED
+    assert third_qc.content_id_status == "rejected"
+    attempts = _attempt_rows(tmp_path, relative, 3)
+    assert [(row.attempt, row.status) for row in attempts] == [
+        (1, "failed"),
+        (2, "failed"),
+        (3, "failed"),
+    ]
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        claim = uniq.read_claim(connection, _PROFILE, relative, 3)
+        settings = read_step_settings(connection, _PROFILE, StepName.UNIQ_QC, _CONFIG)
+        state = get_state(connection, _PROFILE, StepName.UNIQ_QC)
+    finally:
+        connection.close()
+    assert claim is not None and claim.status == uniq.FAILED
+    assert settings.mode is StepMode.MANUAL
+    assert state.tripped_at is not None
+    assert state.trip_reason and "за 3 попыток" in state.trip_reason
+    incidents = list_incidents(settings=get_settings())
+    assert len(incidents) == 1
+    meta = incidents[0].meta
+    assert meta.error_class == "uniq_qc_failed"
+    assert meta.profile_id == _PROFILE
+    assert meta.metadata["source_path"] == relative
+    assert meta.metadata["copy_index"] == 3
+    assert meta.metadata["attempts"] == 3
+    assert meta.metadata["reason"]
+    assert len(alerts) == 1
+    assert _PROFILE in alerts[0]
+    assert "3 попыток" in alerts[0]

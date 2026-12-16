@@ -52,6 +52,24 @@ class LanguageOption(BaseModel):
     label: str
 
 
+class ProfileCreateContentId(BaseModel):
+    """Content ID thresholds of a uniqueization profile sent by the client."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    max_similarity: float | None = Field(default=None, ge=0, le=1)
+    max_copy_similarity: float | None = Field(default=None, ge=0, le=1)
+
+
+class ProfileContentIdSettings(BaseModel):
+    """Read-only Content ID thresholds of one profile."""
+
+    model_config = ConfigDict(frozen=True)
+
+    max_similarity: float | None = None
+    max_copy_similarity: float | None = None
+
+
 class ProfileBaseResponse(BaseModel):
     """Shared safe fields of a profile list row and a profile detail."""
 
@@ -74,6 +92,7 @@ class ProfileBaseResponse(BaseModel):
     width: int | None = Field(default=None, ge=0)
     height: int | None = Field(default=None, ge=0)
     audio: bool
+    content_id: ProfileContentIdSettings = Field(default_factory=ProfileContentIdSettings)
     outputs: tuple[Literal["video", "photo"], ...]
     stock: int = Field(ge=0)
     target: int = Field(ge=0)
@@ -364,6 +383,7 @@ class ProfileCreateRequest(BaseModel):
     language: _LANGUAGE_CODE
     theme: _NICHE_CODE
     engine_profile: _ENGINE_PROFILE | None = None
+    content_id: ProfileCreateContentId | None = None
     title: str | None = None
     summary: str | None = None
     delivery: ProfileCreateDelivery | None = None
@@ -437,6 +457,8 @@ __all__ = [
     "PipelineStageContract",
     "ProductionCheck",
     "ProductionStep",
+    "ProfileContentIdSettings",
+    "ProfileCreateContentId",
     "ProfileCreateDelivery",
     "ProfileCreateRequest",
     "ProfileCreateTitle",

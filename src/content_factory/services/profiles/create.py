@@ -52,6 +52,7 @@ from content_factory.services.profiles.registry import (
     is_storage_profile_id,
 )
 from content_factory.utils.profiles import (
+    read_profile_content_id,
     read_profile_delivery,
     read_profile_identity,
     read_profile_summary,
@@ -225,10 +226,22 @@ def _profile_data(request: ProfileCreateRequest, profile_id: str) -> dict[str, A
         _check_uniq(request, identity.pipeline, profile_id)
         if request.engine_profile is not None:
             data["engine_profile"] = request.engine_profile
+        if request.content_id is not None:
+            content_id: dict[str, Any] = {}
+            if request.content_id.max_similarity is not None:
+                content_id["max_similarity"] = request.content_id.max_similarity
+            if request.content_id.max_copy_similarity is not None:
+                content_id["max_copy_similarity"] = request.content_id.max_copy_similarity
+            if content_id:
+                data["content_id"] = content_id
     else:
         if request.engine_profile is not None:
             raise ProfileValidationError(
                 f"в профиле {profile_id} engine_profile допустим только для uniqueization"
+            )
+        if request.content_id is not None:
+            raise ProfileValidationError(
+                f"в профиле {profile_id} content_id допустим только для uniqueization"
             )
         producer, content_type, checks = _RECIPES[(identity.profile_type, identity.method)]
         data["production"] = [{"producer": producer, "type": content_type, "qa": list(checks)}]
@@ -309,6 +322,7 @@ def _validate_document(data: Mapping[str, Any], profile_id: str) -> None:
     try:
         read_profile_identity(data, profile_id)
         production.read_recipe(data, profile_id)
+        read_profile_content_id(data, profile_id)
         read_profile_delivery(data, profile_id)
         read_profile_title(data, profile_id)
         read_profile_summary(data, profile_id)

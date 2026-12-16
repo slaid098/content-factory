@@ -49,7 +49,9 @@ ALL_TABLES = (
     "flow_runs",
     "flow_state",
     "stock_uniqueization",
+    "uniq_claims",
     "uniq_qc",
+    "uniq_attempts",
 )
 
 

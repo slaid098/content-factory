@@ -29,6 +29,7 @@ from content_factory.db.connection import connect, db_exists
 from content_factory.db.errors import DatabaseError
 from content_factory.exceptions.errors import SupplierError
 from content_factory.schemas.database.port import Connection
+from content_factory.services.production import uniq_retention
 
 REJECTED_DAYS = 30
 DELIVERED_DAYS = 180
@@ -317,6 +318,7 @@ def _cleanup(connection: Connection, now: datetime, db_path: Path) -> int:
     deleted += _delete_batches(connection, _OLD_CYCLES, cycles_before, MAX_BATCHES)[0]
     deleted += _delete_batches(connection, _OLD_FLOW_RUNS, runs_before, MAX_BATCHES)[0]
     deleted += _delete_batches(connection, _UNUSED_QUERIES, unused_before, MAX_BATCHES)[0]
+    deleted += uniq_retention.cleanup_in_transaction(connection, now)
     return deleted
 
 

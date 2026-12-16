@@ -24,6 +24,7 @@ from content_factory.schemas.generator.jade import CRITERIA, FLOORS, PASS_SCORE,
 from content_factory.schemas.generator.pipeline import Layer, RecipeProfile
 from content_factory.schemas.generator.server import RentOptions as _RentOptions
 from content_factory.schemas.profiles.registry import (
+    ContentIdConfig,
     PipelineBlock,
     ProductionMethod,
     ProfileIdentity,
@@ -31,6 +32,7 @@ from content_factory.schemas.profiles.registry import (
 )
 from content_factory.services import production
 from content_factory.utils.profiles import (
+    read_profile_content_id,
     read_profile_engine_profile,
     read_profile_identity,
     read_profile_language,
@@ -137,6 +139,7 @@ class _Profile:
     workflow: Mapping[str, Any] = field(default_factory=dict)
     production: tuple[Layer, ...] = ()
     engine_profile: str | None = None
+    content_id: ContentIdConfig = field(default_factory=ContentIdConfig)
     jade: JadeSettings | None = None
     text_model: str | None = None
     negative_prompt: str | None = None
@@ -323,6 +326,7 @@ def load_uniq_profile(name: str, root: Path) -> _Profile:
     reject_uniq_generator_keys(data, name)
     production.read_recipe(data, name)
     engine_profile = read_profile_engine_profile(data, name)
+    content_id = read_profile_content_id(data, name)
     profile_name = _profile_name(directory, root)
     wants_text = PipelineBlock.TEXT in identity.pipeline
     font = _resolve_font(directory, _string(data, "font", name), root) if wants_text else None
@@ -336,6 +340,7 @@ def load_uniq_profile(name: str, root: Path) -> _Profile:
         pipeline=identity.pipeline,
         font=font,
         engine_profile=engine_profile,
+        content_id=content_id,
         jade=_read_jade(data.get("jade"), directory),
         text_model=_optional_str(data.get("text_model")),
         style=_overlay_style(data),

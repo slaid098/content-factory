@@ -28,6 +28,15 @@ from content_factory.schemas.generator.uniq import (
     sha256_text,
     supports_schema_version,
 )
+from content_factory.services.production.uniq_content_id import (
+    CONTENT_ID_CHECKED,
+    CONTENT_ID_ERROR,
+    CONTENT_ID_NOT_CHECKED,
+    CONTENT_ID_REJECTED,
+    ContentIdVerdict,
+    check_content_id,
+    validate_verdict,
+)
 
 _PERMANENT_CODES = frozenset(
     {
@@ -370,7 +379,13 @@ def _is_permanent(model: UniqResult) -> bool:
 
 
 __all__ = [
+    "CONTENT_ID_CHECKED",
+    "CONTENT_ID_ERROR",
+    "CONTENT_ID_NOT_CHECKED",
+    "CONTENT_ID_REJECTED",
+    "ContentIdVerdict",
     "PreflightResult",
+    "check_content_id",
     "classify_status",
     "failure_text",
     "is_incompatibility",
@@ -379,4 +394,5 @@ __all__ = [
     "run_engine",
     "sha256_file",
     "validate_completed",
+    "validate_verdict",
 ]

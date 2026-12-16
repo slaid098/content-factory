@@ -328,6 +328,8 @@ class GeneratorSettings(_OpenAIEndpointSettings):
     uniq_work_dir: Path | None = None
     uniq_cwd: Path | None = None
     uniq_lease_seconds: int = Field(default=3600, ge=60)
+    content_id_executable: str = Field(default="content-id", min_length=1)
+    content_id_timeout: int = Field(default=300, ge=1)
 
     @field_validator("output_dir", "uniq_output_dir", "uniq_shadow_dir")
     @classmethod

@@ -53,6 +53,8 @@ def run_batch(
     settings: GeneratorSettings,
     loaded: tuple[_UniqProfile, ...],
     count: int,
+    *,
+    allow_unchecked_content_id: bool = False,
 ) -> UniqBatchOutcome:
     """Run one uniq batch while the uniq lock is held.
 
@@ -61,6 +63,7 @@ def run_batch(
     passes the single candidate of its target gate. The batch itself checks
     the engine, the source queue and writes ``run_kind = uniq`` rows.
     """
+    del allow_unchecked_content_id
     runtime = load_runtime_config(data_dir / CONFIG_DIR / CONFIG_FILENAME)
     reason = preflight_reason(settings, [profile.engine_profile for profile in loaded])
     now = datetime.now(UTC)

@@ -31,7 +31,8 @@ FAILED = "failed"
 
 _QC_COLUMNS = (
     "profile_id, source_path, copy_index, status, owner, lease_until, attempt, "
-    "result_sha256, output_sha256, reason, checked_at, created_at, updated_at"
+    "result_sha256, output_sha256, reason, checked_at, created_at, updated_at, "
+    "content_id_status, content_id_reason, similarity_original, similarity_max_sibling"
 )
 
 _PENDING = """
@@ -48,6 +49,10 @@ ON CONFLICT(profile_id, source_path, copy_index) DO UPDATE SET
     output_sha256 = excluded.output_sha256,
     reason = NULL,
     checked_at = NULL,
+    content_id_status = NULL,
+    content_id_reason = NULL,
+    similarity_original = NULL,
+    similarity_max_sibling = NULL,
     updated_at = excluded.updated_at
 """
 
@@ -78,7 +83,8 @@ LIMIT ?
 
 _CLAIM = """
 UPDATE uniq_qc
-SET status = 'running', owner = ?, lease_until = ?, attempt = attempt + 1,
+SET status = 'running', owner = ?, lease_until = ?,
+    attempt = CASE WHEN attempt < 3 THEN attempt + 1 ELSE 3 END,
     reason = NULL, updated_at = ?
 WHERE profile_id = ? AND source_path = ? AND copy_index = ?
   AND (
@@ -90,7 +96,9 @@ WHERE profile_id = ? AND source_path = ? AND copy_index = ?
 _PASS = """
 UPDATE uniq_qc
 SET status = 'passed', owner = ?, lease_until = ?, output_sha256 = ?,
-    result_sha256 = ?, reason = NULL, checked_at = ?, updated_at = ?
+    result_sha256 = ?, reason = NULL, checked_at = ?, updated_at = ?,
+    content_id_status = ?, content_id_reason = ?, similarity_original = ?,
+    similarity_max_sibling = ?
 WHERE profile_id = ? AND source_path = ? AND copy_index = ?
   AND status = 'running' AND owner = ?
 """
@@ -105,7 +113,8 @@ WHERE profile_id = ? AND source_path = ? AND copy_index = ?
 _RETRY = """
 UPDATE uniq_qc
 SET status = 'retry', owner = ?, lease_until = ?, reason = ?, checked_at = ?,
-    updated_at = ?
+    updated_at = ?, content_id_status = ?, content_id_reason = ?,
+    similarity_original = ?, similarity_max_sibling = ?
 WHERE profile_id = ? AND source_path = ? AND copy_index = ?
   AND status = 'running' AND owner = ?
 """
@@ -113,7 +122,8 @@ WHERE profile_id = ? AND source_path = ? AND copy_index = ?
 _FAIL = """
 UPDATE uniq_qc
 SET status = 'failed', owner = ?, lease_until = ?, reason = ?, checked_at = ?,
-    updated_at = ?
+    updated_at = ?, content_id_status = ?, content_id_reason = ?,
+    similarity_original = ?, similarity_max_sibling = ?
 WHERE profile_id = ? AND source_path = ? AND copy_index = ?
   AND status = 'running' AND owner = ?
 """
@@ -123,7 +133,8 @@ _FAIL_CHECK = _FAIL
 _INVALIDATE = """
 UPDATE uniq_qc
 SET status = 'retry', owner = '', lease_until = ?, reason = ?, checked_at = ?,
-    updated_at = ?
+    updated_at = ?, content_id_status = NULL, content_id_reason = NULL,
+    similarity_original = NULL, similarity_max_sibling = NULL
 WHERE profile_id = ? AND source_path = ? AND copy_index = ? AND status = 'passed'
 """
 
@@ -171,6 +182,10 @@ class UniqQc:
     checked_at: str | None
     created_at: str
     updated_at: str
+    content_id_status: str | None = None
+    content_id_reason: str | None = None
+    similarity_original: float | None = None
+    similarity_max_sibling: float | None = None
 
 
 def qc_from_row(row: Row) -> UniqQc:
@@ -189,7 +204,190 @@ def qc_from_row(row: Row) -> UniqQc:
         checked_at=None if row["checked_at"] is None else str(row["checked_at"]),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
+        content_id_status=(
+            None if row["content_id_status"] is None else str(row["content_id_status"])
+        ),
+        content_id_reason=(
+            None if row["content_id_reason"] is None else str(row["content_id_reason"])
+        ),
+        similarity_original=(
+            None if row["similarity_original"] is None else float(row["similarity_original"])
+        ),
+        similarity_max_sibling=(
+            None if row["similarity_max_sibling"] is None else float(row["similarity_max_sibling"])
+        ),
     )
+
+
+_KEEP = object()
+
+_INSERT_ATTEMPT = """
+INSERT INTO uniq_attempts (
+    profile_id, source_path, copy_index, attempt, status, reason,
+    similarity_original, similarity_max_sibling, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(profile_id, source_path, copy_index, attempt) DO UPDATE SET
+    status = excluded.status,
+    reason = excluded.reason,
+    similarity_original = excluded.similarity_original,
+    similarity_max_sibling = excluded.similarity_max_sibling,
+    created_at = excluded.created_at
+"""
+
+_FAILED_ATTEMPTS = """
+SELECT COUNT(*) FROM uniq_attempts
+WHERE profile_id = ? AND source_path = ? AND copy_index = ? AND status = 'failed'
+"""
+
+_PASSED_COUNT = """
+SELECT COUNT(*) FROM uniq_qc q
+JOIN uniq_claims c
+  ON c.profile_id = q.profile_id
+ AND c.source_path = q.source_path
+ AND c.copy_index = q.copy_index
+WHERE c.profile_id = ? AND c.source_path = ? AND c.source_sha256 = ?
+  AND q.status = 'passed'
+"""
+
+_PASSED_SIBLINGS = """
+SELECT c.published_path
+FROM uniq_qc q
+JOIN uniq_claims c
+  ON c.profile_id = q.profile_id
+ AND c.source_path = q.source_path
+ AND c.copy_index = q.copy_index
+WHERE c.profile_id = ? AND c.source_path = ? AND c.source_sha256 = ?
+  AND q.status = 'passed' AND c.published_path IS NOT NULL
+  AND c.copy_index <> ?
+ORDER BY c.copy_index
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class UniqAttempt:
+    """One compact quality attempt record of a uniq copy."""
+
+    profile_id: str
+    source_path: str
+    copy_index: int
+    attempt: int
+    status: str
+    reason: str | None
+    similarity_original: float | None
+    similarity_max_sibling: float | None
+    created_at: str
+
+
+def attempt_from_row(row: Row) -> UniqAttempt:
+    """Build one attempt row from a database row."""
+    return UniqAttempt(
+        profile_id=str(row["profile_id"]),
+        source_path=str(row["source_path"]),
+        copy_index=int(row["copy_index"]),
+        attempt=int(row["attempt"]),
+        status=str(row["status"]),
+        reason=None if row["reason"] is None else str(row["reason"]),
+        similarity_original=(
+            None if row["similarity_original"] is None else float(row["similarity_original"])
+        ),
+        similarity_max_sibling=(
+            None if row["similarity_max_sibling"] is None else float(row["similarity_max_sibling"])
+        ),
+        created_at=str(row["created_at"]),
+    )
+
+
+def record_attempt(
+    connection: Connection,
+    *,
+    profile_id: str,
+    source_path: str,
+    copy_index: int,
+    attempt: int,
+    status: str,
+    reason: str | None,
+    similarity_original: float | None,
+    similarity_max_sibling: float | None,
+    now: datetime,
+) -> None:
+    """Write or update one compact attempt record of a copy."""
+    connection.execute(
+        _INSERT_ATTEMPT,
+        (
+            profile_id,
+            source_path,
+            copy_index,
+            attempt,
+            status,
+            reason,
+            similarity_original,
+            similarity_max_sibling,
+            _stamp(now),
+        ),
+    )
+    connection.commit()
+
+
+def list_attempts(
+    connection: Connection,
+    profile_id: str,
+    source_path: str | None = None,
+    copy_index: int | None = None,
+) -> list[UniqAttempt]:
+    """Return attempt records of a profile in source, copy and attempt order."""
+    sql = (
+        "SELECT profile_id, source_path, copy_index, attempt, status, reason, "
+        "similarity_original, similarity_max_sibling, created_at FROM uniq_attempts "
+        "WHERE profile_id = ?"
+    )
+    params: list[object] = [profile_id]
+    if source_path is not None:
+        sql += " AND source_path = ?"
+        params.append(source_path)
+    if copy_index is not None:
+        sql += " AND copy_index = ?"
+        params.append(copy_index)
+    sql += " ORDER BY source_path, copy_index, attempt"
+    return [attempt_from_row(row) for row in connection.execute(sql, tuple(params)).fetchall()]
+
+
+def failed_attempt_count(
+    connection: Connection,
+    profile_id: str,
+    source_path: str,
+    copy_index: int,
+) -> int:
+    """Return how many quality attempts of one copy were rejected."""
+    row = connection.execute(_FAILED_ATTEMPTS, (profile_id, source_path, copy_index)).fetchone()
+    return 0 if row is None else int(row[0])
+
+
+def count_passed(
+    connection: Connection,
+    *,
+    profile_id: str,
+    source_path: str,
+    source_sha256: str,
+) -> int:
+    """Return the number of QC-passed copies of one source version."""
+    row = connection.execute(_PASSED_COUNT, (profile_id, source_path, source_sha256)).fetchone()
+    return 0 if row is None else int(row[0])
+
+
+def passed_siblings(
+    connection: Connection,
+    *,
+    profile_id: str,
+    source_path: str,
+    source_sha256: str,
+    copy_index: int,
+) -> tuple[str, ...]:
+    """Return published paths of accepted sibling copies of the same source."""
+    rows = connection.execute(
+        _PASSED_SIBLINGS,
+        (profile_id, source_path, source_sha256, copy_index),
+    ).fetchall()
+    return tuple(str(row["published_path"]) for row in rows if row["published_path"])
 
 
 def reset_pending(
@@ -316,7 +514,7 @@ def claim_due(
                         status=RUNNING,
                         owner=owner,
                         lease_until=lease_until,
-                        attempt=qc.attempt + 1,
+                        attempt=min(qc.attempt + 1, 3),
                         reason=None,
                         updated_at=stamp,
                     )
@@ -370,6 +568,10 @@ def _complete_check(
     output_sha256: str,
     result_sha256: str,
     stamp: str,
+    content_id_status: object = _KEEP,
+    content_id_reason: object = _KEEP,
+    similarity_original: object = _KEEP,
+    similarity_max_sibling: object = _KEEP,
 ) -> bool:
     """Move the leased QC row to ``passed`` with the checked hashes."""
     changed = connection.execute(
@@ -381,6 +583,10 @@ def _complete_check(
             result_sha256,
             stamp,
             stamp,
+            _pick(content_id_status, qc.content_id_status),
+            _pick(content_id_reason, qc.content_id_reason),
+            _pick(similarity_original, qc.similarity_original),
+            _pick(similarity_max_sibling, qc.similarity_max_sibling),
             qc.profile_id,
             qc.source_path,
             qc.copy_index,
@@ -436,6 +642,10 @@ def pass_qc(
     release_status: str,
     frames: int | None,
     now: datetime,
+    content_id_status: object = _KEEP,
+    content_id_reason: object = _KEEP,
+    similarity_original: object = _KEEP,
+    similarity_max_sibling: object = _KEEP,
 ) -> bool:
     """Mark the check passed and release its item in one transaction.
 
@@ -459,6 +669,10 @@ def pass_qc(
             output_sha256=output_sha256,
             result_sha256=result_sha256,
             stamp=stamp,
+            content_id_status=content_id_status,
+            content_id_reason=content_id_reason,
+            similarity_original=similarity_original,
+            similarity_max_sibling=similarity_max_sibling,
         ):
             connection.rollback()
             return False
@@ -497,6 +711,10 @@ def retry_check(
     owner: str,
     reason: str,
     now: datetime,
+    content_id_status: object = _KEEP,
+    content_id_reason: object = _KEEP,
+    similarity_original: object = _KEEP,
+    similarity_max_sibling: object = _KEEP,
 ) -> bool:
     """Return a transiently failed check to the queue of the same artifact."""
     return _transition(
@@ -508,6 +726,10 @@ def retry_check(
             reason,
             _stamp(now),
             _stamp(now),
+            _pick(content_id_status, qc.content_id_status),
+            _pick(content_id_reason, qc.content_id_reason),
+            _pick(similarity_original, qc.similarity_original),
+            _pick(similarity_max_sibling, qc.similarity_max_sibling),
             qc.profile_id,
             qc.source_path,
             qc.copy_index,
@@ -596,6 +818,10 @@ def retry_quality(
     claim_published_path: str,
     reason: str,
     now: datetime,
+    content_id_status: object = _KEEP,
+    content_id_reason: object = _KEEP,
+    similarity_original: object = _KEEP,
+    similarity_max_sibling: object = _KEEP,
 ) -> bool:
     """Retry a poor copy: QC, claim and the old item move to ``retry`` together.
 
@@ -616,6 +842,10 @@ def retry_quality(
                 reason,
                 stamp,
                 stamp,
+                _pick(content_id_status, qc.content_id_status),
+                _pick(content_id_reason, qc.content_id_reason),
+                _pick(similarity_original, qc.similarity_original),
+                _pick(similarity_max_sibling, qc.similarity_max_sibling),
                 qc.profile_id,
                 qc.source_path,
                 qc.copy_index,
@@ -661,6 +891,10 @@ def fail_check(
     owner: str,
     reason: str,
     now: datetime,
+    content_id_status: object = _KEEP,
+    content_id_reason: object = _KEEP,
+    similarity_original: object = _KEEP,
+    similarity_max_sibling: object = _KEEP,
 ) -> bool:
     """Close a check whose producer claim is already terminal."""
     return _transition(
@@ -672,6 +906,10 @@ def fail_check(
             reason,
             _stamp(now),
             _stamp(now),
+            _pick(content_id_status, qc.content_id_status),
+            _pick(content_id_reason, qc.content_id_reason),
+            _pick(similarity_original, qc.similarity_original),
+            _pick(similarity_max_sibling, qc.similarity_max_sibling),
             qc.profile_id,
             qc.source_path,
             qc.copy_index,
@@ -692,6 +930,10 @@ def fail_qc(
     claim_status: str,
     reason: str,
     now: datetime,
+    content_id_status: object = _KEEP,
+    content_id_reason: object = _KEEP,
+    similarity_original: object = _KEEP,
+    similarity_max_sibling: object = _KEEP,
 ) -> bool:
     """Close a check permanently and stop its claim from an automatic retry.
 
@@ -711,6 +953,10 @@ def fail_qc(
                 reason,
                 stamp,
                 stamp,
+                _pick(content_id_status, qc.content_id_status),
+                _pick(content_id_reason, qc.content_id_reason),
+                _pick(similarity_original, qc.similarity_original),
+                _pick(similarity_max_sibling, qc.similarity_max_sibling),
                 qc.profile_id,
                 qc.source_path,
                 qc.copy_index,
@@ -837,6 +1083,11 @@ def _result_sha256(result_json: bytes | str) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _pick(value: object, fallback: object) -> object:
+    """Return *value* unless the caller left the previous field untouched."""
+    return fallback if value is _KEEP else value
+
+
 def _stamp(value: datetime) -> str:
     """Return an aware datetime as an ISO 8601 UTC string."""
     return value.astimezone(UTC).isoformat()
@@ -848,15 +1099,22 @@ __all__ = [
     "PENDING",
     "RETRY",
     "RUNNING",
+    "UniqAttempt",
     "UniqQc",
+    "attempt_from_row",
     "claim_due",
+    "count_passed",
     "ensure_pending",
     "fail_check",
     "fail_qc",
+    "failed_attempt_count",
     "invalidate_passed",
+    "list_attempts",
     "pass_qc",
+    "passed_siblings",
     "qc_from_row",
     "read_qc",
+    "record_attempt",
     "reset_for_claim",
     "reset_pending",
     "retry_check",

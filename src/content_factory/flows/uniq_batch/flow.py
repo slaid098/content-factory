@@ -45,6 +45,7 @@ def uniq_batch(
     profiles: str = "",
     count: int = 1,
     scheduled_tick: bool | None = None,
+    allow_unchecked_content_id: bool = False,
 ) -> str:
     """Render one uniq batch and return its outcome code.
 
@@ -71,6 +72,9 @@ def uniq_batch(
         count: How many unique copies a manual run renders for every profile.
         scheduled_tick: Explicit schedule flag for tests; ``None`` — detect
             the current Prefect flow run with :func:`scheduled_run`.
+        allow_unchecked_content_id: Manual canary flag of the run; the producer
+            itself never accepts or rejects a copy by Content ID, the QC step
+            owns that decision.
 
     Returns:
         A short outcome code for the Prefect run.
@@ -85,13 +89,23 @@ def uniq_batch(
         )
     scheduled = scheduled_run() if scheduled_tick is None else scheduled_tick
     if scheduled:
-        return _scheduled(settings, generator_settings)
+        return _scheduled(settings, generator_settings, allow_unchecked_content_id)
     validate_count(count)
     loaded = load_profiles(settings.data_dir, profiles)
-    return _start(settings.data_dir, generator_settings, loaded, count).code
+    return _start(
+        settings.data_dir,
+        generator_settings,
+        loaded,
+        count,
+        allow_unchecked_content_id=allow_unchecked_content_id,
+    ).code
 
 
-def _scheduled(settings: Settings, generator_settings: GeneratorSettings) -> str:
+def _scheduled(
+    settings: Settings,
+    generator_settings: GeneratorSettings,
+    allow_unchecked_content_id: bool = False,
+) -> str:
     """Choose the target deficit of the tick and record its guard outcome."""
     runtime = load_runtime_config(settings.data_dir / CONFIG_DIR / CONFIG_FILENAME)
     sync_stock(settings.data_dir)
@@ -122,7 +136,13 @@ def _scheduled(settings: Settings, generator_settings: GeneratorSettings) -> str
         )
         return "uniq_idle"
     try:
-        result = _start(settings.data_dir, generator_settings, (tick.profile,), tick.count)
+        result = _start(
+            settings.data_dir,
+            generator_settings,
+            (tick.profile,),
+            tick.count,
+            allow_unchecked_content_id=allow_unchecked_content_id,
+        )
     except Exception as ex:
         _record_scheduled(
             settings.data_dir,
@@ -172,6 +192,8 @@ def _start(
     settings: GeneratorSettings,
     loaded: tuple[_UniqProfile, ...],
     count: int,
+    *,
+    allow_unchecked_content_id: bool = False,
 ) -> UniqBatchOutcome:
     """Run the batch while the uniq lock is held."""
     lock = try_acquire(lock_path(data_dir / DB_DIR, UNIQ_LOCK))
@@ -184,7 +206,13 @@ def _start(
             logger.bind(flow="uniq_batch").info("Приём источников уже идёт; исход source_busy")
             return UniqBatchOutcome(BatchKind.BUSY, "source_busy")
         try:
-            return run_batch(data_dir, settings, loaded, count)
+            return run_batch(
+                data_dir,
+                settings,
+                loaded,
+                count,
+                allow_unchecked_content_id=allow_unchecked_content_id,
+            )
         finally:
             source_lock.release()
     finally:

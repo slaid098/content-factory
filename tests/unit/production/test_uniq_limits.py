@@ -1,0 +1,339 @@
+"""Limit of three QC-passed copies per uniq source version."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+
+from content_factory.db import uniq, uniq_qc
+from content_factory.db.connection import connect
+from content_factory.db.sources import list_next_sources, upsert_source
+from content_factory.schemas.database.port import Connection
+from content_factory.schemas.generator.uniqueizer import SourceCandidate
+
+_NOW = datetime(2026, 6, 1, 12, tzinfo=UTC)
+_STAMP = _NOW.isoformat()
+_SHA_A = "a" * 64
+_SHA_B = "b" * 64
+
+
+def _db(tmp_path: Path) -> Path:
+    return tmp_path / "db" / "db.sqlite3"
+
+
+def _source(
+    connection: Connection,
+    *,
+    profile_id: str,
+    name: str,
+    sha256: str,
+) -> str:
+    path = f"sources/ru/{profile_id.replace('/', '_')}/{name}.mp4"
+    upsert_source(
+        connection,
+        SourceCandidate(
+            path=path,
+            language="ru",
+            profile_id=profile_id,
+            sha256=sha256,
+            size=10,
+            duration=5.0,
+        ),
+        _STAMP,
+    )
+    return path
+
+
+def _claim_and_qc(
+    connection: Connection,
+    *,
+    profile_id: str,
+    source_path: str,
+    source_sha256: str,
+    copy_index: int,
+    claim_status: str = uniq.COMPLETED,
+    qc_status: str = uniq_qc.PASSED,
+    content_id_status: str | None = "checked",
+) -> None:
+    item = f"{profile_id.replace('/', '_')}_{copy_index}.mp4"
+    run_id = f"run-{profile_id.replace('/', '_')}-{copy_index}"
+    published = f"uniq/ru/{profile_id.replace('/', '_')}/run/source/{item}"
+    connection.execute(
+        """
+        INSERT INTO uniq_claims (
+            language, profile_id, source_path, copy_index, source_sha256,
+            attempt, status, item, run_id, owner, lease_until, journaled,
+            published_path, published_result_path, output_sha256, result_json,
+            created_at, updated_at
+        ) VALUES ('ru', ?, ?, ?, ?, 1, ?, ?, ?, 'owner',
+                  '2099-01-01T00:00:00+00:00', 1, ?, ?, ?, '{}', ?, ?)
+        """,
+        (
+            profile_id,
+            source_path,
+            copy_index,
+            source_sha256,
+            claim_status,
+            item,
+            run_id,
+            published,
+            published + ".json",
+            "c" * 64,
+            _STAMP,
+            _STAMP,
+        ),
+    )
+    connection.execute(
+        """
+        INSERT INTO uniq_qc (
+            profile_id, source_path, copy_index, status, owner, lease_until,
+            attempt, result_sha256, output_sha256, reason, checked_at,
+            created_at, updated_at, content_id_status, content_id_reason,
+            similarity_original, similarity_max_sibling
+        ) VALUES (?, ?, ?, ?, '', '2099-01-01T00:00:00+00:00', 1,
+                  'r', 'o', NULL, ?, ?, ?, ?, NULL, 0.1, 0.1)
+        """,
+        (
+            profile_id,
+            source_path,
+            copy_index,
+            qc_status,
+            _STAMP,
+            _STAMP,
+            _STAMP,
+            content_id_status,
+        ),
+    )
+
+
+def _use_count(connection: Connection, source_path: str, value: int) -> None:
+    connection.execute(
+        "UPDATE source_items SET use_count = ? WHERE path = ?",
+        (value, source_path),
+    )
+
+
+def _claim(
+    connection: Connection,
+    *,
+    profile_id: str,
+    tmp_path: Path,
+    item: str = "item.mp4",
+    run_id: str = "run-new",
+) -> uniq.UniqClaim | None:
+    return uniq.claim_next(
+        connection,
+        language="ru",
+        profile_id=profile_id,
+        owner="producer",
+        now=_NOW,
+        lease_seconds=3600,
+        item=item,
+        run_id=run_id,
+        attempt_root=tmp_path / "attempts",
+    )
+
+
+def test_three_passed_copies_exhaust_source_only_for_their_profile(tmp_path: Path) -> None:
+    connection = connect(_db(tmp_path))
+    try:
+        profile_a = "uniq/profile_a"
+        profile_b = "uniq/profile_b"
+        source_a = _source(connection, profile_id=profile_a, name="clip", sha256=_SHA_A)
+        source_b = _source(connection, profile_id=profile_b, name="clip", sha256=_SHA_B)
+        for copy_index in (1, 2, 3):
+            _claim_and_qc(
+                connection,
+                profile_id=profile_a,
+                source_path=source_a,
+                source_sha256=_SHA_A,
+                copy_index=copy_index,
+            )
+        # A retry claim of the exhausted source must not be resumed either.
+        _claim_and_qc(
+            connection,
+            profile_id=profile_a,
+            source_path=source_a,
+            source_sha256=_SHA_A,
+            copy_index=4,
+            claim_status=uniq.RETRY,
+            qc_status=uniq_qc.RETRY,
+            content_id_status=None,
+        )
+        _use_count(connection, source_a, 3)
+        _claim_and_qc(
+            connection,
+            profile_id=profile_b,
+            source_path=source_b,
+            source_sha256=_SHA_B,
+            copy_index=1,
+            qc_status=uniq_qc.RETRY,
+            content_id_status=None,
+        )
+        _use_count(connection, source_b, 1)
+        connection.commit()
+
+        assert (
+            uniq_qc.count_passed(
+                connection,
+                profile_id=profile_a,
+                source_path=source_a,
+                source_sha256=_SHA_A,
+            )
+            == 3
+        )
+        assert _claim(connection, profile_id=profile_a, tmp_path=tmp_path) is None
+        # Legacy source selection still sees the source row; only uniq skips it.
+        assert [item.path for item in list_next_sources(connection, "ru", profile_a, None, 5)] == [
+            source_a
+        ]
+
+        claim_b = _claim(connection, profile_id=profile_b, tmp_path=tmp_path)
+        assert claim_b is not None
+        assert claim_b.profile_id == profile_b
+        assert claim_b.source_path == source_b
+        assert claim_b.copy_index == 2
+    finally:
+        connection.close()
+
+
+def test_only_passed_and_canary_not_checked_copies_consume_the_limit(
+    tmp_path: Path,
+) -> None:
+    connection = connect(_db(tmp_path))
+    try:
+        profile = "uniq/shorts_ru"
+        source = _source(connection, profile_id=profile, name="clip", sha256=_SHA_A)
+        _claim_and_qc(
+            connection,
+            profile_id=profile,
+            source_path=source,
+            source_sha256=_SHA_A,
+            copy_index=1,
+        )
+        _claim_and_qc(
+            connection,
+            profile_id=profile,
+            source_path=source,
+            source_sha256=_SHA_A,
+            copy_index=2,
+            qc_status=uniq_qc.RETRY,
+            content_id_status="not_checked",
+        )
+        _claim_and_qc(
+            connection,
+            profile_id=profile,
+            source_path=source,
+            source_sha256=_SHA_A,
+            copy_index=3,
+            qc_status=uniq_qc.FAILED,
+            content_id_status="rejected",
+        )
+        _use_count(connection, source, 3)
+        connection.commit()
+
+        assert (
+            uniq_qc.count_passed(
+                connection,
+                profile_id=profile,
+                source_path=source,
+                source_sha256=_SHA_A,
+            )
+            == 1
+        )
+        claim = _claim(connection, profile_id=profile, tmp_path=tmp_path)
+        assert claim is not None
+        assert claim.copy_index == 4
+
+        _claim_and_qc(
+            connection,
+            profile_id=profile,
+            source_path=source,
+            source_sha256=_SHA_A,
+            copy_index=5,
+            content_id_status="not_checked",
+        )
+        _claim_and_qc(
+            connection,
+            profile_id=profile,
+            source_path=source,
+            source_sha256=_SHA_A,
+            copy_index=6,
+            content_id_status="checked",
+        )
+        connection.commit()
+        assert (
+            uniq_qc.count_passed(
+                connection,
+                profile_id=profile,
+                source_path=source,
+                source_sha256=_SHA_A,
+            )
+            == 3
+        )
+        assert (
+            _claim(
+                connection,
+                profile_id=profile,
+                tmp_path=tmp_path,
+                item="item-2.mp4",
+                run_id="run-new-2",
+            )
+            is None
+        )
+    finally:
+        connection.close()
+
+
+def test_old_source_version_passes_do_not_exhaust_a_new_version(tmp_path: Path) -> None:
+    connection = connect(_db(tmp_path))
+    try:
+        profile = "uniq/shorts_ru"
+        source = _source(connection, profile_id=profile, name="clip", sha256=_SHA_B)
+        for copy_index in (1, 2, 3):
+            _claim_and_qc(
+                connection,
+                profile_id=profile,
+                source_path=source,
+                source_sha256=_SHA_A,
+                copy_index=copy_index,
+            )
+        connection.commit()
+
+        assert (
+            uniq_qc.count_passed(
+                connection,
+                profile_id=profile,
+                source_path=source,
+                source_sha256=_SHA_B,
+            )
+            == 0
+        )
+        claim = _claim(connection, profile_id=profile, tmp_path=tmp_path)
+        assert claim is not None
+        assert claim.source_sha256 == _SHA_B
+        assert claim.copy_index == 1
+    finally:
+        connection.close()
+
+
+def test_terminal_failed_claim_stops_the_source_in_uniq_layer(tmp_path: Path) -> None:
+    connection = connect(_db(tmp_path))
+    try:
+        profile = "uniq/shorts_ru"
+        source = _source(connection, profile_id=profile, name="clip", sha256=_SHA_A)
+        _claim_and_qc(
+            connection,
+            profile_id=profile,
+            source_path=source,
+            source_sha256=_SHA_A,
+            copy_index=1,
+            claim_status=uniq.FAILED,
+            qc_status=uniq_qc.FAILED,
+            content_id_status="rejected",
+        )
+        connection.commit()
+
+        assert _claim(connection, profile_id=profile, tmp_path=tmp_path) is None
+    finally:
+        connection.close()

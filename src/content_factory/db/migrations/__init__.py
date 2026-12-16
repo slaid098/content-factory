@@ -30,6 +30,7 @@ MIGRATION_MODULES = (
     "content_factory.db.migrations.0025_asset_id",
     "content_factory.db.migrations.0026_profile_registry",
     "content_factory.db.migrations.0027_profile_identity",
+    "content_factory.db.migrations.0028_uniq_content_id",
 )
 
 __all__ = ["MIGRATION_MODULES"]

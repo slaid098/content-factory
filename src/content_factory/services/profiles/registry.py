@@ -48,6 +48,7 @@ from content_factory.db.profiles import (
 )
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.profiles.registry import (
+    ContentIdConfig,
     LanguageEntry,
     ProductionMethod,
     ProfileInfo,
@@ -56,6 +57,7 @@ from content_factory.schemas.profiles.registry import (
 )
 from content_factory.services import production
 from content_factory.utils.profiles import (
+    read_profile_content_id,
     read_profile_delivery,
     read_profile_engine_profile,
     read_profile_identity,
@@ -377,6 +379,7 @@ def _read_info(data_dir: Path, row: RegistryProfile, language_title: str) -> Pro
             )
         ),
         engine_profile=read_profile_engine_profile(data, row.profile_id) if uniq else None,
+        content_id=(read_profile_content_id(data, row.profile_id) if uniq else ContentIdConfig()),
         deliverable=row.deliverable,
         language_title=language_title,
     )
