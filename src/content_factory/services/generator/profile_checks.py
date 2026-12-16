@@ -128,8 +128,11 @@ def _run_one(
     text_client: TextClient | None,
 ) -> None:
     """Dispatch one check to its adapter."""
+    if check.kind == "deterministic" and check.id == "safety":
+        _run_deterministic_safety(check, context, settings)
+        return
     if check.kind == "deterministic":
-        _run_deterministic(check, context, settings)
+        _run_deterministic(check, context)
         return
     if check.kind == "clef":
         _run_clef(check, context, settings)
@@ -146,11 +149,7 @@ def _run_one(
     raise _PermanentFailure(f"неизвестный вид проверки {check.kind!r}")
 
 
-def _run_deterministic(
-    check: ProfileCheck,
-    context: CheckContext,
-    settings: GeneratorSettings,
-) -> None:
+def _run_deterministic(check: ProfileCheck, context: CheckContext) -> None:
     """Reuse the deterministic QA functions for one copy."""
     output = context.output_path
     params = check.params
@@ -202,9 +201,6 @@ def _run_deterministic(
         reason = generator_qa.check_image(output, width, height)
         if reason is not None:
             raise _QualityFailure(reason)
-        return
-    if check.id == "safety":
-        _run_deterministic_safety(check, context, settings)
         return
     if check.id == "source":
         if not context.source_path:
