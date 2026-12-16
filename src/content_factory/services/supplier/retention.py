@@ -171,21 +171,11 @@ def cleanup_if_due(db_path: Path, now: datetime) -> int:
     )
 
 
-def cleanup_safely(db_path: Path, now: datetime) -> int:
-    """Run :func:`cleanup_if_due`, turning a database failure into zero.
-
-    Args:
-        db_path: Path to the operational database.
-        now: Current aware UTC moment.
-
-    Returns:
-        Number of deleted rows; ``0`` when the cleanup is not due or fails.
-    """
-    return retention.cleanup_safely(
-        lambda: cleanup_if_due(db_path, now),
-        caught=(DatabaseError, SupplierError),
-        failure_message="Уборка базы не удалась, сбор продолжается",
-    )
+cleanup_safely = retention.safe_entry(
+    cleanup_if_due,
+    caught=(DatabaseError, SupplierError),
+    failure_message="Уборка базы не удалась, сбор продолжается",
+)
 
 
 def cleanup(db_path: Path, now: datetime) -> int:

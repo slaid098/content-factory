@@ -38,7 +38,7 @@ def attempt_dir(root: Path, attempt: int) -> Path:
     return root / f"attempt-{attempt}"
 
 
-def reset_reused_claim(
+def _reset_reused_claim(
     connection: Connection,
     claim: UniqClaim,
     *,
@@ -135,7 +135,7 @@ def reuse_claim(
     version_changed = claim.source_sha256 != source.sha256
     attempt = 1 if version_changed else min(claim.attempt + 1, 3)
     target_dir = attempt_dir(attempt_root, attempt)
-    if not reset_reused_claim(
+    if not _reset_reused_claim(
         connection,
         claim,
         language=language,

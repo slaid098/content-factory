@@ -109,18 +109,11 @@ def cleanup_if_due(
     )
 
 
-def cleanup_safely(
-    db_path: Path,
-    now: datetime,
-    *,
-    work_dir: Path | None = None,
-) -> int:
-    """Run :func:`cleanup_if_due`, turning a failure into zero."""
-    return common.cleanup_safely(
-        lambda: cleanup_if_due(db_path, now, work_dir=work_dir),
-        caught=(DatabaseError,),
-        failure_message="Уборка записей и каталогов uniq не удалась, работа продолжается",
-    )
+cleanup_safely = common.safe_entry(
+    cleanup_if_due,
+    caught=(DatabaseError,),
+    failure_message="Уборка записей и каталогов uniq не удалась, работа продолжается",
+)
 
 
 def cleanup(

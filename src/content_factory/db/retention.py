@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from functools import wraps
 from pathlib import Path
 
 from loguru import logger
@@ -113,6 +114,25 @@ def cleanup_safely(
         return 0
 
 
+def safe_entry(
+    cleanup_fn: Callable[..., int],
+    *,
+    caught: tuple[ErrorType, ...],
+    failure_message: str,
+) -> Callable[..., int]:
+    """Return a wrapper that runs *cleanup_fn* and turns failures into zero."""
+
+    @wraps(cleanup_fn)
+    def run(*args: object, **kwargs: object) -> int:
+        return cleanup_safely(
+            lambda: cleanup_fn(*args, **kwargs),
+            caught=caught,
+            failure_message=failure_message,
+        )
+
+    return run
+
+
 def claim_stamp(connection: Connection, *, last: str | None, now: str) -> bool:
     """Write the stamp only when no parallel tick changed it since the read."""
     if last is None:
@@ -148,5 +168,6 @@ __all__ = [
     "cleanup_if_due",
     "cleanup_safely",
     "parse_time",
+    "safe_entry",
     "transaction",
 ]

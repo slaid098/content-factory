@@ -697,6 +697,14 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/production/uniq_qc.py"
 reason = "адаптер QC uniq: db.uniq_qc/db.generator_runs/db.sources — порт базы, ORM-моделей нет"
 
+# uniq_qc_support.py — вынесенные из uniq_qc.py хелперы того же адаптера:
+# проверка claim/probe, пороги Content ID и переходы через db.uniq_qc
+# и db.sources. ORM-моделей и обхода слоя здесь нет.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/production/uniq_qc_support.py"
+reason = "часть адаптера QC uniq: db.uniq_qc/db.sources — порт базы, ORM-моделей нет"
+
 # flow uniq_qc — единственный вход шага. Капсула production не имеет service.py,
 # а её публичная дверь уже импортируется генератором: импорт uniq_qc из двери
 # замкнул бы цикл services.generator.profiles → production → uniq_qc. Поэтому
