@@ -72,6 +72,8 @@ def judge_card(
     judge: TextWriter,
     *,
     rules: str | None = None,
+    settings: JadeSettings | None = None,
+    rubric: str | None = None,
 ) -> JadeVerdict:
     """Ask the judge model to score one card against the profile rules.
 
@@ -82,6 +84,8 @@ def judge_card(
         judge: Text model port used as the independent judge.
         rules: Body of the selected text card; ``None`` keeps the primary
             text card of the profile.
+        settings: Explicit check settings; ``None`` uses ``profile.jade``.
+        rubric: Explicit rubric text; ``None`` resolves the profile rubric.
 
     Returns:
         Parsed verdict of the judge.
@@ -90,8 +94,10 @@ def judge_card(
         TextError: The judge is unavailable or returned an unusable verdict.
     """
     rules_text = text_prompt(profile) if rules is None else rules
-    raw = judge.write(rubric_text(profile), _card_message(rules_text, overlay))
-    verdict = parse_verdict(raw, profile.jade)
+    effective = settings if settings is not None else profile.jade
+    system_prompt = rubric if rubric is not None else _rubric_for(profile, effective)
+    raw = judge.write(system_prompt, _card_message(rules_text, overlay))
+    verdict = parse_verdict(raw, effective)
     logger.bind(score=verdict.score, failed=verdict.failed).info("Jade: вердикт получен")
     return verdict
 
@@ -140,17 +146,70 @@ def parse_verdict(raw: str, settings: JadeSettings | None = None) -> JadeVerdict
             outside the integer range 0–10.
     """
     rules = settings or JadeSettings()
+    criteria = rules.criteria or CRITERIA
     payload = _payload(raw)
-    scores = _scores(payload)
-    total = round(sum(scores.values()) * 100 / (len(CRITERIA) * _MAX_CRITERION))
-    failed = tuple(name for name in CRITERIA if scores[name] < rules.floors[name])
+    scores = _scores(payload, criteria)
+    total = round(sum(scores.values()) * 100 / (len(criteria) * _MAX_CRITERION))
+    failed = tuple(name for name in criteria if scores[name] < rules.floors.get(name, 0))
     if total < rules.pass_score:
         failed += ("total",)
     return JadeVerdict(
         score=total,
         scores=scores,
-        reasons=_reasons(payload),
+        reasons=_reasons(payload, criteria),
         failed=failed,
+        criteria=criteria,
+    )
+
+
+def _rubric_for(profile: Any, settings: JadeSettings | None) -> str:
+    """Resolve the rubric for explicit check settings or the profile gate."""
+    if settings is not None and settings.rubric:
+        return settings.rubric
+    return rubric_text(profile)
+
+
+def judge_text(
+    rules: str,
+    text: str,
+    judge: TextWriter,
+    settings: JadeSettings,
+    *,
+    rubric: str | None = None,
+) -> JadeVerdict:
+    """Judge one text or card artifact with explicit check settings.
+
+    Args:
+        rules: Profile rules or the text being judged.
+        text: Text payload passed to the judge.
+        judge: Text model port used as the judge.
+        settings: Criteria, floors, threshold and optional rubric of the check.
+        rubric: Explicit rubric text; ``None`` uses the settings rubric or
+            the built-in Jade rubric.
+
+    Returns:
+        Parsed verdict of the judge.
+
+    Raises:
+        TextError: The judge is unavailable or returned an unusable verdict.
+    """
+    system_prompt = rubric or settings.rubric or _RUBRIC
+    raw = judge.write(system_prompt, f"ПРАВИЛА ПРОФИЛЯ:\n{rules}\n\nТЕКСТ:\n{text}")
+    verdict = parse_verdict(raw, settings)
+    logger.bind(score=verdict.score, failed=verdict.failed).info("Jade: вердикт получен")
+    return verdict
+
+
+def default_check_rubric(criteria: tuple[str, ...]) -> str:
+    """Build a minimal JSON rubric for custom criteria without a profile rubric."""
+    names = ", ".join(criteria)
+    score_keys = ", ".join(f'"{name}": 0' for name in criteria)
+    reason_keys = ", ".join(f'"{name}": "..."' for name in criteria)
+    return (
+        "Ты — независимый судья качества. Оцени артефакт по критериям: "
+        f"{names}, каждый от 0 до 10.\n"
+        "Верни строго один JSON без пояснений вокруг:\n"
+        f'{{{{"scores": {{{score_keys}}}, "reasons": {{{reason_keys}}}}}}}'
     )
 
 
@@ -168,13 +227,13 @@ def _payload(raw: str) -> Mapping[str, Any]:
     return payload
 
 
-def _scores(payload: Mapping[str, Any]) -> dict[str, int]:
-    """Return the seven integer scores, rejecting missing or invalid values."""
+def _scores(payload: Mapping[str, Any], criteria: tuple[str, ...] = CRITERIA) -> dict[str, int]:
+    """Return the integer scores, rejecting missing or invalid values."""
     raw = payload.get("scores")
     if not isinstance(raw, Mapping):
         raise TextError("судья Jade не вернул объект scores")
     scores: dict[str, int] = {}
-    for name in CRITERIA:
+    for name in criteria:
         value = raw.get(name)
         if isinstance(value, bool) or not isinstance(value, int):
             raise TextError(f"судья Jade не вернул целую оценку {name}")
@@ -184,14 +243,14 @@ def _scores(payload: Mapping[str, Any]) -> dict[str, int]:
     return scores
 
 
-def _reasons(payload: Mapping[str, Any]) -> dict[str, str]:
+def _reasons(payload: Mapping[str, Any], criteria: tuple[str, ...] = CRITERIA) -> dict[str, str]:
     """Return the reasons that are present; missing ones stay empty."""
     raw = payload.get("reasons")
     if not isinstance(raw, Mapping):
         return {}
     return {
         name: value.strip()
-        for name in CRITERIA
+        for name in criteria
         if isinstance((value := raw.get(name)), str) and value.strip()
     }
 

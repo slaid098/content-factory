@@ -304,22 +304,29 @@ def _profile_stage_prompts(
     loaded: Any,
 ) -> list[str]:
     """Return prompt and rubric links of one stage."""
+    prompts: list[str]
     if block is PipelineBlock.GENERATION:
-        return _generation_stage_prompts(producer or "", loaded)
-    if block is PipelineBlock.TEXT:
+        prompts = list(_generation_stage_prompts(producer or "", loaded))
+    elif block is PipelineBlock.TEXT:
         prompts = ["text_prompt.txt"]
         jade = getattr(loaded, "jade", None)
         if jade is not None and jade.rubric:
             prompts.append("profile:jade.rubric")
         else:
             prompts.append("jade.rubric")
-        return prompts
-    if block is PipelineBlock.UNIQ:
+    elif block is PipelineBlock.UNIQ:
         engine_profile = getattr(loaded, "engine_profile", None) or getattr(
             info, "engine_profile", None
         )
-        return [f"profile.yaml#engine_profile={engine_profile}"] if engine_profile else []
-    return []
+        prompts = [f"profile.yaml#engine_profile={engine_profile}"] if engine_profile else []
+    else:
+        prompts = []
+    for check in getattr(loaded, "checks", ()) or ():
+        if _check_block_for_stage(check.stage) is block:
+            for link in _check_prompt_links(check):
+                if link not in prompts:
+                    prompts.append(link)
+    return prompts
 
 
 def _profile_stage_rubrics(block: PipelineBlock, loaded: Any) -> list[str]:
@@ -386,6 +393,94 @@ def _profile_stage_thresholds(
     return {}
 
 
+def _check_block_for_stage(stage: str) -> PipelineBlock | None:
+    """Map a declarative check stage to the pipeline block that displays it."""
+    mapping = {
+        "generation": PipelineBlock.GENERATION,
+        "source": PipelineBlock.GENERATION,
+        "text": PipelineBlock.TEXT,
+        "assembly": PipelineBlock.ASSEMBLY,
+        "final": PipelineBlock.ASSEMBLY,
+        "delivery": PipelineBlock.ASSEMBLY,
+        "uniq": PipelineBlock.UNIQ,
+        "qc": PipelineBlock.QC,
+    }
+    return mapping.get(stage)
+
+
+def _check_prompt_links(check: Any) -> list[str]:
+    """Return file links plus inline prompt anchors of one declarative check."""
+    prompt_links = list(check.prompt_links)
+    for field, has_value, link in (
+        ("prompt", bool(check.prompt), check.prompt_link),
+        ("questions", bool(check.questions), check.questions_link),
+        ("rubric", bool(check.rubric), check.rubric_link),
+    ):
+        if has_value and not link:
+            inline = f"profile.yaml#checks.{check.id}.{field}"
+            if inline not in prompt_links:
+                prompt_links.append(inline)
+    return prompt_links
+
+
+def _profile_check_descriptor(check: Any) -> dict[str, Any]:
+    """Build the read-only API descriptor of one declarative profile check."""
+    prompt_links = _check_prompt_links(check)
+    rubric_value = check.rubric or check.rubric_link or check.prompt
+    if check.rubric_link:
+        rubric_links = [check.rubric_link]
+    elif check.rubric:
+        rubric_links = [f"profile.yaml#checks.{check.id}.rubric"]
+    else:
+        rubric_links = []
+    implementation = {
+        "deterministic": "_run_deterministic",
+        "clef": "verify_video",
+        "llm": "_run_llm",
+    }.get(check.kind, check.kind)
+    thresholds: dict[str, Any] = dict(check.thresholds)
+    if check.pass_score is not None:
+        thresholds["pass_score"] = check.pass_score
+    if check.param_frames is not None:
+        thresholds["frames"] = check.param_frames
+    descriptor: dict[str, Any] = {
+        "id": check.id,
+        "name": check.name or check.id,
+        "description": check.description or f"Профильная проверка {check.id}",
+        "kind": "check",
+        "stage": check.stage,
+        "engine": check.kind,
+        "implementation": implementation,
+        "source": _source("production.profile_checks"),
+        "source_location": "content_factory.services.production.profile_checks",
+        "vision": check.kind in {"clef", "llm"},
+        "enabled": check.enabled,
+        "profile_check": True,
+        "thresholds": thresholds,
+        "params": dict(check.params),
+        "questions": dict(check.questions),
+        "question_ids": list(check.questions),
+        "criteria": list(check.criteria),
+        "floors": dict(check.floors),
+        "pass_score": check.pass_score,
+        "frames": check.param_frames,
+        "frame_count": check.param_frames,
+        "attempts": check.param_attempts,
+        "timeout_seconds": check.param_timeout,
+        "model": check.model,
+        "prompts": prompt_links,
+        "prompt_links": prompt_links,
+        "rubric": rubric_value,
+        "rubric_links": rubric_links,
+        "prompt": check.prompt,
+    }
+    if check.kind == "llm":
+        descriptor["temperature"] = 0
+    if check.criteria_prompts:
+        descriptor["criteria_prompts"] = dict(check.criteria_prompts)
+    return descriptor
+
+
 def _pipeline_check(name: str, loaded: Any) -> PipelineCheckContract:
     """Return the canonical check metadata of one recipe QA name."""
     canonical = {"mp4": "check_video", "image": "check_image"}.get(name, name)
@@ -434,6 +529,9 @@ def _profile_checks(
         )
     elif block is PipelineBlock.QC:
         checks.append(check_contract("uniq_qc", with_context=False).model_dump(exclude_unset=True))
+    for check in getattr(loaded, "checks", ()) or ():
+        if _check_block_for_stage(check.stage) is block:
+            checks.append(_profile_check_descriptor(check))
     return checks
 
 

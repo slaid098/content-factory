@@ -137,6 +137,7 @@ def fail_exhausted(
             reason,
             stamp,
             stamp,
+            reason,
             profile_id,
             source_path,
             copy_index,

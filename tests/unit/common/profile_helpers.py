@@ -40,6 +40,8 @@ def add_profile(
     data_dir: Path,
     category: str = "dating",
     name: str = "profile_1",
+    *,
+    checks: list[dict[str, Any]] | None = None,
     **values: Any,
 ) -> Path:
     """Create ``profiles/<category>/<name>/profile.yaml``."""
@@ -65,6 +67,8 @@ def add_profile(
             }
         },
     }
+    if checks is not None:
+        data["checks"] = checks
     data.update(values)
     (directory / "profile.yaml").write_text(
         yaml.safe_dump(data, allow_unicode=True),
@@ -107,6 +111,7 @@ def make_uniq_profile(
     *,
     pipeline: list[str] | None = None,
     engine_profile: str = "uniq/segment-speed-v1",
+    checks: list[dict[str, Any]] | None = None,
     **values: Any,
 ) -> Path:
     """Create a minimal uniqueization profile without generator fields."""
@@ -121,6 +126,8 @@ def make_uniq_profile(
         "engine_profile": engine_profile,
         "content_id": {"max_similarity": 0.5, "max_copy_similarity": 0.5},
     }
+    if checks is not None:
+        data["checks"] = checks
     data.update(values)
     (directory / "profile.yaml").write_text(
         yaml.safe_dump(data, allow_unicode=True),

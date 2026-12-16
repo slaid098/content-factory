@@ -155,3 +155,37 @@ def test_render_prompt_fills_placeholders_and_spin_options() -> None:
     assert "around thirty" in text
     assert "{day|evening}" not in text
     assert ("day" in text) != ("evening" in text)
+
+
+def test_prompt_view_exposes_check_prompts_without_changing_legacy_roles(tmp_path: Path) -> None:
+    make_uniq_profile(
+        tmp_path,
+        checks=[
+            {
+                "id": "clef_profile",
+                "kind": "clef",
+                "stage": "qc",
+                "questions": {"glitch": "видны артефакты"},
+                "thresholds": {"glitch": 0.4},
+            },
+            {
+                "id": "judge_profile",
+                "kind": "llm",
+                "stage": "qc",
+                "rubric": "Оцени качество копии.",
+                "criteria": ("clarity",),
+            },
+            {"id": "mp4", "kind": "deterministic", "stage": "qc"},
+        ],
+    )
+
+    result = read_profile_prompts(tmp_path, "uniq/shorts_ru")
+
+    assert result.template is None and result.cards == () and result.photo is None
+    assert set(result.roles) == {"text", "video", "image", "qa"}
+    by_id = {check.id: check for check in result.checks}
+    assert set(by_id) == {"clef_profile", "judge_profile"}
+    assert by_id["clef_profile"].questions == {"glitch": "видны артефакты"}
+    assert by_id["clef_profile"].thresholds == {"glitch": 0.4}
+    assert by_id["judge_profile"].rubric == "Оцени качество копии."
+    assert by_id["judge_profile"].criteria == ("clarity",)

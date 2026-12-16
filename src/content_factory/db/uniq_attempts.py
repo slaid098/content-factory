@@ -25,6 +25,8 @@ class UniqAttempt:
     similarity_original: float | None
     similarity_max_sibling: float | None
     created_at: str
+    check_results: str | None = None
+    check_reason: str | None = None
 
 
 def attempt_from_row(row: Row) -> UniqAttempt:
@@ -43,6 +45,8 @@ def attempt_from_row(row: Row) -> UniqAttempt:
             None if row["similarity_max_sibling"] is None else float(row["similarity_max_sibling"])
         ),
         created_at=str(row["created_at"]),
+        check_results=None if row["check_results"] is None else str(row["check_results"]),
+        check_reason=None if row["check_reason"] is None else str(row["check_reason"]),
     )
 
 
@@ -58,6 +62,8 @@ def write_attempt(
     similarity_original: float | None,
     similarity_max_sibling: float | None,
     stamp: str,
+    check_results: str | None = None,
+    check_reason: str | None = None,
 ) -> None:
     """Write or update one compact attempt record without committing."""
     connection.execute(
@@ -71,6 +77,8 @@ def write_attempt(
             reason,
             similarity_original,
             similarity_max_sibling,
+            check_results,
+            check_reason,
             stamp,
         ),
     )
@@ -88,6 +96,8 @@ def record_attempt(
     similarity_original: float | None,
     similarity_max_sibling: float | None,
     now: datetime,
+    check_results: str | None = None,
+    check_reason: str | None = None,
 ) -> None:
     """Write or update one compact attempt record of a copy."""
     write_attempt(
@@ -101,6 +111,8 @@ def record_attempt(
         similarity_original=similarity_original,
         similarity_max_sibling=similarity_max_sibling,
         stamp=_stamp(now),
+        check_results=check_results,
+        check_reason=check_reason,
     )
     connection.commit()
 
@@ -114,8 +126,8 @@ def list_attempts(
     """Return attempt records of a profile in source, copy and attempt order."""
     sql = (
         "SELECT profile_id, source_path, copy_index, attempt, status, reason, "
-        "similarity_original, similarity_max_sibling, created_at FROM uniq_attempts "
-        "WHERE profile_id = ?"
+        "similarity_original, similarity_max_sibling, check_results, check_reason, "
+        "created_at FROM uniq_attempts WHERE profile_id = ?"
     )
     params: list[object] = [profile_id]
     if source_path is not None:

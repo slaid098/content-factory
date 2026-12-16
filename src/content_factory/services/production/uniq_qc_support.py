@@ -140,8 +140,10 @@ def content_kwargs(
     content_id_reason: object,
     similarity_original: object,
     similarity_max_sibling: object,
+    check_results: object = ABSENT,
+    check_reason: object = ABSENT,
 ) -> dict[str, object]:
-    """Build only the Content ID keyword arguments the caller provided."""
+    """Build only the Content ID and check keyword arguments the caller provided."""
     kwargs: dict[str, object] = {}
     if content_id_status is not ABSENT:
         kwargs["content_id_status"] = content_id_status
@@ -151,6 +153,10 @@ def content_kwargs(
         kwargs["similarity_original"] = similarity_original
     if similarity_max_sibling is not ABSENT:
         kwargs["similarity_max_sibling"] = similarity_max_sibling
+    if check_results is not ABSENT:
+        kwargs["check_results"] = check_results
+    if check_reason is not ABSENT:
+        kwargs["check_reason"] = check_reason
     return kwargs
 
 
@@ -254,6 +260,8 @@ def retry_check(
     content_id_reason: object = ABSENT,
     similarity_original: object = ABSENT,
     similarity_max_sibling: object = ABSENT,
+    check_results: object = ABSENT,
+    check_reason: object = ABSENT,
 ) -> str:
     """Keep the item at ``qc_pending`` and recheck the same artifact later."""
     content = content_kwargs(
@@ -261,6 +269,8 @@ def retry_check(
         content_id_reason=content_id_reason,
         similarity_original=similarity_original,
         similarity_max_sibling=similarity_max_sibling,
+        check_results=check_results,
+        check_reason=check_reason,
     )
     uniq_qc.retry_check(connection, qc, owner=qc.owner, reason=reason, now=now, **content)
     logger.bind(

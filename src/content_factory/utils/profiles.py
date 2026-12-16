@@ -3,13 +3,25 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import unicodedata
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
+
+import yaml
 
 from content_factory.constants import LANGUAGE_CODE_RE, NICHE_CODE_RE
 from content_factory.exceptions.generator import ProfileError
+from content_factory.schemas.generator.jade import CRITERIA
+from content_factory.schemas.profiles.checks import (
+    CHECK_KINDS,
+    CHECK_STAGES,
+    DETERMINISTIC_IDS,
+    MANDATORY_DETERMINISTIC_IDS,
+    ProfileCheck,
+)
 from content_factory.schemas.profiles.delivery import (
     MAX_TITLE_LENGTH,
     MAX_TITLE_RULES_LENGTH,
@@ -250,6 +262,602 @@ def _content_id_threshold(raw: Mapping[str, Any], key: str, label: str) -> float
     if not math.isfinite(number) or not 0.0 <= number <= 1.0:
         raise ProfileError(f"в профиле {label} content_id.{key} должен быть в диапазоне 0..1")
     return number
+
+
+_CHECK_KEYS = frozenset(
+    {
+        "id",
+        "kind",
+        "enabled",
+        "stage",
+        "params",
+        "thresholds",
+        "prompt",
+        "questions",
+        "rubric",
+        "criteria",
+        "floors",
+        "pass_score",
+        "model",
+        "frames",
+        "attempts",
+        "timeout",
+        "timeout_seconds",
+        "name",
+        "description",
+    }
+)
+_CHECK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+_CHECK_ENGINE_KEYS = frozenset(
+    {"effects", "filter_graph", "opacity", "ranges", "recipe_version", "seed"}
+)
+_CHECK_FILE_SUFFIXES = frozenset({".txt", ".md", ".yaml", ".yml", ".json", ".prompt", ".rubric"})
+_CHECK_SECRET_PATTERNS = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{8,}"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{8,}"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{8,}"),
+    re.compile(r"(?i)\b(?:api[_-]?key|token|secret|password)\s*[:=]\s*\S{6,}"),
+)
+_SECRET_ENV_PARTS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
+
+
+def read_profile_checks(
+    data: Mapping[str, Any],
+    label: str,
+    *,
+    directory: Path | None = None,
+) -> tuple[ProfileCheck, ...]:
+    """Read and validate the optional top-level ``checks`` block.
+
+    Every entry is validated before a profile is loaded or indexed: identifiers
+    are unique, kinds and stages are known, thresholds stay in ``0..1`` and
+    prompt paths stay relative to the profile directory without symlinks.
+
+    Args:
+        data: Parsed ``profile.yaml``.
+        label: Profile id used in error messages.
+        directory: Profile directory used to resolve relative prompt files.
+
+    Returns:
+        Immutable checks in declaration order.
+
+    Raises:
+        ProfileError: The block is malformed, repeats an id, names an unknown
+            kind, stage or deterministic id, disables a mandatory base check,
+            has an invalid threshold, floor or pass score, or points to an
+            unsafe or missing prompt file.
+    """
+    raw = data.get("checks")
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ProfileError(f"в профиле {label} checks должен быть списком")
+    seen: set[str] = set()
+    checks: list[ProfileCheck] = []
+    for index, item in enumerate(raw, start=1):
+        checks.append(
+            _read_profile_check(
+                item,
+                index,
+                label,
+                directory=directory,
+                seen=seen,
+            )
+        )
+    return tuple(checks)
+
+
+def _read_profile_check(
+    item: object,
+    index: int,
+    label: str,
+    *,
+    directory: Path | None,
+    seen: set[str],
+) -> ProfileCheck:
+    """Validate one entry of the ``checks`` list."""
+    if not isinstance(item, Mapping):
+        raise ProfileError(f"проверка checks[{index}] в профиле {label} должна быть словарём")
+    found = sorted(str(key) for key in item if str(key) not in _CHECK_KEYS)
+    if found:
+        raise ProfileError(f"неизвестные ключи проверки checks[{index}]: {', '.join(found)}")
+    _reject_check_engine_keys(item, label, f"checks[{index}]")
+    check_id = item.get("id")
+    if not isinstance(check_id, str) or not _CHECK_ID_RE.fullmatch(check_id.strip()):
+        raise ProfileError(
+            f"некорректный id проверки checks[{index}] в профиле {label}: {item.get('id')!r}"
+        )
+    check_id = check_id.strip()
+    if check_id in seen:
+        raise ProfileError(f"повтор id проверки {check_id} в профиле {label}")
+    seen.add(check_id)
+    kind = item.get("kind")
+    if not isinstance(kind, str) or kind.strip() not in CHECK_KINDS:
+        allowed = ", ".join(CHECK_KINDS)
+        raise ProfileError(
+            f"неизвестный kind проверки {check_id} в профиле {label}: {kind!r}; допустимы {allowed}"
+        )
+    kind = kind.strip()
+    stage = item.get("stage")
+    if not isinstance(stage, str) or stage.strip() not in CHECK_STAGES:
+        allowed = ", ".join(CHECK_STAGES)
+        raise ProfileError(
+            f"неизвестный этап проверки {check_id} в профиле {label}: "
+            f"{stage!r}; допустимы {allowed}"
+        )
+    stage = stage.strip()
+    enabled = item.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: enabled должен быть true или false"
+        )
+    if kind == "deterministic":
+        if check_id not in DETERMINISTIC_IDS:
+            known = ", ".join(sorted(DETERMINISTIC_IDS))
+            raise ProfileError(
+                f"неизвестная детерминированная проверка {check_id} "
+                f"в профиле {label}: допустимы {known}"
+            )
+        if check_id in MANDATORY_DETERMINISTIC_IDS and not enabled:
+            raise ProfileError(
+                f"обязательную проверку {check_id} в профиле {label} нельзя отключить"
+            )
+    params = _check_mapping(item.get("params"), check_id, label, "params")
+    _validate_check_params(params, check_id, label)
+    thresholds = _check_thresholds(item.get("thresholds"), check_id, label)
+    prompt, prompt_link, _ = _check_text(item.get("prompt"), check_id, label, "prompt", directory)
+    rubric, rubric_link, _ = _check_text(item.get("rubric"), check_id, label, "rubric", directory)
+    questions, questions_link = _check_questions(item.get("questions"), check_id, label, directory)
+    criteria, criteria_prompts = _check_criteria(item.get("criteria"), check_id, label, directory)
+    floors = _check_floors(item.get("floors"), check_id, label, params)
+    pass_score = _check_pass_score(item.get("pass_score"), check_id, label, params)
+    model = _check_model(item.get("model", params.get("model")), check_id, label)
+    frames = _check_optional_int(item.get("frames"), check_id, label, "frames", 1, 48)
+    attempts = _check_optional_int(item.get("attempts"), check_id, label, "attempts", 1, 10)
+    timeout = _check_optional_timeout(
+        item.get("timeout_seconds", item.get("timeout")),
+        check_id,
+        label,
+    )
+    effective_criteria = criteria or (CRITERIA if kind == "llm" else ())
+    if ceilings := sorted(set(floors) - set(effective_criteria)):
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: floors заданы для неизвестных критериев "
+            f"{', '.join(ceilings)}"
+        )
+    return ProfileCheck(
+        id=check_id,
+        kind=kind,
+        enabled=enabled,
+        stage=stage,
+        params=dict(params),
+        thresholds=thresholds,
+        prompt=prompt,
+        prompt_link=prompt_link,
+        questions=questions,
+        questions_link=questions_link,
+        rubric=rubric,
+        rubric_link=rubric_link,
+        criteria=criteria,
+        criteria_prompts=criteria_prompts,
+        floors=floors,
+        pass_score=pass_score,
+        model=model,
+        frames=frames,
+        attempts=attempts,
+        timeout_seconds=timeout,
+        name=_optional_check_text(item.get("name"), check_id, label, "name"),
+        description=_optional_check_text(item.get("description"), check_id, label, "description"),
+    )
+
+
+def _reject_check_engine_keys(item: object, label: str, place: str) -> None:
+    """Reject keys owned by the external uniq engine inside a check entry."""
+    if isinstance(item, Mapping):
+        found = sorted(str(key) for key in item if str(key) in _CHECK_ENGINE_KEYS)
+        if found:
+            raise ProfileError(
+                f"в {place} профиля {label} запрещены ключи движка uniq: {', '.join(found)}"
+            )
+        for value in item.values():
+            _reject_check_engine_keys(value, label, place)
+    elif isinstance(item, list):
+        for value in item:
+            _reject_check_engine_keys(value, label, place)
+
+
+def _check_mapping(
+    value: object,
+    check_id: str,
+    label: str,
+    field: str,
+) -> Mapping[str, Any]:
+    """Read an optional string-keyed mapping of a check."""
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ProfileError(f"проверка {check_id} в профиле {label}: {field} должен быть словарём")
+    result: dict[str, Any] = {}
+    for key, item in value.items():
+        name = str(key).strip()
+        if not name:
+            raise ProfileError(f"проверка {check_id} в профиле {label}: пустой ключ в {field}")
+        result[name] = item
+    return result
+
+
+def _validate_check_params(params: Mapping[str, object], check_id: str, label: str) -> None:
+    """Validate the known typed parameters of a check."""
+    if "frames" in params:
+        _check_optional_int(params["frames"], check_id, label, "params.frames", 1, 48)
+    if "attempts" in params:
+        _check_optional_int(params["attempts"], check_id, label, "params.attempts", 1, 10)
+    for key in ("timeout_seconds", "timeout"):
+        if key in params:
+            _check_optional_timeout(params[key], check_id, label)
+    if "model" in params:
+        _check_model(params["model"], check_id, label)
+    if "state" in params and (not isinstance(params["state"], str) or not params["state"].strip()):
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: params.state должен быть непустой строкой"
+        )
+    if "state" in params:
+        _reject_check_secret(str(params["state"]), check_id, label, "params.state")
+
+
+def _check_thresholds(value: object, check_id: str, label: str) -> Mapping[str, float]:
+    """Validate a mapping of question thresholds in the closed range 0..1."""
+    raw = _check_mapping(value, check_id, label, "thresholds")
+    result: dict[str, float] = {}
+    for name, item in raw.items():
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise ProfileError(
+                f"проверка {check_id} в профиле {label}: порог thresholds.{name} должен быть 0..1"
+            )
+        number = float(item)
+        if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+            raise ProfileError(
+                f"проверка {check_id} в профиле {label}: порог thresholds.{name} должен быть 0..1"
+            )
+        result[name] = number
+    return result
+
+
+def _reject_check_secret(value: str, check_id: str, label: str, field: str) -> None:
+    """Reject obvious credentials in check text before they reach the API or logs."""
+    stripped = value.strip()
+    if any(pattern.search(stripped) for pattern in _CHECK_SECRET_PATTERNS):
+        raise ProfileError(f"проверка {check_id} в профиле {label}: {field} содержит секрет")
+    for name, secret in os.environ.items():
+        if (
+            len(secret) >= 8
+            and secret in stripped
+            and any(part in name.upper() for part in _SECRET_ENV_PARTS)
+        ):
+            raise ProfileError(f"проверка {check_id} в профиле {label}: {field} содержит секрет")
+
+
+def _check_text(
+    value: object,
+    check_id: str,
+    label: str,
+    field: str,
+    directory: Path | None,
+) -> tuple[str | None, str | None, bool]:
+    """Resolve an inline text or a relative file of one check field."""
+    if value is None:
+        return None, None, False
+    if not isinstance(value, str):
+        raise ProfileError(f"проверка {check_id} в профиле {label}: {field} должен быть строкой")
+    if not value.strip():
+        raise ProfileError(f"проверка {check_id} в профиле {label}: {field} не может быть пустым")
+    if "\x00" in value:
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: {field} содержит недопустимые символы"
+        )
+    if not _looks_like_check_file(value):
+        _reject_check_secret(value, check_id, label, field)
+        return value.strip(), f"profile.yaml#checks.{check_id}.{field}", False
+    relative = _safe_relative_path(value, check_id, label, field)
+    if directory is None:
+        return value.strip(), relative.as_posix(), True
+    path = _resolve_check_file(directory, relative, check_id, label, field)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as ex:
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: не удалось прочитать {field} {path.name}: {ex}"
+        ) from ex
+    if not text.strip():
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: пустой файл {field} {path.name}"
+        )
+    _reject_check_secret(text, check_id, label, f"{field} {path.name}")
+    return text.strip(), relative.as_posix(), True
+
+
+def _looks_like_check_file(value: str) -> bool:
+    """Return whether a check string names a relative file rather than inline text."""
+    if "\n" in value or "\r" in value:
+        return False
+    stripped = value.strip()
+    if not stripped:
+        return False
+    path = Path(stripped)
+    if path.is_absolute() or ".." in path.parts:
+        return True
+    if "/" in stripped or "\\" in stripped:
+        return True
+    return path.suffix.lower() in _CHECK_FILE_SUFFIXES
+
+
+def _safe_relative_path(value: str, check_id: str, label: str, field: str) -> Path:
+    """Validate the lexical shape of a relative check prompt path."""
+    name = value.strip()
+    if "\x00" in name:
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: {field} содержит недопустимые символы"
+        )
+    relative = Path(name)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: {field} должен быть "
+            f"внутри каталога профиля: {name}"
+        )
+    if not relative.parts:
+        raise ProfileError(f"проверка {check_id} в профиле {label}: пустой путь {field}")
+    return relative
+
+
+def _resolve_check_file(
+    directory: Path,
+    relative: Path,
+    check_id: str,
+    label: str,
+    field: str,
+) -> Path:
+    """Resolve a check file, rejecting missing files and any symlink inside the profile."""
+    current = directory
+    for part in relative.parts:
+        if part in ("", "."):
+            continue
+        current = current / part
+        if current.is_symlink():
+            raise ProfileError(
+                f"проверка {check_id} в профиле {label}: {field} не может быть "
+                f"символической ссылкой: {relative.as_posix()}"
+            )
+    root = directory.resolve()
+    try:
+        resolved = current.resolve()
+    except (OSError, RuntimeError) as ex:
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: не удалось разрешить {field}: {ex}"
+        ) from ex
+    if not resolved.is_relative_to(root):
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: {field} выходит за каталог "
+            f"профиля: {relative.as_posix()}"
+        )
+    if not current.is_file():
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: нет файла {field} {relative.as_posix()}"
+        )
+    return resolved
+
+
+def _check_questions(
+    value: object,
+    check_id: str,
+    label: str,
+    directory: Path | None,
+) -> tuple[Mapping[str, str], str | None]:
+    """Resolve questions from an inline mapping or a relative YAML/JSON file."""
+    if value is None:
+        return {}, None
+    link: str | None = None
+    raw: object = value
+    if isinstance(value, str):
+        text, link, from_file = _check_text(value, check_id, label, "questions", directory)
+        if from_file:
+            try:
+                raw = yaml.safe_load(text or "")
+            except yaml.YAMLError as ex:
+                raise ProfileError(
+                    f"проверка {check_id} в профиле {label}: битый YAML вопросов: {ex}"
+                ) from ex
+        else:
+            try:
+                parsed = yaml.safe_load(text or "")
+            except yaml.YAMLError as ex:
+                raise ProfileError(
+                    f"проверка {check_id} в профиле {label}: битые вопросы: {ex}"
+                ) from ex
+            raw = parsed if isinstance(parsed, Mapping) else None
+    if not isinstance(raw, Mapping):
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: questions должен быть "
+            f"словарём вопрос → инструкция"
+        )
+    questions: dict[str, str] = {}
+    for key, item in raw.items():
+        name = str(key).strip()
+        if not name:
+            raise ProfileError(f"проверка {check_id} в профиле {label}: пустой вопрос")
+        if not isinstance(item, str) or not item.strip():
+            raise ProfileError(
+                f"проверка {check_id} в профиле {label}: вопрос {name} должен быть непустой строкой"
+            )
+        _reject_check_secret(item, check_id, label, f"questions.{name}")
+        _reject_check_secret(name, check_id, label, "questions")
+        questions[name] = item.strip()
+    if not questions:
+        raise ProfileError(f"проверка {check_id} в профиле {label}: questions пуст")
+    return questions, link
+
+
+def _check_criteria(
+    value: object,
+    check_id: str,
+    label: str,
+    directory: Path | None,
+) -> tuple[tuple[str, ...], Mapping[str, str]]:
+    """Resolve the criteria names and optional descriptions of an LLM check."""
+    if value is None:
+        return (), {}
+    raw: object = value
+    prompts: dict[str, str] = {}
+    if isinstance(value, str):
+        text, _, from_file = _check_text(value, check_id, label, "criteria", directory)
+        if from_file:
+            try:
+                raw = yaml.safe_load(text or "")
+            except yaml.YAMLError as ex:
+                raise ProfileError(
+                    f"проверка {check_id} в профиле {label}: битые criteria: {ex}"
+                ) from ex
+        else:
+            lines = [part.strip() for part in re.split(r"[,;\n]", text or "") if part.strip()]
+            parsed: dict[str, str] = {}
+            for line in lines:
+                name, sep, description = line.partition(":")
+                clean = name.strip()
+                if not clean:
+                    continue
+                parsed[clean] = description.strip() if sep else ""
+            raw = parsed
+    names: list[str] = []
+    if isinstance(raw, Mapping):
+        for key, item in raw.items():
+            name = str(key).strip()
+            if not name:
+                raise ProfileError(f"проверка {check_id} в профиле {label}: пустой критерий")
+            if not isinstance(item, str):
+                raise ProfileError(
+                    f"проверка {check_id} в профиле {label}: критерий {name} должен быть строкой"
+                )
+            _reject_check_secret(name, check_id, label, "criteria")
+            if item.strip():
+                _reject_check_secret(item, check_id, label, f"criteria.{name}")
+                prompts[name] = item.strip()
+            names.append(name)
+    elif isinstance(raw, (list, tuple)):
+        for item in raw:
+            if not isinstance(item, str) or not item.strip():
+                raise ProfileError(
+                    f"проверка {check_id} в профиле {label}: критерий должен быть непустой строкой"
+                )
+            _reject_check_secret(item, check_id, label, "criteria")
+            names.append(item.strip())
+    else:
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: criteria должен быть списком или словарём"
+        )
+    if not names:
+        raise ProfileError(f"проверка {check_id} в профиле {label}: criteria пуст")
+    if len(names) != len(set(names)):
+        raise ProfileError(f"проверка {check_id} в профиле {label}: повтор критерия")
+    return tuple(names), prompts
+
+
+def _check_floors(
+    value: object,
+    check_id: str,
+    label: str,
+    params: Mapping[str, object],
+) -> Mapping[str, int]:
+    """Validate per-criterion floors in the closed range 0..10."""
+    raw = value if value is not None else params.get("floors")
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ProfileError(f"проверка {check_id} в профиле {label}: floors должен быть словарём")
+    floors: dict[str, int] = {}
+    for key, item in raw.items():
+        name = str(key).strip()
+        if not name:
+            raise ProfileError(f"проверка {check_id} в профиле {label}: пустой критерий floors")
+        if isinstance(item, bool) or not isinstance(item, int) or not 0 <= item <= 10:
+            raise ProfileError(
+                f"проверка {check_id} в профиле {label}: floors.{name} должен быть целым 0..10"
+            )
+        floors[name] = item
+    return floors
+
+
+def _check_pass_score(
+    value: object,
+    check_id: str,
+    label: str,
+    params: Mapping[str, object],
+) -> int | None:
+    """Validate the optional LLM pass score."""
+    raw = value if value is not None else params.get("pass_score")
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or not 0 <= raw <= 100:
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: pass_score должен быть целым 0..100"
+        )
+    return raw
+
+
+def _check_model(value: object, check_id: str, label: str) -> str | None:
+    """Validate the optional model override of a check."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: model должен быть непустой строкой"
+        )
+    return value.strip()
+
+
+def _check_optional_int(
+    value: object,
+    check_id: str,
+    label: str,
+    field: str,
+    low: int,
+    high: int,
+) -> int | None:
+    """Validate an optional bounded integer field."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: {field} должен быть целым {low}..{high}"
+        )
+    return value
+
+
+def _check_optional_timeout(value: object, check_id: str, label: str) -> float | None:
+    """Validate an optional positive timeout."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: timeout должен быть положительным числом"
+        )
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: timeout должен быть положительным числом"
+        )
+    return number
+
+
+def _optional_check_text(value: object, check_id: str, label: str, field: str) -> str | None:
+    """Read an optional non-blank display string of a check."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: {field} должен быть непустой строкой"
+        )
+    _reject_check_secret(value, check_id, label, field)
+    return value.strip()
 
 
 def reject_uniq_generator_keys(data: Mapping[str, Any], label: str) -> None:
@@ -535,6 +1143,7 @@ def _read_hashtag(raw: object, label: str) -> str:
 
 
 __all__ = [
+    "read_profile_checks",
     "read_profile_delivery",
     "read_profile_engine_profile",
     "read_profile_identity",

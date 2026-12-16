@@ -91,6 +91,8 @@ class UniqQc:
     content_id_reason: str | None = None
     similarity_original: float | None = None
     similarity_max_sibling: float | None = None
+    check_results: str | None = None
+    check_reason: str | None = None
 
 
 def qc_from_row(row: Row) -> UniqQc:
@@ -121,6 +123,8 @@ def qc_from_row(row: Row) -> UniqQc:
         similarity_max_sibling=(
             None if row["similarity_max_sibling"] is None else float(row["similarity_max_sibling"])
         ),
+        check_results=None if row["check_results"] is None else str(row["check_results"]),
+        check_reason=None if row["check_reason"] is None else str(row["check_reason"]),
     )
 
 
@@ -272,6 +276,8 @@ def _complete_check(
     content_id_reason: object = _KEEP,
     similarity_original: object = _KEEP,
     similarity_max_sibling: object = _KEEP,
+    check_results: object = _KEEP,
+    check_reason: object = _KEEP,
 ) -> bool:
     """Move the leased QC row to ``passed`` with the checked hashes."""
     changed = connection.execute(
@@ -287,6 +293,8 @@ def _complete_check(
             _pick(content_id_reason, qc.content_id_reason),
             _pick(similarity_original, qc.similarity_original),
             _pick(similarity_max_sibling, qc.similarity_max_sibling),
+            _pick(check_results, qc.check_results),
+            _pick(check_reason, qc.check_reason),
             qc.profile_id,
             qc.source_path,
             qc.copy_index,
@@ -350,6 +358,8 @@ class _PassRequest:
     content_id_reason: object
     similarity_original: object
     similarity_max_sibling: object
+    check_results: object
+    check_reason: object
     attempt: int | None
     attempt_status: str
     stamp: str
@@ -362,13 +372,17 @@ def _resolved_fields(
     content_id_reason: object,
     similarity_original: object,
     similarity_max_sibling: object,
-) -> tuple[object, object, object, object]:
-    """Return the four Content ID fields, keeping the stored values by default."""
+    check_results: object = _KEEP,
+    check_reason: object = _KEEP,
+) -> tuple[object, object, object, object, object, object]:
+    """Return the Content ID and check fields, keeping stored values by default."""
     return (
         _pick(content_id_status, qc.content_id_status),
         _pick(content_id_reason, qc.content_id_reason),
         _pick(similarity_original, qc.similarity_original),
         _pick(similarity_max_sibling, qc.similarity_max_sibling),
+        _pick(check_results, qc.check_results),
+        _pick(check_reason, qc.check_reason),
     )
 
 
@@ -382,6 +396,8 @@ def _record_attempt(
     similarity_original: object,
     similarity_max_sibling: object,
     stamp: str,
+    check_results: object = None,
+    check_reason: object = None,
 ) -> None:
     """Write the optional attempt record of one copy."""
     if attempt is None:
@@ -397,6 +413,8 @@ def _record_attempt(
         similarity_original=_attempt_similarity(similarity_original),
         similarity_max_sibling=_attempt_similarity(similarity_max_sibling),
         stamp=stamp,
+        check_results=_attempt_text(check_results),
+        check_reason=_attempt_text(check_reason),
     )
 
 
@@ -427,6 +445,8 @@ def _complete_pass(
     reason: object,
     original: object,
     sibling: object,
+    check_results: object = _KEEP,
+    check_reason: object = _KEEP,
 ) -> bool:
     """Lock the source version and mark the leased row passed."""
     source_sha256 = _resolve_source_sha(connection, qc, request.source_sha256)
@@ -443,17 +463,21 @@ def _complete_pass(
         content_id_reason=reason,
         similarity_original=original,
         similarity_max_sibling=sibling,
+        check_results=check_results,
+        check_reason=check_reason,
     )
 
 
 def _apply_pass(connection: Connection, qc: UniqQc, request: _PassRequest) -> bool:
     """Apply the whole pass transition inside the caller's transaction."""
-    status, reason, original, sibling = _resolved_fields(
+    status, reason, original, sibling, check_results, check_reason = _resolved_fields(
         qc,
         content_id_status=request.content_id_status,
         content_id_reason=request.content_id_reason,
         similarity_original=request.similarity_original,
         similarity_max_sibling=request.similarity_max_sibling,
+        check_results=request.check_results,
+        check_reason=request.check_reason,
     )
     if not _complete_pass(
         connection,
@@ -463,6 +487,8 @@ def _apply_pass(connection: Connection, qc: UniqQc, request: _PassRequest) -> bo
         reason=reason,
         original=original,
         sibling=sibling,
+        check_results=check_results,
+        check_reason=check_reason,
     ):
         return False
     if not _journal_checked_claim(
@@ -493,6 +519,8 @@ def _apply_pass(connection: Connection, qc: UniqQc, request: _PassRequest) -> bo
         similarity_original=original,
         similarity_max_sibling=sibling,
         stamp=request.stamp,
+        check_results=check_results,
+        check_reason=check_reason,
     )
     return True
 
@@ -516,6 +544,8 @@ def pass_qc(
     content_id_reason: object = _KEEP,
     similarity_original: object = _KEEP,
     similarity_max_sibling: object = _KEEP,
+    check_results: object = _KEEP,
+    check_reason: object = _KEEP,
     attempt: int | None = None,
     attempt_status: str = "passed",
 ) -> bool:
@@ -547,6 +577,8 @@ def pass_qc(
         content_id_reason=content_id_reason,
         similarity_original=similarity_original,
         similarity_max_sibling=similarity_max_sibling,
+        check_results=check_results,
+        check_reason=check_reason,
         attempt=attempt,
         attempt_status=attempt_status,
         stamp=stamp,
@@ -574,6 +606,8 @@ def retry_check(
     content_id_reason: object = _KEEP,
     similarity_original: object = _KEEP,
     similarity_max_sibling: object = _KEEP,
+    check_results: object = _KEEP,
+    check_reason: object = _KEEP,
 ) -> bool:
     """Return a transiently failed check to the queue of the same artifact."""
     return _transition(
@@ -589,6 +623,8 @@ def retry_check(
             _pick(content_id_reason, qc.content_id_reason),
             _pick(similarity_original, qc.similarity_original),
             _pick(similarity_max_sibling, qc.similarity_max_sibling),
+            _pick(check_results, qc.check_results),
+            _pick(check_reason, qc.check_reason),
             qc.profile_id,
             qc.source_path,
             qc.copy_index,
@@ -681,6 +717,8 @@ class _QualityRequest:
     content_id_reason: object
     similarity_original: object
     similarity_max_sibling: object
+    check_results: object
+    check_reason: object
     attempt: int | None
     claim_statement: str
     claim_params: tuple[object, ...]
@@ -697,6 +735,8 @@ def _update_quality(
     reason: object,
     original: object,
     sibling: object,
+    check_results: object = _KEEP,
+    check_reason: object = _KEEP,
 ) -> bool:
     """Move the leased QC row to retry or failed."""
     changed = connection.execute(
@@ -711,6 +751,8 @@ def _update_quality(
             reason,
             original,
             sibling,
+            check_results,
+            check_reason,
             qc.profile_id,
             qc.source_path,
             qc.copy_index,
@@ -745,12 +787,14 @@ def _settle_quality(connection: Connection, qc: UniqQc, request: _QualityRequest
 
 def _run_quality(connection: Connection, qc: UniqQc, request: _QualityRequest) -> bool:
     """Apply one retry or permanent quality rejection in a transaction."""
-    status, reason, original, sibling = _resolved_fields(
+    status, reason, original, sibling, check_results, check_reason = _resolved_fields(
         qc,
         content_id_status=request.content_id_status,
         content_id_reason=request.content_id_reason,
         similarity_original=request.similarity_original,
         similarity_max_sibling=request.similarity_max_sibling,
+        check_results=request.check_results,
+        check_reason=request.check_reason,
     )
     connection.begin()
     try:
@@ -762,6 +806,8 @@ def _run_quality(connection: Connection, qc: UniqQc, request: _QualityRequest) -
             reason=reason,
             original=original,
             sibling=sibling,
+            check_results=check_results,
+            check_reason=check_reason,
         ):
             connection.rollback()
             return False
@@ -777,6 +823,8 @@ def _run_quality(connection: Connection, qc: UniqQc, request: _QualityRequest) -
             similarity_original=original,
             similarity_max_sibling=sibling,
             stamp=request.stamp,
+            check_results=check_results,
+            check_reason=check_reason,
         )
         connection.commit()
         return True
@@ -800,6 +848,8 @@ def retry_quality(
     content_id_reason: object = _KEEP,
     similarity_original: object = _KEEP,
     similarity_max_sibling: object = _KEEP,
+    check_results: object = _KEEP,
+    check_reason: object = _KEEP,
     attempt: int | None = None,
 ) -> bool:
     """Retry a poor copy: QC, claim and the old item move to ``retry`` together.
@@ -823,6 +873,8 @@ def retry_quality(
         content_id_reason=content_id_reason,
         similarity_original=similarity_original,
         similarity_max_sibling=similarity_max_sibling,
+        check_results=check_results,
+        check_reason=check_reason,
         attempt=attempt,
         claim_statement=_CLAIM_COMPLETED,
         claim_params=(RETRY, reason, stamp, stamp),
@@ -843,6 +895,8 @@ def fail_check(
     content_id_reason: object = _KEEP,
     similarity_original: object = _KEEP,
     similarity_max_sibling: object = _KEEP,
+    check_results: object = _KEEP,
+    check_reason: object = _KEEP,
 ) -> bool:
     """Close a check whose producer claim is already terminal."""
     return _transition(
@@ -858,6 +912,8 @@ def fail_check(
             _pick(content_id_reason, qc.content_id_reason),
             _pick(similarity_original, qc.similarity_original),
             _pick(similarity_max_sibling, qc.similarity_max_sibling),
+            _pick(check_results, qc.check_results),
+            _pick(check_reason, qc.check_reason),
             qc.profile_id,
             qc.source_path,
             qc.copy_index,
@@ -882,6 +938,8 @@ def fail_qc(
     content_id_reason: object = _KEEP,
     similarity_original: object = _KEEP,
     similarity_max_sibling: object = _KEEP,
+    check_results: object = _KEEP,
+    check_reason: object = _KEEP,
     attempt: int | None = None,
 ) -> bool:
     """Close a check permanently and stop its claim from an automatic retry.
@@ -904,6 +962,8 @@ def fail_qc(
         content_id_reason=content_id_reason,
         similarity_original=similarity_original,
         similarity_max_sibling=similarity_max_sibling,
+        check_results=check_results,
+        check_reason=check_reason,
         attempt=attempt,
         claim_statement=_CLAIM_CLOSED,
         claim_params=(claim_status, reason, stamp, stamp),

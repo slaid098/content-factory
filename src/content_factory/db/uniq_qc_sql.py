@@ -5,7 +5,8 @@ from __future__ import annotations
 _QC_COLUMNS = (
     "profile_id, source_path, copy_index, status, owner, lease_until, attempt, "
     "result_sha256, output_sha256, reason, checked_at, created_at, updated_at, "
-    "content_id_status, content_id_reason, similarity_original, similarity_max_sibling"
+    "content_id_status, content_id_reason, similarity_original, similarity_max_sibling, "
+    "check_results, check_reason"
 )
 
 _PENDING = """
@@ -26,6 +27,8 @@ ON CONFLICT(profile_id, source_path, copy_index) DO UPDATE SET
     content_id_reason = NULL,
     similarity_original = NULL,
     similarity_max_sibling = NULL,
+    check_results = NULL,
+    check_reason = NULL,
     updated_at = excluded.updated_at
 """
 
@@ -71,7 +74,7 @@ UPDATE uniq_qc
 SET status = 'passed', owner = ?, lease_until = ?, output_sha256 = ?,
     result_sha256 = ?, reason = NULL, checked_at = ?, updated_at = ?,
     content_id_status = ?, content_id_reason = ?, similarity_original = ?,
-    similarity_max_sibling = ?
+    similarity_max_sibling = ?, check_results = ?, check_reason = ?
 WHERE profile_id = ? AND source_path = ? AND copy_index = ?
   AND status = 'running' AND owner = ?
   AND (
@@ -100,7 +103,8 @@ _RETRY = """
 UPDATE uniq_qc
 SET status = 'retry', owner = ?, lease_until = ?, reason = ?, checked_at = ?,
     updated_at = ?, content_id_status = ?, content_id_reason = ?,
-    similarity_original = ?, similarity_max_sibling = ?
+    similarity_original = ?, similarity_max_sibling = ?,
+    check_results = ?, check_reason = ?
 WHERE profile_id = ? AND source_path = ? AND copy_index = ?
   AND status = 'running' AND owner = ?
 """
@@ -109,7 +113,8 @@ _FAIL = """
 UPDATE uniq_qc
 SET status = 'failed', owner = ?, lease_until = ?, reason = ?, checked_at = ?,
     updated_at = ?, content_id_status = ?, content_id_reason = ?,
-    similarity_original = ?, similarity_max_sibling = ?
+    similarity_original = ?, similarity_max_sibling = ?,
+    check_results = ?, check_reason = ?
 WHERE profile_id = ? AND source_path = ? AND copy_index = ?
   AND status = 'running' AND owner = ?
 """
@@ -119,7 +124,7 @@ _FAIL_CHECK = _FAIL
 _FAIL_EXHAUSTED = """
 UPDATE uniq_qc
 SET status = 'failed', owner = '', lease_until = ?, reason = ?, checked_at = ?,
-    updated_at = ?
+    updated_at = ?, check_reason = ?
 WHERE profile_id = ? AND source_path = ? AND copy_index = ?
   AND status IN ('pending', 'running', 'retry')
 """
@@ -128,7 +133,8 @@ _INVALIDATE = """
 UPDATE uniq_qc
 SET status = 'retry', owner = '', lease_until = ?, reason = ?, checked_at = ?,
     updated_at = ?, content_id_status = NULL, content_id_reason = NULL,
-    similarity_original = NULL, similarity_max_sibling = NULL
+    similarity_original = NULL, similarity_max_sibling = NULL,
+    check_results = NULL, check_reason = NULL
 WHERE profile_id = ? AND source_path = ? AND copy_index = ? AND status = 'passed'
 """
 
@@ -166,13 +172,15 @@ WHERE profile_id = ? AND source_path = ? AND copy_index = ?
 _INSERT_ATTEMPT = """
 INSERT INTO uniq_attempts (
     profile_id, source_path, copy_index, attempt, status, reason,
-    similarity_original, similarity_max_sibling, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    similarity_original, similarity_max_sibling, check_results, check_reason, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(profile_id, source_path, copy_index, attempt) DO UPDATE SET
     status = excluded.status,
     reason = excluded.reason,
     similarity_original = excluded.similarity_original,
     similarity_max_sibling = excluded.similarity_max_sibling,
+    check_results = excluded.check_results,
+    check_reason = excluded.check_reason,
     created_at = excluded.created_at
 """
 

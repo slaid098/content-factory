@@ -445,3 +445,83 @@ def test_profile_detail_fails_explicitly_when_check_metadata_is_missing(
             )
     finally:
         production_qa.reset()
+
+
+def test_profile_detail_exposes_selected_declarative_checks_with_full_texts(
+    tmp_path: Path,
+) -> None:
+    from tests.unit.generator.helpers import make_uniq_profile
+
+    root = tmp_path / PROFILES_DIR
+    make_uniq_profile(
+        root,
+        "uniq/shorts_ru",
+        extra={
+            "checks": [
+                {
+                    "id": "clef_profile",
+                    "kind": "clef",
+                    "stage": "qc",
+                    "questions": {"glitch": "видны артефакты"},
+                    "thresholds": {"glitch": 0.4},
+                    "frames": 6,
+                    "model": "clef-x",
+                    "description": "Профильный Clef",
+                },
+                {
+                    "id": "judge_profile",
+                    "kind": "llm",
+                    "stage": "qc",
+                    "rubric": "ПОЛНЫЙ ТЕКСТ РУБРИКИ",
+                    "criteria": ("clarity", "branding"),
+                    "floors": {"clarity": 8},
+                    "pass_score": 85,
+                    "model": "judge-x",
+                },
+            ]
+        },
+    )
+
+    detail = get_profile_detail(
+        tmp_path,
+        "uniq/shorts_ru",
+        output_dir=tmp_path / "generated",
+        global_config=default_config().generator,
+    )
+
+    stages = {stage.id: stage for stage in detail.stages}
+    qc = stages[PipelineBlock.QC.value]
+    assert [check.id for check in qc.checks] == ["uniq_qc", "clef_profile", "judge_profile"]
+    clef = qc.checks[1]
+    assert clef.questions == {"glitch": "видны артефакты"}
+    assert clef.thresholds["glitch"] == 0.4
+    assert clef.frames == 6 and clef.model == "clef-x"
+    assert clef.prompt_links
+    judge = qc.checks[2]
+    assert judge.rubric == "ПОЛНЫЙ ТЕКСТ РУБРИКИ"
+    assert judge.criteria == ("clarity", "branding")
+    assert judge.floors == {"clarity": 8} and judge.pass_score == 85
+    assert judge.temperature == 0
+    assert judge.model == "judge-x"
+
+
+def test_legacy_profile_without_checks_keeps_old_check_sets(tmp_path: Path) -> None:
+    root = tmp_path / PROFILES_DIR
+    make_profile(
+        root,
+        "dating/profile_1",
+        audio=False,
+        extra={"production": [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}]},
+    )
+
+    detail = get_profile_detail(
+        tmp_path,
+        "dating/profile_1",
+        output_dir=tmp_path / "generated",
+        global_config=default_config().generator,
+    )
+
+    stages = {stage.id: stage for stage in detail.stages}
+    assert [check.id for check in stages["generation"].checks] == ["clef"]
+    assert [check.id for check in stages["text"].checks] == ["jade"]
+    assert [check.id for check in stages["assembly"].checks] == ["check_video", "titles"]

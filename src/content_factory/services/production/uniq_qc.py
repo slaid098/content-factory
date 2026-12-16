@@ -19,7 +19,7 @@ from pathlib import Path
 from loguru import logger
 
 from content_factory.config.settings import GeneratorSettings, load_generator_settings
-from content_factory.constants import DB_DIR, DB_FILENAME
+from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR
 from content_factory.db import generator_runs, uniq, uniq_qc
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
@@ -46,9 +46,18 @@ from content_factory.schemas.steps.settings import (
     StepSettings,
     TickOutcome,
 )
-from content_factory.services.generator import parse_names
+from content_factory.services.generator import (
+    load_uniq_profile,
+    parse_names,
+)
 from content_factory.services.generator import probe as probe_media
 from content_factory.services.incidents import record_incident
+from content_factory.services.production.profile_checks import (
+    CheckRun,
+    check_context,
+    run_profile_checks,
+    selected_checks,
+)
 from content_factory.services.production.uniq import claim_source_path
 from content_factory.services.production.uniq_content_id import (
     CONTENT_ID_CHECKED,
@@ -466,8 +475,11 @@ def _finish_checked(
     result_sha256: str,
     gate: _ContentIdGate,
     now: datetime,
+    check_run: CheckRun | None = None,
 ) -> str:
     """Release the item of an accepted copy or retry when the release failed."""
+    check_results = check_run.results_json() if check_run is not None else None
+    check_reason = check_run.reason if check_run is not None else None
     if not _release_checked(
         connection,
         qc,
@@ -482,6 +494,8 @@ def _finish_checked(
         content_id_reason=gate.reason,
         similarity_original=gate.similarity_original,
         similarity_max_sibling=gate.similarity_max_sibling,
+        check_results=check_results,
+        check_reason=check_reason,
     ):
         return _retry_check(
             connection,
@@ -492,6 +506,8 @@ def _finish_checked(
             content_id_reason=gate.reason,
             similarity_original=gate.similarity_original,
             similarity_max_sibling=gate.similarity_max_sibling,
+            check_results=check_results,
+            check_reason=check_reason,
         )
     return _PASSED
 
@@ -541,6 +557,11 @@ def _check(
     transition = _content_id_transition(connection, context, qc, claim, gate, now)
     if transition is not None:
         return transition
+    check_run, transition = _profile_checks(
+        connection, context, qc, claim, output=output, gate=gate, now=now
+    )
+    if transition is not None:
+        return transition
     return _finish_checked(
         connection,
         context,
@@ -550,7 +571,122 @@ def _check(
         result_sha256=value,
         gate=gate,
         now=now,
+        check_run=check_run,
     )
+
+
+def _profile_checks(
+    connection: Connection,
+    context: _CheckContext,
+    qc: uniq_qc.UniqQc,
+    claim: uniq.UniqClaim,
+    *,
+    output: Path,
+    gate: _ContentIdGate,
+    now: datetime,
+) -> tuple[CheckRun | None, str | None]:
+    """Run selected profile checks after the base gate and Content ID."""
+    try:
+        loaded = load_uniq_profile(qc.profile_id, context.data_dir / PROFILES_DIR)
+    except ProfileError as ex:
+        return None, _profile_permanent(
+            connection,
+            qc,
+            claim,
+            f"профиль проверок не читается: {ex}",
+            now,
+            gate,
+            None,
+        )
+    checks = selected_checks(loaded.checks)
+    if not checks:
+        return None, None
+    attempt = _attempt_number(connection, qc)
+    check_ctx = check_context(
+        profile=loaded,
+        profile_id=qc.profile_id,
+        source_path=qc.source_path,
+        copy_index=qc.copy_index,
+        claim=claim,
+        output_path=output,
+        data_dir=context.data_dir,
+        now=now,
+        attempt=attempt,
+    )
+    run = run_profile_checks(checks, check_ctx, settings=context.settings)
+    if run.passed:
+        return run, None
+    reason = run.reason or "профильная проверка не пройдена"
+    results = run.results_json()
+    if run.permanent:
+        return run, _profile_permanent(connection, qc, claim, reason, now, gate, results)
+    if run.transient:
+        return run, _retry_check(
+            connection,
+            qc,
+            reason,
+            now,
+            content_id_status=gate.status,
+            content_id_reason=gate.reason,
+            similarity_original=gate.similarity_original,
+            similarity_max_sibling=gate.similarity_max_sibling,
+            check_results=results,
+            check_reason=reason,
+        )
+    return run, _quality(
+        connection,
+        qc,
+        claim,
+        reason,
+        now,
+        context=context,
+        content_id_status=gate.status,
+        content_id_reason=gate.reason,
+        similarity_original=gate.similarity_original,
+        similarity_max_sibling=gate.similarity_max_sibling,
+        check_results=results,
+        check_reason=reason,
+    )
+
+
+def _profile_permanent(
+    connection: Connection,
+    qc: uniq_qc.UniqQc,
+    claim: uniq.UniqClaim,
+    reason: str,
+    now: datetime,
+    gate: _ContentIdGate,
+    check_results: str | None,
+) -> str:
+    """Close a copy whose profile check failed permanently."""
+    attempt = _attempt_number(connection, qc)
+    if not uniq_qc.fail_qc(
+        connection,
+        qc,
+        owner=qc.owner,
+        claim_run_id=claim.run_id,
+        claim_profile=claim.profile_id,
+        claim_item=claim.item,
+        claim_published_path=claim.published_path or "",
+        claim_status=uniq.FAILED,
+        reason=reason,
+        now=now,
+        content_id_status=gate.status,
+        content_id_reason=gate.reason,
+        similarity_original=gate.similarity_original,
+        similarity_max_sibling=gate.similarity_max_sibling,
+        check_results=check_results,
+        check_reason=reason,
+        attempt=attempt,
+    ):
+        return _retry_check(connection, qc, "claim uniq сменил item во время QC", now)
+    logger.bind(
+        profile_id=qc.profile_id,
+        source=qc.source_path,
+        copy_index=qc.copy_index,
+        reason=reason,
+    ).error("QC uniq окончательно отклонил копию проверкой: {}", reason)
+    return _FAILED
 
 
 def _checked_result(
@@ -625,6 +761,8 @@ def _release_checked(
     content_id_reason: str | None = None,
     similarity_original: float | None = None,
     similarity_max_sibling: float | None = None,
+    check_results: str | None = None,
+    check_reason: str | None = None,
 ) -> bool:
     """Release the checked item to the next queue and log the pass."""
     output_info = probe_media(output)
@@ -653,6 +791,8 @@ def _release_checked(
         content_id_reason=content_id_reason,
         similarity_original=similarity_original,
         similarity_max_sibling=similarity_max_sibling,
+        check_results=check_results,
+        check_reason=check_reason,
         attempt=_attempt_number(connection, qc),
         attempt_status=attempt_status,
     ):
@@ -777,6 +917,8 @@ def _quality(
     content_id_reason: object = _ABSENT,
     similarity_original: object = _ABSENT,
     similarity_max_sibling: object = _ABSENT,
+    check_results: object = _ABSENT,
+    check_reason: object = _ABSENT,
 ) -> str:
     """Count a rejected copy attempt and retry or fail it after the third."""
     content = _content_kwargs(
@@ -784,6 +926,8 @@ def _quality(
         content_id_reason=content_id_reason,
         similarity_original=similarity_original,
         similarity_max_sibling=similarity_max_sibling,
+        check_results=check_results,
+        check_reason=check_reason,
     )
     attempt = _attempt_number(connection, qc)
     if attempt >= _ATTEMPT_LIMIT:

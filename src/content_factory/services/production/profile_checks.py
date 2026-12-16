@@ -1,0 +1,578 @@
+"""Adapters of declarative profile checks used by the uniq QC gate.
+
+A profile may add Clef frame checks and LLM judges next to the mandatory
+deterministic gate. The adapters reuse the existing Clef transport, frame
+extractor, Jade verdict parser and deterministic QA functions; failures stay
+fail-closed: a rejected artifact is a quality failure, while an unavailable
+client, a timeout, a broken answer or a model without vision is a transient
+check error that retries without creating an incident.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from content_factory.config.settings import GeneratorSettings
+from content_factory.exceptions.generator import GeneratorError, QaError, TextError
+from content_factory.schemas.generator.jade import (
+    CRITERIA,
+    FLOORS,
+    PASS_SCORE,
+    JadeSettings,
+    JadeVerdict,
+)
+from content_factory.schemas.profiles.checks import ProfileCheck
+from content_factory.services.generator import clef as generator_clef
+from content_factory.services.generator import jade as jade_service
+from content_factory.services.generator import media
+from content_factory.services.generator import qa as generator_qa
+from content_factory.services.generator.clef import ClefClient
+from content_factory.services.generator.safety import (
+    _SAFETY_TIMEOUT,
+    frame_points,
+    verify_video,
+)
+from content_factory.services.generator.texts import TextClient
+
+_CHECK_STAGES = frozenset({"qc", "uniq"})
+_DEFAULT_VISION_TIMEOUT = 120.0
+_DEFAULT_VISION_MODEL = "deepseek-v4.1-flash"
+_PASSED = "passed"
+_FAILED = "failed"
+_ERROR = "error"
+
+
+@dataclass(frozen=True, slots=True)
+class CheckContext:
+    """Everything a profile check may read about one checked copy."""
+
+    profile: Any
+    profile_id: str
+    source_path: str
+    copy_index: int
+    run_id: str
+    item: str
+    published_path: str
+    output_sha256: str
+    source_sha256: str
+    output_path: Path
+    data_dir: Path
+    now: datetime
+    attempt: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class CheckResult:
+    """Compact outcome of one profile check."""
+
+    id: str
+    kind: str
+    status: str
+    reason: str | None = None
+
+    def as_dict(self) -> dict[str, str]:
+        """Return the compact stored representation."""
+        data = {"id": self.id, "kind": self.kind, "status": self.status}
+        if self.reason:
+            data["reason"] = self.reason
+        return data
+
+
+@dataclass(frozen=True, slots=True)
+class CheckRun:
+    """Aggregate decision of every selected profile check of one copy."""
+
+    passed: bool
+    transient: bool = False
+    permanent: bool = False
+    reason: str | None = None
+    results: tuple[CheckResult, ...] = field(default_factory=tuple)
+
+    def results_json(self) -> str | None:
+        """Serialize check results compactly for the QC row and attempt."""
+        if not self.results:
+            return None
+        return json.dumps(
+            [result.as_dict() for result in self.results],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+
+
+class _QualityFailure(Exception):
+    """The artifact failed the check on its merits."""
+
+
+class _PermanentFailure(Exception):
+    """The check can never accept this artifact or profile."""
+
+
+def selected_checks(
+    checks: Sequence[ProfileCheck],
+    *,
+    stages: frozenset[str] = _CHECK_STAGES,
+) -> tuple[ProfileCheck, ...]:
+    """Return enabled checks of the requested stages in declaration order."""
+    return tuple(check for check in checks if check.enabled and check.stage in stages)
+
+
+def run_profile_checks(
+    checks: Sequence[ProfileCheck],
+    context: CheckContext,
+    *,
+    settings: GeneratorSettings,
+    vision_client: httpx.Client | None = None,
+    text_client: TextClient | None = None,
+) -> CheckRun:
+    """Run selected profile checks in order; every check must pass."""
+    results: list[CheckResult] = []
+    for check in selected_checks(checks):
+        try:
+            _run_one(
+                check,
+                context,
+                settings=settings,
+                vision_client=vision_client,
+                text_client=text_client,
+            )
+        except _PermanentFailure as ex:
+            reason = f"проверка {check.id}: {ex}"
+            results.append(CheckResult(check.id, check.kind, _FAILED, reason))
+            return CheckRun(
+                passed=False,
+                permanent=True,
+                reason=reason,
+                results=tuple(results),
+            )
+        except _QualityFailure as ex:
+            reason = f"проверка {check.id}: {ex}"
+            results.append(CheckResult(check.id, check.kind, _FAILED, reason))
+            return CheckRun(
+                passed=False,
+                reason=reason,
+                results=tuple(results),
+            )
+        except Exception as ex:
+            reason = f"проверка {check.id}: {_safe_error(ex)}"
+            results.append(CheckResult(check.id, check.kind, _ERROR, reason))
+            return CheckRun(
+                passed=False,
+                transient=True,
+                reason=reason,
+                results=tuple(results),
+            )
+        results.append(CheckResult(check.id, check.kind, _PASSED))
+    return CheckRun(passed=True, results=tuple(results))
+
+
+def _run_one(
+    check: ProfileCheck,
+    context: CheckContext,
+    *,
+    settings: GeneratorSettings,
+    vision_client: httpx.Client | None,
+    text_client: TextClient | None,
+) -> None:
+    """Dispatch one check to its adapter."""
+    if check.kind == "deterministic":
+        _run_deterministic(check, context)
+        return
+    if check.kind == "clef":
+        _run_clef(check, context, settings)
+        return
+    if check.kind == "llm":
+        _run_llm(
+            check,
+            context,
+            settings,
+            vision_client=vision_client,
+            text_client=text_client,
+        )
+        return
+    raise _PermanentFailure(f"неизвестный вид проверки {check.kind!r}")
+
+
+def _run_deterministic(check: ProfileCheck, context: CheckContext) -> None:
+    """Reuse the deterministic QA functions for one copy."""
+    output = context.output_path
+    params = check.params
+    if check.id == "uniq_qc":
+        return
+    if check.id in {"mp4", "check_video", "video", "check_declared"}:
+        expected = params.get("expected_seconds")
+        if not isinstance(expected, int | float) or isinstance(expected, bool) or expected <= 0:
+            info = media.probe(output)
+            if info is None:
+                raise _QualityFailure("ffprobe не прочитал копию")
+            expected = info.duration
+        width = _optional_int(params.get("width"))
+        height = _optional_int(params.get("height"))
+        expect_audio = bool(params.get("expect_audio", params.get("audio", False)))
+        try:
+            if check.id == "check_declared":
+                raw_names = params.get("checks", params.get("qa", ["mp4"]))
+                if not isinstance(raw_names, list) or not raw_names:
+                    raise _PermanentFailure("params.checks должен быть непустым списком")
+                names = tuple(str(name) for name in raw_names)
+                generator_qa.check_declared(
+                    names,
+                    output,
+                    float(expected),
+                    expect_audio,
+                    width=width,
+                    height=height,
+                )
+            else:
+                generator_qa.check_video(
+                    output,
+                    float(expected),
+                    expect_audio,
+                    width=width,
+                    height=height,
+                )
+        except QaError as ex:
+            raise _QualityFailure(str(ex)) from ex
+        return
+    if check.id in {"image", "check_image", "photo"}:
+        width = _optional_int(params.get("width"))
+        height = _optional_int(params.get("height"))
+        if width is None or height is None:
+            width = width or int(getattr(context.profile, "width", 0) or 0)
+            height = height or int(getattr(context.profile, "height", 0) or 0)
+        if width <= 0 or height <= 0:
+            raise _PermanentFailure("для проверки изображения не заданы width/height")
+        reason = generator_qa.check_image(output, width, height)
+        if reason is not None:
+            raise _QualityFailure(reason)
+        return
+    if check.id in {"safety", "source"}:
+        if not context.source_path:
+            raise _QualityFailure("у копии нет исходника")
+        return
+    raise _PermanentFailure(f"неизвестная детерминированная проверка {check.id!r}")
+
+
+def _run_clef(
+    check: ProfileCheck,
+    context: CheckContext,
+    settings: GeneratorSettings,
+) -> None:
+    """Run Clef with the profile questions and thresholds on the copy."""
+    questions = dict(check.questions) or dict(generator_clef.QUESTIONS)
+    thresholds = _clef_thresholds(check, settings, tuple(questions))
+    state = check.params.get("state")
+    state_text = (
+        state if isinstance(state, str) and state.strip() else "Кадр из вертикального видео."
+    )
+    attempts = check.param_attempts or settings.safety_frame_attempts
+    frames = check.param_frames or settings.safety_frames
+    timeout = check.param_timeout or _SAFETY_TIMEOUT
+    client = ClefClient(
+        settings,
+        questions=questions,
+        state=state_text,
+        model=check.model,
+        attempts=attempts,
+    )
+    reason = verify_video(
+        client,
+        context.output_path,
+        thresholds=thresholds,
+        frames=frames,
+        timeout=timeout,
+        label=context.item,
+        attempt=context.attempt,
+    )
+    if reason is not None:
+        raise _QualityFailure(reason)
+
+
+def _clef_thresholds(
+    check: ProfileCheck,
+    settings: GeneratorSettings,
+    questions: tuple[str, ...],
+) -> dict[str, float]:
+    """Merge profile thresholds with the current safety defaults."""
+    defaults: dict[str, float] = {
+        name: (settings.safety_nude_threshold if name == "nude" else settings.safety_threshold)
+        for name in questions
+    }
+    result = dict(defaults)
+    for name, value in check.thresholds.items():
+        if name in questions:
+            result[name] = value
+    if not result:
+        raise _PermanentFailure("у Clef-проверки нет вопросов для порогов")
+    return result
+
+
+def _run_llm(
+    check: ProfileCheck,
+    context: CheckContext,
+    settings: GeneratorSettings,
+    *,
+    vision_client: httpx.Client | None,
+    text_client: TextClient | None,
+) -> None:
+    """Judge a video copy by frames or a text artifact by the text model."""
+    artifact = str(check.params.get("artifact", "video"))
+    verdict_settings = _jade_settings(check, settings)
+    rubric = check.rubric or _default_rubric(check)
+    if artifact in {"text", "card"}:
+        rules = str(check.params.get("rules") or "")
+        text = str(check.params.get("text") or context.published_path)
+        judge = text_client or TextClient(
+            settings,
+            model=verdict_settings.model,
+            temperature=0.0,
+        )
+        verdict = jade_service.judge_text(
+            rules,
+            text,
+            judge,
+            verdict_settings,
+            rubric=rubric,
+        )
+    else:
+        verdict = _vision_verdict(
+            check,
+            context,
+            settings,
+            verdict_settings=verdict_settings,
+            rubric=rubric,
+            client=vision_client,
+        )
+    if not verdict.passed:
+        reasons = "; ".join(
+            f"{name} {verdict.scores.get(name, 0)}/10" for name in verdict.failed if name != "total"
+        )
+        detail = f"{verdict.summary()} ({reasons})" if reasons else verdict.summary()
+        raise _QualityFailure(detail)
+
+
+def _jade_settings(check: ProfileCheck, settings: GeneratorSettings) -> JadeSettings:
+    """Build explicit Jade settings of one LLM check."""
+    criteria = check.criteria or CRITERIA
+    if check.floors:
+        floors = dict(check.floors)
+    elif check.criteria and tuple(criteria) != CRITERIA:
+        floors = {}
+    else:
+        floors = dict(FLOORS)
+    pass_score = check.pass_score
+    if pass_score is None:
+        raw = check.params.get("pass_score")
+        if isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw <= 100:
+            pass_score = raw
+        else:
+            pass_score = PASS_SCORE
+    model = check.model
+    if model is None:
+        raw_model = check.params.get("model")
+        model = raw_model if isinstance(raw_model, str) and raw_model.strip() else None
+    return JadeSettings(
+        rubric=check.rubric,
+        pass_score=pass_score,
+        floors=floors,
+        model=model or settings.judge_model,
+        criteria=tuple(criteria),
+    )
+
+
+def _default_rubric(check: ProfileCheck) -> str:
+    """Return the profile rubric, criteria prompt or generated rubric."""
+    if check.rubric:
+        return check.rubric
+    if check.prompt:
+        return check.prompt
+    criteria = check.criteria or CRITERIA
+    if check.criteria_prompts:
+        lines = ["Ты — независимый судья качества. Оцени артефакт по критериям:"]
+        for name in criteria:
+            description = check.criteria_prompts.get(name)
+            lines.append(f"- {name}: {description}" if description else f"- {name}")
+        score_keys = ", ".join(f'"{name}": 0' for name in criteria)
+        reason_keys = ", ".join(f'"{name}": "..."' for name in criteria)
+        lines.append(
+            "Верни строго один JSON без пояснений вокруг:\n"
+            f'{{"scores": {{{score_keys}}}, "reasons": {{{reason_keys}}}}}'
+        )
+        return "\n".join(lines)
+    return jade_service.default_check_rubric(criteria)
+
+
+def _vision_verdict(
+    check: ProfileCheck,
+    context: CheckContext,
+    settings: GeneratorSettings,
+    *,
+    verdict_settings: JadeSettings,
+    rubric: str,
+    client: httpx.Client | None,
+) -> JadeVerdict:
+    """Extract frames of the copy and ask the vision judge for a verdict."""
+    frames_count = check.param_frames or settings.safety_frames
+    timeout = check.param_timeout or _DEFAULT_VISION_TIMEOUT
+    info = media.probe(context.output_path, timeout=min(timeout, _SAFETY_TIMEOUT))
+    if info is None:
+        raise _QualityFailure("ffprobe не прочитал копию для LLM-проверки")
+    points = frame_points(info.duration, frames_count)
+    frames: list[bytes] = []
+    for index, seconds in enumerate(points, start=1):
+        try:
+            frames.append(media.frame_png(context.output_path, seconds, timeout=timeout))
+        except GeneratorError as ex:
+            raise TextError(f"кадр {index}/{len(points)} не извлечён: {ex}") from ex
+    model = verdict_settings.model or settings.judge_model or _DEFAULT_VISION_MODEL
+    raw = _vision_request(
+        model=model,
+        rubric=rubric,
+        frames=frames,
+        settings=settings,
+        timeout=timeout,
+        client=client,
+        context=context,
+    )
+    return jade_service.parse_verdict(raw, verdict_settings)
+
+
+def _vision_request(
+    *,
+    model: str,
+    rubric: str,
+    frames: Sequence[bytes],
+    settings: GeneratorSettings,
+    timeout: float,
+    client: httpx.Client | None,
+    context: CheckContext,
+) -> str:
+    """Send frames to the OpenAI-compatible chat/completions endpoint."""
+    content: list[dict[str, Any]] = [
+        {
+            "type": "text",
+            "text": (
+                f"Профиль: {context.profile_id}; копия {context.copy_index}; "
+                f"исходник: {context.source_path}. Оцени приложенные кадры."
+            ),
+        }
+    ]
+    for frame in frames:
+        encoded = base64.b64encode(frame).decode("ascii")
+        content.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,{encoded}"},
+            }
+        )
+    payload = {
+        "model": model,
+        "temperature": 0,
+        "messages": [
+            {"role": "system", "content": rubric},
+            {"role": "user", "content": content},
+        ],
+    }
+    headers = {"Content-Type": "application/json"}
+    authorization = _authorization(settings)
+    if authorization is not None:
+        headers["Authorization"] = authorization
+    url = f"{settings.api_url.rstrip('/')}/chat/completions"
+    try:
+        if client is None:
+            with httpx.Client(timeout=timeout) as http:
+                response = http.post(url, json=payload, headers=headers)
+        else:
+            response = client.post(url, json=payload, headers=headers, timeout=timeout)
+    except (httpx.TransportError, httpx.TimeoutException) as ex:
+        raise TextError("vision-модель недоступна или не ответила вовремя") from ex
+    except httpx.InvalidURL as ex:
+        raise TextError("неверный адрес vision-модели") from ex
+    if not response.is_success:
+        raise TextError(f"vision-модель вернула ошибку (код {response.status_code})")
+    try:
+        body = response.json()
+    except ValueError as ex:
+        raise TextError("vision-модель вернула не JSON") from ex
+    choices = body.get("choices") if isinstance(body, Mapping) else None
+    if not isinstance(choices, list) or not choices:
+        raise TextError("vision-модель не вернула choices")
+    message = choices[0].get("message") if isinstance(choices[0], Mapping) else None
+    text = message.get("content") if isinstance(message, Mapping) else None
+    if isinstance(text, list):
+        text = "".join(
+            part.get("text", "") if isinstance(part, Mapping) else str(part) for part in text
+        )
+    if not isinstance(text, str) or not text.strip():
+        raise TextError("vision-модель вернула пустой ответ")
+    return text
+
+
+def _authorization(settings: GeneratorSettings) -> str | None:
+    """Build the Bearer header without exposing a malformed key."""
+    if settings.api_key is None:
+        return None
+    key = settings.api_key.get_secret_value()
+    if any(ord(char) not in range(33, 127) for char in key):
+        raise TextError("ключ модели содержит недопустимые символы")
+    return f"Bearer {key}"
+
+
+def _optional_int(value: object) -> int | None:
+    """Read one positive integer parameter."""
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def _safe_error(ex: BaseException) -> str:
+    """Return a short error message without leaking request secrets."""
+    message = str(ex).strip()
+    return message or type(ex).__name__
+
+
+def check_context(
+    *,
+    profile: Any,
+    profile_id: str,
+    source_path: str,
+    copy_index: int,
+    claim: Any,
+    output_path: Path,
+    data_dir: Path,
+    now: datetime,
+    attempt: int = 0,
+) -> CheckContext:
+    """Build the runtime context of one copy from a claim row."""
+    return CheckContext(
+        profile=profile,
+        profile_id=profile_id,
+        source_path=source_path,
+        copy_index=copy_index,
+        run_id=str(getattr(claim, "run_id", "") or ""),
+        item=str(getattr(claim, "item", "") or ""),
+        published_path=str(getattr(claim, "published_path", "") or ""),
+        output_sha256=str(getattr(claim, "output_sha256", "") or ""),
+        source_sha256=str(getattr(claim, "source_sha256", "") or ""),
+        output_path=output_path,
+        data_dir=data_dir,
+        now=now,
+        attempt=attempt,
+    )
+
+
+__all__ = [
+    "CheckContext",
+    "CheckResult",
+    "CheckRun",
+    "check_context",
+    "run_profile_checks",
+    "selected_checks",
+]

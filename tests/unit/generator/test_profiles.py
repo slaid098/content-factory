@@ -973,3 +973,158 @@ def test_broken_look_overrides_are_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(ProfileError, match="overrides"):
         load_profile("dating/profile_2", root)
+
+
+def test_profile_reads_declarative_checks_with_inline_and_file_prompts(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(
+        root,
+        extra={
+            "checks": [
+                {
+                    "id": "clef_profile",
+                    "kind": "clef",
+                    "enabled": True,
+                    "stage": "qc",
+                    "questions": {"glitch": "видны артефакты кадра"},
+                    "thresholds": {"glitch": 0.4},
+                    "frames": 4,
+                    "attempts": 2,
+                    "timeout_seconds": 15,
+                    "model": "clef-custom",
+                }
+            ]
+        },
+    )
+    directory = root / "dating" / "profile_2"
+    (directory / "llm_rubric.md").write_text("Оцени качество копии.", encoding="utf-8")
+    data = yaml.safe_load((directory / "profile.yaml").read_text(encoding="utf-8"))
+    data["checks"].append(
+        {
+            "id": "llm_profile",
+            "kind": "llm",
+            "stage": "qc",
+            "enabled": True,
+            "rubric": "llm_rubric.md",
+            "criteria": {"clarity": "кадр читается", "branding": "нет чужих логотипов"},
+            "floors": {"branding": 7},
+            "pass_score": 75,
+        }
+    )
+    (directory / "profile.yaml").write_text(
+        yaml.safe_dump(data, allow_unicode=True), encoding="utf-8"
+    )
+
+    profile = load_profile("dating/profile_2", root)
+
+    clef, llm = profile.checks
+    assert clef.kind == "clef" and clef.stage == "qc"
+    assert dict(clef.questions) == {"glitch": "видны артефакты кадра"}
+    assert dict(clef.thresholds) == {"glitch": 0.4}
+    assert clef.param_frames == 4 and clef.param_attempts == 2
+    assert clef.param_timeout == 15.0 and clef.model == "clef-custom"
+    assert llm.rubric == "Оцени качество копии."
+    assert llm.rubric_link == "llm_rubric.md"
+    assert set(llm.criteria) == {"clarity", "branding"}
+    assert llm.floors == {"branding": 7} and llm.pass_score == 75
+
+
+@pytest.mark.parametrize(
+    ("checks", "message"),
+    [
+        ("bad", "списком"),
+        ([{"id": "a", "kind": "unknown", "stage": "qc"}], "kind"),
+        ([{"id": "a", "kind": "clef", "stage": "unknown"}], "этап"),
+        ([{"id": "bad id", "kind": "clef", "stage": "qc"}], "id"),
+        ([{"id": "a", "kind": "clef", "stage": "qc", "params": {"seed": 1}}], "движка"),
+        ([{"id": "a", "kind": "clef", "stage": "qc", "thresholds": {"q": 1.5}}], "0..1"),
+        ([{"id": "a", "kind": "clef", "stage": "qc", "thresholds": {"q": True}}], "0..1"),
+        (
+            [
+                {"id": "a", "kind": "clef", "stage": "qc"},
+                {"id": "a", "kind": "clef", "stage": "qc"},
+            ],
+            "повтор id",
+        ),
+        (
+            [{"id": "uniq_qc", "kind": "deterministic", "enabled": False, "stage": "qc"}],
+            "нельзя отключить",
+        ),
+        (
+            [{"id": "unknown_det", "kind": "deterministic", "stage": "qc"}],
+            "неизвестная детерминированная",
+        ),
+        (
+            [{"id": "a", "kind": "llm", "stage": "qc", "floors": {"ghost": 5}}],
+            "неизвестных критериев",
+        ),
+        ([{"id": "a", "kind": "clef", "stage": "qc", "unknown_key": 1}], "неизвестные ключи"),
+        (
+            [{"id": "a", "kind": "llm", "stage": "qc", "description": "sk-1234567890abcdef"}],
+            "секрет",
+        ),
+        (
+            [{"id": "a", "kind": "llm", "stage": "qc", "rubric": "Bearer abcdefgh12345678"}],
+            "секрет",
+        ),
+    ],
+)
+def test_invalid_profile_checks_fail_before_rent(
+    tmp_path: Path, checks: object, message: str
+) -> None:
+    make_profile(tmp_path / "profiles", extra={"checks": checks})
+
+    with pytest.raises(ProfileError, match=message):
+        load_profile("dating/profile_2", tmp_path / "profiles")
+
+
+def test_profile_check_prompt_path_traversal_and_symlink_are_rejected(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret rubric", encoding="utf-8")
+
+    make_profile(
+        root,
+        extra={"checks": [{"id": "a", "kind": "llm", "stage": "qc", "rubric": "../outside.txt"}]},
+    )
+    with pytest.raises(ProfileError, match="внутри каталога"):
+        load_profile("dating/profile_2", root)
+
+    directory = root / "dating" / "profile_2"
+    link = directory / "linked.md"
+    link.symlink_to(outside)
+    data = yaml.safe_load((directory / "profile.yaml").read_text(encoding="utf-8"))
+    data["checks"] = [{"id": "a", "kind": "llm", "stage": "qc", "rubric": "linked.md"}]
+    (directory / "profile.yaml").write_text(
+        yaml.safe_dump(data, allow_unicode=True), encoding="utf-8"
+    )
+    with pytest.raises(ProfileError, match="символической"):
+        load_profile("dating/profile_2", root)
+
+
+def test_uniq_profile_checks_and_legacy_jade_keep_their_meaning(tmp_path: Path) -> None:
+    from tests.unit.generator.helpers import make_uniq_profile
+
+    from content_factory.services.generator.profiles import load_uniq_profile
+
+    root = tmp_path / "profiles"
+    make_uniq_profile(
+        root,
+        extra={
+            "checks": [
+                {
+                    "id": "clef_qc",
+                    "kind": "clef",
+                    "stage": "qc",
+                    "questions": {"blur": "кадр размыт"},
+                    "thresholds": {"blur": 0.6},
+                }
+            ]
+        },
+    )
+
+    profile = load_uniq_profile("uniq/shorts_ru", root)
+
+    assert [check.id for check in profile.checks] == ["clef_qc"]
+    assert profile.jade is None
+    assert dict(profile.checks[0].questions) == {"blur": "кадр размыт"}

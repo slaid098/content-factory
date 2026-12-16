@@ -191,3 +191,24 @@ def test_verdict_is_immutable() -> None:
 
     with pytest.raises((AttributeError, TypeError)):
         verdict.score = 0  # type: ignore[misc]
+
+
+def test_custom_llm_criteria_floors_and_rubric_work_without_breaking_jade() -> None:
+    with pytest.raises(TextError, match="clarity"):
+        parse_verdict(_answer(_scores()), JadeSettings(criteria=("clarity",)))
+
+    raw = json.dumps(
+        {"scores": {"clarity": 8, "branding": 6}, "reasons": {"clarity": "ок"}},
+        ensure_ascii=False,
+    )
+    settings = JadeSettings(
+        criteria=("clarity", "branding"),
+        floors={"clarity": 7, "branding": 7},
+        pass_score=80,
+        rubric="Оцени копию.",
+    )
+    verdict = parse_verdict(raw, settings)
+
+    assert verdict.passed is False and verdict.failed == ("branding", "total")
+    assert verdict.criteria == ("clarity", "branding")
+    assert verdict.score == 70

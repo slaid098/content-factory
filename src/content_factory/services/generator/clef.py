@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 import httpx
 
@@ -32,16 +32,22 @@ class ClefClient(_ClefClient):
         client: httpx.Client | None = None,
         timeout: float = REQUEST_TIMEOUT,
         sleep: Callable[[float], None] = time.sleep,
+        questions: Mapping[str, str] | None = None,
+        state: str = _STATE,
+        model: str | None = None,
+        attempts: int = 2,
     ) -> None:
         """Bind the safety questions and the generator error to the client."""
         super().__init__(
             settings,
-            questions=QUESTIONS,
-            state=_STATE,
+            questions=QUESTIONS if questions is None else questions,
+            state=state,
             error_cls=SafetyError,
             client=client,
             timeout=timeout,
             sleep=sleep,
+            model=model,
+            attempts=attempts,
         )
 
 

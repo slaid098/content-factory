@@ -1,0 +1,122 @@
+"""Declarative quality checks of a profile.
+
+A profile may declare additional checks next to the mandatory deterministic
+gate. The profile files stay the source of truth: the loader resolves every
+inline value or relative prompt file once and passes the immutable descriptor
+to the adapters and the read-only API contract.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+
+CHECK_KINDS: tuple[str, ...] = ("deterministic", "clef", "llm")
+"""Kinds of a declarative profile check."""
+
+CHECK_STAGES: tuple[str, ...] = (
+    "generation",
+    "text",
+    "assembly",
+    "uniq",
+    "qc",
+    "source",
+    "final",
+    "delivery",
+)
+"""Stages a profile check may belong to."""
+
+MANDATORY_DETERMINISTIC_IDS: frozenset[str] = frozenset(
+    {
+        "uniq_qc",
+        "mp4",
+        "check_video",
+        "image",
+        "check_image",
+        "safety",
+    }
+)
+"""Deterministic base checks that a profile cannot disable."""
+
+DETERMINISTIC_IDS: frozenset[str] = MANDATORY_DETERMINISTIC_IDS | frozenset(
+    {"check_declared", "source", "video", "photo"}
+)
+"""Known deterministic check identifiers."""
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileCheck:
+    """One validated check entry of ``profile.yaml``."""
+
+    id: str
+    kind: str
+    enabled: bool
+    stage: str
+    params: Mapping[str, object] = field(default_factory=dict)
+    thresholds: Mapping[str, float] = field(default_factory=dict)
+    prompt: str | None = None
+    prompt_link: str | None = None
+    questions: Mapping[str, str] = field(default_factory=dict)
+    questions_link: str | None = None
+    rubric: str | None = None
+    rubric_link: str | None = None
+    criteria: tuple[str, ...] = ()
+    criteria_prompts: Mapping[str, str] = field(default_factory=dict)
+    floors: Mapping[str, int] = field(default_factory=dict)
+    pass_score: int | None = None
+    model: str | None = None
+    frames: int | None = None
+    attempts: int | None = None
+    timeout_seconds: float | None = None
+    name: str | None = None
+    description: str | None = None
+
+    @property
+    def param_frames(self) -> int | None:
+        """Return the frame count of this check or of its params."""
+        return self.frames if self.frames is not None else _param_int(self.params, "frames")
+
+    @property
+    def param_attempts(self) -> int | None:
+        """Return the attempt count of this check or of its params."""
+        return self.attempts if self.attempts is not None else _param_int(self.params, "attempts")
+
+    @property
+    def param_timeout(self) -> float | None:
+        """Return the timeout of this check or of its params."""
+        if self.timeout_seconds is not None:
+            return self.timeout_seconds
+        for key in ("timeout_seconds", "timeout"):
+            value = self.params.get(key)
+            if isinstance(value, int | float) and not isinstance(value, bool) and value > 0:
+                return float(value)
+        return None
+
+    @property
+    def prompt_links(self) -> tuple[str, ...]:
+        """Return links of prompt sources used by this check."""
+        links: list[str] = []
+        if self.prompt_link:
+            links.append(self.prompt_link)
+        if self.questions_link:
+            links.append(self.questions_link)
+        if self.rubric_link:
+            links.append(self.rubric_link)
+        return tuple(links)
+
+
+def _param_int(params: Mapping[str, object], key: str) -> int | None:
+    """Read one positive integer from check params."""
+    value = params.get(key)
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+__all__ = [
+    "CHECK_KINDS",
+    "CHECK_STAGES",
+    "DETERMINISTIC_IDS",
+    "MANDATORY_DETERMINISTIC_IDS",
+    "ProfileCheck",
+]

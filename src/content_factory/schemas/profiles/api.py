@@ -320,6 +320,33 @@ class PromptModifier(BaseModel):
     body: str
 
 
+class ProfileCheckPrompt(BaseModel):
+    """Read-only prompts, questions and criteria of one declarative check."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    kind: str
+    stage: str
+    enabled: bool = True
+    name: str | None = None
+    description: str | None = None
+    model: str | None = None
+    prompt: str | None = None
+    questions: dict[str, str] = Field(default_factory=dict)
+    rubric: str | None = None
+    criteria: tuple[str, ...] = ()
+    criteria_prompts: dict[str, str] = Field(default_factory=dict)
+    floors: dict[str, int] = Field(default_factory=dict)
+    pass_score: int | None = None
+    thresholds: dict[str, float] = Field(default_factory=dict)
+    params: dict[str, Any] = Field(default_factory=dict)
+    frames: int | None = None
+    attempts: int | None = None
+    timeout_seconds: float | None = None
+    prompt_links: tuple[str, ...] = ()
+
+
 class ProfilePrompts(BaseModel):
     """Legacy prompt files and the unified role-card library of one profile."""
 
@@ -330,6 +357,7 @@ class ProfilePrompts(BaseModel):
     photo: PromptFile | None
     roles: dict[str, PromptLibraryRole] = Field(default_factory=dict)
     modifiers: tuple[PromptModifier, ...] = ()
+    checks: tuple[ProfileCheckPrompt, ...] = ()
 
 
 class PromptTextRequest(BaseModel):
@@ -420,6 +448,7 @@ class ProfileCreateRequest(BaseModel):
     looks: tuple[dict[str, Any], ...] | None = None
     look_overrides: dict[str, str] | None = None
     workflow: dict[str, Any] | None = None
+    checks: tuple[dict[str, Any], ...] | None = None
 
     @model_validator(mode="after")
     def _check_identifier(self) -> ProfileCreateRequest:
@@ -472,6 +501,7 @@ __all__ = [
     "PipelineStageContract",
     "ProductionCheck",
     "ProductionStep",
+    "ProfileCheckPrompt",
     "ProfileContentIdSettings",
     "ProfileCreateContentId",
     "ProfileCreateDelivery",

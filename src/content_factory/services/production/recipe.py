@@ -14,6 +14,7 @@ type and method pair.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from content_factory.exceptions.generator import ProfileError
@@ -27,7 +28,7 @@ from content_factory.schemas.profiles.registry import (
     content_type_of,
 )
 from content_factory.services.production import qa, registry
-from content_factory.utils.profiles import read_profile_identity
+from content_factory.utils.profiles import read_profile_checks, read_profile_identity
 
 _DEFAULT_QA = ("clef", "mp4")
 _PHOTO_QA = ("image",)
@@ -47,7 +48,12 @@ _ENGINE_KEYS = frozenset(
 )
 
 
-def read_recipe(data: Mapping[str, Any], name: str) -> ProfileRecipe:
+def read_recipe(
+    data: Mapping[str, Any],
+    name: str,
+    *,
+    directory: Path | None = None,
+) -> ProfileRecipe:
     """Validate the identity and the ``production`` block of a profile.
 
     A ``uniqueization`` profile has no ``production`` block: its copy is made
@@ -62,6 +68,8 @@ def read_recipe(data: Mapping[str, Any], name: str) -> ProfileRecipe:
     Args:
         data: Parsed ``profile.yaml``.
         name: Profile id used in error messages.
+        directory: Profile directory used to resolve relative check prompt
+            files; absent validates the lexical path rules only.
 
     Returns:
         The layers in declaration order and the validated identity.
@@ -75,6 +83,7 @@ def read_recipe(data: Mapping[str, Any], name: str) -> ProfileRecipe:
     """
     identity = read_profile_identity(data, name)
     _reject_engine_keys(data, name, "профиля")
+    read_profile_checks(data, name, directory=directory)
     if identity.method is ProductionMethod.UNIQUEIZATION:
         if "production" in data:
             raise ProfileError(
@@ -261,6 +270,8 @@ def filter_recipe(
 
     Args:
         name: Profile id used in error messages.
+        directory: Profile directory used to resolve relative check prompt
+            files; absent validates the lexical path rules only.
         layers: Recipe layers in execution order.
         selected: Content type the batch should produce.
 

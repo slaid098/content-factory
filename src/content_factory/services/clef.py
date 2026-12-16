@@ -57,6 +57,8 @@ class ClefClient:
         client: httpx.Client | None = None,
         timeout: float = _REQUEST_TIMEOUT,
         sleep: Callable[[float], None] = time.sleep,
+        model: str | None = None,
+        attempts: int = _ATTEMPTS,
     ) -> None:
         """Store the endpoint and the questions; the HTTP client is lazy.
 
@@ -67,10 +69,12 @@ class ClefClient:
             error_cls: Capsule error raised when Clef cannot be trusted.
             client: Injected HTTP client, used by the tests.
             timeout: Request timeout in seconds.
-            sleep: Pause between the two attempts; tests replace it.
+            sleep: Pause between the attempts; tests replace it.
+            model: Model override of one profile check.
+            attempts: Number of HTTP attempts; the default keeps two.
         """
         self._url = f"{settings.api_url.rstrip('/')}/systemone"
-        self._model = settings.clef_model
+        self._model = model if model is not None else settings.clef_model
         self._key = settings.api_key
         self._questions = tuple(questions.items())
         self._state = state
@@ -78,6 +82,7 @@ class ClefClient:
         self._client = client
         self._timeout = timeout
         self._sleep = sleep
+        self._attempts = max(1, attempts)
 
     def scores(self, png: bytes) -> dict[str, float]:
         """Ask Clef about one frame and return every ``noul`` score.
@@ -101,7 +106,7 @@ class ClefClient:
         payload = self._payload(png)
         headers = self._headers()
         last = "нет ответа"
-        for attempt in range(1, _ATTEMPTS + 1):
+        for attempt in range(1, self._attempts + 1):
             try:
                 response = self._post(payload, headers)
             except httpx.InvalidURL as ex:
@@ -120,9 +125,9 @@ class ClefClient:
                 logger.bind(attempt=attempt, status=response.status_code).warning(
                     "Clef ответил ошибкой — повтор"
                 )
-            if attempt < _ATTEMPTS:
+            if attempt < self._attempts:
                 self._sleep(_PAUSE)
-        raise self._error(f"Clef не ответил за {_ATTEMPTS} попытки: {last}")
+        raise self._error(f"Clef не ответил за {self._attempts} попытки: {last}")
 
     def _payload(self, png: bytes) -> dict[str, Any]:
         """Build the System One request with one image and the questions."""

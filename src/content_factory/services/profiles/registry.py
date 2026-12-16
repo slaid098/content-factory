@@ -177,6 +177,7 @@ def index_profile(data_dir: Path, profile_id: str) -> ProfileInfo:
     theme = read_profile_theme(data, profile_id)
     if identity.method is ProductionMethod.UNIQUEIZATION:
         reject_uniq_generator_keys(data, profile_id)
+    production.read_recipe(data, profile_id, directory=directory)
     row = RegistryProfile(
         profile_id=profile_id,
         name=name,
@@ -351,7 +352,7 @@ def _read_info(data_dir: Path, row: RegistryProfile, language_title: str) -> Pro
     uniq = row.method is ProductionMethod.UNIQUEIZATION
     if uniq:
         reject_uniq_generator_keys(data, row.profile_id)
-    production.read_recipe(data, row.profile_id)
+    production.read_recipe(data, row.profile_id, directory=directory)
     return ProfileInfo(
         id=row.profile_id,
         canonical_id=row.canonical_id,

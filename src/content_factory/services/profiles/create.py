@@ -246,6 +246,8 @@ def _profile_data(request: ProfileCreateRequest, profile_id: str) -> dict[str, A
         producer, content_type, checks = _RECIPES[(identity.profile_type, identity.method)]
         data["production"] = [{"producer": producer, "type": content_type, "qa": list(checks)}]
         data["audio"] = request.audio if request.audio is not None else False
+    if request.checks is not None:
+        data["checks"] = [dict(check) for check in request.checks]
     for field in _SCALAR_FIELDS:
         value = getattr(request, field)
         if value is not None:
