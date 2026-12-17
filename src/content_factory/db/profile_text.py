@@ -74,15 +74,17 @@ WHERE prompt_id = ?
 
 _CHECK_COLUMNS = (
     "profile_id, check_id, kind, stage, enabled, position, name, description, "
-    "model, reasoning_effort, prompt, criteria, floors, pass_score, thresholds, "
-    "params, artifact, frames, attempts, timeout_seconds, created_at, updated_at"
+    "model, reasoning_effort, prompt, questions, rubric, criteria, criteria_prompts, "
+    "floors, pass_score, thresholds, params, artifact, frames, attempts, "
+    "timeout_seconds, created_at, updated_at"
 )
 _UPSERT_CHECK = """
 INSERT INTO profile_checks (
     profile_id, check_id, kind, stage, enabled, position, name, description,
-    model, reasoning_effort, prompt, criteria, floors, pass_score, thresholds,
-    params, artifact, frames, attempts, timeout_seconds, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    model, reasoning_effort, prompt, questions, rubric, criteria, criteria_prompts,
+    floors, pass_score, thresholds, params, artifact, frames, attempts,
+    timeout_seconds, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(profile_id, check_id) DO UPDATE SET
     kind = excluded.kind,
     stage = excluded.stage,
@@ -93,7 +95,10 @@ ON CONFLICT(profile_id, check_id) DO UPDATE SET
     model = excluded.model,
     reasoning_effort = excluded.reasoning_effort,
     prompt = excluded.prompt,
+    questions = excluded.questions,
+    rubric = excluded.rubric,
     criteria = excluded.criteria,
+    criteria_prompts = excluded.criteria_prompts,
     floors = excluded.floors,
     pass_score = excluded.pass_score,
     thresholds = excluded.thresholds,
@@ -390,7 +395,10 @@ def upsert_check(
         normalized.model,
         effort,
         normalized.prompt,
+        _dump(dict(normalized.questions)),
+        normalized.rubric,
         _dump(list(normalized.criteria)),
+        _dump(dict(normalized.criteria_prompts)),
         _dump(dict(normalized.floors)),
         normalized.pass_score,
         _dump(dict(normalized.thresholds)),
@@ -696,7 +704,10 @@ def _normalize_check(check: ProfileCheck | Mapping[str, Any]) -> ProfileCheck:
         artifact=_optional_str(check.get("artifact")),
         thresholds=_float_mapping(check.get("thresholds")),
         prompt=_optional_str(check.get("prompt")),
+        questions=_str_mapping(check.get("questions")),
+        rubric=_optional_str(check.get("rubric")),
         criteria=tuple(str(item) for item in _sequence(check.get("criteria"))),
+        criteria_prompts=_str_mapping(check.get("criteria_prompts")),
         floors=_int_mapping(check.get("floors")),
         pass_score=_optional_int(check.get("pass_score")),
         model=_optional_str(check.get("model")),
@@ -737,8 +748,12 @@ def _prompt_from_row(row: Row) -> PromptRecord:
 
 def _check_from_row(row: Row) -> CheckRecord:
     """Build one check record from a database row with parsed JSON fields."""
+    questions_raw = _load_json(row["questions"])
+    questions = _str_values(questions_raw)
     criteria_raw = _load_json(row["criteria"])
     criteria = tuple(str(item) for item in criteria_raw) if isinstance(criteria_raw, list) else ()
+    criteria_prompts_raw = _load_json(row["criteria_prompts"])
+    criteria_prompts = _str_values(criteria_prompts_raw)
     floors_raw = _load_json(row["floors"])
     floors = (
         {str(key): int(value) for key, value in floors_raw.items()}
@@ -770,7 +785,10 @@ def _check_from_row(row: Row) -> CheckRecord:
         model=_optional_str(row["model"]),
         reasoning_effort=_optional_str(row["reasoning_effort"]),
         prompt=_optional_str(row["prompt"]),
+        questions=questions,
+        rubric=_optional_str(row["rubric"]),
         criteria=criteria,
+        criteria_prompts=criteria_prompts,
         floors=floors,
         pass_score=_optional_int(row["pass_score"]),
         thresholds=thresholds,
@@ -842,6 +860,19 @@ def _sequence(value: object) -> tuple[object, ...]:
     if isinstance(value, (list, tuple)):
         return tuple(value)
     return ()
+
+
+def _str_mapping(value: object) -> dict[str, str]:
+    """Coerce a text mapping input into a JSON-serializable string mapping."""
+    mapping = _mapping(value)
+    return {str(key): str(item) for key, item in mapping.items()}
+
+
+def _str_values(value: object) -> dict[str, str]:
+    """Return a decoded JSON mapping of strings, dropping non-mapping data."""
+    if not isinstance(value, dict):
+        return {}
+    return {str(key): str(item) for key, item in value.items()}
 
 
 def _int_mapping(value: object) -> dict[str, int]:

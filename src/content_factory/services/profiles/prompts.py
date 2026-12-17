@@ -45,6 +45,7 @@ from content_factory.services.profiles.prompt_store import load_prompt_rows, sto
 from content_factory.services.profiles.prompt_view import decorate_roles, role_order
 from content_factory.services.profiles.registry import get_profile
 from content_factory.utils.prompt_library import (
+    qa_role_parts,
     read_image_cards,
     read_modifiers,
     video_cards_from_looks,
@@ -192,8 +193,23 @@ class _CheckRecord(Protocol):
         ...
 
     @property
+    def questions(self) -> Mapping[str, str]:
+        """Clef questions by key."""
+        ...
+
+    @property
+    def rubric(self) -> str | None:
+        """Rubric text of an LLM check, if any."""
+        ...
+
+    @property
     def criteria(self) -> Sequence[str]:
         """Criterion ids."""
+        ...
+
+    @property
+    def criteria_prompts(self) -> Mapping[str, str]:
+        """Full criterion prompt texts by criterion id."""
         ...
 
     @property
@@ -376,7 +392,7 @@ def read_profile_prompts(
                 profile,
                 video_cards,
                 _text_cards(text_records),
-                _qa_cards(check_records),
+                _qa_cards(profile, check_records),
                 output_dir,
                 uniq_output_dir,
             ),
@@ -454,9 +470,16 @@ def _check_prompt(record: _CheckRecord) -> ProfileCheckPrompt:
     prompt_link = _check_link(record.check_id, "prompt") if record.prompt else None
     if prompt_link is not None:
         links.append(prompt_link)
-    criteria_link = _check_link(record.check_id, "criteria") if record.criteria else None
+    questions_link = _check_link(record.check_id, "questions") if record.questions else None
+    if questions_link is not None:
+        links.append(questions_link)
+    has_criteria = bool(record.criteria or record.criteria_prompts)
+    criteria_link = _check_link(record.check_id, "criteria") if has_criteria else None
     if criteria_link is not None:
         links.append(criteria_link)
+    rubric_link = _check_link(record.check_id, "rubric") if record.rubric else None
+    if rubric_link is not None:
+        links.append(rubric_link)
     return ProfileCheckPrompt(
         id=record.check_id,
         kind=record.kind,
@@ -467,11 +490,11 @@ def _check_prompt(record: _CheckRecord) -> ProfileCheckPrompt:
         model=record.model,
         reasoning_effort=record.reasoning_effort,
         prompt=record.prompt,
-        questions={},
-        rubric=None,
+        questions=dict(record.questions),
+        rubric=record.rubric,
         criteria=tuple(record.criteria),
         criteria_link=criteria_link,
-        criteria_prompts={},
+        criteria_prompts=dict(record.criteria_prompts),
         floors=dict(record.floors),
         pass_score=record.pass_score,
         thresholds=dict(record.thresholds),
@@ -682,26 +705,119 @@ def _role(
     )
 
 
-def _qa_cards(records: Sequence[_CheckRecord]) -> tuple[LibraryCard, ...]:
-    """Return the stored Jade check as the single QA card, if it is enabled."""
-    record = next(
-        (
-            item
-            for item in records
-            if item.check_id == "jade" and getattr(item, "enabled", True) is not False
-        ),
-        None,
+def _qa_cards(
+    profile: _PromptProfile,
+    records: Sequence[_CheckRecord],
+) -> tuple[LibraryCard, ...]:
+    """Return QA cards: explicit library cards or DB Jade, plus custom checks."""
+    library, custom_checks = qa_role_parts(profile.dir, records)
+    if library:
+        cards = list(library)
+    else:
+        jade = next(
+            (
+                item
+                for item in records
+                if item.check_id == "jade" and getattr(item, "enabled", True) is not False
+            ),
+            None,
+        )
+        cards = (
+            [
+                LibraryCard(
+                    id="jade",
+                    title=jade.name or "Jade",
+                    description=jade.description or "Проверка текста Jade",
+                    body=jade.prompt or jade.rubric or "",
+                )
+            ]
+            if jade is not None
+            else []
+        )
+    for check in custom_checks:
+        cards.append(_check_card(check))
+    return tuple(cards)
+
+
+def _check_card(check: Any) -> LibraryCard:
+    """Build one read-only QA prompt card from a declarative check."""
+    check_id = str(getattr(check, "id", None) or getattr(check, "check_id", "check"))
+    title = str(getattr(check, "name", None) or check_id)
+    description = str(getattr(check, "description", None) or "")
+    parts: list[str] = []
+    for value in (
+        getattr(check, "prompt", None),
+        getattr(check, "rubric", None),
+    ):
+        if isinstance(value, str) and value.strip():
+            parts.append(value.strip())
+    questions = getattr(check, "questions", None) or {}
+    if isinstance(questions, Mapping) and questions:
+        parts.append("Вопросы: " + ", ".join(f"{key}: {q}" for key, q in questions.items()))
+    criteria = getattr(check, "criteria", None) or ()
+    criteria_prompts = getattr(check, "criteria_prompts", None) or {}
+    if criteria:
+        if isinstance(criteria_prompts, Mapping) and criteria_prompts:
+            labels: list[str] = []
+            seen: set[str] = set()
+            for item in criteria:
+                name = str(item)
+                seen.add(name)
+                criterion_prompt = criteria_prompts.get(name)
+                labels.append(f"{name}: {criterion_prompt}" if criterion_prompt else name)
+            for name, criterion_prompt in criteria_prompts.items():
+                if str(name) not in seen:
+                    labels.append(f"{name}: {criterion_prompt}")
+            parts.append("Критерии: " + "; ".join(labels))
+        else:
+            parts.append("Критерии: " + ", ".join(str(item) for item in criteria))
+    elif isinstance(criteria_prompts, Mapping) and criteria_prompts:
+        parts.append(
+            "Критерии: "
+            + "; ".join(
+                f"{name}: {criterion_prompt}" for name, criterion_prompt in criteria_prompts.items()
+            )
+        )
+    pass_score = getattr(check, "pass_score", None)
+    if pass_score is not None:
+        parts.append(f"Порог прохождения: {pass_score}")
+    floors = getattr(check, "floors", None) or {}
+    if floors:
+        parts.append("floors: " + ", ".join(f"{key} {value}" for key, value in floors.items()))
+    thresholds = getattr(check, "thresholds", None) or {}
+    if thresholds:
+        parts.append("Порог: " + ", ".join(f"{key} {value}" for key, value in thresholds.items()))
+    body = "\n".join(parts) or description
+    return LibraryCard(
+        id=check_id,
+        title=title,
+        description=description,
+        body=body,
     )
-    if record is None:
-        return ()
-    return (
-        LibraryCard(
-            id="jade",
-            title=record.name or "Jade",
-            description=record.description or "Проверка текста Jade",
-            body=record.prompt or "",
-        ),
+
+
+def profile_prompt_counts(
+    data_dir: Path,
+    profile_id: str,
+    *,
+    connection: Connection | None = None,
+) -> dict[str, int]:
+    """Count role cards from the same database data as :func:`read_profile_prompts`."""
+    info = get_profile(data_dir, profile_id)
+    profile = _prompt_target(info)
+    text_records, check_records, _topics, _settings = load_prompt_rows(
+        data_dir,
+        info.canonical_id or info.id,
+        connection=connection,
     )
+    template, video_cards, _cards = _legacy_prompt_parts(profile)
+    del template
+    return {
+        "text": len(_text_cards(text_records)),
+        "video": len(video_cards),
+        "image": len(_image_cards(profile.dir)),
+        "qa": len(_qa_cards(profile, check_records)),
+    }
 
 
 def _cursor_root(
@@ -863,6 +979,7 @@ def _has_text_block(pipeline: Sequence[PipelineBlock]) -> bool:
 
 
 __all__ = [
+    "profile_prompt_counts",
     "read_profile_prompts",
     "write_card_prompt",
     "write_prompt_template",

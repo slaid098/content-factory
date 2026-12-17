@@ -50,12 +50,8 @@ from content_factory.schemas.steps.settings import (
 )
 from content_factory.services import production
 from content_factory.services.profiles.prompt_store import load_profile_checks
+from content_factory.services.profiles.prompts import profile_prompt_counts
 from content_factory.services.profiles.reports import latest_run
-from content_factory.utils.prompt_library import (
-    qa_card_count,
-    read_image_cards,
-    read_text_cards,
-)
 
 _LOOKS_FILENAME = "looks.yaml"
 
@@ -249,14 +245,6 @@ def _raw_profile_data(profile: ProfileInfo) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _raw_checks(raw: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
-    """Return declarative checks from raw profile metadata."""
-    checks = raw.get("checks")
-    if not isinstance(checks, list):
-        return ()
-    return tuple(item for item in checks if isinstance(item, dict))
-
-
 def _raw_producer(raw: Mapping[str, Any]) -> str | None:
     """Return the first declared production producer, if any."""
     production = raw.get("production")
@@ -269,31 +257,16 @@ def _raw_producer(raw: Mapping[str, Any]) -> str | None:
     return str(producer) if isinstance(producer, str) and producer else None
 
 
-def _prompt_counts(
-    profile: ProfileInfo, cards: int | None, raw: Mapping[str, Any]
-) -> dict[str, int]:
-    """Count cards of every prompt role from real profile assets."""
-    counts = {"text": 0, "video": 0, "image": 0, "qa": 0}
-    if PipelineBlock.TEXT in profile.pipeline:
-        try:
-            counts["text"] = len(read_text_cards(profile.dir))
-        except Exception:
-            counts["text"] = 0
-    if (
-        profile.profile_type is ProfileType.SHORTS
-        and profile.method is not ProductionMethod.UNIQUEIZATION
-    ):
-        counts["video"] = max(0, cards or 0)
-    if profile.profile_type is ProfileType.POSTS:
-        try:
-            counts["image"] = len(read_image_cards(profile.dir))
-        except Exception:
-            counts["image"] = 0
+def _prompt_counts(profile: ProfileInfo) -> dict[str, int]:
+    """Count prompt role cards with the same database builder as the prompts API."""
+    data_dir = profile.dir.parents[2]
     try:
-        counts["qa"] = qa_card_count(profile.dir, _raw_checks(raw))
-    except Exception:
-        counts["qa"] = 1
-    return counts
+        return profile_prompt_counts(data_dir, profile.id)
+    except (ProfileError, OSError) as ex:
+        logger.bind(profile=profile.id, error=ex).warning(
+            "Не удалось посчитать карточки промптов профиля {}", profile.id
+        )
+        return {"text": 0, "video": 0, "image": 0, "qa": 0}
 
 
 def _prompt_summary(counts: Mapping[str, int]) -> str:
@@ -378,26 +351,6 @@ def _raw_jade(raw: Mapping[str, Any]) -> Any | None:
     )
 
 
-def _raw_declared_checks(raw: Mapping[str, Any]) -> tuple[_DeclaredCheck, ...]:
-    """Return enabled declarative checks from raw profile metadata."""
-    selected: list[_DeclaredCheck] = []
-    for item in _raw_checks(raw):
-        if item.get("enabled", True) is False:
-            continue
-        check_id = str(item.get("id", "")).strip()
-        if not check_id:
-            continue
-        selected.append(
-            _DeclaredCheck(
-                id=check_id,
-                name=str(item.get("name") or check_id),
-                kind=str(item.get("kind", "")),
-                stage=str(item.get("stage", "")),
-            )
-        )
-    return tuple(selected)
-
-
 def _stored_declared_checks(profile: ProfileInfo) -> tuple[_DeclaredCheck, ...]:
     """Return enabled declarative checks stored in the database of a profile."""
     data_dir = profile.dir.parents[2]
@@ -417,30 +370,15 @@ def _stored_declared_checks(profile: ProfileInfo) -> tuple[_DeclaredCheck, ...]:
     )
 
 
-def _loaded_declared_checks(loaded: Any) -> tuple[_DeclaredCheck, ...]:
-    """Return enabled checks of a legacy loaded profile."""
-    return tuple(
-        _DeclaredCheck(
-            id=str(check.id),
-            name=str(check.name or check.id),
-            kind=str(check.kind),
-            stage=str(check.stage),
-        )
-        for check in (getattr(loaded, "checks", ()) or ())
-        if getattr(check, "enabled", True) is not False
-    )
-
-
 def _check_context(profile: ProfileInfo) -> tuple[Mapping[str, Any], _CheckContext]:
-    """Read recipe checks and Jade settings from DB, loaded profile or raw YAML."""
+    """Read recipe checks from the database and Jade settings from loaded YAML."""
     raw = _raw_profile_data(profile)
     loaded = _load_profile_for_view(profile)
     stored = _stored_declared_checks(profile)
     if loaded is None:
-        checks = stored or _raw_declared_checks(raw)
         return raw, _CheckContext(
             layer_qa=_raw_layer_checks(raw),
-            checks=checks,
+            checks=stored,
             jade=_raw_jade(raw),
         )
     layers = getattr(loaded, "production", ()) or ()
@@ -452,7 +390,7 @@ def _check_context(profile: ProfileInfo) -> tuple[Mapping[str, Any], _CheckConte
     )
     return raw, _CheckContext(
         layer_qa=layer_qa,
-        checks=stored or _loaded_declared_checks(loaded),
+        checks=stored,
         jade=getattr(loaded, "jade", None),
     )
 
@@ -564,7 +502,7 @@ def _append_declared_checks(
     """Append enabled declarative checks that belong to one pipeline block."""
     for check in context.checks:
         if _check_block_for_stage(check.stage) is block:
-            _append_check(seen, short, detail, f"decl:{check.id.lower()}", check.id, check.name)
+            _append_check(seen, short, detail, check.id.lower(), check.id, check.name)
 
 
 def _append_uniq_qc(
@@ -805,7 +743,7 @@ def _extras(
 ) -> dict[str, Any]:
     """Build additive display fields of one profile list or detail row."""
     raw, context = _check_context(profile)
-    counts = _prompt_counts(profile, cards, raw)
+    counts = _prompt_counts(profile)
     prompt_summary = _prompt_summary(counts)
     check_summary = _check_summary(profile, context)
     audio_label = _audio_label(profile, raw)

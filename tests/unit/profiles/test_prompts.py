@@ -11,6 +11,7 @@ import yaml
 from tests.unit.common.profile_text_helpers import (
     profile_db_id,
     seed_check,
+    seed_text_prompt,
     set_raw_reasoning_effort,
 )
 from tests.unit.generator.helpers import make_profile, make_uniq_profile
@@ -18,7 +19,9 @@ from tests.unit.generator.helpers import make_profile, make_uniq_profile
 from content_factory.constants import PROFILES_DIR
 from content_factory.exceptions.errors import ProfileStorageError, ProfileValidationError
 from content_factory.exceptions.generator import ProfileError
+from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.services.profiles.prompts import read_profile_prompts
+from content_factory.services.profiles.service import get_profile_view
 from content_factory.utils import prompts
 
 
@@ -272,6 +275,161 @@ def test_prompt_view_exposes_check_prompts_without_changing_legacy_roles(tmp_pat
     assert by_id["judge_disabled"].enabled is False
     assert by_id["judge_disabled"].reasoning_effort is None
     assert by_id["judge_broken_effort"].reasoning_effort == "extreme"
+
+
+def test_qa_check_card_includes_pass_score_and_full_criteria_prompts(tmp_path: Path) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR, "uniq/shorts_ru")
+    profile_id = profile_db_id(tmp_path, "uniq/shorts_ru")
+    seed_check(
+        tmp_path,
+        profile_id,
+        check_id="jade",
+        kind="llm",
+        stage="qc",
+        name="Jade",
+        prompt="Рубрика Jade.",
+        pass_score=80,
+    )
+    seed_check(
+        tmp_path,
+        profile_id,
+        check_id="judge_profile",
+        kind="llm",
+        stage="qc",
+        name="Судья копии",
+        description="Проверка копии",
+        prompt="Промпт судьи.",
+        rubric="Оцени качество копии.",
+        questions={"clarity": "Есть ли ясность?"},
+        criteria=("clarity", "branding"),
+        criteria_prompts={
+            "clarity": "Полный текст критерия ясности.",
+            "branding": "Полный текст критерия бренда.",
+        },
+        floors={"clarity": 7},
+        pass_score=85,
+        thresholds={"min_length": 0.5},
+    )
+
+    result = read_profile_prompts(tmp_path, "uniq/shorts_ru")
+
+    qa = result.roles["qa"]
+    assert qa.count == 2
+    assert [card.id for card in qa.cards] == ["jade", "judge_profile"]
+    card = qa.cards[1]
+    assert card.id == "judge_profile"
+    assert card.title == "Судья копии"
+    assert card.description == "Проверка копии"
+    assert "Промпт судьи." in card.body
+    assert "Оцени качество копии." in card.body
+    assert "Вопросы: clarity: Есть ли ясность?" in card.body
+    assert "Порог прохождения: 85" in card.body
+    assert "clarity: Полный текст критерия ясности." in card.body
+    assert "branding: Полный текст критерия бренда." in card.body
+    assert "floors: clarity 7" in card.body
+    assert "Порог: min_length 0.5" in card.body
+
+
+def test_qa_count_matches_explicit_library_cards_and_custom_checks(tmp_path: Path) -> None:
+    directory = make_uniq_profile(tmp_path / PROFILES_DIR, "uniq/shorts_ru")
+    profile_id = profile_db_id(tmp_path, "uniq/shorts_ru")
+    seed_check(
+        tmp_path,
+        profile_id,
+        check_id="judge_profile",
+        kind="llm",
+        stage="qc",
+        name="Судья копии",
+        prompt="Промпт судьи.",
+        rubric="Оцени качество копии.",
+    )
+    (directory / "prompts.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "qa": [
+                    {"id": "first", "title": "Первая", "body": "Первая рубрика."},
+                    {"id": "second", "title": "Вторая", "body": "Вторая рубрика."},
+                ]
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+
+    result = read_profile_prompts(tmp_path, "uniq/shorts_ru")
+    view = get_profile_view(
+        tmp_path,
+        "uniq/shorts_ru",
+        output_dir=tmp_path / "generated",
+        global_config=GeneratorConfig(target=20, refill_at=2),
+    )
+
+    assert [card.id for card in result.roles["qa"].cards] == [
+        "first",
+        "second",
+        "judge_profile",
+    ]
+    assert result.roles["qa"].count == 3
+    assert view.prompt_summary == "QA 3"
+    assert view.facts[-2].value == "текст 0 · QA 3"
+    assert view.default_role == "qa"
+
+
+def test_profile_view_prompt_summary_matches_prompt_api_cards(tmp_path: Path) -> None:
+    make_uniq_profile(tmp_path / PROFILES_DIR, "uniq/shorts_ru", text=True)
+    profile_id = profile_db_id(tmp_path, "uniq/shorts_ru")
+    seed_text_prompt(tmp_path, profile_id, "Текст из БД.")
+    seed_check(
+        tmp_path,
+        profile_id,
+        check_id="jade",
+        kind="llm",
+        stage="text",
+        name="Jade DB",
+        prompt="Рубрика Jade из БД.",
+        pass_score=85,
+    )
+    seed_check(
+        tmp_path,
+        profile_id,
+        check_id="logic",
+        kind="llm",
+        stage="text",
+        name="Логика",
+        prompt="Промпт логики.",
+        criteria=("clarity",),
+        floors={"clarity": 6},
+        pass_score=75,
+    )
+
+    result = read_profile_prompts(tmp_path, "uniq/shorts_ru")
+    view = get_profile_view(
+        tmp_path,
+        "uniq/shorts_ru",
+        output_dir=tmp_path / "generated",
+        global_config=GeneratorConfig(target=20, refill_at=2),
+    )
+    counts = {role: role_view.count for role, role_view in result.roles.items()}
+    expected_summary = " · ".join(
+        f"{label} {counts[role]}"
+        for role, label in (
+            ("video", "видео"),
+            ("text", "текст"),
+            ("image", "изображение"),
+            ("qa", "QA"),
+        )
+        if counts[role] > 0
+    )
+
+    qa = result.roles["qa"]
+    assert qa.count == 2 == len(qa.cards)
+    assert counts["qa"] == 2
+    assert [card.id for card in qa.cards] == ["jade", "logic"]
+    assert qa.cards[0].body == "Рубрика Jade из БД."
+    assert "Промпт логики." in qa.cards[1].body
+    assert view.prompt_summary == expected_summary == "текст 1 · QA 2"
+    assert view.facts[-2].value == "текст 1 · QA 2"
+    assert view.default_role == "text"
 
 
 def test_script_profile_without_clef_has_an_honest_qa_note(tmp_path: Path) -> None:

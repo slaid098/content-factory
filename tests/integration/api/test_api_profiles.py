@@ -29,6 +29,7 @@ from tests.unit.common.profile_text_helpers import (
     profile_db_id,
     prompt_versions,
     read_text_prompt,
+    seed_check,
     seed_text_prompt,
 )
 from tests.unit.generator.helpers import make_profile
@@ -186,7 +187,7 @@ def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path)
         "deliverable": True,
         "audio_label": "да",
         "stock_summary": "1 / 20",
-        "prompt_summary": "QA 1",
+        "prompt_summary": "",
         "check_summary": "Clef · Jade · check_video",
         "pipeline_summary": "Генерация → Текст → Сборка",
         "facts": [
@@ -196,7 +197,7 @@ def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path)
             {"label": "Тематика", "value": "Auto"},
             {"label": "Аудио", "value": "да"},
             {"label": "Выдача", "value": "title: generated · hashtags: 0"},
-            {"label": "Промпты", "value": "видео 0 · текст 0 · QA 1"},
+            {"label": "Промпты", "value": "видео 0 · текст 0 · QA 0"},
             {"label": "Проверки", "value": "Clef FrameChecker · Jade ≥ 80 · check_video"},
         ],
         "flow": [
@@ -208,7 +209,7 @@ def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path)
             "Названия",
         ],
         "format_options": None,
-        "default_role": "qa",
+        "default_role": "text",
         "yt": None,
     }
     assert second["stock"] == 2
@@ -371,25 +372,35 @@ def test_list_recipe_without_check_video_and_fixed_title_omits_them(data_dir: Pa
 def test_list_omits_disabled_declarative_checks_from_summary_and_qa_count(
     data_dir: Path,
 ) -> None:
-    checks = [
-        {
-            "id": "judge_off",
-            "kind": "llm",
-            "stage": "text",
-            "enabled": False,
-            "criteria": {"a": "b"},
-        },
-        {
-            "id": "judge_on",
-            "kind": "llm",
-            "stage": "text",
-            "enabled": True,
-            "name": "Судья",
-            "criteria": {"a": "b"},
-        },
-    ]
-    _full_profile(data_dir, checks=checks)
-    add_profile(data_dir, "auto", "profile_2", checks=checks)
+    _full_profile(data_dir)
+    add_profile(data_dir, "auto", "profile_2")
+    loaded_id = profile_db_id(data_dir, "dating/profile_1")
+    fallback_id = profile_db_id(data_dir, "auto/profile_2")
+    seed_text_prompt(data_dir, loaded_id, "Текст из БД.")
+    for profile_id in (loaded_id, fallback_id):
+        seed_check(data_dir, profile_id, check_id="jade", stage="text", position=0)
+        seed_check(
+            data_dir,
+            profile_id,
+            check_id="judge_off",
+            kind="llm",
+            stage="text",
+            position=1,
+            enabled=False,
+            name="Выключенный судья",
+            criteria=("a",),
+        )
+        seed_check(
+            data_dir,
+            profile_id,
+            check_id="judge_on",
+            kind="llm",
+            stage="text",
+            position=2,
+            enabled=True,
+            name="Судья",
+            criteria=("a",),
+        )
 
     profiles = _get(_client(), _PREFIX).json()["profiles"]
     loaded = next(item for item in profiles if item["id"] == "profile_1")
@@ -407,6 +418,40 @@ def test_list_omits_disabled_declarative_checks_from_summary_and_qa_count(
         "value": "Clef FrameChecker · Jade ≥ 80 · Судья · check_video",
     } in fallback["facts"]
     assert fallback["prompt_summary"] == "QA 2"
+
+
+def test_list_and_prompts_api_report_identical_role_counts(data_dir: Path) -> None:
+    _full_profile(data_dir)
+    profile_id = profile_db_id(data_dir, "dating/profile_1")
+    seed_text_prompt(data_dir, profile_id, "Текст из БД.")
+    seed_check(data_dir, profile_id, check_id="jade", stage="text", position=0)
+    seed_check(
+        data_dir,
+        profile_id,
+        check_id="logic",
+        kind="llm",
+        stage="text",
+        position=1,
+        name="Логика",
+        prompt="Проверь логику.",
+        criteria=("clarity",),
+    )
+    client = _client()
+
+    catalog = _get(client, _PREFIX).json()["profiles"]
+    profile = next(item for item in catalog if item["id"] == "profile_1")
+    prompts = _get(client, f"{_PREFIX}/dating/profile_1/prompts")
+
+    assert prompts.status_code == 200
+    roles = prompts.json()["roles"]
+    counts = {role: roles[role]["count"] for role in roles}
+    assert profile["prompt_summary"] == "видео 3 · текст 1 · QA 2"
+    assert {
+        "label": "Промпты",
+        "value": "видео 3 · текст 1 · QA 2",
+    } in profile["facts"]
+    assert counts == {"text": 1, "video": 3, "image": 0, "qa": 2}
+    assert profile["default_role"] == "video"
 
 
 def test_list_without_matching_profiles_keeps_total_and_catalog(data_dir: Path) -> None:

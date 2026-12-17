@@ -506,7 +506,6 @@ def test_profile_without_db_rows_returns_empty_defaults_and_ignores_files(
         yaml.safe_dump(
             {
                 "text": [{"id": "legacy", "body": "Текст из файла."}],
-                "qa": {"id": "judge", "title": "Судья", "body": "Рубрика из файла."},
             },
             allow_unicode=True,
         ),
@@ -547,6 +546,34 @@ def test_profile_without_db_rows_returns_empty_defaults_and_ignores_files(
     }
 
 
+def test_explicit_library_qa_card_is_served_without_database_rows(
+    data_dir: Path,
+) -> None:
+    directory = _video_profile(data_dir)
+    (directory / "prompts.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "qa": {"id": "judge", "title": "Судья", "body": "Рубрика из файла."},
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+
+    response = _get(_client(), f"{_PREFIX}/dating/profile_1/prompts")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["checks"] == []
+    qa = body["roles"]["qa"]
+    assert qa["count"] == 1
+    assert qa["rotation"] == "fixed"
+    assert qa["next"] == "judge"
+    assert qa["cards"][0]["id"] == "judge"
+    assert qa["cards"][0]["title"] == "Судья"
+    assert qa["cards"][0]["body"] == "Рубрика из файла."
+
+
 def test_prompts_include_disabled_checks_and_tolerate_invalid_reasoning_effort(
     data_dir: Path,
 ) -> None:
@@ -568,8 +595,12 @@ def test_prompts_include_disabled_checks_and_tolerate_invalid_reasoning_effort(
         check_id="logic",
         stage="text",
         position=1,
+        name="Логика",
         prompt="Промпт логики.",
+        questions={"clarity": "Насколько ясно?"},
+        rubric="Оцени ясность.",
         criteria=("clarity",),
+        criteria_prompts={"clarity": "Полный критерий ясности."},
         floors={"clarity": 6},
         pass_score=75,
         reasoning_effort="low",
@@ -610,14 +641,36 @@ def test_prompts_include_disabled_checks_and_tolerate_invalid_reasoning_effort(
     assert checks["jade"]["reasoning_effort"] == "high"
     assert checks["logic"]["reasoning_effort"] == "low"
     assert checks["logic"]["prompt"] == "Промпт логики."
+    assert checks["logic"]["questions"] == {"clarity": "Насколько ясно?"}
+    assert checks["logic"]["rubric"] == "Оцени ясность."
     assert checks["logic"]["criteria"] == ["clarity"]
+    assert checks["logic"]["criteria_prompts"] == {"clarity": "Полный критерий ясности."}
+    assert checks["logic"]["criteria_link"] == "profile.yaml#checks.logic.criteria"
+    assert checks["logic"]["prompt_links"] == [
+        "profile.yaml#checks.logic.prompt",
+        "profile.yaml#checks.logic.questions",
+        "profile.yaml#checks.logic.criteria",
+        "profile.yaml#checks.logic.rubric",
+    ]
     assert checks["logic"]["floors"] == {"clarity": 6}
     assert checks["logic"]["pass_score"] == 75
     assert checks["disabled_check"]["enabled"] is False
     assert checks["disabled_check"]["reasoning_effort"] is None
     assert checks["broken_effort"]["reasoning_effort"] == "extreme"
-    assert body["roles"]["qa"]["count"] == 1
-    assert body["roles"]["qa"]["cards"][0]["body"] == "Промпт Jade."
+    qa = body["roles"]["qa"]
+    assert qa["count"] == 3
+    assert [card["id"] for card in qa["cards"]] == ["jade", "logic", "broken_effort"]
+    cards = {card["id"]: card for card in qa["cards"]}
+    assert cards["jade"]["body"] == "Промпт Jade."
+    logic_body = cards["logic"]["body"]
+    assert "Промпт логики." in logic_body
+    assert "Оцени ясность." in logic_body
+    assert "Вопросы: clarity: Насколько ясно?" in logic_body
+    assert "Критерии: clarity: Полный критерий ясности." in logic_body
+    assert "Порог прохождения: 75" in logic_body
+    assert "floors: clarity 6" in logic_body
+    assert "Проверка с битым значением." in cards["broken_effort"]["body"]
+    assert "Порог прохождения: 80" in cards["broken_effort"]["body"]
 
 
 @pytest.mark.parametrize("text", ["", "  ", "x" * 20_001])
