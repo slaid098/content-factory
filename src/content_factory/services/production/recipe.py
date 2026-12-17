@@ -20,6 +20,7 @@ from typing import Any
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.generator.pipeline import Layer, artifact_kind
+from content_factory.schemas.profiles.checks import ProfileCheck
 from content_factory.schemas.profiles.recipe import ProfileRecipe
 from content_factory.schemas.profiles.registry import (
     ProductionMethod,
@@ -46,6 +47,41 @@ _PRODUCERS: Mapping[tuple[ProfileType, ProductionMethod], frozenset[str]] = {
 _ENGINE_KEYS = frozenset(
     {"effects", "filter_graph", "opacity", "params", "ranges", "recipe_version", "seed"}
 )
+
+
+def _validate_declared_checks(checks: tuple[ProfileCheck, ...], label: str) -> None:
+    """Validate the QA list of ``check_declared`` against the process registry."""
+    for check in checks:
+        if check.kind != "deterministic" or check.id != "check_declared":
+            continue
+        raw = check.params.get("checks", check.params.get("qa"))
+        if raw is None:
+            continue
+        if not isinstance(raw, list) or not raw:
+            raise ProfileError(
+                f"проверка {check.id} в профиле {label}: params.checks должен быть непустым списком"
+            )
+        seen: set[str] = set()
+        for value in raw:
+            if not isinstance(value, str) or not value.strip():
+                raise ProfileError(
+                    f"проверка {check.id} в профиле {label}: "
+                    "имя QA-проверки должно быть непустой строкой"
+                )
+            qa_name = value.strip()
+            if qa_name in seen:
+                raise ProfileError(
+                    f"проверка {check.id} в профиле {label}: повтор QA-проверки {qa_name!r}"
+                )
+            seen.add(qa_name)
+            try:
+                declared = qa.resolve(qa_name)
+            except ProfileError as ex:
+                raise ProfileError(f"проверка {check.id} в профиле {label}: {ex}") from ex
+            if declared.stage == qa.QA_FINAL and qa_name != "mp4":
+                raise ProfileError(
+                    f"проверка {check.id} в профиле {label}: нет обработчика QA-проверки {qa_name}"
+                )
 
 
 def read_recipe(
@@ -83,7 +119,8 @@ def read_recipe(
     """
     identity = read_profile_identity(data, name)
     _reject_engine_keys(data, name, "профиля")
-    read_profile_checks(data, name, directory=directory)
+    checks = read_profile_checks(data, name, directory=directory)
+    _validate_declared_checks(checks, name)
     if identity.method is ProductionMethod.UNIQUEIZATION:
         if "production" in data:
             raise ProfileError(

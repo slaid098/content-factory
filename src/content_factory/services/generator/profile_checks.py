@@ -11,6 +11,7 @@ check error that retries without creating an incident.
 from __future__ import annotations
 
 import base64
+import math
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -19,7 +20,12 @@ from typing import Any
 import httpx
 
 from content_factory.config.settings import GeneratorSettings
-from content_factory.exceptions.generator import GeneratorError, QaError, TextError
+from content_factory.exceptions.generator import (
+    GeneratorError,
+    ProfileError,
+    QaError,
+    TextError,
+)
 from content_factory.schemas.generator.jade import (
     CRITERIA,
     FLOORS,
@@ -28,6 +34,7 @@ from content_factory.schemas.generator.jade import (
     JadeVerdict,
 )
 from content_factory.schemas.profiles.checks import (
+    EXECUTABLE_CHECK_STAGES,
     CheckContext,
     CheckResult,
     CheckRun,
@@ -43,9 +50,9 @@ from content_factory.services.generator.safety import (
     frame_points,
     verify_video,
 )
-from content_factory.services.generator.texts import TextClient
+from content_factory.services.generator.texts import TextClient, load_overlay
 
-_CHECK_STAGES = frozenset({"qc", "uniq"})
+_CHECK_STAGES = frozenset(EXECUTABLE_CHECK_STAGES)
 _DEFAULT_VISION_TIMEOUT = 120.0
 _DEFAULT_VISION_MODEL = "deepseek-v4.1-flash"
 _PASSED = "passed"
@@ -149,48 +156,20 @@ def _run_one(
     raise _PermanentFailure(f"неизвестный вид проверки {check.kind!r}")
 
 
+_VIDEO_DETERMINISTIC_IDS = frozenset({"mp4", "check_video", "video", "check_declared"})
+_IMAGE_DETERMINISTIC_IDS = frozenset({"image", "check_image", "photo"})
+
+
 def _run_deterministic(check: ProfileCheck, context: CheckContext) -> None:
     """Reuse the deterministic QA functions for one copy."""
     output = context.output_path
     params = check.params
     if check.id == "uniq_qc":
         return
-    if check.id in {"mp4", "check_video", "video", "check_declared"}:
-        expected = params.get("expected_seconds")
-        if not isinstance(expected, int | float) or isinstance(expected, bool) or expected <= 0:
-            info = media.probe(output)
-            if info is None:
-                raise _QualityFailure("ffprobe не прочитал копию")
-            expected = info.duration
-        width = _optional_int(params.get("width"))
-        height = _optional_int(params.get("height"))
-        expect_audio = bool(params.get("expect_audio", params.get("audio", False)))
-        try:
-            if check.id == "check_declared":
-                raw_names = params.get("checks", params.get("qa", ["mp4"]))
-                if not isinstance(raw_names, list) or not raw_names:
-                    raise _PermanentFailure("params.checks должен быть непустым списком")
-                names = tuple(str(name) for name in raw_names)
-                generator_qa.check_declared(
-                    names,
-                    output,
-                    float(expected),
-                    expect_audio,
-                    width=width,
-                    height=height,
-                )
-            else:
-                generator_qa.check_video(
-                    output,
-                    float(expected),
-                    expect_audio,
-                    width=width,
-                    height=height,
-                )
-        except QaError as ex:
-            raise _QualityFailure(str(ex)) from ex
+    if check.id in _VIDEO_DETERMINISTIC_IDS:
+        _run_video_deterministic(check, context)
         return
-    if check.id in {"image", "check_image", "photo"}:
+    if check.id in _IMAGE_DETERMINISTIC_IDS:
         width = _optional_int(params.get("width"))
         height = _optional_int(params.get("height"))
         if width is None or height is None:
@@ -207,6 +186,127 @@ def _run_deterministic(check: ProfileCheck, context: CheckContext) -> None:
             raise _QualityFailure("у копии нет исходника")
         return
     raise _PermanentFailure(f"неизвестная детерминированная проверка {check.id!r}")
+
+
+def _run_video_deterministic(check: ProfileCheck, context: CheckContext) -> None:
+    """Run an mp4 check against explicit or derived profile/source expectations."""
+    params = check.params
+    try:
+        expected, width, height, expect_audio = _video_expectations(check, context)
+        if check.id == "check_declared":
+            raw_names = params.get("checks", params.get("qa", ["mp4"]))
+            if not isinstance(raw_names, list) or not raw_names:
+                raise ProfileError("params.checks должен быть непустым списком")
+            names = tuple(str(name) for name in raw_names)
+            generator_qa.check_declared(
+                names,
+                context.output_path,
+                expected,
+                expect_audio,
+                width=width,
+                height=height,
+            )
+        else:
+            generator_qa.check_video(
+                context.output_path,
+                expected,
+                expect_audio,
+                width=width,
+                height=height,
+            )
+    except QaError as ex:
+        raise _QualityFailure(str(ex)) from ex
+    except (ProfileError, GeneratorError) as ex:
+        raise _PermanentFailure(str(ex)) from ex
+
+
+def _video_expectations(
+    check: ProfileCheck,
+    context: CheckContext,
+) -> tuple[float, int, int, bool]:
+    """Return duration, size and audio expectations that do not come from the copy."""
+    params = check.params
+    source = _source_media(context)
+    expected = _expected_seconds(params, context, source)
+    width = _optional_int(params.get("width"))
+    height = _optional_int(params.get("height"))
+    if width is None or height is None:
+        prof_w, prof_h = _profile_size(context.profile)
+        src_w = source.width if source is not None else 0
+        src_h = source.height if source is not None else 0
+        width = width or prof_w or src_w
+        height = height or prof_h or src_h
+    if width <= 0 or height <= 0:
+        raise ProfileError("для видео-проверки не заданы ожидаемые width/height")
+    return expected, width, height, _expected_audio(params, context, source)
+
+
+def _expected_seconds(
+    params: Mapping[str, object],
+    context: CheckContext,
+    source: media._MediaInfo | None,
+) -> float:
+    """Return an explicit or profile/source duration expectation."""
+    raw = params.get("expected_seconds")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        number = float(raw)
+        if math.isfinite(number) and number > 0:
+            return number
+    if source is not None and source.duration > 0:
+        return source.duration
+    fps = int(getattr(context.profile, "fps", 0) or 0)
+    frames = int(getattr(context.profile, "frames", 0) or 0)
+    if fps > 0 and frames > 0:
+        return frames / fps
+    raise ProfileError("для видео-проверки не задана ожидаемая длительность")
+
+
+def _expected_audio(
+    params: Mapping[str, object],
+    context: CheckContext,
+    source: media._MediaInfo | None,
+) -> bool:
+    """Return an explicit or profile/source audio expectation."""
+    if "expect_audio" in params:
+        return bool(params["expect_audio"])
+    if "audio" in params:
+        return bool(params["audio"])
+    method = getattr(context.profile, "method", None)
+    value = getattr(method, "value", method)
+    if value == "uniqueization":
+        if source is not None:
+            return bool(source.has_audio)
+        raise ProfileError("для uniq-копии не удалось определить ожидание аудио")
+    if hasattr(context.profile, "audio_tracks"):
+        return bool(context.profile.audio_tracks)
+    if source is not None:
+        return bool(source.has_audio)
+    raise ProfileError("для видео-проверки не задано ожидание аудио")
+
+
+def _profile_size(profile: object) -> tuple[int, int]:
+    """Return positive profile geometry or zeros when it is absent."""
+    width = int(getattr(profile, "width", 0) or 0)
+    height = int(getattr(profile, "height", 0) or 0)
+    return width, height
+
+
+def _source_media(context: CheckContext) -> media._MediaInfo | None:
+    """Probe the source of the claim inside the data directory, if available."""
+    raw = (context.source_path or "").strip()
+    if not raw:
+        return None
+    relative = Path(raw)
+    if relative.is_absolute() or ".." in relative.parts:
+        return None
+    root = context.data_dir.resolve()
+    try:
+        candidate = (context.data_dir / relative).resolve()
+    except OSError:
+        return None
+    if not candidate.is_relative_to(root) or not candidate.is_file():
+        return None
+    return media.probe(candidate)
 
 
 def _run_clef(
@@ -270,14 +370,16 @@ def _clef_thresholds(
     questions: tuple[str, ...],
 ) -> dict[str, float]:
     """Merge profile thresholds with the current safety defaults."""
+    unknown = sorted(name for name in check.thresholds if name not in questions)
+    if unknown:
+        raise _PermanentFailure(f"порог задан для неизвестного вопроса Clef: {', '.join(unknown)}")
     defaults: dict[str, float] = {
         name: (settings.safety_nude_threshold if name == "nude" else settings.safety_threshold)
         for name in questions
     }
     result = dict(defaults)
     for name, value in check.thresholds.items():
-        if name in questions:
-            result[name] = value
+        result[name] = value
     if not result:
         raise _PermanentFailure("у Clef-проверки нет вопросов для порогов")
     return result
@@ -296,22 +398,32 @@ def _run_llm(
     verdict_settings = _jade_settings(check, settings)
     rubric = check.rubric or _default_rubric(check)
     if artifact in {"text", "card"}:
-        text = (context.artifact_text or "").strip()
-        if not text:
+        text = _artifact_text(context)
+        if text:
+            rules = str(check.params.get("rules") or "")
+            judge = text_client or TextClient(
+                settings,
+                model=verdict_settings.model,
+                temperature=0.0,
+            )
+            verdict = jade_service.judge_text(
+                rules,
+                text,
+                judge,
+                verdict_settings,
+                rubric=rubric,
+            )
+        elif not context.output_path.is_file():
             raise _QualityFailure("у копии нет текстового артефакта для LLM-проверки")
-        rules = str(check.params.get("rules") or "")
-        judge = text_client or TextClient(
-            settings,
-            model=verdict_settings.model,
-            temperature=0.0,
-        )
-        verdict = jade_service.judge_text(
-            rules,
-            text,
-            judge,
-            verdict_settings,
-            rubric=rubric,
-        )
+        else:
+            verdict = _vision_verdict(
+                check,
+                context,
+                settings,
+                verdict_settings=verdict_settings,
+                rubric=rubric,
+                client=vision_client,
+            )
     else:
         verdict = _vision_verdict(
             check,
@@ -327,6 +439,21 @@ def _run_llm(
         )
         detail = f"{verdict.summary()} ({reasons})" if reasons else verdict.summary()
         raise _QualityFailure(detail)
+
+
+def _artifact_text(context: CheckContext) -> str:
+    """Return explicit artifact text or the saved card of the copy's run."""
+    explicit = (context.artifact_text or "").strip()
+    if explicit:
+        return explicit
+    output = context.output_path
+    if output.parent.name != "source":
+        return ""
+    card = output.parent.parent / "text" / f"{output.stem}.json"
+    overlay = load_overlay(card)
+    if overlay is None:
+        return ""
+    return "\n".join(line for block in overlay.blocks for line in block.lines).strip()
 
 
 def _jade_settings(check: ProfileCheck, settings: GeneratorSettings) -> JadeSettings:

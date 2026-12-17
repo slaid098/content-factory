@@ -650,6 +650,196 @@ def test_profile_llm_text_check_fails_closed_without_artifact(tmp_path: Path) ->
     assert "текстов" in (run.reason or "")
 
 
+def test_profile_clef_rejects_unknown_threshold_question_at_runtime(tmp_path: Path) -> None:
+    from content_factory.schemas.profiles.checks import ProfileCheck
+    from content_factory.services.generator import profile_checks
+
+    check = ProfileCheck(
+        id="clef_copy",
+        kind="clef",
+        enabled=True,
+        stage="qc",
+        thresholds={"ghost": 0.5},
+    )
+
+    run = profile_checks.run_profile_checks([check], _check_context(tmp_path), settings=_settings())
+
+    assert run.passed is False and run.permanent is True and run.transient is False
+    assert "неизвестного вопроса" in (run.reason or "")
+
+
+def test_profile_deterministic_video_rejects_duration_mismatch(tmp_path: Path, monkeypatch) -> None:
+    from content_factory.schemas.profiles.checks import ProfileCheck
+    from content_factory.services.generator import profile_checks
+    from content_factory.services.generator import qa as generator_qa
+
+    (tmp_path / "copy.mp4").write_bytes(b"video")
+    info = media._MediaInfo(
+        path=tmp_path / "copy.mp4",
+        duration=8.0,
+        width=512,
+        height=896,
+        has_video=True,
+        has_audio=False,
+        size=20_000,
+    )
+    monkeypatch.setattr(generator_qa, "probe", lambda path: info)
+    check = ProfileCheck(
+        id="mp4",
+        kind="deterministic",
+        enabled=True,
+        stage="qc",
+        params={
+            "expected_seconds": 5.0,
+            "width": 512,
+            "height": 896,
+            "expect_audio": False,
+        },
+    )
+
+    run = profile_checks.run_profile_checks([check], _check_context(tmp_path), settings=_settings())
+
+    assert run.passed is False and run.transient is False and run.permanent is False
+    assert "длительность" in (run.reason or "")
+
+
+def test_profile_deterministic_video_requires_expectations(tmp_path: Path) -> None:
+    from content_factory.schemas.profiles.checks import ProfileCheck
+    from content_factory.services.generator import profile_checks
+
+    check = ProfileCheck(id="mp4", kind="deterministic", enabled=True, stage="qc")
+
+    run = profile_checks.run_profile_checks([check], _check_context(tmp_path), settings=_settings())
+
+    assert run.passed is False and run.permanent is True and run.transient is False
+    assert "длительность" in (run.reason or "")
+
+
+def test_profile_deterministic_video_derives_expectations_from_source(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from content_factory.schemas.profiles.checks import ProfileCheck
+    from content_factory.schemas.profiles.registry import ProductionMethod
+    from content_factory.services.generator import profile_checks
+    from content_factory.services.generator import qa as generator_qa
+
+    source = tmp_path / "sources" / "ru" / "uniq" / "shorts_ru" / "clip.mp4"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"source")
+    output = tmp_path / "copy.mp4"
+    output.write_bytes(b"copy")
+    source_info = media._MediaInfo(
+        path=source,
+        duration=5.0,
+        width=512,
+        height=896,
+        has_video=True,
+        has_audio=True,
+        size=20_000,
+    )
+    copy_info = replace(source_info, path=output)
+    monkeypatch.setattr(
+        media,
+        "probe",
+        lambda path, **kwargs: source_info if path == source else copy_info,
+    )
+    monkeypatch.setattr(generator_qa, "probe", lambda path: copy_info)
+    context = replace(
+        _check_context(tmp_path),
+        profile=SimpleNamespace(
+            method=ProductionMethod.UNIQUEIZATION,
+            width=0,
+            height=0,
+            audio_tracks=(),
+            fps=0,
+            frames=0,
+        ),
+        output_path=output,
+    )
+    check = ProfileCheck(id="mp4", kind="deterministic", enabled=True, stage="qc")
+
+    run = profile_checks.run_profile_checks([check], context, settings=_settings())
+
+    assert run.passed is True
+
+
+def test_profile_deterministic_errors_are_permanent(tmp_path: Path, monkeypatch) -> None:
+    from content_factory.exceptions.generator import GeneratorError, ProfileError
+    from content_factory.schemas.profiles.checks import ProfileCheck
+    from content_factory.services.generator import profile_checks
+
+    (tmp_path / "copy.mp4").write_bytes(b"video")
+    check = ProfileCheck(
+        id="check_declared",
+        kind="deterministic",
+        enabled=True,
+        stage="qc",
+        params={
+            "checks": ["mp4"],
+            "expected_seconds": 5.0,
+            "width": 512,
+            "height": 896,
+            "expect_audio": False,
+        },
+    )
+    for error in (ProfileError("битый профиль"), GeneratorError("нет обработчика")):
+
+        def fail(*args, _error=error, **kwargs):
+            raise _error
+
+        monkeypatch.setattr(profile_checks.generator_qa, "check_declared", fail)
+        run = profile_checks.run_profile_checks(
+            [check], _check_context(tmp_path), settings=_settings()
+        )
+        assert run.passed is False and run.permanent is True and run.transient is False
+        assert str(error) in (run.reason or "")
+
+
+def test_profile_llm_text_check_uses_video_when_card_is_absent(tmp_path: Path, monkeypatch) -> None:
+    from content_factory.schemas.profiles.checks import ProfileCheck
+    from content_factory.services.generator import profile_checks
+
+    (tmp_path / "copy.mp4").write_bytes(b"video")
+    monkeypatch.setattr(
+        media,
+        "probe",
+        lambda path, *, timeout=20.0: media._MediaInfo(
+            path=path,
+            duration=4.0,
+            width=512,
+            height=896,
+            has_video=True,
+            has_audio=False,
+            size=20_000,
+        ),
+    )
+    monkeypatch.setattr(media, "frame_png", lambda path, seconds, *, timeout=20.0: b"png")
+    answer = json.dumps({"scores": {"clarity": 9}, "reasons": {"clarity": "ясно"}})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": answer}}]}, request=request
+        )
+
+    check = ProfileCheck(
+        id="text_qc",
+        kind="llm",
+        enabled=True,
+        stage="qc",
+        criteria=("clarity",),
+        pass_score=70,
+        params={"artifact": "card", "rules": "ПРАВИЛА ПРОФИЛЯ"},
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        run = profile_checks.run_profile_checks(
+            [check], _check_context(tmp_path), settings=_settings(), vision_client=http
+        )
+
+    assert run.passed is True
+
+
 def test_profile_clef_adapter_fails_closed_on_client_error(tmp_path: Path, monkeypatch) -> None:
     from content_factory.schemas.profiles.checks import ProfileCheck
     from content_factory.services.generator import profile_checks

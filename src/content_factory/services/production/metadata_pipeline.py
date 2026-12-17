@@ -162,8 +162,7 @@ def _enrich_check(
     """Fill missing check context from the owning stage without overwriting it."""
     mode_value = mode.value if hasattr(mode, "value") else mode
     prompts = tuple(check.get("prompts") or ())
-    rubric = check.get("rubric")
-    rubric_links = tuple(check.get("rubric_links") or ()) or ((rubric,) if rubric else ())
+    rubric_links = tuple(check.get("rubric_links") or ())
     context: dict[str, Any] = {
         "flow": schedule.get("flow"),
         "producer": producer,
@@ -426,7 +425,7 @@ def _check_prompt_links(check: Any) -> list[str]:
 def _profile_check_descriptor(check: Any) -> dict[str, Any]:
     """Build the read-only API descriptor of one declarative profile check."""
     prompt_links = _check_prompt_links(check)
-    rubric_value = check.rubric or check.rubric_link or check.prompt
+    rubric_value = check.rubric or check.rubric_link
     if check.rubric_link:
         rubric_links = [check.rubric_link]
     elif check.rubric:

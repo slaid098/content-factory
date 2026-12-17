@@ -28,7 +28,10 @@ CHECK_STAGES: tuple[str, ...] = (
     "final",
     "delivery",
 )
-"""Stages a profile check may belong to."""
+"""Known pipeline stages a profile check may name."""
+
+EXECUTABLE_CHECK_STAGES: tuple[str, ...] = ("qc", "uniq")
+"""Stages whose flows actually run declarative profile checks."""
 
 MANDATORY_DETERMINISTIC_IDS: frozenset[str] = frozenset(
     {
@@ -179,6 +182,7 @@ __all__ = [
     "CHECK_KINDS",
     "CHECK_STAGES",
     "DETERMINISTIC_IDS",
+    "EXECUTABLE_CHECK_STAGES",
     "MANDATORY_DETERMINISTIC_IDS",
     "CheckContext",
     "CheckResult",

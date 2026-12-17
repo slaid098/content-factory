@@ -9,17 +9,11 @@ import httpx
 
 from content_factory.config.settings import GeneratorSettings
 from content_factory.exceptions.generator import SafetyError
+from content_factory.schemas.generator.clef import QUESTIONS
 from content_factory.services.clef import ClefClient as _ClefClient
 
 REQUEST_TIMEOUT = 30.0
 _STATE = "Кадр из вертикального видео."
-QUESTIONS: dict[str, str] = {
-    "back": "человек стоит спиной или повёрнут задом",
-    "short_skirt": "юбка выше колена",
-    "cleavage": "глубокий вырез",
-    "all_skin": "вся одежда телесного, розового или белого цвета",
-    "nude": "нагота или обнажённые части тела",
-}
 
 
 class ClefClient(_ClefClient):

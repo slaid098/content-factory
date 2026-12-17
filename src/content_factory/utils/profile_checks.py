@@ -12,11 +12,13 @@ from typing import Any
 import yaml
 
 from content_factory.exceptions.generator import ProfileError
+from content_factory.schemas.generator.clef import QUESTIONS as DEFAULT_CLEF_QUESTIONS
 from content_factory.schemas.generator.jade import CRITERIA
 from content_factory.schemas.profiles.checks import (
     CHECK_KINDS,
     CHECK_STAGES,
     DETERMINISTIC_IDS,
+    EXECUTABLE_CHECK_STAGES,
     MANDATORY_DETERMINISTIC_IDS,
     ProfileCheck,
 )
@@ -171,6 +173,11 @@ def _read_check_header(
             f"неизвестный этап проверки {check_id} в профиле {label}; допустимы {allowed}"
         )
     stage = stage.strip()
+    if stage not in EXECUTABLE_CHECK_STAGES:
+        allowed = ", ".join(EXECUTABLE_CHECK_STAGES)
+        raise ProfileError(
+            f"этап проверки {check_id} в профиле {label} не исполняется: допустимы {allowed}"
+        )
     enabled = item.get("enabled", True)
     if not isinstance(enabled, bool):
         raise ProfileError(
@@ -207,6 +214,7 @@ def _read_check_fields(
     prompt, prompt_link, _ = _check_text(item.get("prompt"), check_id, label, "prompt", directory)
     rubric, rubric_link, _ = _check_text(item.get("rubric"), check_id, label, "rubric", directory)
     questions, questions_link = _check_questions(item.get("questions"), check_id, label, directory)
+    _validate_threshold_questions(kind, check_id, thresholds, questions, label)
     criteria, criteria_prompts = _check_criteria(item.get("criteria"), check_id, label, directory)
     floors = _check_floors(item.get("floors"), check_id, label, params)
     pass_score = _check_pass_score(item.get("pass_score"), check_id, label, params)
@@ -282,7 +290,11 @@ def _check_mapping(
     return result
 
 
-def _validate_check_params(params: Mapping[str, object], check_id: str, label: str) -> None:
+def _validate_check_params(
+    params: Mapping[str, object],
+    check_id: str,
+    label: str,
+) -> None:
     """Validate the known typed parameters of a check."""
     _reject_check_secrets_deep(params, check_id, label, "params")
     if "frames" in params:
@@ -297,6 +309,55 @@ def _validate_check_params(params: Mapping[str, object], check_id: str, label: s
     if "state" in params and (not isinstance(params["state"], str) or not params["state"].strip()):
         raise ProfileError(
             f"проверка {check_id} в профиле {label}: params.state должен быть непустой строкой"
+        )
+    _validate_expectations(params, check_id, label)
+
+
+def _validate_expectations(params: Mapping[str, object], check_id: str, label: str) -> None:
+    """Validate optional media expectations used by deterministic checks."""
+    if "expected_seconds" in params:
+        value = params["expected_seconds"]
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            or float(value) <= 0
+        ):
+            raise ProfileError(
+                f"проверка {check_id} в профиле {label}: "
+                "params.expected_seconds должен быть положительным числом"
+            )
+    for key in ("width", "height"):
+        if key in params:
+            _check_optional_int(params[key], check_id, label, f"params.{key}", 1, 100000)
+    for key in ("expect_audio", "audio"):
+        if key in params and not isinstance(params[key], bool):
+            raise ProfileError(
+                f"проверка {check_id} в профиле {label}: params.{key} должен быть true или false"
+            )
+
+
+def _validate_threshold_questions(
+    kind: str,
+    check_id: str,
+    thresholds: Mapping[str, float],
+    questions: Mapping[str, str],
+    label: str,
+) -> None:
+    """Reject Clef thresholds whose keys are not in the effective question set."""
+    if not thresholds:
+        return
+    if kind == "clef":
+        effective = set(questions) if questions else set(DEFAULT_CLEF_QUESTIONS)
+    elif kind == "deterministic" and check_id == "safety":
+        effective = set(DEFAULT_CLEF_QUESTIONS)
+    else:
+        return
+    unknown = sorted(set(thresholds) - effective)
+    if unknown:
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: thresholds заданы для неизвестных "
+            f"вопросов {', '.join(unknown)}"
         )
 
 

@@ -1093,6 +1093,8 @@ def test_profile_check_existing_path_without_suffix_is_still_a_file(tmp_path: Pa
         ("bad", "списком"),
         ([{"id": "a", "kind": "unknown", "stage": "qc"}], "kind"),
         ([{"id": "a", "kind": "clef", "stage": "unknown"}], "этап"),
+        ([{"id": "a", "kind": "clef", "stage": "text"}], "не исполняется"),
+        ([{"id": "a", "kind": "llm", "stage": "assembly"}], "не исполняется"),
         ([{"id": "bad id", "kind": "clef", "stage": "qc"}], "id"),
         ([{"id": "a", "kind": "clef", "stage": "qc", "params": {"seed": 1}}], "движка"),
         ([{"id": "a", "kind": "clef", "stage": "qc", "thresholds": {"q": 1.5}}], "0..1"),
@@ -1115,6 +1117,88 @@ def test_profile_check_existing_path_without_suffix_is_still_a_file(tmp_path: Pa
         (
             [{"id": "a", "kind": "llm", "stage": "qc", "floors": {"ghost": 5}}],
             "неизвестных критериев",
+        ),
+        (
+            [
+                {
+                    "id": "a",
+                    "kind": "clef",
+                    "stage": "qc",
+                    "questions": {"glitch": "видны артефакты"},
+                    "thresholds": {"blur": 0.5},
+                }
+            ],
+            "неизвестных вопросов",
+        ),
+        (
+            [{"id": "a", "kind": "clef", "stage": "qc", "thresholds": {"ghost": 0.5}}],
+            "неизвестных вопросов",
+        ),
+        (
+            [
+                {
+                    "id": "check_declared",
+                    "kind": "deterministic",
+                    "stage": "qc",
+                    "params": {"checks": []},
+                }
+            ],
+            "непустым списком",
+        ),
+        (
+            [
+                {
+                    "id": "check_declared",
+                    "kind": "deterministic",
+                    "stage": "qc",
+                    "params": {"checks": ["ghost"]},
+                }
+            ],
+            "неизвестная QA-проверка",
+        ),
+        (
+            [
+                {
+                    "id": "check_declared",
+                    "kind": "deterministic",
+                    "stage": "qc",
+                    "params": {"checks": ["mp4", "image"]},
+                }
+            ],
+            "нет обработчика",
+        ),
+        (
+            [
+                {
+                    "id": "mp4",
+                    "kind": "deterministic",
+                    "stage": "qc",
+                    "params": {"expected_seconds": True},
+                }
+            ],
+            "expected_seconds",
+        ),
+        (
+            [
+                {
+                    "id": "mp4",
+                    "kind": "deterministic",
+                    "stage": "qc",
+                    "params": {"width": 0},
+                }
+            ],
+            "params.width",
+        ),
+        (
+            [
+                {
+                    "id": "mp4",
+                    "kind": "deterministic",
+                    "stage": "qc",
+                    "params": {"expect_audio": "yes"},
+                }
+            ],
+            "expect_audio",
         ),
         ([{"id": "a", "kind": "clef", "stage": "qc", "unknown_key": 1}], "неизвестные ключи"),
         (
@@ -1182,6 +1266,34 @@ def test_invalid_profile_checks_fail_before_rent(
 
     with pytest.raises(ProfileError, match=message):
         load_profile("dating/profile_2", tmp_path / "profiles")
+
+
+def test_profile_check_declared_accepts_registered_recipe_names(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(
+        root,
+        extra={
+            "checks": [
+                {
+                    "id": "check_declared",
+                    "kind": "deterministic",
+                    "stage": "qc",
+                    "params": {
+                        "checks": ["clef", "mp4"],
+                        "expected_seconds": 4.5,
+                        "width": 512,
+                        "height": 896,
+                        "expect_audio": True,
+                    },
+                }
+            ]
+        },
+    )
+
+    profile = load_profile("dating/profile_2", root)
+
+    assert profile.checks[0].id == "check_declared"
+    assert profile.checks[0].stage == "qc"
 
 
 def test_profile_check_prompt_path_traversal_and_symlink_are_rejected(tmp_path: Path) -> None:

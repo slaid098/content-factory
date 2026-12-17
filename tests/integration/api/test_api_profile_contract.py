@@ -910,6 +910,39 @@ def test_uniqueization_detail_and_prompts_expose_profile_checks_without_secrets(
     assert "sk-super-secret-key" not in json.dumps(prompt_body)
 
 
+def test_uniqueization_detail_prompt_only_llm_check_has_no_rubric_links(
+    data_dir: Path,
+) -> None:
+    make_uniq_profile(
+        data_dir / PROFILES_DIR,
+        "uniq/profile_1",
+        extra={
+            "checks": [
+                {
+                    "id": "judge_prompt",
+                    "kind": "llm",
+                    "stage": "qc",
+                    "prompt": "Оцени только промпт",
+                    "criteria": ("clarity",),
+                    "pass_score": 70,
+                }
+            ]
+        },
+    )
+    index_profile(data_dir, "uniq/profile_1")
+    client = _client()
+
+    response = _get(client, f"{_PREFIX}/profile_1")
+
+    assert response.status_code == 200
+    qc = _stage(response.json()["stages"], "qc")
+    judge = next(check for check in qc["checks"] if check["id"] == "judge_prompt")
+    assert judge["rubric"] is None
+    assert judge["rubric_links"] == []
+    assert judge["prompt"] == "Оцени только промпт"
+    assert "profile.yaml#checks.judge_prompt.prompt" in judge["prompt_links"]
+
+
 def test_create_profile_accepts_checks_and_rejects_engine_keys_in_checks(
     data_dir: Path,
 ) -> None:
@@ -953,6 +986,18 @@ def test_create_profile_accepts_checks_and_rejects_engine_keys_in_checks(
     ]
     rejected = client.post(_PREFIX, json=bad, headers=_headers())
     assert rejected.status_code == 422
+
+    bad_stage = dict(payload, profile_id="uniq/profile_bad_stage")
+    bad_stage["checks"] = [
+        {
+            "id": "clef_profile",
+            "kind": "clef",
+            "stage": "text",
+            "questions": {"glitch": "видны артефакты"},
+        }
+    ]
+    rejected_stage = client.post(_PREFIX, json=bad_stage, headers=_headers())
+    assert rejected_stage.status_code == 422
 
 
 def test_profile_check_secrets_in_params_thresholds_and_model_are_rejected(

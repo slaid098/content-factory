@@ -505,6 +505,43 @@ def test_profile_detail_exposes_selected_declarative_checks_with_full_texts(
     assert judge.model == "judge-x"
 
 
+def test_profile_detail_keeps_prompt_only_llm_check_out_of_rubric(tmp_path: Path) -> None:
+    from tests.unit.generator.helpers import make_uniq_profile
+
+    root = tmp_path / PROFILES_DIR
+    make_uniq_profile(
+        root,
+        "uniq/shorts_ru",
+        extra={
+            "checks": [
+                {
+                    "id": "judge_prompt",
+                    "kind": "llm",
+                    "stage": "qc",
+                    "prompt": "Оцени только промпт",
+                    "criteria": ("clarity",),
+                    "pass_score": 70,
+                }
+            ]
+        },
+    )
+
+    detail = get_profile_detail(
+        tmp_path,
+        "uniq/shorts_ru",
+        output_dir=tmp_path / "generated",
+        global_config=default_config().generator,
+    )
+
+    stages = {stage.id: stage for stage in detail.stages}
+    qc = stages[PipelineBlock.QC.value]
+    judge = qc.checks[1]
+    assert judge.rubric is None
+    assert judge.rubric_links == ()
+    assert judge.prompt == "Оцени только промпт"
+    assert "profile.yaml#checks.judge_prompt.prompt" in judge.prompt_links
+
+
 def test_legacy_profile_without_checks_keeps_old_check_sets(tmp_path: Path) -> None:
     root = tmp_path / PROFILES_DIR
     make_profile(

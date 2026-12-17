@@ -58,7 +58,7 @@ from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.generator.journal import RUN_KIND_UNIQ
 from content_factory.schemas.generator.uniqueizer import SourceCandidate
 from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings
-from content_factory.services.generator import postprocess
+from content_factory.services.generator import postprocess, profile_checks
 from content_factory.services.generator import publish as generator_publish
 from content_factory.services.incidents import list_incidents
 from content_factory.services.production import uniq as uniq_production
@@ -472,6 +472,53 @@ def test_canary_copy_gets_frames_and_reaches_stock_after_text_and_assembly(
         connection.close()
     assert done.status == generator_runs.ITEM_DONE
     assert done.final_path == str(tmp_path / "uniq" / "ru" / _SLUG / run_id / "final" / item.file)
+
+
+def test_flow_llm_text_check_judges_the_saved_card_of_the_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The QC flow passes the saved text card to an LLM text check."""
+    make_uniq_profile(
+        tmp_path / PROFILES_DIR,
+        checks=[
+            {
+                "id": "card_qc",
+                "kind": "llm",
+                "stage": "qc",
+                "params": {"artifact": "card", "rules": "ПРАВИЛА КАРТОЧКИ"},
+                "criteria": ["clarity"],
+                "pass_score": 70,
+            }
+        ],
+    )
+    _set_step(tmp_path)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    outcome = _outcome(uniq_batch.fn(_PROFILE, 1))
+    run_dir = tmp_path / "uniq" / "ru" / _SLUG / outcome["run"]
+    published = next((run_dir / "source").glob("*.mp4"))
+    card = run_dir / "text" / f"{published.stem}.json"
+    card.parent.mkdir(parents=True)
+    card.write_text('{"blocks": [{"lines": ["Текст копии"]}]}\n', encoding="utf-8")
+    calls: list[tuple[str, str]] = []
+
+    class _FakeTextClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        def write(self, system_prompt: str, user_prompt: str = "") -> str:
+            calls.append((system_prompt, user_prompt))
+            return json.dumps({"scores": {"clarity": 9}, "reasons": {"clarity": "ясно"}})
+
+    monkeypatch.setattr(profile_checks, "TextClient", _FakeTextClient)
+
+    result = _run_qc()
+
+    assert result.startswith("qc:passed=1")
+    assert len(calls) == 1
+    assert "ПРАВИЛА КАРТОЧКИ" in calls[0][1]
+    assert "Текст копии" in calls[0][1]
 
 
 def test_canary_copy_without_text_reaches_stock_after_assembly(
