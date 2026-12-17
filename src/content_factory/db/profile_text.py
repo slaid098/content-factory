@@ -34,28 +34,21 @@ _PUNCTUATION_SPACE = re.compile(r"[^\w\s]", re.UNICODE)
 _SPACES = re.compile(r"\s+", re.UNICODE)
 
 
-class _RecordRow:
-    """Mapping-style access for the frozen record dataclasses."""
+_MISSING = object()
 
-    __slots__ = ()
 
-    def __getitem__(self, key: str) -> Any:
-        """Return one field by name, as a database row does."""
-        try:
-            return getattr(self, key)
-        except AttributeError as ex:
-            raise KeyError(key) from ex
-
-    def get(self, key: str, default: object = None) -> Any:
-        """Return one field by name or *default* when it is absent."""
-        try:
-            return getattr(self, key)
-        except AttributeError:
-            return default
+def _row_get(record: object, key: str, default: object = _MISSING) -> Any:
+    """Read one record field by name as a database row does."""
+    try:
+        return getattr(record, key)
+    except AttributeError:
+        if default is _MISSING:
+            raise KeyError(key) from None
+        return default
 
 
 @dataclass(frozen=True, slots=True)
-class PromptRecord(_RecordRow):
+class PromptRecord:
     """One prompt card of a profile."""
 
     id: int
@@ -70,9 +63,17 @@ class PromptRecord(_RecordRow):
     created_at: str
     updated_at: str
 
+    def __getitem__(self, key: str) -> Any:
+        """Return one field by name, as a database row does."""
+        return _row_get(self, key)
+
+    def get(self, key: str, default: object = None) -> Any:
+        """Return one field by name or *default* when it is absent."""
+        return _row_get(self, key, default)
+
 
 @dataclass(frozen=True, slots=True)
-class PromptVersionRecord(_RecordRow):
+class PromptVersionRecord:
     """One append-only version of a prompt card."""
 
     id: int
@@ -83,9 +84,17 @@ class PromptVersionRecord(_RecordRow):
     body: str
     created_at: str
 
+    def __getitem__(self, key: str) -> Any:
+        """Return one field by name, as a database row does."""
+        return _row_get(self, key)
+
+    def get(self, key: str, default: object = None) -> Any:
+        """Return one field by name or *default* when it is absent."""
+        return _row_get(self, key, default)
+
 
 @dataclass(frozen=True, slots=True)
-class CheckRecord(_RecordRow):
+class CheckRecord:
     """One declarative profile check as stored in the database."""
 
     profile_id: str
@@ -116,9 +125,17 @@ class CheckRecord(_RecordRow):
         """Return the check identifier under the ``ProfileCheck`` name."""
         return self.check_id
 
+    def __getitem__(self, key: str) -> Any:
+        """Return one field by name, as a database row does."""
+        return _row_get(self, key)
+
+    def get(self, key: str, default: object = None) -> Any:
+        """Return one field by name or *default* when it is absent."""
+        return _row_get(self, key, default)
+
 
 @dataclass(frozen=True, slots=True)
-class TopicRecord(_RecordRow):
+class TopicRecord:
     """One topic of the anti-repeat pool of a profile."""
 
     id: int
@@ -130,9 +147,17 @@ class TopicRecord(_RecordRow):
     created_at: str
     updated_at: str
 
+    def __getitem__(self, key: str) -> Any:
+        """Return one field by name, as a database row does."""
+        return _row_get(self, key)
+
+    def get(self, key: str, default: object = None) -> Any:
+        """Return one field by name or *default* when it is absent."""
+        return _row_get(self, key, default)
+
 
 @dataclass(frozen=True, slots=True)
-class TextSettings(_RecordRow):
+class TextSettings:
     """Writer model and recency windows of a profile."""
 
     profile_id: str
@@ -141,6 +166,14 @@ class TextSettings(_RecordRow):
     topic_window: int
     title_window: int
     updated_at: str | None
+
+    def __getitem__(self, key: str) -> Any:
+        """Return one field by name, as a database row does."""
+        return _row_get(self, key)
+
+    def get(self, key: str, default: object = None) -> Any:
+        """Return one field by name or *default* when it is absent."""
+        return _row_get(self, key, default)
 
 
 _PROMPT_COLUMNS = (
@@ -274,61 +307,18 @@ def upsert_prompt(
     moment = now or _now()
     connection.begin()
     try:
-        row = connection.execute(
-            "SELECT id, title, description, body, position, enabled "
-            "FROM profile_prompts WHERE profile_id = ? AND role = ? AND card_id = ?",
-            (profile_id, role, card_id),
-        ).fetchone()
-        if row is None:
-            inserted = connection.execute(
-                _INSERT_PROMPT,
-                (
-                    profile_id,
-                    role,
-                    card_id,
-                    title,
-                    description,
-                    body,
-                    position,
-                    int(enabled),
-                    moment,
-                    moment,
-                ),
-            ).fetchone()
-            if inserted is None:
-                raise RuntimeError("prompt id was not returned")
-            prompt_id = int(inserted["id"])
-            connection.execute(
-                _INSERT_PROMPT_VERSION,
-                (prompt_id, 1, title, description, body, moment),
-            )
-        else:
-            prompt_id = int(row["id"])
-            changed = (
-                str(row["title"]) != title
-                or str(row["description"]) != description
-                or str(row["body"]) != body
-            )
-            meta_changed = int(row["position"]) != position or bool(row["enabled"]) is not enabled
-            if changed:
-                connection.execute(
-                    _UPDATE_PROMPT,
-                    (title, description, body, position, int(enabled), moment, prompt_id),
-                )
-                version_row = connection.execute(
-                    _NEXT_PROMPT_VERSION,
-                    (prompt_id,),
-                ).fetchone()
-                version = 1 if version_row is None else int(version_row["next_version"])
-                connection.execute(
-                    _INSERT_PROMPT_VERSION,
-                    (prompt_id, version, title, description, body, moment),
-                )
-            elif meta_changed:
-                connection.execute(
-                    _UPDATE_PROMPT_META,
-                    (position, int(enabled), moment, prompt_id),
-                )
+        _write_prompt(
+            connection,
+            profile_id,
+            role,
+            card_id,
+            body,
+            title=title,
+            description=description,
+            position=position,
+            enabled=enabled,
+            moment=moment,
+        )
         connection.commit()
     except BaseException:
         connection.rollback()
@@ -336,6 +326,127 @@ def upsert_prompt(
     prompt = get_prompt(connection, profile_id, role, card_id)
     assert prompt is not None
     return prompt
+
+
+def _write_prompt(
+    connection: Connection,
+    profile_id: str,
+    role: str,
+    card_id: str,
+    body: str,
+    *,
+    title: str,
+    description: str,
+    position: int,
+    enabled: bool,
+    moment: str,
+) -> None:
+    """Insert a new prompt card or update the existing one inside a transaction."""
+    row = connection.execute(
+        "SELECT id, title, description, body, position, enabled "
+        "FROM profile_prompts WHERE profile_id = ? AND role = ? AND card_id = ?",
+        (profile_id, role, card_id),
+    ).fetchone()
+    if row is None:
+        _insert_prompt(
+            connection,
+            profile_id,
+            role,
+            card_id,
+            body,
+            title=title,
+            description=description,
+            position=position,
+            enabled=enabled,
+            moment=moment,
+        )
+        return
+    _update_prompt(
+        connection,
+        int(row["id"]),
+        row,
+        title=title,
+        description=description,
+        body=body,
+        position=position,
+        enabled=enabled,
+        moment=moment,
+    )
+
+
+def _insert_prompt(
+    connection: Connection,
+    profile_id: str,
+    role: str,
+    card_id: str,
+    body: str,
+    *,
+    title: str,
+    description: str,
+    position: int,
+    enabled: bool,
+    moment: str,
+) -> None:
+    """Insert a new prompt card together with its first version."""
+    inserted = connection.execute(
+        _INSERT_PROMPT,
+        (
+            profile_id,
+            role,
+            card_id,
+            title,
+            description,
+            body,
+            position,
+            int(enabled),
+            moment,
+            moment,
+        ),
+    ).fetchone()
+    if inserted is None:
+        raise RuntimeError("prompt id was not returned")
+    prompt_id = int(inserted["id"])
+    connection.execute(
+        _INSERT_PROMPT_VERSION,
+        (prompt_id, 1, title, description, body, moment),
+    )
+
+
+def _update_prompt(
+    connection: Connection,
+    prompt_id: int,
+    row: Row,
+    *,
+    title: str,
+    description: str,
+    body: str,
+    position: int,
+    enabled: bool,
+    moment: str,
+) -> None:
+    """Update an existing prompt card and append a version on content change."""
+    changed = (
+        str(row["title"]) != title
+        or str(row["description"]) != description
+        or str(row["body"]) != body
+    )
+    meta_changed = int(row["position"]) != position or bool(row["enabled"]) is not enabled
+    if changed:
+        connection.execute(
+            _UPDATE_PROMPT,
+            (title, description, body, position, int(enabled), moment, prompt_id),
+        )
+        version_row = connection.execute(_NEXT_PROMPT_VERSION, (prompt_id,)).fetchone()
+        version = 1 if version_row is None else int(version_row["next_version"])
+        connection.execute(
+            _INSERT_PROMPT_VERSION,
+            (prompt_id, version, title, description, body, moment),
+        )
+    elif meta_changed:
+        connection.execute(
+            _UPDATE_PROMPT_META,
+            (position, int(enabled), moment, prompt_id),
+        )
 
 
 def list_prompt_versions(connection: Connection, prompt_id: int) -> list[PromptVersionRecord]:
