@@ -347,6 +347,12 @@ def test_generator_texts_migration_creates_the_table_and_is_idempotent(
             "verdict_failed",
             "attempts",
             "created_at",
+            "title",
+            "topic_id",
+            "topic_text",
+            "prompt_card_id",
+            "prompt_version",
+            "check_results",
         }
 
         migration = importlib.import_module("content_factory.db.migrations.0015_generator_texts")
@@ -973,6 +979,7 @@ def test_profile_registry_migration_upgrades_a_populated_database(
                 "0027_profile_identity",
                 "0028_uniq_content_id",
                 "0029_uniq_profile_checks",
+                "0030_profile_text_data",
             )
         )
     )
@@ -997,8 +1004,9 @@ def test_profile_registry_migration_upgrades_a_populated_database(
         monkeypatch.undo()
         applied = runner.apply_migrations(connection, db_path=db_path)
 
-        assert applied == ("0026", "0027", "0028", "0029")
-        assert applied_versions(connection)[-1] == "0029"
+        assert applied == ("0026", "0027", "0028", "0029", "0030")
+        assert applied_versions(connection)[-1] == "0030"
+        assert connection.has_table("profile_prompts")
         assert connection.has_table("themes")
         assert connection.has_table("languages")
         assert connection.has_table("profiles")
@@ -1017,4 +1025,145 @@ def test_profile_registry_migration_upgrades_a_populated_database(
         assert total["total"] == 0
     finally:
         connection_module._ready.clear()
+        connection.close()
+
+
+def test_profile_text_data_migration_creates_tables_columns_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "db" / "db.sqlite3"
+    connection = connect(db_path)
+    try:
+        assert "0030" in applied_versions(connection)
+        expected_columns = {
+            "profile_prompts": {
+                "id",
+                "profile_id",
+                "role",
+                "card_id",
+                "title",
+                "description",
+                "body",
+                "position",
+                "enabled",
+                "created_at",
+                "updated_at",
+            },
+            "profile_prompt_versions": {
+                "id",
+                "prompt_id",
+                "version",
+                "title",
+                "description",
+                "body",
+                "created_at",
+            },
+            "profile_checks": {
+                "profile_id",
+                "check_id",
+                "kind",
+                "stage",
+                "enabled",
+                "position",
+                "name",
+                "description",
+                "model",
+                "reasoning_effort",
+                "prompt",
+                "criteria",
+                "floors",
+                "pass_score",
+                "thresholds",
+                "params",
+                "artifact",
+                "frames",
+                "attempts",
+                "timeout_seconds",
+                "created_at",
+                "updated_at",
+            },
+            "profile_topics": {
+                "id",
+                "profile_id",
+                "text",
+                "active",
+                "last_used_at",
+                "use_count",
+                "created_at",
+                "updated_at",
+            },
+            "profile_text_settings": {
+                "profile_id",
+                "writer_model",
+                "writer_reasoning_effort",
+                "topic_window",
+                "title_window",
+                "updated_at",
+            },
+            "profile_titles": {
+                "id",
+                "profile_id",
+                "title",
+                "title_key",
+                "source",
+                "run_id",
+                "file",
+                "created_at",
+            },
+        }
+        for table, columns in expected_columns.items():
+            assert connection.has_table(table)
+            assert connection.columns(table) == columns
+        assert {
+            "title",
+            "topic_id",
+            "topic_text",
+            "prompt_card_id",
+            "prompt_version",
+            "check_results",
+        } <= connection.columns("generator_texts")
+
+        migration = importlib.import_module("content_factory.db.migrations.0030_profile_text_data")
+        migration.apply(connection)
+        migration.apply(connection)
+        now = "2026-12-01T10:00:00+00:00"
+        connection.execute(
+            "INSERT INTO profile_prompts ("
+            " profile_id, role, card_id, body, created_at, updated_at"
+            ") VALUES ('profile_9', 'text', 'main', 'body', ?, ?)",
+            (now, now),
+        )
+        connection.execute(
+            "INSERT INTO profile_prompt_versions ("
+            " prompt_id, version, body, created_at"
+            ") VALUES (1, 1, 'body', ?)",
+            (now,),
+        )
+        connection.execute(
+            "INSERT INTO profile_topics (profile_id, text, created_at, updated_at) "
+            "VALUES ('profile_9', 'topic', ?, ?)",
+            (now, now),
+        )
+        connection.execute("INSERT INTO profile_text_settings (profile_id) VALUES ('profile_9')")
+        connection.execute(
+            "INSERT INTO profile_titles ("
+            " profile_id, title, title_key, source, created_at"
+            ") VALUES ('profile_9', 'Title', 'title', 'import', ?)",
+            (now,),
+        )
+        connection.commit()
+        assert connection.execute("SELECT COUNT(*) FROM profile_prompts").fetchone()[0] == 1
+        settings_row = connection.execute(
+            "SELECT topic_window, title_window FROM profile_text_settings"
+        ).fetchone()
+        assert settings_row is not None
+        assert (settings_row[0], settings_row[1]) == (50, 50)
+        with pytest.raises(IntegrityError):
+            connection.execute(
+                "INSERT INTO profile_prompts ("
+                " profile_id, role, card_id, body, created_at, updated_at"
+                ") VALUES ('profile_9', 'text', 'main', 'other', ?, ?)",
+                (now, now),
+            )
+    finally:
         connection.close()

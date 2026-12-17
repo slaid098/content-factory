@@ -41,6 +41,7 @@ RUN pip install .
 
 COPY main.py ./
 COPY scripts/device_access.py scripts/incidents.py scripts/prefect_worker.py scripts/text_report.py ./scripts/
+COPY scripts/import_profile_text_data.py ./scripts/
 COPY scripts/migrate_profile_split.py scripts/profile_split.yaml ./scripts/
 
 RUN useradd --create-home --uid 10001 app \

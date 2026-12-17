@@ -147,8 +147,8 @@ def parse_verdict(raw: str, settings: JadeSettings | None = None) -> JadeVerdict
     """
     rules = settings or JadeSettings()
     criteria = rules.criteria or CRITERIA
-    payload = _payload(raw)
-    scores = _scores(payload, criteria)
+    payload = parse_judge_json(raw)
+    scores = parse_judge_scores(payload, criteria)
     total = round(sum(scores.values()) * 100 / (len(criteria) * _MAX_CRITERION))
     failed = tuple(name for name in criteria if scores[name] < rules.floors.get(name, 0))
     if total < rules.pass_score:
@@ -156,7 +156,7 @@ def parse_verdict(raw: str, settings: JadeSettings | None = None) -> JadeVerdict
     return JadeVerdict(
         score=total,
         scores=scores,
-        reasons=_reasons(payload, criteria),
+        reasons=parse_judge_reasons(payload, criteria),
         failed=failed,
         criteria=criteria,
     )
@@ -217,37 +217,43 @@ def default_check_rubric(criteria: tuple[str, ...]) -> str:
     )
 
 
-def _payload(raw: str) -> Mapping[str, Any]:
+def parse_judge_json(raw: str) -> Mapping[str, Any]:
     """Extract the JSON object from an answer that may carry a code fence."""
     match = _JSON_RE.search(raw)
     if match is None:
-        raise TextError("судья Jade вернул ответ без JSON")
+        raise TextError("судья вернул ответ без JSON")
     try:
         payload: Any = json.loads(match.group(0))
     except json.JSONDecodeError as ex:
-        raise TextError(f"судья Jade вернул битый JSON: {ex.msg}") from ex
+        raise TextError(f"судья вернул битый JSON: {ex.msg}") from ex
     if not isinstance(payload, Mapping):
-        raise TextError("судья Jade вернул JSON не в виде объекта")
+        raise TextError("судья вернул JSON не в виде объекта")
     return payload
 
 
-def _scores(payload: Mapping[str, Any], criteria: tuple[str, ...] = CRITERIA) -> dict[str, int]:
+def parse_judge_scores(
+    payload: Mapping[str, Any],
+    criteria: tuple[str, ...] = CRITERIA,
+) -> dict[str, int]:
     """Return the integer scores, rejecting missing or invalid values."""
     raw = payload.get("scores")
     if not isinstance(raw, Mapping):
-        raise TextError("судья Jade не вернул объект scores")
+        raise TextError("судья не вернул объект scores")
     scores: dict[str, int] = {}
     for name in criteria:
         value = raw.get(name)
         if isinstance(value, bool) or not isinstance(value, int):
-            raise TextError(f"судья Jade не вернул целую оценку {name}")
+            raise TextError(f"судья не вернул целую оценку {name}")
         if not 0 <= value <= _MAX_CRITERION:
-            raise TextError(f"судья Jade вернул оценку {name} вне диапазона 0–10")
+            raise TextError(f"судья вернул оценку {name} вне диапазона 0–10")
         scores[name] = value
     return scores
 
 
-def _reasons(payload: Mapping[str, Any], criteria: tuple[str, ...] = CRITERIA) -> dict[str, str]:
+def parse_judge_reasons(
+    payload: Mapping[str, Any],
+    criteria: tuple[str, ...] = CRITERIA,
+) -> dict[str, str]:
     """Return the reasons that are present; missing ones stay empty."""
     raw = payload.get("reasons")
     if not isinstance(raw, Mapping):
@@ -257,6 +263,37 @@ def _reasons(payload: Mapping[str, Any], criteria: tuple[str, ...] = CRITERIA) -
         for name in criteria
         if isinstance((value := raw.get(name)), str) and value.strip()
     }
+
+
+def parse_judge_issues(payload: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return the optional list of issues reported by the judge."""
+    raw = payload.get("issues")
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        raise TextError("судья вернул issues не списком")
+    issues: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise TextError("судья вернул нестроковую проблему в issues")
+        if item.strip():
+            issues.append(item.strip())
+    return tuple(issues)
+
+
+def _payload(raw: str) -> Mapping[str, Any]:
+    """Backward-compatible private alias of :func:`parse_judge_json`."""
+    return parse_judge_json(raw)
+
+
+def _scores(payload: Mapping[str, Any], criteria: tuple[str, ...] = CRITERIA) -> dict[str, int]:
+    """Backward-compatible private alias of :func:`parse_judge_scores`."""
+    return parse_judge_scores(payload, criteria)
+
+
+def _reasons(payload: Mapping[str, Any], criteria: tuple[str, ...] = CRITERIA) -> dict[str, str]:
+    """Backward-compatible private alias of :func:`parse_judge_reasons`."""
+    return parse_judge_reasons(payload, criteria)
 
 
 def _card_message(rules: str, overlay: Any) -> str:

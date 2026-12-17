@@ -47,6 +47,35 @@ def test_judge_model_reads_its_own_env(monkeypatch) -> None:
     assert GeneratorSettings().judge_model == "judge-model"
 
 
+def test_reasoning_effort_defaults_to_none_for_writer_and_high_for_judge() -> None:
+    settings = GeneratorSettings()
+
+    assert settings.reasoning_effort == "none"
+    assert settings.judge_reasoning_effort == "high"
+
+
+@pytest.mark.parametrize("effort", ["none", "low", "high", "max"])
+def test_reasoning_effort_reads_its_own_env(monkeypatch, effort: str) -> None:
+    monkeypatch.setenv("GENERATOR_REASONING_EFFORT", effort)
+    monkeypatch.setenv("GENERATOR_JUDGE_REASONING_EFFORT", effort)
+
+    settings = GeneratorSettings()
+
+    assert settings.reasoning_effort == effort
+    assert settings.judge_reasoning_effort == effort
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["GENERATOR_REASONING_EFFORT", "GENERATOR_JUDGE_REASONING_EFFORT"],
+)
+def test_unknown_reasoning_effort_names_the_variable(monkeypatch, name: str) -> None:
+    monkeypatch.setenv(name, "extreme")
+
+    with pytest.raises(ConfigError, match=name):
+        load_generator_settings()
+
+
 def test_blank_optional_values_become_none(monkeypatch) -> None:
     monkeypatch.setenv("GENERATOR_MAX_COST_PER_HOUR", "")
     monkeypatch.setenv("OPENAI_API_KEY", "")

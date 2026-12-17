@@ -20,6 +20,7 @@ from content_factory.schemas.profiles.checks import (
     CHECK_STAGES,
     DETERMINISTIC_IDS,
     MANDATORY_DETERMINISTIC_IDS,
+    REASONING_EFFORTS,
     ProfileCheck,
 )
 
@@ -39,6 +40,7 @@ _CHECK_KEYS = frozenset(
         "floors",
         "pass_score",
         "model",
+        "reasoning_effort",
         "frames",
         "attempts",
         "timeout",
@@ -124,7 +126,7 @@ def _read_profile_check(
     params = _check_mapping(item.get("params"), check_id, label, "params")
     _validate_check_params(params, check_id, label)
     artifact = _check_artifact(item.get("artifact"), check_id, kind, label)
-    fields = _read_check_fields(item, check_id, kind, label, params, directory)
+    fields = _read_check_fields(item, check_id, kind, stage, label, params, directory)
     return ProfileCheck(
         id=check_id,
         kind=kind,
@@ -203,11 +205,43 @@ def _read_check_fields(
     item: Mapping[str, object],
     check_id: str,
     kind: str,
+    stage: str,
     label: str,
     params: Mapping[str, object],
     directory: Path | None,
 ) -> dict[str, Any]:
     """Read and validate every payload field of one check entry."""
+    fields = _read_check_content(item, check_id, kind, stage, label, params, directory)
+    fields.update(
+        model=_check_model(item.get("model", params.get("model")), check_id, label),
+        reasoning_effort=_check_reasoning_effort(
+            item.get("reasoning_effort", params.get("reasoning_effort")),
+            check_id,
+            label,
+        ),
+        frames=_check_optional_int(item.get("frames"), check_id, label, "frames", 1, 48),
+        attempts=_check_optional_int(item.get("attempts"), check_id, label, "attempts", 1, 10),
+        timeout_seconds=_check_optional_timeout(
+            item.get("timeout_seconds", item.get("timeout")),
+            check_id,
+            label,
+        ),
+        name=_optional_check_text(item.get("name"), check_id, label, "name"),
+        description=_optional_check_text(item.get("description"), check_id, label, "description"),
+    )
+    return fields
+
+
+def _read_check_content(
+    item: Mapping[str, object],
+    check_id: str,
+    kind: str,
+    stage: str,
+    label: str,
+    params: Mapping[str, object],
+    directory: Path | None,
+) -> dict[str, Any]:
+    """Read the prompt, criteria, floors and score payload of one check."""
     thresholds = _check_thresholds(item.get("thresholds"), check_id, label)
     prompt, prompt_link, _ = _check_text(item.get("prompt"), check_id, label, "prompt", directory)
     rubric, rubric_link, _ = _check_text(item.get("rubric"), check_id, label, "rubric", directory)
@@ -220,21 +254,16 @@ def _read_check_fields(
     )
     floors = _check_floors(item.get("floors"), check_id, label, params)
     pass_score = _check_pass_score(item.get("pass_score"), check_id, label, params)
-    model = _check_model(item.get("model", params.get("model")), check_id, label)
-    frames = _check_optional_int(item.get("frames"), check_id, label, "frames", 1, 48)
-    attempts = _check_optional_int(item.get("attempts"), check_id, label, "attempts", 1, 10)
-    timeout = _check_optional_timeout(
-        item.get("timeout_seconds", item.get("timeout")),
+    _validate_check_criteria(
+        kind,
+        stage,
+        criteria,
+        criteria_link,
+        floors,
         check_id,
         label,
+        directory,
     )
-    unresolved_criteria = directory is None and bool(criteria_link) and not criteria
-    effective_criteria = criteria or (CRITERIA if kind == "llm" else ())
-    if not unresolved_criteria and (ceilings := sorted(set(floors) - set(effective_criteria))):
-        raise ProfileError(
-            f"проверка {check_id} в профиле {label}: floors заданы для неизвестных критериев "
-            f"{', '.join(ceilings)}"
-        )
     return {
         "thresholds": thresholds,
         "prompt": prompt,
@@ -248,15 +277,29 @@ def _read_check_fields(
         "criteria_prompts": criteria_prompts,
         "floors": floors,
         "pass_score": pass_score,
-        "model": model,
-        "frames": frames,
-        "attempts": attempts,
-        "timeout_seconds": timeout,
-        "name": _optional_check_text(item.get("name"), check_id, label, "name"),
-        "description": _optional_check_text(
-            item.get("description"), check_id, label, "description"
-        ),
     }
+
+
+def _validate_check_criteria(
+    kind: str,
+    stage: str,
+    criteria: tuple[str, ...],
+    criteria_link: str | None,
+    floors: Mapping[str, int],
+    check_id: str,
+    label: str,
+    directory: Path | None,
+) -> None:
+    """Reject empty text-check criteria and floors of unknown criteria."""
+    unresolved_criteria = directory is None and bool(criteria_link) and not criteria
+    if kind == "llm" and stage == "text" and not criteria and not unresolved_criteria:
+        raise ProfileError(f"проверка {check_id} в профиле {label}: criteria пуст")
+    effective_criteria = criteria or (CRITERIA if kind == "llm" else ())
+    if not unresolved_criteria and (ceilings := sorted(set(floors) - set(effective_criteria))):
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: floors заданы для неизвестных критериев "
+            f"{', '.join(ceilings)}"
+        )
 
 
 def _reject_check_engine_keys(item: object, label: str, place: str) -> None:
@@ -335,6 +378,8 @@ def _validate_check_params(
             _check_optional_timeout(params[key], check_id, label)
     if "model" in params:
         _check_model(params["model"], check_id, label)
+    if "reasoning_effort" in params:
+        _check_reasoning_effort(params["reasoning_effort"], check_id, label)
     if "state" in params and (not isinstance(params["state"], str) or not params["state"].strip()):
         raise ProfileError(
             f"проверка {check_id} в профиле {label}: params.state должен быть непустой строкой"
@@ -753,6 +798,21 @@ def _check_model(value: object, check_id: str, label: str) -> str | None:
     model = value.strip()
     _reject_check_secret(model, check_id, label, "model")
     return model
+
+
+def _check_reasoning_effort(value: object, check_id: str, label: str) -> str | None:
+    """Validate the optional reasoning effort override of a check."""
+    if value is None:
+        return None
+    allowed = ", ".join(REASONING_EFFORTS)
+    if not isinstance(value, str) or value.strip() not in REASONING_EFFORTS:
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: "
+            f"reasoning_effort должен быть одним из {allowed}"
+        )
+    effort = value.strip()
+    _reject_check_secret(effort, check_id, label, "reasoning_effort")
+    return effort
 
 
 def _check_optional_int(
