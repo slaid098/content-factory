@@ -33,6 +33,9 @@ CHECK_STAGES: tuple[str, ...] = (
 EXECUTABLE_CHECK_STAGES: tuple[str, ...] = ("qc", "uniq")
 """Stages whose flows actually run declarative profile checks."""
 
+CHECK_ARTIFACTS: tuple[str, ...] = ("card", "text", "video")
+"""Explicit LLM check artifacts; omitted means automatic selection."""
+
 MANDATORY_DETERMINISTIC_IDS: frozenset[str] = frozenset(
     {
         "uniq_qc",
@@ -60,6 +63,7 @@ class ProfileCheck:
     enabled: bool
     stage: str
     params: Mapping[str, object] = field(default_factory=dict)
+    artifact: str | None = None
     thresholds: Mapping[str, float] = field(default_factory=dict)
     prompt: str | None = None
     prompt_link: str | None = None
@@ -184,6 +188,7 @@ def _param_int(params: Mapping[str, object], key: str) -> int | None:
 
 
 __all__ = [
+    "CHECK_ARTIFACTS",
     "CHECK_KINDS",
     "CHECK_STAGES",
     "DETERMINISTIC_IDS",

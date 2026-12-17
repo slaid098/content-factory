@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from loguru import logger
 from tests.unit.common.delivery_helpers import add_title
@@ -474,21 +475,21 @@ def test_canary_copy_gets_frames_and_reaches_stock_after_text_and_assembly(
     assert done.final_path == str(tmp_path / "uniq" / "ru" / _SLUG / run_id / "final" / item.file)
 
 
-def test_flow_llm_text_check_judges_the_saved_card_of_the_copy(
+def test_flow_llm_check_without_text_uses_vision_frames(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The QC flow passes the saved text card to an LLM text check."""
+    """Uniq QC auto-selects vision frames for an LLM check without an artifact."""
     make_uniq_profile(
         tmp_path / PROFILES_DIR,
         checks=[
             {
-                "id": "card_qc",
+                "id": "vision_qc",
                 "kind": "llm",
                 "stage": "qc",
-                "params": {"artifact": "card", "rules": "ПРАВИЛА КАРТОЧКИ"},
                 "criteria": ["clarity"],
                 "pass_score": 70,
+                "frames": 2,
             }
         ],
     )
@@ -498,27 +499,55 @@ def test_flow_llm_text_check_judges_the_saved_card_of_the_copy(
     outcome = _outcome(uniq_batch.fn(_PROFILE, 1))
     run_dir = tmp_path / "uniq" / "ru" / _SLUG / outcome["run"]
     published = next((run_dir / "source").glob("*.mp4"))
-    card = run_dir / "text" / f"{published.stem}.json"
-    card.parent.mkdir(parents=True)
-    card.write_text('{"blocks": [{"lines": ["Текст копии"]}]}\n', encoding="utf-8")
-    calls: list[tuple[str, str]] = []
+    assert not (run_dir / "text" / f"{published.stem}.json").exists()
+    probes: list[Path] = []
+    frames: list[float] = []
 
-    class _FakeTextClient:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            del args, kwargs
+    def probe(path: Path, *, timeout: float = 20.0) -> Any:
+        del timeout
+        probes.append(path)
+        return SimpleNamespace(
+            path=path,
+            duration=5.0,
+            width=1080,
+            height=1920,
+            has_video=True,
+            has_audio=False,
+            size=path.stat().st_size,
+        )
 
-        def write(self, system_prompt: str, user_prompt: str = "") -> str:
-            calls.append((system_prompt, user_prompt))
-            return json.dumps({"scores": {"clarity": 9}, "reasons": {"clarity": "ясно"}})
+    def frame_png(path: Path, seconds: float, *, timeout: float = 20.0) -> bytes:
+        del path, timeout
+        frames.append(seconds)
+        return f"png-{seconds}".encode()
 
-    monkeypatch.setattr(profile_checks, "TextClient", _FakeTextClient)
+    monkeypatch.setattr(profile_checks.media, "probe", probe)
+    monkeypatch.setattr(profile_checks.media, "frame_png", frame_png)
+    requests: list[dict[str, Any]] = []
+    answer = json.dumps({"scores": {"clarity": 9}, "reasons": {"clarity": "ясно"}})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": answer}}]}, request=request
+        )
+
+    real_client = httpx.Client
+
+    def client(*, timeout: float | None = None, **kwargs: Any) -> httpx.Client:
+        del kwargs
+        return real_client(transport=httpx.MockTransport(handler), timeout=timeout)
+
+    monkeypatch.setattr(profile_checks.httpx, "Client", client)
 
     result = _run_qc()
 
     assert result.startswith("qc:passed=1")
-    assert len(calls) == 1
-    assert "ПРАВИЛА КАРТОЧКИ" in calls[0][1]
-    assert "Текст копии" in calls[0][1]
+    assert probes == [published]
+    assert len(frames) == 2
+    assert len(requests) == 1
+    content = requests[0]["messages"][1]["content"]
+    assert len([part for part in content if part["type"] == "image_url"]) == 2
 
 
 def test_canary_copy_without_text_reaches_stock_after_assembly(

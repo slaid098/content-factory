@@ -1205,6 +1205,18 @@ def test_profile_check_existing_path_without_suffix_is_still_a_file(tmp_path: Pa
         ),
         ([{"id": "a", "kind": "clef", "stage": "qc", "unknown_key": 1}], "неизвестные ключи"),
         (
+            [{"id": "a", "kind": "llm", "stage": "qc", "artifact": "audio"}],
+            "artifact должен быть одним из",
+        ),
+        (
+            [{"id": "a", "kind": "clef", "stage": "qc", "artifact": "video"}],
+            "artifact допустим только для llm",
+        ),
+        (
+            [{"id": "a", "kind": "llm", "stage": "qc", "params": {"artifact": "video"}}],
+            "полем проверки",
+        ),
+        (
             [{"id": "a", "kind": "llm", "stage": "qc", "description": "sk-1234567890abcdef"}],
             "секрет",
         ),
@@ -1269,6 +1281,42 @@ def test_invalid_profile_checks_fail_before_rent(
 
     with pytest.raises(ProfileError, match=message):
         load_profile("dating/profile_2", tmp_path / "profiles")
+
+
+def test_uniq_profile_llm_artifact_contract_is_validated(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_uniq_profile(
+        root,
+        "uniq/card_qc",
+        checks=[{"id": "judge", "kind": "llm", "stage": "qc", "artifact": "card"}],
+    )
+    with pytest.raises(ProfileError, match="нет артефакта card"):
+        load_uniq_profile("uniq/card_qc", root)
+
+    make_uniq_profile(
+        root,
+        "uniq/with_text",
+        text=True,
+        checks=[{"id": "judge", "kind": "llm", "stage": "qc"}],
+    )
+    with pytest.raises(ProfileError, match="шагом text"):
+        load_uniq_profile("uniq/with_text", root)
+
+    make_uniq_profile(
+        root,
+        "uniq/vision",
+        checks=[{"id": "judge", "kind": "llm", "stage": "qc", "artifact": "video"}],
+    )
+    vision = load_uniq_profile("uniq/vision", root)
+    assert vision.checks[0].artifact == "video"
+
+    make_uniq_profile(
+        root,
+        "uniq/auto",
+        checks=[{"id": "judge", "kind": "llm", "stage": "qc"}],
+    )
+    auto = load_uniq_profile("uniq/auto", root)
+    assert auto.checks[0].artifact is None
 
 
 def test_profile_check_accepts_known_non_qc_stage(tmp_path: Path) -> None:

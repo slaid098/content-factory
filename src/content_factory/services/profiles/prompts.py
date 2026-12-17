@@ -226,6 +226,7 @@ def _check_prompts(profile: _PromptProfile) -> tuple[ProfileCheckPrompt, ...]:
             pass_score=check.pass_score,
             thresholds=dict(check.thresholds),
             params=dict(check.params),
+            artifact=check.artifact,
             frames=check.param_frames,
             attempts=check.param_attempts,
             timeout_seconds=check.param_timeout,

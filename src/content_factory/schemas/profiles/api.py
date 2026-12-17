@@ -342,6 +342,7 @@ class ProfileCheckPrompt(BaseModel):
     pass_score: int | None = None
     thresholds: dict[str, float] = Field(default_factory=dict)
     params: dict[str, Any] = Field(default_factory=dict)
+    artifact: str | None = None
     frames: int | None = None
     attempts: int | None = None
     timeout_seconds: float | None = None

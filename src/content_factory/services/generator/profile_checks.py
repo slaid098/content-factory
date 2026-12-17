@@ -386,6 +386,19 @@ def _clef_thresholds(
     return result
 
 
+def _llm_artifact(check: ProfileCheck, context: CheckContext) -> str:
+    """Resolve an explicit LLM artifact or pick one from the profile pipeline."""
+    if check.artifact is not None:
+        return check.artifact
+    method = getattr(context.profile, "method", None)
+    value = getattr(method, "value", method)
+    pipeline = getattr(context.profile, "pipeline", ()) or ()
+    stages = {getattr(block, "value", block) for block in pipeline}
+    if value == "uniqueization" and "text" not in stages:
+        return "video"
+    return "card"
+
+
 def _run_llm(
     check: ProfileCheck,
     context: CheckContext,
@@ -394,8 +407,8 @@ def _run_llm(
     vision_client: httpx.Client | None,
     text_client: TextClient | None,
 ) -> None:
-    """Judge a text/card artifact by the text model or an explicit video by frames."""
-    artifact = str(check.params.get("artifact") or "card")
+    """Judge a text/card artifact by text or a uniq video copy by frames."""
+    artifact = _llm_artifact(check, context)
     verdict_settings = _jade_settings(check, settings)
     rubric = check.rubric or _default_rubric(check)
     if artifact in {"text", "card"}:

@@ -20,9 +20,10 @@ from typing import Any
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.generator.pipeline import Layer, artifact_kind
-from content_factory.schemas.profiles.checks import ProfileCheck
+from content_factory.schemas.profiles.checks import EXECUTABLE_CHECK_STAGES, ProfileCheck
 from content_factory.schemas.profiles.recipe import ProfileRecipe
 from content_factory.schemas.profiles.registry import (
+    PipelineBlock,
     ProductionMethod,
     ProfileIdentity,
     ProfileType,
@@ -84,6 +85,31 @@ def _validate_declared_checks(checks: tuple[ProfileCheck, ...], label: str) -> N
                 )
 
 
+def _validate_uniq_llm_checks(
+    checks: tuple[ProfileCheck, ...],
+    identity: ProfileIdentity,
+    label: str,
+) -> None:
+    """Reject uniq QC LLM checks whose artifact cannot exist at that stage."""
+    if identity.method is not ProductionMethod.UNIQUEIZATION:
+        return
+    has_text = PipelineBlock.TEXT in identity.pipeline
+    for check in checks:
+        if check.kind != "llm" or check.stage not in EXECUTABLE_CHECK_STAGES:
+            continue
+        if has_text:
+            raise ProfileError(
+                f"проверка {check.id} в профиле {label}: LLM-проверка uniq-профиля "
+                "с шагом text не выполняется в QC: карточка создаётся после QC, "
+                "а vision для такого профиля запрещён"
+            )
+        if check.artifact not in {None, "video"}:
+            raise ProfileError(
+                f"проверка {check.id} в профиле {label}: у uniq-профиля без шага text "
+                f"нет артефакта {check.artifact}; допустим только artifact=video или пропуск"
+            )
+
+
 def read_recipe(
     data: Mapping[str, Any],
     name: str,
@@ -121,6 +147,7 @@ def read_recipe(
     _reject_engine_keys(data, name, "профиля")
     checks = read_profile_checks(data, name, directory=directory)
     _validate_declared_checks(checks, name)
+    _validate_uniq_llm_checks(checks, identity, name)
     if identity.method is ProductionMethod.UNIQUEIZATION:
         if "production" in data:
             raise ProfileError(

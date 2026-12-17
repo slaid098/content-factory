@@ -621,7 +621,8 @@ def test_profile_llm_text_check_judges_actual_artifact_text(tmp_path: Path) -> N
         criteria=("clarity",),
         criteria_prompts={"clarity": "текст читается"},
         pass_score=80,
-        params={"artifact": "text", "rules": "ПРАВИЛА ПРОФИЛЯ"},
+        artifact="text",
+        params={"rules": "ПРАВИЛА ПРОФИЛЯ"},
     )
 
     run = profile_checks.run_profile_checks(
@@ -652,7 +653,8 @@ def test_profile_llm_text_check_fails_closed_without_artifact(tmp_path: Path) ->
         stage="qc",
         criteria=("clarity",),
         pass_score=80,
-        params={"artifact": "card", "rules": "ПРАВИЛА ПРОФИЛЯ"},
+        artifact="card",
+        params={"rules": "ПРАВИЛА ПРОФИЛЯ"},
     )
 
     run = profile_checks.run_profile_checks(
@@ -664,6 +666,112 @@ def test_profile_llm_text_check_fails_closed_without_artifact(tmp_path: Path) ->
 
     assert run.passed is False and run.transient is False and run.permanent is False
     assert "текстов" in (run.reason or "")
+
+
+def test_profile_llm_check_auto_selects_vision_for_uniq_copy_without_text(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from content_factory.schemas.profiles.checks import ProfileCheck
+    from content_factory.services.generator import profile_checks
+
+    (tmp_path / "copy.mp4").write_bytes(b"video")
+    monkeypatch.setattr(
+        media,
+        "probe",
+        lambda path, *, timeout=20.0: media._MediaInfo(
+            path=path,
+            duration=4.0,
+            width=512,
+            height=896,
+            has_video=True,
+            has_audio=False,
+            size=20_000,
+        ),
+    )
+    monkeypatch.setattr(
+        media, "frame_png", lambda path, seconds, *, timeout=20.0: f"png-{seconds}".encode()
+    )
+    answer = json.dumps({"scores": {"clarity": 9}, "reasons": {"clarity": "ясно"}})
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": answer}}]}, request=request
+        )
+
+    check = ProfileCheck(
+        id="vision_qc",
+        kind="llm",
+        enabled=True,
+        stage="qc",
+        criteria=("clarity",),
+        pass_score=70,
+        frames=2,
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        run = profile_checks.run_profile_checks(
+            [check],
+            _vision_context(tmp_path),
+            settings=_settings(),
+            vision_client=http,
+        )
+
+    assert run.passed is True
+    assert len(requests) == 1
+    content = requests[0]["messages"][1]["content"]
+    assert len([part for part in content if part["type"] == "image_url"]) == 2
+
+
+def test_profile_llm_card_check_reads_saved_card_of_generation_copy(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from content_factory.schemas.profiles.checks import ProfileCheck
+    from content_factory.schemas.profiles.registry import PipelineBlock, ProductionMethod
+    from content_factory.services.generator import profile_checks
+
+    output = tmp_path / "source" / "copy.mp4"
+    output.parent.mkdir(parents=True)
+    output.write_bytes(b"video")
+    card = tmp_path / "text" / "copy.json"
+    card.parent.mkdir(parents=True)
+    card.write_text('{"blocks": [{"lines": ["Сохранённая карточка"]}]}', encoding="utf-8")
+    captured: dict[str, str] = {}
+    answer = json.dumps({"scores": {"clarity": 9}, "reasons": {"clarity": "ясно"}})
+
+    class _Judge:
+        def write(self, system_prompt: str, user_prompt: str = "") -> str:
+            captured.update(system=system_prompt, user=user_prompt)
+            return answer
+
+    context = replace(
+        _check_context(tmp_path),
+        output_path=output,
+        profile=SimpleNamespace(
+            method=ProductionMethod.GENERATION,
+            pipeline=(
+                PipelineBlock.GENERATION,
+                PipelineBlock.TEXT,
+                PipelineBlock.ASSEMBLY,
+            ),
+        ),
+    )
+    check = ProfileCheck(
+        id="card_qc",
+        kind="llm",
+        enabled=True,
+        stage="qc",
+        criteria=("clarity",),
+        pass_score=70,
+        artifact="card",
+    )
+
+    run = profile_checks.run_profile_checks(
+        [check], context, settings=_settings(), text_client=_Judge()
+    )
+
+    assert run.passed is True
+    assert "Сохранённая карточка" in captured["user"]
 
 
 def test_profile_clef_rejects_unknown_threshold_question_at_runtime(tmp_path: Path) -> None:
@@ -833,7 +941,8 @@ def test_profile_llm_text_check_fails_closed_when_card_is_missing(
         stage="qc",
         criteria=("clarity",),
         pass_score=70,
-        params={"artifact": "card", "rules": "ПРАВИЛА ПРОФИЛЯ"},
+        artifact="card",
+        params={"rules": "ПРАВИЛА ПРОФИЛЯ"},
     )
 
     run = profile_checks.run_profile_checks([check], _check_context(tmp_path), settings=_settings())
@@ -868,7 +977,7 @@ def test_profile_llm_text_check_passes_profile_timeout_to_text_client(
         criteria=("clarity",),
         pass_score=70,
         timeout_seconds=17.5,
-        params={"artifact": "text"},
+        artifact="text",
     )
 
     run = profile_checks.run_profile_checks([check], context, settings=_settings())
@@ -966,7 +1075,7 @@ def test_profile_vision_adapter_sends_frames_and_parses_custom_verdict(
         model="vision-model",
         frames=2,
         timeout_seconds=30,
-        params={"artifact": "video"},
+        artifact="video",
     )
     with httpx.Client(transport=httpx.MockTransport(handler)) as http:
         run = profile_checks.run_profile_checks(
@@ -1018,7 +1127,7 @@ def test_profile_vision_adapter_rejects_bad_verdict_and_http_errors(
         pass_score=70,
         model="vision-model",
         frames=1,
-        params={"artifact": "video"},
+        artifact="video",
     )
     low = json.dumps({"scores": {"clarity": 2}, "reasons": {"clarity": "плохо"}})
 
@@ -1065,7 +1174,7 @@ def test_profile_llm_video_check_rejected_for_profile_with_text_step(
         stage="qc",
         criteria=("clarity",),
         pass_score=70,
-        params={"artifact": "video"},
+        artifact="video",
     )
 
     run = profile_checks.run_profile_checks(

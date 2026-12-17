@@ -458,6 +458,7 @@ def _profile_check_descriptor(check: Any) -> dict[str, Any]:
         "profile_check": True,
         "thresholds": thresholds,
         "params": dict(check.params),
+        "artifact": check.artifact,
         "questions": dict(check.questions),
         "question_ids": list(check.questions),
         "criteria": list(check.criteria),

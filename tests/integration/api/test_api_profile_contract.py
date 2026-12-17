@@ -872,6 +872,7 @@ def test_uniqueization_detail_and_prompts_expose_profile_checks_without_secrets(
                     "floors": {"clarity": 7},
                     "pass_score": 80,
                     "model": "judge-x",
+                    "artifact": "video",
                 },
             ]
         },
@@ -900,6 +901,7 @@ def test_uniqueization_detail_and_prompts_expose_profile_checks_without_secrets(
     assert judge["criteria"] == ["clarity", "branding"]
     assert judge["floors"] == {"clarity": 7}
     assert judge["model"] == "judge-x"
+    assert judge["artifact"] == "video"
     assert "profile.yaml#checks.judge_profile.criteria" in judge["prompt_links"]
     assert any("clef_profile" in link for link in qc["prompts"])
     prompt_body = prompts.json()
@@ -908,6 +910,7 @@ def test_uniqueization_detail_and_prompts_expose_profile_checks_without_secrets(
     assert checks["clef_profile"]["questions"] == {"glitch": "видны артефакты кадра"}
     assert checks["judge_profile"]["rubric"] == "ПОЛНЫЙ ТЕКСТ РУБРИКИ"
     assert checks["judge_profile"]["criteria_link"] == "profile.yaml#checks.judge_profile.criteria"
+    assert checks["judge_profile"]["artifact"] == "video"
     assert "profile.yaml#checks.judge_profile.criteria" in checks["judge_profile"]["prompt_links"]
     assert "sk-super-secret-key" not in json.dumps(body)
     assert "sk-super-secret-key" not in json.dumps(prompt_body)

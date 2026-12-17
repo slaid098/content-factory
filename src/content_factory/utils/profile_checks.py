@@ -15,6 +15,7 @@ from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.generator.clef import QUESTIONS as DEFAULT_CLEF_QUESTIONS
 from content_factory.schemas.generator.jade import CRITERIA
 from content_factory.schemas.profiles.checks import (
+    CHECK_ARTIFACTS,
     CHECK_KINDS,
     CHECK_STAGES,
     DETERMINISTIC_IDS,
@@ -29,6 +30,7 @@ _CHECK_KEYS = frozenset(
         "enabled",
         "stage",
         "params",
+        "artifact",
         "thresholds",
         "prompt",
         "questions",
@@ -121,6 +123,7 @@ def _read_profile_check(
     check_id, kind, stage, enabled = _read_check_header(item, index, label, seen)
     params = _check_mapping(item.get("params"), check_id, label, "params")
     _validate_check_params(params, check_id, label)
+    artifact = _check_artifact(item.get("artifact"), check_id, kind, label)
     fields = _read_check_fields(item, check_id, kind, label, params, directory)
     return ProfileCheck(
         id=check_id,
@@ -128,6 +131,7 @@ def _read_profile_check(
         enabled=enabled,
         stage=stage,
         params=dict(params),
+        artifact=artifact,
         **fields,
     )
 
@@ -290,6 +294,27 @@ def _check_mapping(
     return result
 
 
+def _check_artifact(
+    value: object,
+    check_id: str,
+    kind: str,
+    label: str,
+) -> str | None:
+    """Validate the explicit artifact field of an LLM check."""
+    if value is None:
+        return None
+    if kind != "llm":
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: artifact допустим только для llm"
+        )
+    if not isinstance(value, str) or value.strip() not in CHECK_ARTIFACTS:
+        allowed = ", ".join(CHECK_ARTIFACTS)
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: artifact должен быть одним из {allowed}"
+        )
+    return value.strip()
+
+
 def _validate_check_params(
     params: Mapping[str, object],
     check_id: str,
@@ -297,6 +322,10 @@ def _validate_check_params(
 ) -> None:
     """Validate the known typed parameters of a check."""
     _reject_check_secrets_deep(params, check_id, label, "params")
+    if "artifact" in params:
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: artifact задаётся полем проверки, а не params"
+        )
     if "frames" in params:
         _check_optional_int(params["frames"], check_id, label, "params.frames", 1, 48)
     if "attempts" in params:
