@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from tests.unit.generator.helpers import make_profile
 
+from content_factory.config.settings import GeneratorSettings
 from content_factory.exceptions.generator import ProfileError, TextError
 from content_factory.schemas.generator.text import DEFAULT_USER_MESSAGE
 from content_factory.schemas.profiles.checks import REASONING_EFFORTS, ProfileCheck
@@ -347,6 +348,26 @@ def test_judge_factory_receives_check_model_and_reasoning_effort() -> None:
     assert result.verdicts[0].model == "judge-x"
     assert result.verdicts[0].reasoning_effort == "low"
     assert result.verdicts[1].reasoning_effort == "high"
+
+
+def test_default_judge_model_from_settings_is_used_when_check_model_is_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GENERATOR_JUDGE_MODEL", "judge-from-settings")
+    settings = GeneratorSettings(OPENAI_BASE_URL="http://api.test/v1")
+    factory = _JudgeFactory(_answer({"hook": 9, "scene": 9}))
+
+    result = run_text_checks(
+        [_check(model="  ")],
+        text="ТЕКСТ",
+        rules="ПРАВИЛА",
+        judge_for=factory,
+        default_model=settings.judge_model,
+    )
+
+    assert settings.judge_model == "judge-from-settings"
+    assert factory.calls == [("judge-from-settings", None)]
+    assert result.verdicts[0].model == "judge-from-settings"
 
 
 def test_no_reasoning_effort_is_passed_when_check_and_default_are_empty() -> None:

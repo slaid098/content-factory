@@ -158,6 +158,7 @@ def run_text_checks(
     rules: str,
     judge_for: Callable[[str, str | None], TextWriter],
     default_effort: str | None = None,
+    default_model: str | None = None,
 ) -> TextChecksResult:
     """Run the filtered LLM text checks in order; every check must pass.
 
@@ -168,6 +169,8 @@ def run_text_checks(
         rules: Profile or text-card rules sent with the text.
         judge_for: Factory returning a text client for a model and effort.
         default_effort: Effort passed when a check does not override it.
+        default_model: Judge model passed when a check does not override it;
+            callers pass ``settings.judge_model`` here.
 
     Returns:
         Verdicts of every check and their aggregate decision.
@@ -183,6 +186,7 @@ def run_text_checks(
             rules=rules,
             judge_for=judge_for,
             default_effort=default_effort,
+            default_model=default_model,
         )
         for check in checks
     )
@@ -196,12 +200,13 @@ def _run_text_check(
     rules: str,
     judge_for: Callable[[str, str | None], TextWriter],
     default_effort: str | None,
+    default_model: str | None,
 ) -> TextCheckVerdict:
     """Judge one text check and compute its score, floors and issues."""
     criteria = tuple(check.criteria)
     if not criteria:
         raise ProfileError(f"проверка {check.id}: criteria пуст")
-    model = _text_check_model(check)
+    model = _text_check_model(check, default_model)
     effort = _text_check_effort(check, default_effort)
     judge = judge_for(model, effort)
     message = f"ПРАВИЛА ПРОФИЛЯ:\n{rules}\n\nТЕКСТ:\n{text}"
@@ -228,13 +233,15 @@ def _run_text_check(
     )
 
 
-def _text_check_model(check: ProfileCheck) -> str:
-    """Resolve the explicit check model or fall back to the judge default."""
+def _text_check_model(check: ProfileCheck, default_model: str | None) -> str:
+    """Resolve the check model, then *default_model*, then the built-in one."""
     raw: object = check.model
     if not isinstance(raw, str) or not raw.strip():
         raw = check.params.get("model")
     if isinstance(raw, str) and raw.strip():
         return raw.strip()
+    if isinstance(default_model, str) and default_model.strip():
+        return default_model.strip()
     return _DEFAULT_TEXT_JUDGE_MODEL
 
 
