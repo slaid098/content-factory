@@ -13,7 +13,6 @@ from __future__ import annotations
 import base64
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -27,6 +26,8 @@ from content_factory.exceptions.generator import (
     QaError,
     TextError,
 )
+from content_factory.schemas.generator.check_result import TextChecksResult
+from content_factory.schemas.generator.checks import TextCheckVerdict
 from content_factory.schemas.generator.jade import (
     CRITERIA,
     FLOORS,
@@ -81,74 +82,6 @@ def selected_checks(
 ) -> tuple[ProfileCheck, ...]:
     """Return enabled checks of the requested stages in declaration order."""
     return tuple(check for check in checks if check.enabled and check.stage in stages)
-
-
-@dataclass(frozen=True, slots=True)
-class TextCheckVerdict:
-    """Verdict of one LLM text check with its criteria, reasons and issues."""
-
-    check_id: str
-    name: str
-    score: int
-    failed: tuple[str, ...]
-    scores: Mapping[str, int]
-    reasons: Mapping[str, str]
-    issues: tuple[str, ...]
-    model: str
-    reasoning_effort: str | None
-    criteria: tuple[str, ...] = ()
-
-    @property
-    def passed(self) -> bool:
-        """Return whether the text passed this check."""
-        return not self.failed
-
-    @property
-    def failed_criteria(self) -> tuple[str, ...]:
-        """Return the failed criteria names, including ``total`` when rejected."""
-        return self.failed
-
-    @property
-    def label(self) -> str:
-        """Return a human-readable check label with both name and id."""
-        return self.name if self.name == self.check_id else f"{self.name} ({self.check_id})"
-
-    def summary(self) -> str:
-        """Return a one-line verdict for logs and error messages."""
-        if self.passed:
-            return f"{self.label} {self.score}/100: принято"
-        return f"{self.label} {self.score}/100: отклонено ({', '.join(self.failed)})"
-
-    def feedback(self) -> str:
-        """Return the rewrite instruction of this failed check for the writer."""
-        lines = [f"Предыдущий текст отклонён гейтом {self.label}: {self.score}/100."]
-        for name in self.criteria:
-            lines.append(f"- {name} {self.scores[name]}/10: {self.reasons.get(name, '')}")
-        if self.issues:
-            lines.append("Замечания судьи:")
-            lines.extend(f"- {issue}" for issue in self.issues)
-        lines.append(
-            "Перепиши карточку целиком по правилам профиля, исправив в первую "
-            "очередь проваленные критерии. Верни ответ в том же формате."
-        )
-        return "\n".join(lines)
-
-
-@dataclass(frozen=True, slots=True)
-class TextChecksResult:
-    """Aggregate verdict of all text checks of one card."""
-
-    verdicts: tuple[TextCheckVerdict, ...] = ()
-
-    @property
-    def passed(self) -> bool:
-        """Return whether every check passed."""
-        return all(verdict.passed for verdict in self.verdicts)
-
-    def feedback(self) -> str:
-        """Return rewrite feedback for every failed check; empty when passed."""
-        failed = [verdict for verdict in self.verdicts if not verdict.passed]
-        return "\n\n".join(verdict.feedback() for verdict in failed)
 
 
 def run_text_checks(

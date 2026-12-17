@@ -236,15 +236,16 @@ def _read_check_fields(
         check_id,
         label,
     )
-    unresolved_criteria = directory is None and bool(criteria_link) and not criteria
-    if kind == "llm" and stage == "text" and not criteria and not unresolved_criteria:
-        raise ProfileError(f"проверка {check_id} в профиле {label}: criteria пуст")
-    effective_criteria = criteria or (CRITERIA if kind == "llm" else ())
-    if not unresolved_criteria and (ceilings := sorted(set(floors) - set(effective_criteria))):
-        raise ProfileError(
-            f"проверка {check_id} в профиле {label}: floors заданы для неизвестных критериев "
-            f"{', '.join(ceilings)}"
-        )
+    _validate_check_criteria(
+        kind,
+        stage,
+        criteria,
+        criteria_link,
+        floors,
+        check_id,
+        label,
+        directory,
+    )
     return {
         "thresholds": thresholds,
         "prompt": prompt,
@@ -268,6 +269,28 @@ def _read_check_fields(
             item.get("description"), check_id, label, "description"
         ),
     }
+
+
+def _validate_check_criteria(
+    kind: str,
+    stage: str,
+    criteria: tuple[str, ...],
+    criteria_link: str | None,
+    floors: Mapping[str, int],
+    check_id: str,
+    label: str,
+    directory: Path | None,
+) -> None:
+    """Reject empty text-check criteria and floors of unknown criteria."""
+    unresolved_criteria = directory is None and bool(criteria_link) and not criteria
+    if kind == "llm" and stage == "text" and not criteria and not unresolved_criteria:
+        raise ProfileError(f"проверка {check_id} в профиле {label}: criteria пуст")
+    effective_criteria = criteria or (CRITERIA if kind == "llm" else ())
+    if not unresolved_criteria and (ceilings := sorted(set(floors) - set(effective_criteria))):
+        raise ProfileError(
+            f"проверка {check_id} в профиле {label}: floors заданы для неизвестных критериев "
+            f"{', '.join(ceilings)}"
+        )
 
 
 def _reject_check_engine_keys(item: object, label: str, place: str) -> None:
