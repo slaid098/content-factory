@@ -95,7 +95,7 @@ def judge_card(
     """
     rules_text = text_prompt(profile) if rules is None else rules
     effective = settings if settings is not None else profile.jade
-    system_prompt = rubric if rubric is not None else _rubric_for(profile, effective)
+    system_prompt = rubric if rubric is not None else _rubric_for(profile, settings)
     raw = judge.write(system_prompt, _card_message(rules_text, overlay))
     verdict = parse_verdict(raw, effective)
     logger.bind(score=verdict.score, failed=verdict.failed).info("Jade: вердикт получен")

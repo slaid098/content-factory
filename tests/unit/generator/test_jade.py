@@ -20,6 +20,7 @@ from content_factory.services.generator.jade import (
     default_check_rubric,
     judge_card,
     parse_verdict,
+    rubric_text,
 )
 from content_factory.services.generator.profiles import load_profile
 from content_factory.services.generator.texts import _Overlay, _TextBlock
@@ -161,6 +162,25 @@ def test_judge_card_sends_the_profile_rubric_instead_of_the_builtin_one(
 
     assert judge.system_prompts == ["МОЯ РУБРИКА: оцени сцены."]
     assert "Jade" not in judge.system_prompts[0]
+
+
+def test_judge_card_prefers_explicit_qa_card_over_jade_rubric(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(root, extra={"jade": {"rubric": "jade_rubric.txt"}})
+    directory = root / "dating" / "profile_2"
+    (directory / "jade_rubric.txt").write_text("ФАЙЛОВАЯ РУБРИКА", encoding="utf-8")
+    (directory / "prompts.yaml").write_text(
+        "qa:\n  - id: judge\n    title: Судья\n    body: РУБРИКА ИЗ БИБЛИОТЕКИ\n",
+        encoding="utf-8",
+    )
+    profile = load_profile("dating/profile_2", root)
+    judge = _Judge([_answer(_scores())])
+
+    assert rubric_text(profile) == "РУБРИКА ИЗ БИБЛИОТЕКИ"
+
+    judge_card(profile, _card(), judge)
+
+    assert judge.system_prompts == ["РУБРИКА ИЗ БИБЛИОТЕКИ"]
 
 
 def test_custom_floors_and_threshold_reject_what_defaults_accept() -> None:
