@@ -5,29 +5,52 @@ from __future__ import annotations
 import hashlib
 import json
 import random
-from dataclasses import replace
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from PIL import Image, ImageFont
-from tests.unit.generator.helpers import fixture_profile, make_profile
+from tests.unit.generator.helpers import (
+    fixture_profile,
+    make_profile,
+    resolve_text_profile_id,
+    seed_text_profile,
+)
 
 from content_factory.constants import DB_DIR, DB_FILENAME, SOURCES_DIR
 from content_factory.db import uniq, uniq_qc
 from content_factory.db.connection import connect
 from content_factory.db.generator_runs import DOWNLOADED, GeneratorItemRow
+from content_factory.db.generator_texts import load_text
+from content_factory.db.profile_text import (
+    get_text_settings,
+    list_topics,
+    recent_titles,
+    record_title,
+    upsert_check,
+    upsert_prompt,
+)
 from content_factory.db.sources import upsert_source
 from content_factory.db.stock import load_uniqueization
-from content_factory.exceptions.generator import GeneratorError, QaError
-from content_factory.schemas.generator.jade import CRITERIA, JadeSettings, JadeVerdict
-from content_factory.schemas.generator.text import DEFAULT_USER_MESSAGE, TextProvenance
+from content_factory.exceptions.generator import (
+    GeneratorError,
+    ProfileError,
+    QaError,
+    TextError,
+)
+from content_factory.schemas.generator.checks import TextCheckVerdict
+from content_factory.schemas.generator.text import (
+    DEFAULT_USER_MESSAGE,
+    TextProvenance,
+)
 from content_factory.schemas.generator.uniqueizer import SourceCandidate
+from content_factory.schemas.profiles.checks import ProfileCheck
 from content_factory.schemas.stock.uniqueization import copy_id_for
 from content_factory.services.generator import load_profile, media, postprocess
-from content_factory.services.generator.jade import rubric_text
-from content_factory.services.generator.profiles import text_prompt
 
 _PROFILE = "dating/profile_2"
 _RUN_ID = "20260101T000000Z"
@@ -44,10 +67,11 @@ class _Writer:
             "<result><block>Текст карточки</block><block>напиши мне</block></result>"
         ]
         self.calls = 0
+        self.prompts: list[tuple[str, str]] = []
 
     def write(self, system_prompt: str, user_prompt: str = DEFAULT_USER_MESSAGE) -> str:
-        del system_prompt, user_prompt
         self.calls += 1
+        self.prompts.append((system_prompt, user_prompt))
         return self.answers[min(self.calls, len(self.answers)) - 1]
 
 
@@ -59,17 +83,70 @@ class _ForbiddenWriter:
         raise AssertionError("a saved text must be reused")
 
 
-def _verdict(passed: bool, *, score: int = 100) -> JadeVerdict:
-    return JadeVerdict(
-        score=score,
-        scores=dict.fromkeys(CRITERIA, 10),
-        reasons={},
-        failed=() if passed else ("hook",),
+class _JudgeWriter:
+    """Judge fake that pops queued answers and records its prompts."""
+
+    def __init__(self, answers: list[str | Exception]) -> None:
+        self.answers = list(answers)
+        self.prompts: list[tuple[str, str]] = []
+
+    def write(self, system_prompt: str, user_prompt: str = DEFAULT_USER_MESSAGE) -> str:
+        self.prompts.append((system_prompt, user_prompt))
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def _judge_json(scores: dict[str, int], reasons: dict[str, str] | None = None) -> str:
+    return json.dumps(
+        {"scores": scores, "reasons": reasons or dict.fromkeys(scores, "ok")},
+        ensure_ascii=False,
+    )
+
+
+def _check(
+    check_id: str = "jade",
+    *,
+    prompt: str = "Рубрика Jade из БД.",
+    criteria: tuple[str, ...] = ("hook",),
+    floors: dict[str, int] | None = None,
+    pass_score: int | None = 80,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+    name: str | None = None,
+) -> ProfileCheck:
+    return ProfileCheck(
+        id=check_id,
+        kind="llm",
+        enabled=True,
+        stage="text",
+        prompt=prompt,
+        criteria=criteria,
+        floors=floors or {},
+        pass_score=pass_score,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        name=name,
     )
 
 
 def _settings() -> SimpleNamespace:
-    return SimpleNamespace(model="writer-model", judge_model="judge-model")
+    return SimpleNamespace(
+        model="writer-model",
+        judge_model="judge-model",
+        reasoning_effort="low",
+        judge_reasoning_effort="high",
+    )
+
+
+@contextmanager
+def _db(tmp_path: Path) -> Iterator[object]:
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        yield connection
+    finally:
+        connection.close()
 
 
 def _item(source: Path | None, *, frames: int | None = 119) -> GeneratorItemRow:
@@ -196,186 +273,841 @@ def _patch_media(
     return mixes
 
 
-def test_make_text_handler_uses_the_jade_gate_only_for_a_jade_profile(
-    monkeypatch: pytest.MonkeyPatch,
+def _card(title: str, body: str = "напиши мне") -> str:
+    return f"<result><block>{title}</block><block>{body}</block></result>"
+
+
+def _seed_card(
+    tmp_path: Path,
+    profile_name: str = _PROFILE,
+    *,
+    cards: tuple[tuple[str, str], ...] = (("main", "Сгенерируй текст карточки."),),
+    checks: tuple[ProfileCheck, ...] = (),
+    topics: tuple[str, ...] = (),
+    settings: dict[str, object] | None = None,
+) -> str:
+    return seed_text_profile(
+        tmp_path,
+        profile_name,
+        cards=cards,
+        checks=checks,
+        topics=topics,
+        settings=settings,
+    )
+
+
+def _text_write(
+    profile: object,
+    item: GeneratorItemRow,
+    run_dir: Path,
+    writer: object | None = None,
+) -> Path:
+    """Write a card with a seeded DB fixture for assembly tests."""
+    data_dir = Path(profile.dir).parents[2]
+    seed_text_profile(data_dir, profile.name)
+    active = writer or _Writer()
+    return postprocess.write_text(
+        profile,  # type: ignore[arg-type]
+        item,
+        run_dir,
+        active,  # type: ignore[arg-type]
+        None,
+        random.Random(1),
+    )
+
+
+def test_make_text_handler_reuses_a_saved_card_without_any_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    run_dir = _run_dir(tmp_path)
+    path = _text_path(run_dir)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"blocks": [{"lines": ["Текст"]}]}), encoding="utf-8")
+    monkeypatch.setattr(
+        postprocess.texts,
+        "TextClient",
+        lambda *args, **kwargs: pytest.fail("no LLM call for a saved card"),
+    )
+    with _db(tmp_path) as connection:
+        handler = postprocess.make_text_handler(_settings(), connection=connection)
+        result = handler(profile, _item(None), run_dir)
+    assert result is None
+    assert path.read_text(encoding="utf-8") == json.dumps({"blocks": [{"lines": ["Текст"]}]})
+    assert not (run_dir.parent / "text_rotation.json").exists()
+    assert not list((run_dir / "text").glob("*.meta.json"))
+
+
+def test_make_text_handler_uses_db_writer_settings_and_caches_clients(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    _seed_card(
+        tmp_path,
+        settings={
+            "writer_model": "db-writer",
+            "writer_reasoning_effort": "max",
+            "topic_window": 50,
+            "title_window": 50,
+        },
+    )
     calls: list[dict[str, object]] = []
-    writer = object()
-    judge = object()
-    clients = iter([writer, judge])
-    monkeypatch.setattr(postprocess.texts, "TextClient", lambda *args, **kwargs: next(clients))
-    monkeypatch.setattr(
-        postprocess.jade,
-        "card_gate",
-        lambda profile, judge: ("gate", profile, judge),
-    )
-    monkeypatch.setattr(
-        postprocess,
-        "write_text_result",
-        lambda profile, item, run_dir, writer, gate, rng, **kwargs: calls.append(
-            {"profile": profile, "item": item, "run_dir": run_dir, "writer": writer, "gate": gate}
-        ),
-    )
-    handler = postprocess.make_text_handler(SimpleNamespace(model="writer", judge_model="judge"))
-    profile = SimpleNamespace(jade=JadeSettings(), text_model=None)
-    item = object()
+    writer = _Writer([_card("Первый заголовок"), _card("Второй заголовок")])
 
-    handler(profile, item, Path("/tmp/run"))
+    def factory(settings: object, **kwargs: object) -> _Writer:
+        del settings
+        calls.append(kwargs)
+        return writer
 
-    assert calls[0]["profile"] is profile
-    assert calls[0]["item"] is item
-    assert calls[0]["writer"] is writer
-    assert calls[0]["gate"] == ("gate", profile, judge)
+    monkeypatch.setattr(postprocess.texts, "TextClient", factory)
+    run_dir = _run_dir(tmp_path)
+    with _db(tmp_path) as connection:
+        handler = postprocess.make_text_handler(_settings(), connection=connection)
+        handler(profile, _item(None), run_dir)
+        second_item = replace(_item(None), file=_FILE2)
+        handler(profile, second_item, run_dir)
+
+    assert calls[0]["model"] == "db-writer"
+    assert calls[0]["reasoning_effort"] == "max"
+    assert "temperature" not in calls[0]
+    assert len(calls) == 1
 
 
-def test_make_text_handler_skips_the_gate_without_the_flag(
-    monkeypatch: pytest.MonkeyPatch,
+def test_make_text_handler_uses_separate_writer_and_judge_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    writer = object()
-    gates: list[object] = []
-    monkeypatch.setattr(postprocess.texts, "TextClient", lambda *args, **kwargs: writer)
-    monkeypatch.setattr(postprocess.jade, "card_gate", lambda *args: pytest.fail("no gate"))
-    monkeypatch.setattr(
-        postprocess,
-        "write_text_result",
-        lambda profile, item, run_dir, writer, gate, rng, **kwargs: gates.append(gate),
+    profile = fixture_profile(tmp_path / "profiles")
+    check = _check(model="jade-db", reasoning_effort="low")
+    _seed_card(
+        tmp_path,
+        checks=(check,),
+        settings={
+            "writer_model": "db-writer",
+            "writer_reasoning_effort": "max",
+            "topic_window": 50,
+            "title_window": 50,
+        },
     )
-    handler = postprocess.make_text_handler(SimpleNamespace(model="writer", judge_model="judge"))
+    calls: list[dict[str, object]] = []
+    writer = _Writer([_card("Заголовок")])
+    judge = _JudgeWriter([_judge_json({"hook": 9})])
 
-    handler(SimpleNamespace(jade=None, text_model=None), object(), Path("/tmp/run"))
+    def factory(settings: object, **kwargs: object) -> object:
+        del settings
+        calls.append(kwargs)
+        if kwargs.get("temperature") == 0.0:
+            return judge
+        return writer
 
-    assert gates == [None]
+    monkeypatch.setattr(postprocess.texts, "TextClient", factory)
+    records: list[TextProvenance] = []
+    with _db(tmp_path) as connection:
+        handler = postprocess.make_text_handler(
+            _settings(),
+            connection=connection,
+            record=records.append,
+        )
+        handler(profile, _item(None), _run_dir(tmp_path))
+
+    assert calls == [
+        {"model": "db-writer", "reasoning_effort": "max"},
+        {"model": "jade-db", "reasoning_effort": "low", "temperature": 0.0},
+    ]
+    assert len(records) == 1
+    assert records[0].judge_model == "jade-db"
+    assert records[0].writer_model == "db-writer"
 
 
-def test_make_text_handler_requires_the_gate_without_a_jade_flag(
-    monkeypatch: pytest.MonkeyPatch,
+def test_make_text_handler_records_provenance_once_and_reuses_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A text pipeline always judges its card, even with ``jade: false``."""
-    writer = object()
-    judge = object()
-    clients = iter([writer, judge])
-    monkeypatch.setattr(postprocess.texts, "TextClient", lambda *args, **kwargs: next(clients))
-    monkeypatch.setattr(
-        postprocess.jade,
-        "card_gate",
-        lambda profile, judge: ("gate", profile, judge),
-    )
-    gates: list[object] = []
-    monkeypatch.setattr(
-        postprocess,
-        "write_text_result",
-        lambda profile, item, run_dir, writer, gate, rng, **kwargs: gates.append(gate),
-    )
-    handler = postprocess.make_text_handler(
-        SimpleNamespace(model="writer", judge_model="judge"),
-        require_gate=True,
-    )
-    profile = SimpleNamespace(jade=None, text_model=None)
+    profile = fixture_profile(tmp_path / "profiles")
+    _seed_card(tmp_path)
+    writer = _Writer([_card("Заголовок")])
 
-    handler(profile, object(), Path("/tmp/run"))
+    def factory(settings: object, **kwargs: object) -> _Writer:
+        del settings, kwargs
+        return writer
 
-    assert gates == [("gate", profile, judge)]
+    monkeypatch.setattr(postprocess.texts, "TextClient", factory)
+    records: list[TextProvenance] = []
+    run_dir = _run_dir(tmp_path)
+    with _db(tmp_path) as connection:
+        handler = postprocess.make_text_handler(
+            _settings(), connection=connection, record=records.append
+        )
+        handler(profile, _item(None), run_dir)
+        handler(profile, _item(None), run_dir)
+
+    assert len(records) == 1
+    assert writer.calls == 1
+    assert (run_dir / "text" / f"{Path(_FILE).stem}.meta.json").is_file()
 
 
-def test_make_text_handler_uses_the_profile_writer_model(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    created: list[str | None] = []
-    default = object()
-    judge = object()
-    override = object()
-    by_model = {None: default, "judge": judge, "ergo": override}
-
-    def client(*args: object, **kwargs: object) -> object:
-        del args
-        model = kwargs.get("model")
-        created.append(model if isinstance(model, str) else None)
-        return by_model[model if isinstance(model, str) else None]
-
-    monkeypatch.setattr(postprocess.texts, "TextClient", client)
-    monkeypatch.setattr(postprocess.jade, "card_gate", lambda *args: None)
-    seen: list[object] = []
-    monkeypatch.setattr(
-        postprocess,
-        "write_text_result",
-        lambda profile, item, run_dir, writer, gate, rng, **kwargs: seen.append(writer),
-    )
-    handler = postprocess.make_text_handler(SimpleNamespace(model="writer", judge_model="judge"))
-
-    handler(SimpleNamespace(jade=None, text_model="ergo"), object(), Path("/tmp/run"))
-    handler(SimpleNamespace(jade=None, text_model="ergo"), object(), Path("/tmp/run"))
-    handler(SimpleNamespace(jade=None, text_model=None), object(), Path("/tmp/run"))
-
-    assert seen == [override, override, default]
-    assert created == [None, "judge", "ergo"]
-
-
-def test_make_text_handler_uses_and_reuses_the_profile_judge_model(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    created: list[str | None] = []
-    writer = object()
-    default_judge = object()
-    judges: dict[str | None, object] = {None: default_judge, "judge": default_judge}
-
-    def client(*args: object, **kwargs: object) -> object:
-        del args
-        if kwargs.get("temperature") != 0.0:
-            return writer
-        model = kwargs.get("model")
-        key = model if isinstance(model, str) else None
-        created.append(key)
-        return judges.setdefault(key, object())
-
-    monkeypatch.setattr(postprocess.texts, "TextClient", client)
-    monkeypatch.setattr(postprocess.jade, "card_gate", lambda profile, judge: judge)
-    gates: list[object] = []
-    monkeypatch.setattr(
-        postprocess,
-        "write_text_result",
-        lambda profile, item, run_dir, writer, gate, rng, **kwargs: gates.append(gate),
-    )
-    handler = postprocess.make_text_handler(SimpleNamespace(model="writer", judge_model="judge"))
-    cheap = SimpleNamespace(jade=JadeSettings(model="cheap"), text_model=None)
-    other = SimpleNamespace(jade=JadeSettings(model="other"), text_model=None)
-    default = SimpleNamespace(jade=JadeSettings(), text_model=None)
-
-    handler(cheap, object(), Path("/tmp/run"))
-    handler(cheap, object(), Path("/tmp/run"))
-    handler(default, object(), Path("/tmp/run"))
-    handler(other, object(), Path("/tmp/run"))
-
-    assert created == ["judge", "cheap", "other"]
-    assert gates[0] is gates[1]
-    assert gates[0] is not default_judge
-    assert gates[2] is default_judge
-    assert gates[3] is not gates[0]
-
-
-def test_make_text_handler_records_provenance_once(
+@pytest.mark.parametrize("profile_text_model", [None, "profile-writer"])
+def test_make_text_handler_falls_back_when_settings_row_is_missing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    profile_text_model: str | None,
 ) -> None:
-    make_profile(tmp_path / "profiles", extra={"jade": True})
-    profile = load_profile("dating/profile_2", tmp_path / "profiles")
-    writer = _Writer()
-    monkeypatch.setattr(postprocess.texts, "TextClient", lambda *args, **kwargs: writer)
-    monkeypatch.setattr(
-        postprocess.jade,
-        "card_gate",
-        lambda profile, judge: lambda _: _verdict(True),
+    kwargs = {} if profile_text_model is None else {"extra": {"text_model": profile_text_model}}
+    profile = fixture_profile(tmp_path / "profiles", **kwargs)
+    _seed_card(tmp_path)
+    calls: list[dict[str, object]] = []
+    writer = _Writer([_card("Заголовок")])
+
+    def factory(settings: object, **kwargs: object) -> _Writer:
+        del settings
+        calls.append(kwargs)
+        return writer
+
+    monkeypatch.setattr(postprocess.texts, "TextClient", factory)
+    with _db(tmp_path) as connection:
+        handler = postprocess.make_text_handler(_settings(), connection=connection)
+        handler(profile, _item(None), _run_dir(tmp_path))
+        text_settings = get_text_settings(connection, resolve_text_profile_id(tmp_path, _PROFILE))
+
+    assert calls[0]["model"] == (profile_text_model or "writer-model")
+    assert calls[0]["reasoning_effort"] == "low"
+    assert (text_settings.topic_window, text_settings.title_window) == (50, 50)
+
+
+def test_default_windows_limit_recent_titles_to_fifty(
+    tmp_path: Path,
+) -> None:
+    _seed_card(tmp_path)
+    profile_id = resolve_text_profile_id(tmp_path, _PROFILE)
+    with _db(tmp_path) as connection:
+        for index in range(51):
+            record_title(
+                connection,
+                profile_id,
+                f"Заголовок {index}",
+                "import",
+                now=f"2026-01-01T00:00:{index:02d}+00:00",
+            )
+        titles = recent_titles(connection, profile_id)
+    assert len(titles) == 50
+    assert titles[0] == "Заголовок 50"
+    assert "Заголовок 0" not in titles
+
+
+def test_write_text_without_db_cards_raises_profile_error(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+
+    with pytest.raises(ProfileError, match="нет текстовых карточек"):
+        postprocess.write_text_result(
+            profile,
+            _item(None),
+            _run_dir(tmp_path),
+            _Writer(),
+            None,
+            random.Random(1),
+            settings=_settings(),
+        )
+    assert not _text_path(_run_dir(tmp_path)).exists()
+
+
+def test_write_text_substitutes_topic_and_records_provenance(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    profile_id = _seed_card(
+        tmp_path,
+        cards=(("topic", "Тема: {{topic}}. Выбери {раз|два}."),),
+        topics=("Тема первая", "Тема вторая"),
+    )
+    writer = _Writer([_card("Заголовок темы")])
+    records: list[TextProvenance] = []
+
+    result = postprocess.write_text_result(
+        profile,
+        _item(None),
+        _run_dir(tmp_path),
+        writer,
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+    )
+
+    assert result.card_id == "topic"
+    system_prompt, _ = writer.prompts[0]
+    assert system_prompt.startswith("Тема: Тема первая. Выбери ")
+    assert "{{topic}}" not in system_prompt
+    assert records[0].topic_text == "Тема первая"
+    assert records[0].topic_id is not None
+    expected_prompt = "Тема: Тема первая. Выбери {раз|два}."
+    assert records[0].prompt_sha256 == hashlib.sha256(expected_prompt.encode()).hexdigest()
+    assert records[0].title == "Заголовок темы"
+    assert records[0].prompt_card_id == "topic"
+    assert records[0].prompt_version == 1
+    with _db(tmp_path) as connection:
+        topics = list_topics(connection, profile_id, active_only=False)
+    assert [topic.use_count for topic in topics] == [1, 0]
+    assert topics[0].last_used_at is not None
+
+
+def test_write_text_without_topic_placeholder_does_not_pick_topic(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    profile_id = _seed_card(
+        tmp_path,
+        cards=(("main", "Пиши текст без темы."),),
+        topics=("Лишняя тема",),
     )
     records: list[TextProvenance] = []
 
-    handler = postprocess.make_text_handler(_settings(), record=records.append)
-    handler(profile, _item(_source(tmp_path)), _run_dir(tmp_path))
-    handler(profile, _item(_source(tmp_path)), _run_dir(tmp_path))
+    postprocess.write_text_result(
+        profile,
+        _item(None),
+        _run_dir(tmp_path),
+        _Writer([_card("Заголовок")]),
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+    )
 
-    assert len(records) == 1
-    assert records[0].file == _FILE
-    assert records[0].judge_model == "judge-model"
-    assert records[0].verdict_score == 100
+    assert records[0].topic_id is None
+    assert records[0].topic_text is None
+    with _db(tmp_path) as connection:
+        topics = list_topics(connection, profile_id, active_only=False)
+    assert topics[0].use_count == 0
+    assert topics[0].last_used_at is None
+
+
+def test_write_text_missing_topic_raises_profile_error(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    _seed_card(tmp_path, cards=(("topic", "Тема: {{topic}}."),))
+
+    with pytest.raises(ProfileError, match="нет активных тем"):
+        postprocess.write_text_result(
+            profile,
+            _item(None),
+            _run_dir(tmp_path),
+            _Writer([_card("Заголовок")]),
+            None,
+            random.Random(1),
+            settings=_settings(),
+        )
+    assert not _text_path(_run_dir(tmp_path)).exists()
+
+
+def test_write_text_checks_feedback_rewrites_and_records_all_verdicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    jade = _check(
+        prompt="Рубрика Jade из БД.",
+        criteria=("hook",),
+        floors={"hook": 6},
+        model="jade-model",
+        reasoning_effort="high",
+    )
+    logic = _check(
+        "logic",
+        prompt="Рубрика Logic из БД.",
+        criteria=("logic",),
+        floors={"logic": 6},
+        model=None,
+        reasoning_effort=None,
+        name="Logic",
+    )
+    _seed_card(
+        tmp_path,
+        cards=(("main", "Тема: {{topic}}. Правила карточки."),),
+        checks=(jade, logic),
+        topics=("Тема про логику",),
+    )
+    writer = _Writer([_card("Первый вариант"), _card("Второй вариант")])
+    judge = _JudgeWriter(
+        [
+            _judge_json({"hook": 5}, {"hook": "слабо"}),
+            _judge_json({"logic": 4}, {"logic": "нет логики"}),
+            _judge_json({"hook": 9}),
+            _judge_json({"logic": 9}),
+        ]
+    )
+    calls: list[tuple[str, str | None]] = []
+
+    def judge_for(model: str, effort: str | None) -> _JudgeWriter:
+        calls.append((model, effort))
+        return judge
+
+    monkeypatch.setattr(postprocess.texts.time, "sleep", lambda seconds: None)
+    records: list[TextProvenance] = []
+    result = postprocess.write_text_result(
+        profile,
+        _item(None),
+        _run_dir(tmp_path),
+        writer,
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+        judge_for=judge_for,
+    )
+
+    assert result.attempts == 2
+    assert writer.calls == 2
+    assert writer.prompts[1][1].startswith("Предыдущий текст отклонён гейтом")
+    assert "hook" in writer.prompts[1][1]
+    assert "logic" in writer.prompts[1][1]
+    assert calls == [
+        ("jade-model", "high"),
+        ("judge-model", "high"),
+        ("jade-model", "high"),
+        ("judge-model", "high"),
+    ]
+    assert all("Тема про логику" in user for _, user in judge.prompts)
+    provenance = records[0]
+    assert isinstance(provenance.verdict_score, int)
+    assert provenance.verdict_score == 90
+    assert provenance.judge_model == "jade-model"
+    assert provenance.rubric_sha256 == hashlib.sha256("Рубрика Jade из БД.".encode()).hexdigest()
+    expected_prompt = "Тема: Тема про логику. Правила карточки."
+    assert provenance.prompt_sha256 == hashlib.sha256(expected_prompt.encode()).hexdigest()
+    assert provenance.attempts == 2
+    assert provenance.title == "Второй вариант"
+    assert provenance.topic_text == "Тема про логику"
+    assert [entry["check_id"] for entry in provenance.check_results] == ["jade", "logic"]
+    meta = json.loads(
+        (_run_dir(tmp_path) / "text" / f"{Path(_FILE).stem}.meta.json").read_text(encoding="utf-8")
+    )
+    assert meta["check_results"][0]["check_id"] == "jade"
+    assert meta["check_results"][0]["model"] == "jade-model"
+    assert meta["check_results"][1]["model"] == "judge-model"
+    assert meta["rubric_sha256"] == provenance.rubric_sha256
+    assert meta["title"] == "Второй вариант"
+
+
+def test_write_text_zero_checks_accepts_without_judge(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    _seed_card(tmp_path, checks=())
+    records: list[TextProvenance] = []
+
+    result = postprocess.write_text_result(
+        profile,
+        _item(None),
+        _run_dir(tmp_path),
+        _Writer([_card("Заголовок")]),
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+        judge_for=lambda model, effort: pytest.fail("no judge expected"),
+    )
+
+    assert isinstance(result.verdict, type(None))
+    assert result.attempts == 1
+    assert records[0].judge_model is None
+    assert records[0].rubric_sha256 is None
+    assert records[0].check_results == ()
+    assert records[0].verdict_score is None
+
+
+def test_write_text_ignores_legacy_gate_and_empty_checks_accept(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    _seed_card(tmp_path, checks=())
+
+    def gate(overlay: object) -> object:
+        del overlay
+        raise AssertionError("legacy gate must not run on DB checks")
+
+    postprocess.write_text_result(
+        profile,
+        _item(None),
+        _run_dir(tmp_path),
+        _Writer([_card("Заголовок")]),
+        gate,  # type: ignore[arg-type]
+        random.Random(1),
+        settings=_settings(),
+    )
+    assert _text_path(_run_dir(tmp_path)).is_file()
+
+
+def test_write_text_judge_error_is_feedback_and_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    _seed_card(tmp_path, checks=(_check(),))
+    writer = _Writer([_card("Первый"), _card("Второй")])
+    judge = _JudgeWriter([TextError("судья лёг"), _judge_json({"hook": 9})])
+    monkeypatch.setattr(postprocess.texts.time, "sleep", lambda seconds: None)
+    records: list[TextProvenance] = []
+
+    result = postprocess.write_text_result(
+        profile,
+        _item(None),
+        _run_dir(tmp_path),
+        writer,
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+        judge_for=lambda model, effort: judge,
+    )
+
+    assert result.attempts == 2
+    assert writer.prompts[1][1].startswith("судья недоступен:")
+    assert "судья лёг" in writer.prompts[1][1]
+    assert records[0].attempts == 2
+    assert len(records[0].check_results) == 1
+
+
+def test_write_text_four_check_failures_raise_and_do_not_touch_cursor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    profile_id = _seed_card(tmp_path, checks=(_check(),))
+    writer = _Writer([_card(f"Вариант {index}") for index in range(4)])
+    failing = _judge_json({"hook": 1}, {"hook": "слабо"})
+    judge = _JudgeWriter([failing] * 4)
+    monkeypatch.setattr(postprocess.texts.time, "sleep", lambda seconds: None)
+    run_dir = _run_dir(tmp_path)
+
+    with pytest.raises(TextError, match="jade 10/100"):
+        postprocess.write_text_result(
+            profile,
+            _item(None),
+            run_dir,
+            writer,
+            None,
+            random.Random(1),
+            settings=_settings(),
+            judge_for=lambda model, effort: judge,
+        )
+
+    assert writer.calls == 4
+    assert not _text_path(run_dir).exists()
+    assert not (run_dir.parent / "text_rotation.json").exists()
+    with _db(tmp_path) as connection:
+        titles = recent_titles(connection, profile_id)
+        assert titles == []
+        assert load_text(connection, _RUN_ID, _PROFILE, _FILE) is None
+
+
+def test_title_anti_repeat_checks_db_and_current_run(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    profile_id = _seed_card(tmp_path)
+    with _db(tmp_path) as connection:
+        record_title(connection, profile_id, "Старый заголовок", "import")
+    writer = _Writer(
+        [
+            _card("Старый заголовок"),
+            _card("Заголовок один"),
+            _card("Заголовок один"),
+            _card("Заголовок два"),
+        ]
+    )
+    run_dir = _run_dir(tmp_path)
+    records: list[TextProvenance] = []
+    first = postprocess.write_text_result(
+        profile,
+        _item(None),
+        run_dir,
+        writer,
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+    )
+    second_item = replace(_item(None), file=_FILE2)
+    second = postprocess.write_text_result(
+        profile,
+        second_item,
+        run_dir,
+        writer,
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+    )
+
+    assert first.card_id == "main"
+    assert first.overlay.blocks[0].lines == ("Заголовок один",)
+    assert first.attempts == 2
+    assert second.overlay.blocks[0].lines == ("Заголовок два",)
+    assert second.attempts == 2
+    assert [record.title for record in records] == ["Заголовок один", "Заголовок два"]
+    with _db(tmp_path) as connection:
+        titles = recent_titles(connection, profile_id)
+    assert titles == ["Заголовок два", "Заголовок один", "Старый заголовок"]
+
+
+def test_title_anti_repeat_exhaustion_raises_and_saves_nothing(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    profile_id = _seed_card(tmp_path)
+    with _db(tmp_path) as connection:
+        record_title(connection, profile_id, "Повтор", "import")
+    writer = _Writer([_card("Повтор")] * 3)
+    run_dir = _run_dir(tmp_path)
+
+    with pytest.raises(TextError, match="повторяется после 3 попыток"):
+        postprocess.write_text_result(
+            profile,
+            _item(None),
+            run_dir,
+            writer,
+            None,
+            random.Random(1),
+            settings=_settings(),
+        )
+
+    assert writer.calls == 3
+    assert not _text_path(run_dir).exists()
+    assert not (run_dir.parent / "text_rotation.json").exists()
+    with _db(tmp_path) as connection:
+        assert recent_titles(connection, profile_id) == ["Повтор"]
+        assert load_text(connection, _RUN_ID, _PROFILE, _FILE) is None
+
+
+def test_title_anti_repeat_sums_attempts_across_check_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    profile_id = _seed_card(tmp_path, checks=(_check(),))
+    with _db(tmp_path) as connection:
+        record_title(connection, profile_id, "Повтор", "import")
+    writer = _Writer([_card("Вариант"), _card("Повтор"), _card("Новый")])
+    judge = _JudgeWriter(
+        [
+            _judge_json({"hook": 1}, {"hook": "слабо"}),
+            _judge_json({"hook": 9}),
+            _judge_json({"hook": 9}),
+        ]
+    )
+    monkeypatch.setattr(postprocess.texts.time, "sleep", lambda seconds: None)
+    records: list[TextProvenance] = []
+
+    postprocess.write_text_result(
+        profile,
+        _item(None),
+        _run_dir(tmp_path),
+        writer,
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+        judge_for=lambda model, effort: judge,
+    )
+
+    assert writer.calls == 3
+    assert records[0].attempts == 3
+    assert records[0].title == "Новый"
+
+
+def test_inextractable_title_skips_anti_repeat(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    profile_id = _seed_card(tmp_path)
+    records: list[TextProvenance] = []
+
+    result = postprocess.write_text_result(
+        profile,
+        _item(None),
+        _run_dir(tmp_path),
+        _Writer([_card("!!!!!!")]),
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+    )
+
+    assert result.overlay.blocks[0].lines == ("!!!!!!",)
+    assert records[0].title == "!!!!!!"
+    with _db(tmp_path) as connection:
+        assert recent_titles(connection, profile_id) == []
+
+
+def test_write_text_provenance_uses_latest_prompt_version_and_db_rubric(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    profile_id = _seed_card(tmp_path, checks=(_check(prompt="Первый вариант рубрики."),))
+    with _db(tmp_path) as connection:
+        upsert_prompt(
+            connection,
+            profile_id,
+            "text",
+            "main",
+            "Обновлённый текст карточки.",
+            position=0,
+        )
+        upsert_prompt(
+            connection,
+            profile_id,
+            "text",
+            "main",
+            "Обновлённый текст карточки.",
+            position=0,
+        )
+        upsert_check(
+            connection,
+            profile_id,
+            _check(prompt="Второй вариант рубрики."),
+            position=0,
+        )
+    records: list[TextProvenance] = []
+    judge = _JudgeWriter([_judge_json({"hook": 9})])
+
+    postprocess.write_text_result(
+        profile,
+        _item(None),
+        _run_dir(tmp_path),
+        _Writer([_card("Заголовок")]),
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+        judge_for=lambda model, effort: judge,
+    )
+
+    assert records[0].prompt_version == 2
+    assert (
+        records[0].prompt_sha256
+        == hashlib.sha256("Обновлённый текст карточки.".encode()).hexdigest()
+    )
+    assert (
+        records[0].rubric_sha256 == hashlib.sha256("Второй вариант рубрики.".encode()).hexdigest()
+    )
+
+
+def test_write_text_raises_when_the_model_keeps_failing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _Broken:
+        def write(self, system_prompt: str, user_prompt: str = DEFAULT_USER_MESSAGE) -> str:
+            del system_prompt, user_prompt
+            raise TextError("модель недоступна")
+
+    profile = fixture_profile(tmp_path / "profiles")
+    _seed_card(tmp_path)
+    monkeypatch.setattr(postprocess.texts.time, "sleep", lambda seconds: None)
+
+    with pytest.raises(TextError, match="модель недоступна"):
+        postprocess.write_text(
+            profile,
+            _item(_source(tmp_path)),
+            _run_dir(tmp_path),
+            _Broken(),
+            None,
+            random.Random(1),
+        )
+
+
+def test_write_text_saves_the_card_from_the_database(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    _seed_card(tmp_path)
+    writer = _Writer()
+
+    path = postprocess.write_text(
+        profile, _item(_source(tmp_path)), _run_dir(tmp_path), writer, None, random.Random(1)
+    )
+
+    assert path == _text_path(_run_dir(tmp_path))
+    assert path.is_file()
     assert writer.calls == 1
+    assert writer.prompts[0][0] == "Сгенерируй текст карточки."
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert len(payload["blocks"]) == 2
+
+
+def test_write_text_reuses_a_saved_card(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    run_dir = _run_dir(tmp_path)
+    path = _text_path(run_dir)
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps({"blocks": [{"lines": ["Текст"]}, {"lines": ["напиши мне"]}]}),
+        encoding="utf-8",
+    )
+
+    result = postprocess.write_text(
+        profile, _item(_source(tmp_path)), run_dir, _ForbiddenWriter(), None, random.Random(1)
+    )
+
+    assert result == path
+
+
+def test_write_text_result_reuses_a_saved_card_without_recording(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    run_dir = _run_dir(tmp_path)
+    path = _text_path(run_dir)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"blocks": [{"lines": ["Текст"]}]}), encoding="utf-8")
+    records: list[TextProvenance] = []
+
+    result = postprocess.write_text_result(
+        profile,
+        _item(_source(tmp_path)),
+        run_dir,
+        _ForbiddenWriter(),
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+    )
+
+    assert result.path == path
+    assert result.attempts == 0
+    assert records == []
+    assert not path.with_name(f"{path.stem}.meta.json").exists()
+
+
+def test_sidecar_error_keeps_the_card_and_records_provenance(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    _seed_card(tmp_path)
+    run_dir = _run_dir(tmp_path)
+    meta_path = run_dir / "text" / f"{Path(_FILE).stem}.meta.json"
+    meta_path.mkdir(parents=True)
+    records: list[TextProvenance] = []
+
+    result = postprocess.write_text_result(
+        profile,
+        _item(_source(tmp_path)),
+        run_dir,
+        _Writer([_card("Заголовок")]),
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+    )
+
+    assert result.path.is_file()
+    assert len(records) == 1
+
+
+def test_write_text_result_sidecar_has_new_provenance_fields(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    _seed_card(
+        tmp_path,
+        cards=(("topic", "Тема: {{topic}}."),),
+        topics=("Тема",),
+        checks=(_check(),),
+    )
+    judge = _JudgeWriter([_judge_json({"hook": 9})])
+    records: list[TextProvenance] = []
+
+    result = postprocess.write_text_result(
+        profile,
+        _item(_source(tmp_path)),
+        _run_dir(tmp_path),
+        _Writer([_card("Заголовок")]),
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+        judge_for=lambda model, effort: judge,
+    )
+
+    meta = json.loads(
+        (_run_dir(tmp_path) / "text" / f"{Path(_FILE).stem}.meta.json").read_text(encoding="utf-8")
+    )
+    assert result.verdict is not None
+    assert isinstance(result.verdict, TextCheckVerdict)
+    assert meta == json.loads(json.dumps(asdict(records[0]), ensure_ascii=False))
+    assert meta["title"] == "Заголовок"
+    assert meta["topic_text"] == "Тема"
+    assert meta["topic_id"] is not None
+    assert meta["prompt_card_id"] == "topic"
+    assert meta["prompt_version"] == 1
+    assert meta["check_results"][0]["check_id"] == "jade"
 
 
 def test_make_assembly_handler_sends_a_video_to_assemble_video(
@@ -427,330 +1159,10 @@ def test_make_assembly_handler_rejects_an_unknown_content_type() -> None:
         handler(object(), SimpleNamespace(type="audio", file="a.mp3"), Path("/tmp/run"))
 
 
-def test_write_text_saves_the_card(tmp_path: Path) -> None:
-    profile = fixture_profile(tmp_path / "profiles")
-    writer = _Writer()
-
-    path = postprocess.write_text(
-        profile, _item(_source(tmp_path)), _run_dir(tmp_path), writer, None, random.Random(1)
-    )
-
-    assert path == _text_path(_run_dir(tmp_path))
-    assert path.is_file()
-    assert writer.calls == 1
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    assert len(payload["blocks"]) == 2
-
-
-def test_write_text_reuses_a_saved_card(tmp_path: Path) -> None:
-    profile = fixture_profile(tmp_path / "profiles")
-    run_dir = _run_dir(tmp_path)
-    path = _text_path(run_dir)
-    path.parent.mkdir(parents=True)
-    path.write_text(
-        json.dumps({"blocks": [{"lines": ["Текст"]}, {"lines": ["напиши мне"]}]}),
-        encoding="utf-8",
-    )
-
-    result = postprocess.write_text(
-        profile, _item(_source(tmp_path)), run_dir, _ForbiddenWriter(), None, random.Random(1)
-    )
-
-    assert result == path
-
-
-def test_write_text_result_writes_a_meta_sidecar_with_verdict_and_hashes(
-    tmp_path: Path,
-) -> None:
-    profile = fixture_profile(tmp_path / "profiles")
-    run_dir = _run_dir(tmp_path)
-    verdict = _verdict(True, score=91)
-    records: list[TextProvenance] = []
-
-    result = postprocess.write_text_result(
-        profile,
-        _item(_source(tmp_path)),
-        run_dir,
-        _Writer(),
-        lambda _: verdict,
-        random.Random(1),
-        settings=_settings(),
-        record=records.append,
-    )
-
-    card_path = _text_path(run_dir)
-    meta_path = card_path.with_name(f"{card_path.stem}.meta.json")
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-
-    assert result.path == card_path
-    assert result.attempts == 1
-    assert result.verdict is verdict
-    assert json.loads(card_path.read_text(encoding="utf-8"))["blocks"]
-    assert len(records) == 1
-    assert meta["writer_model"] == "writer-model"
-    assert meta["judge_model"] == "judge-model"
-    assert meta["verdict_score"] == 91
-    assert meta["verdict_scores"] == dict.fromkeys(CRITERIA, 10)
-    assert meta["verdict_failed"] == []
-    assert meta["attempts"] == 1
-    assert meta["prompt_sha256"] == hashlib.sha256(text_prompt(profile).encode("utf-8")).hexdigest()
-    assert meta["rubric_sha256"] == hashlib.sha256(rubric_text(profile).encode("utf-8")).hexdigest()
-    assert meta["text_json"] == card_path.read_text(encoding="utf-8")
-
-
-def test_write_text_result_without_jade_stores_null_judge_fields(tmp_path: Path) -> None:
-    profile = fixture_profile(tmp_path / "profiles")
-    records: list[TextProvenance] = []
-
-    postprocess.write_text_result(
-        profile,
-        _item(_source(tmp_path)),
-        _run_dir(tmp_path),
-        _Writer(),
-        None,
-        random.Random(1),
-        settings=_settings(),
-        record=records.append,
-    )
-
-    assert len(records) == 1
-    provenance = records[0]
-    assert provenance.judge_model is None
-    assert provenance.rubric_sha256 is None
-    assert provenance.verdict_score is None
-    assert provenance.verdict_scores == {}
-    assert provenance.verdict_reasons == {}
-    assert provenance.verdict_failed == ()
-    assert provenance.attempts == 1
-
-
-def test_write_text_result_reuses_a_saved_card_without_recording(tmp_path: Path) -> None:
-    profile = fixture_profile(tmp_path / "profiles")
-    run_dir = _run_dir(tmp_path)
-    path = _text_path(run_dir)
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"blocks": [{"lines": ["Текст"]}]}), encoding="utf-8")
-    records: list[TextProvenance] = []
-
-    result = postprocess.write_text_result(
-        profile,
-        _item(_source(tmp_path)),
-        run_dir,
-        _ForbiddenWriter(),
-        None,
-        random.Random(1),
-        settings=_settings(),
-        record=records.append,
-    )
-
-    assert result.path == path
-    assert result.attempts == 0
-    assert records == []
-    assert not path.with_name(f"{path.stem}.meta.json").exists()
-
-
-def test_sidecar_error_keeps_the_card_and_records_provenance(tmp_path: Path) -> None:
-    profile = fixture_profile(tmp_path / "profiles")
-    run_dir = _run_dir(tmp_path)
-    meta_path = run_dir / "text" / f"{Path(_FILE).stem}.meta.json"
-    meta_path.mkdir(parents=True)
-    records: list[TextProvenance] = []
-
-    result = postprocess.write_text_result(
-        profile,
-        _item(_source(tmp_path)),
-        run_dir,
-        _Writer(),
-        None,
-        random.Random(1),
-        settings=_settings(),
-        record=records.append,
-    )
-
-    assert result.path.is_file()
-    assert len(records) == 1
-
-
-def test_prompt_and_rubric_hashes_follow_the_source_text(tmp_path: Path) -> None:
-    profile = fixture_profile(tmp_path / "profiles")
-    first: list[TextProvenance] = []
-    second: list[TextProvenance] = []
-    rubric_a = replace(profile, jade=JadeSettings(rubric="Первая рубрика"))
-    rubric_b = replace(profile, jade=JadeSettings(rubric="Вторая рубрика"))
-
-    postprocess.write_text_result(
-        profile,
-        _item(_source(tmp_path)),
-        _run_dir(tmp_path),
-        _Writer(),
-        lambda _: _verdict(True),
-        random.Random(1),
-        settings=_settings(),
-        record=first.append,
-    )
-    (profile.dir / "text_prompt.txt").write_text("Другой текст карточки.", encoding="utf-8")
-    second_run = tmp_path / "generated" / "second"
-    postprocess.write_text_result(
-        profile,
-        _item(_source(tmp_path)),
-        second_run,
-        _Writer(),
-        lambda _: _verdict(True),
-        random.Random(1),
-        settings=_settings(),
-        record=second.append,
-    )
-
-    assert first[0].prompt_sha256 != second[0].prompt_sha256
-
-    rubrics: list[TextProvenance] = []
-    for index, candidate in enumerate((rubric_a, rubric_b)):
-        postprocess.write_text_result(
-            candidate,
-            _item(_source(tmp_path)),
-            tmp_path / "generated" / f"rubric-{index}",
-            _Writer(),
-            lambda _: _verdict(True),
-            random.Random(1),
-            settings=_settings(),
-            record=rubrics.append,
-        )
-
-    assert rubrics[0].rubric_sha256 != rubrics[1].rubric_sha256
-
-
-def test_script_title_collision_sums_writer_calls_and_keeps_the_last_verdict(
-    tmp_path: Path,
-) -> None:
-    make_profile(
-        tmp_path / "profiles",
-        method="programmatic",
-        pipeline=["generation", "text", "assembly"],
-        production=[{"producer": "script", "type": "video", "qa": ["clef"]}],
-    )
-    profile = load_profile("dating/profile_2", tmp_path / "profiles")
-    run_dir = _run_dir(tmp_path)
-    writer = _Writer(
-        [
-            "<result><block>ПЕРВЫЙ</block><block>раз</block></result>",
-            "<result><block>ПЕРВЫЙ</block><block>два</block></result>",
-            "<result><block>ВТОРОЙ</block><block>три</block></result>",
-        ]
-    )
-    accepted = _verdict(True)
-    first = replace(_item(None), producer="script")
-    second = replace(_item(None), file=_FILE2, producer="script", look_id="c02")
-
-    first_result = postprocess.write_text_result(
-        profile,
-        first,
-        run_dir,
-        writer,
-        lambda _: accepted,
-        random.Random(1),
-        settings=_settings(),
-    )
-    second_result = postprocess.write_text_result(
-        profile,
-        second,
-        run_dir,
-        writer,
-        lambda _: accepted,
-        random.Random(1),
-        settings=_settings(),
-    )
-
-    assert first_result.attempts == 1
-    assert second_result.attempts == 2
-    assert second_result.verdict is accepted
-    assert second_result.overlay.blocks[0].lines == ("ВТОРОЙ",)
-
-
-def test_write_text_asks_again_when_a_script_title_repeats(tmp_path: Path) -> None:
-    make_profile(
-        tmp_path / "profiles",
-        method="programmatic",
-        pipeline=["generation", "text", "assembly"],
-        production=[{"producer": "script", "type": "video", "qa": ["clef"]}],
-    )
-    profile = load_profile("dating/profile_2", tmp_path / "profiles")
-    run_dir = _run_dir(tmp_path)
-    writer = _Writer(
-        [
-            "<result><block>ПЕРВЫЙ</block><block>раз</block></result>",
-            "<result><block>ПЕРВЫЙ</block><block>два</block></result>",
-            "<result><block>ВТОРОЙ</block><block>три</block></result>",
-        ]
-    )
-    first = replace(_item(None), producer="script")
-    second = replace(_item(None), file=_FILE2, producer="script", look_id="c02")
-
-    postprocess.write_text(profile, first, run_dir, writer, None, random.Random(1))
-    postprocess.write_text(profile, second, run_dir, writer, None, random.Random(1))
-
-    assert writer.calls == 3
-    titles = {
-        json.loads(path.read_text(encoding="utf-8"))["blocks"][0]["lines"][0]
-        for path in (run_dir / "text").glob("*.json")
-    }
-    assert titles == {"ПЕРВЫЙ", "ВТОРОЙ"}
-
-
-def test_write_text_passes_the_jade_gate_and_rewrites_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    profile = fixture_profile(tmp_path / "profiles")
-    writer = _Writer()
-    verdicts = iter([_verdict(False, score=40), _verdict(True)])
-    calls: list[bool] = []
-
-    def gate(overlay: object) -> JadeVerdict:
-        del overlay
-        verdict = next(verdicts)
-        calls.append(verdict.passed)
-        return verdict
-
-    monkeypatch.setattr(postprocess.texts.time, "sleep", lambda seconds: None)
-
-    path = postprocess.write_text(
-        profile, _item(_source(tmp_path)), _run_dir(tmp_path), writer, gate, random.Random(1)
-    )
-
-    assert path.is_file()
-    assert writer.calls == 2
-    assert calls == [False, True]
-
-
-def test_write_text_raises_when_the_model_keeps_failing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from content_factory.exceptions.generator import TextError
-
-    class _Broken:
-        def write(self, system_prompt: str, user_prompt: str = DEFAULT_USER_MESSAGE) -> str:
-            del system_prompt, user_prompt
-            raise TextError("модель недоступна")
-
-    profile = fixture_profile(tmp_path / "profiles")
-    monkeypatch.setattr(postprocess.texts.time, "sleep", lambda seconds: None)
-
-    with pytest.raises(TextError, match="модель недоступна"):
-        postprocess.write_text(
-            profile,
-            _item(_source(tmp_path)),
-            _run_dir(tmp_path),
-            _Broken(),
-            None,
-            random.Random(1),
-        )
-
-
 def test_assemble_mixes_checks_and_publishes(tmp_path: Path, monkeypatch) -> None:
     profile = fixture_profile(tmp_path / "profiles")
     run_dir = _run_dir(tmp_path)
-    postprocess.write_text(
-        profile, _item(_source(tmp_path)), run_dir, _Writer(), None, random.Random(1)
-    )
+    _text_write(profile, _item(_source(tmp_path)), run_dir)
     audios: list[Path | None] = []
     mixes = _patch_media(monkeypatch, audios)
 
@@ -769,9 +1181,7 @@ def test_assemble_mixes_checks_and_publishes(tmp_path: Path, monkeypatch) -> Non
 def test_assemble_reuses_a_valid_final_without_mixing(tmp_path: Path, monkeypatch) -> None:
     profile = fixture_profile(tmp_path / "profiles")
     run_dir = _run_dir(tmp_path)
-    postprocess.write_text(
-        profile, _item(_source(tmp_path)), run_dir, _Writer(), None, random.Random(1)
-    )
+    _text_write(profile, _item(_source(tmp_path)), run_dir)
     final = run_dir / "final" / _FILE
     final.parent.mkdir(parents=True)
     final.write_bytes(b"ready")
@@ -807,9 +1217,7 @@ def test_assemble_reuses_a_valid_final_without_mixing(tmp_path: Path, monkeypatc
 def test_assemble_remakes_an_invalid_final(tmp_path: Path, monkeypatch) -> None:
     profile = fixture_profile(tmp_path / "profiles")
     run_dir = _run_dir(tmp_path)
-    postprocess.write_text(
-        profile, _item(_source(tmp_path)), run_dir, _Writer(), None, random.Random(1)
-    )
+    _text_write(profile, _item(_source(tmp_path)), run_dir)
     final = run_dir / "final" / _FILE
     final.parent.mkdir(parents=True)
     final.write_bytes(b"broken")
@@ -845,9 +1253,7 @@ def test_assemble_remakes_an_invalid_final(tmp_path: Path, monkeypatch) -> None:
 def test_assemble_rejects_a_final_that_fails_qa(tmp_path: Path, monkeypatch) -> None:
     profile = fixture_profile(tmp_path / "profiles")
     run_dir = _run_dir(tmp_path)
-    postprocess.write_text(
-        profile, _item(_source(tmp_path)), run_dir, _Writer(), None, random.Random(1)
-    )
+    _text_write(profile, _item(_source(tmp_path)), run_dir)
 
     def mix(profile: object, card: object, source: Path, output: Path, audio: Path | None) -> None:
         del profile, card, source, audio
@@ -948,7 +1354,7 @@ def test_assemble_photo_publishes_the_pair_and_reuses_the_final(
     profile = _photo_profile(tmp_path)
     run_dir = _run_dir(tmp_path)
     item = _photo_item(_photo_source(tmp_path))
-    postprocess.write_text(profile, item, run_dir, _Writer(), None, random.Random(1))
+    _text_write(profile, item, run_dir)
     _patch_font(monkeypatch)
 
     final = postprocess.assemble_photo(profile, item, run_dir, tmp_path)
@@ -980,7 +1386,7 @@ def test_assemble_photo_draws_the_profile_canvas_without_a_source(
     profile = _photo_profile(tmp_path)
     run_dir = _run_dir(tmp_path)
     item = _photo_item(None)
-    postprocess.write_text(profile, item, run_dir, _Writer(), None, random.Random(1))
+    _text_write(profile, item, run_dir)
     _patch_font(monkeypatch)
 
     final = postprocess.assemble_photo(profile, item, run_dir, tmp_path)
@@ -993,7 +1399,7 @@ def test_assemble_photo_reports_a_missing_recorded_source(tmp_path: Path) -> Non
     profile = _photo_profile(tmp_path)
     run_dir = _run_dir(tmp_path)
     item = _photo_item(tmp_path / "source" / "gone.jpg")
-    postprocess.write_text(profile, item, run_dir, _Writer(), None, random.Random(1))
+    _text_write(profile, item, run_dir)
 
     with pytest.raises(postprocess.MissingSource, match="исходник не найден"):
         postprocess.assemble_photo(profile, item, run_dir, tmp_path)
@@ -1017,7 +1423,7 @@ def test_assemble_photo_redraws_a_final_when_the_pair_does_not_match_the_text(
         )
     _patch_font(monkeypatch)
 
-    postprocess.write_text(profile, item, run_dir, _Writer(), None, random.Random(1))
+    _text_write(profile, item, run_dir)
     postprocess.assemble_photo(profile, item, run_dir, tmp_path)
 
     assert final.read_bytes() != old
@@ -1049,7 +1455,7 @@ def test_assemble_video_uses_the_video_layer_of_a_script_profile(
     profile = load_profile("dating/profile_2", tmp_path / "profiles")
     run_dir = _run_dir(tmp_path)
     item = _item(_source(tmp_path))
-    postprocess.write_text(profile, item, run_dir, _Writer(), None, random.Random(1))
+    _text_write(profile, item, run_dir)
     _patch_media(monkeypatch, [])
 
     final = postprocess.assemble_video(profile, item, run_dir, random.Random(1), tmp_path)
@@ -1145,7 +1551,7 @@ def test_assemble_video_publishes_uniq_metadata_of_its_claim(
 
     item = replace(_item(source), producer="uniq")
     run_dir = _run_dir(tmp_path)
-    postprocess.write_text(profile, item, run_dir, _Writer(), None, random.Random(1))
+    _text_write(profile, item, run_dir)
     _patch_media(monkeypatch, [])
 
     final = postprocess.assemble_video(profile, item, run_dir, random.Random(1), tmp_path)

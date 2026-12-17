@@ -21,13 +21,14 @@ if TYPE_CHECKING:
 _COLUMNS = (
     "run_id, profile, file, stock_stem, text_json, writer_model, judge_model, "
     "prompt_sha256, rubric_sha256, verdict_score, verdict_scores, "
-    "verdict_reasons, verdict_failed, attempts, created_at"
+    "verdict_reasons, verdict_failed, attempts, created_at, title, topic_id, "
+    "topic_text, prompt_card_id, prompt_version, check_results"
 )
 
 _REPORT_SELECT = """
 SELECT
     texts.stock_stem,
-    titles.title,
+    COALESCE(titles.title, texts.title) AS title,
     texts.verdict_score,
     texts.verdict_scores,
     texts.verdict_failed,
@@ -53,8 +54,9 @@ _INSERT = """
 INSERT INTO generator_texts (
     run_id, profile, file, stock_stem, text_json, writer_model, judge_model,
     prompt_sha256, rubric_sha256, verdict_score, verdict_scores,
-    verdict_reasons, verdict_failed, attempts, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    verdict_reasons, verdict_failed, attempts, created_at, title, topic_id,
+    topic_text, prompt_card_id, prompt_version, check_results
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (run_id, profile, file) DO NOTHING
 """
 
@@ -163,6 +165,14 @@ def _params(provenance: TextProvenance) -> tuple[object, ...]:
         _dump(list(provenance.verdict_failed)) if judge_enabled else None,
         provenance.attempts,
         provenance.created_at,
+        provenance.title,
+        provenance.topic_id,
+        provenance.topic_text,
+        provenance.prompt_card_id,
+        provenance.prompt_version,
+        _dump([dict(item) for item in provenance.check_results])
+        if provenance.check_results
+        else None,
     )
 
 
@@ -184,6 +194,12 @@ def _row(row: Row) -> TextProvenance:
         verdict_failed=_str_tuple(row["verdict_failed"]),
         attempts=int(row["attempts"]),
         created_at=str(row["created_at"]),
+        title=_optional_str(row["title"]),
+        topic_id=_optional_int(row["topic_id"]),
+        topic_text=_optional_str(row["topic_text"]),
+        prompt_card_id=_optional_str(row["prompt_card_id"]),
+        prompt_version=_optional_int(row["prompt_version"]),
+        check_results=_check_results(row["check_results"]),
     )
 
 
@@ -234,6 +250,14 @@ def _str_tuple(raw: object) -> tuple[str, ...]:
     if not isinstance(payload, list):
         return ()
     return tuple(str(value) for value in payload)
+
+
+def _check_results(raw: object) -> tuple[dict[str, object], ...]:
+    """Parse stored JSON check verdicts; broken or empty values yield ``()``."""
+    payload = _json(raw)
+    if not isinstance(payload, list):
+        return ()
+    return tuple(dict(item) for item in payload if isinstance(item, dict))
 
 
 def _json(raw: object) -> object:

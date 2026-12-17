@@ -60,12 +60,12 @@ def _patch_common(monkeypatch: pytest.MonkeyPatch, *, scheduled: bool) -> dict[s
     def make_handler(
         settings: Any,
         *,
+        connection: Any = None,
         record: Any = None,
-        require_gate: bool = False,
     ) -> str:
         del settings
         seen["record"] = record
-        seen["require_gate"] = require_gate
+        seen["handler_connection"] = connection
         return "text-handler"
 
     monkeypatch.setattr(text_module, "make_text_handler", make_handler)
@@ -98,7 +98,7 @@ def test_text_flow_runs_one_tick_and_returns_its_code(
     assert seen["kwargs"]["step"] is StepName.TEXT
     assert seen["kwargs"]["run_kind"] == _RUN_KIND
     assert seen["kwargs"]["producers"] == _PRODUCERS
-    assert seen["require_gate"] is True
+    assert seen["handler_connection"] is seen["connection"]
     assert seen["kwargs"]["data_dir"] == _Settings.data_dir
     assert seen["kwargs"]["output_dir"] == Path("/tmp/generated")
     assert seen["kwargs"]["scheduled"] is True

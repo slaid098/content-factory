@@ -22,7 +22,7 @@ from tests.unit.common.delivery_helpers import (
     touch_photo,
 )
 from tests.unit.common.profile_helpers import add_profile, add_profile_video
-from tests.unit.generator.helpers import make_profile
+from tests.unit.generator.helpers import make_profile, seed_text_profile
 
 from content_factory.config.settings import GeneratorSettings
 from content_factory.constants import ARCHIVE_DIR, CONTENT_DIR
@@ -1917,11 +1917,14 @@ def test_producer_photo_post_is_scanned_and_delivered_with_its_text(
     profile = load_profile("dating/profile_2", tmp_path / "profiles")
     run_dir = tmp_path / "generated" / "ru" / "dating_profile_2" / run_id
     item = SimpleNamespace(
+        run_id=run_id,
+        profile="dating/profile_2",
         file=artifacts[0].item,
         producer="card",
         type="photo",
         source_path=str(artifacts[0].path),
     )
+    seed_text_profile(tmp_path, "dating/profile_2")
     postprocess.write_text(profile, item, run_dir, _CardWriter(), None, random.Random(1))
     monkeypatch.setattr(
         postprocess.overlay,

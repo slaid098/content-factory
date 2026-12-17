@@ -78,8 +78,9 @@ def text_batch(
     одного item'а возвращает его в очередь и не останавливает остальные.
     Профиль в режиме ``manual`` пропускается расписанием, но обрабатывается
     ручным запуском. Потерянный исходник и сломанный профиль сразу переводят
-    item в ``failed``: повтор их не восстановит. Текст проходит судью Jade
-    всегда: карточка без принятого вердикта в сток не попадает.
+    item в ``failed``: повтор их не восстановит. Карточки, темы, проверки и
+    настройки писателя берутся из БД; карточка без принятого вердикта в сток
+    не попадает.
 
     Args:
         run_kind: Линия очереди: ``generation`` или ``uniq``.
@@ -110,8 +111,8 @@ def text_batch(
             uniq_output_dir=generator_settings.uniq_output_dir,
             handler=make_text_handler(
                 generator_settings,
+                connection=connection,
                 record=_recorder(connection),
-                require_gate=True,
             ),
         )
     finally:

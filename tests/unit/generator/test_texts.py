@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
+import random
 from pathlib import Path
 from typing import Any
 
 import pytest
 from tests.unit.generator.helpers import fixture_profile
 
-from content_factory.exceptions.generator import TextError
+from content_factory.exceptions.generator import ProfileError, TextError
 from content_factory.schemas.generator.jade import CRITERIA, JadeVerdict
+from content_factory.schemas.profiles.checks import ProfileCheck
 from content_factory.services.generator.texts import (
     TextOutcome,
     _Overlay,
@@ -301,3 +303,227 @@ def test_only_foreign_answers_exhaust_the_attempts(tmp_path: Path) -> None:
         generate_overlay(profile, writer, attempts=3, pause=0, sleep=lambda _: None)
 
     assert writer.calls == 3
+
+
+class _JudgeFactory:
+    """Fake judge factory with queued answers per model/effort call."""
+
+    def __init__(self, *answers: str | Exception) -> None:
+        self.answers = list(answers)
+        self.calls: list[tuple[str, str | None]] = []
+        self.user_prompts: list[str] = []
+
+    def __call__(self, model: str, effort: str | None) -> _FeedbackWriter:
+        self.calls.append((model, effort))
+        answer = self.answers.pop(0)
+
+        class _Judge:
+            def write(inner, system_prompt: str, user_prompt: str = "") -> str:
+                del system_prompt
+                self.user_prompts.append(user_prompt)
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+
+        return _Judge()  # type: ignore[return-value]
+
+
+def _check(
+    check_id: str = "jade",
+    *,
+    criteria: tuple[str, ...] = ("hook",),
+    floors: dict[str, int] | None = None,
+    pass_score: int = 80,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+    name: str | None = None,
+) -> ProfileCheck:
+    return ProfileCheck(
+        id=check_id,
+        kind="llm",
+        enabled=True,
+        stage="text",
+        prompt="РУБРИКА",
+        criteria=criteria,
+        floors=floors or {},
+        pass_score=pass_score,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        name=name,
+    )
+
+
+def _judge_answer(scores: dict[str, int], reasons: dict[str, str] | None = None) -> str:
+    return json.dumps(
+        {"scores": scores, "reasons": reasons or dict.fromkeys(scores, "ok")},
+        ensure_ascii=False,
+    )
+
+
+def test_empty_checks_accept_without_a_judge(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    writer = _FeedbackWriter(["<result><block>Текст карточки</block></result>"])
+
+    outcome = generate_outcome(
+        profile,
+        writer,
+        checks=(),
+        judge_for=lambda model, effort: pytest.fail("no judge expected"),
+        rng=random.Random(1),
+    )
+
+    assert outcome.overlay.blocks[0].lines == ("Текст карточки",)
+    assert outcome.verdict is None
+    assert outcome.check_verdicts == ()
+    assert outcome.attempts == 1
+
+
+def test_checks_failure_feedback_goes_to_writer_and_all_verdicts_are_returned(
+    tmp_path: Path,
+) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    writer = _FeedbackWriter(
+        [
+            "<result><block>Первый вариант</block></result>",
+            "<result><block>Второй вариант</block></result>",
+        ]
+    )
+    factory = _JudgeFactory(
+        _judge_answer({"hook": 9, "logic": 9}),
+        _judge_answer({"hook": 5, "logic": 5}, {"logic": "слабо"}),
+        _judge_answer({"hook": 9, "logic": 9}),
+        _judge_answer({"hook": 9, "logic": 9}),
+    )
+    checks = (
+        _check(
+            "jade",
+            criteria=("hook",),
+            floors={"hook": 6},
+            model="jade-model",
+            reasoning_effort="high",
+        ),
+        _check(
+            "logic",
+            criteria=("logic",),
+            floors={"logic": 6},
+            model="logic-model",
+            reasoning_effort="low",
+            name="Logic",
+        ),
+    )
+
+    outcome = generate_outcome(
+        profile,
+        writer,
+        checks=checks,
+        judge_for=factory,
+        default_model="default-judge",
+        default_effort="high",
+        rules="ПРАВИЛА КАРТОЧКИ",
+        attempts=2,
+        pause=0,
+        sleep=lambda _: None,
+        rng=random.Random(1),
+    )
+
+    assert outcome.attempts == 2
+    assert outcome.overlay.blocks[0].lines == ("Второй вариант",)
+    assert [verdict.check_id for verdict in outcome.check_verdicts] == ["jade", "logic"]
+    assert outcome.verdict is outcome.check_verdicts[0]
+    assert outcome.verdict.model == "jade-model"
+    assert factory.calls == [
+        ("jade-model", "high"),
+        ("logic-model", "low"),
+        ("jade-model", "high"),
+        ("logic-model", "low"),
+    ]
+    assert writer.user_prompts[0] == ""
+    assert "Logic" in writer.user_prompts[1]
+    assert "logic" in writer.user_prompts[1]
+
+
+def test_judge_text_error_is_feedback_and_retried(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    writer = _FeedbackWriter(
+        [
+            "<result><block>Первый вариант</block></result>",
+            "<result><block>Второй вариант</block></result>",
+        ]
+    )
+    factory = _JudgeFactory(
+        TextError("судья лёг"),
+        _judge_answer({"hook": 9}),
+    )
+
+    outcome = generate_outcome(
+        profile,
+        writer,
+        checks=(_check(),),
+        judge_for=factory,
+        default_model="default-judge",
+        default_effort="high",
+        attempts=2,
+        pause=0,
+        sleep=lambda _: None,
+    )
+
+    assert outcome.attempts == 2
+    assert outcome.overlay.blocks[0].lines == ("Второй вариант",)
+    assert writer.user_prompts[1].startswith("судья недоступен:")
+    assert "судья лёг" in writer.user_prompts[1]
+    assert outcome.verdict is not None and outcome.verdict.check_id == "jade"
+
+
+def test_four_failed_judgements_raise_text_error(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    writer = _FeedbackWriter(
+        [f"<result><block>Вариант {index}</block></result>" for index in range(4)]
+    )
+    failing = _judge_answer({"hook": 1})
+    factory = _JudgeFactory(failing, failing, failing, failing)
+
+    with pytest.raises(TextError, match="jade 10/100"):
+        generate_outcome(
+            profile,
+            writer,
+            checks=(_check(),),
+            judge_for=factory,
+            default_model="default-judge",
+            attempts=4,
+            pause=0,
+            sleep=lambda _: None,
+        )
+
+
+def test_default_judge_model_and_effort_apply_when_check_does_not_override(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    writer = _FeedbackWriter(["<result><block>Текст карточки</block></result>"])
+    factory = _JudgeFactory(_judge_answer({"hook": 9}))
+
+    generate_outcome(
+        profile,
+        writer,
+        checks=(_check(),),
+        judge_for=factory,
+        default_model="default-judge",
+        default_effort="high",
+        attempts=1,
+        pause=0,
+        sleep=lambda _: None,
+    )
+
+    assert factory.calls == [("default-judge", "high")]
+
+
+def test_broken_check_data_raises_profile_error(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    writer = _FeedbackWriter(["<result><block>Текст карточки</block></result>"])
+
+    with pytest.raises(ProfileError, match="criteria"):
+        generate_outcome(
+            profile,
+            writer,
+            checks=(_check(criteria=()),),
+            judge_for=_JudgeFactory(_judge_answer({"hook": 9})),
+            default_model="default-judge",
+        )
