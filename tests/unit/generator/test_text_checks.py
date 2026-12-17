@@ -370,6 +370,23 @@ def test_default_judge_model_from_settings_is_used_when_check_model_is_empty(
     assert result.verdicts[0].model == "judge-from-settings"
 
 
+def test_default_judge_model_is_read_from_env_without_default_model_argument(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GENERATOR_JUDGE_MODEL", "judge-from-env")
+    factory = _JudgeFactory(_answer({"hook": 9, "scene": 9}))
+
+    result = run_text_checks(
+        [_check(model=None)],
+        text="ТЕКСТ",
+        rules="ПРАВИЛА",
+        judge_for=factory,
+    )
+
+    assert factory.calls == [("judge-from-env", None)]
+    assert result.verdicts[0].model == "judge-from-env"
+
+
 def test_no_reasoning_effort_is_passed_when_check_and_default_are_empty() -> None:
     factory = _JudgeFactory(_answer({"hook": 9, "scene": 9}))
 

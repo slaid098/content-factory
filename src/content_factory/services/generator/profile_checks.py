@@ -20,7 +20,7 @@ from typing import Any
 
 import httpx
 
-from content_factory.config.settings import GeneratorSettings
+from content_factory.config.settings import GeneratorSettings, load_generator_settings
 from content_factory.exceptions.generator import (
     GeneratorError,
     ProfileError,
@@ -234,7 +234,7 @@ def _run_text_check(
 
 
 def _text_check_model(check: ProfileCheck, default_model: str | None) -> str:
-    """Resolve the check model, then *default_model*, then the built-in one."""
+    """Resolve the check model, then *default_model*, then the configured one."""
     raw: object = check.model
     if not isinstance(raw, str) or not raw.strip():
         raw = check.params.get("model")
@@ -242,7 +242,8 @@ def _text_check_model(check: ProfileCheck, default_model: str | None) -> str:
         return raw.strip()
     if isinstance(default_model, str) and default_model.strip():
         return default_model.strip()
-    return _DEFAULT_TEXT_JUDGE_MODEL
+    configured = load_generator_settings().judge_model.strip()
+    return configured or _DEFAULT_TEXT_JUDGE_MODEL
 
 
 def _text_check_effort(check: ProfileCheck, default_effort: str | None) -> str | None:
