@@ -48,8 +48,6 @@ from content_factory.schemas.steps.settings import (
     is_applicable,
 )
 from content_factory.services import production
-from content_factory.services.production import metadata as production_metadata
-from content_factory.services.production import qa as production_qa
 from content_factory.services.profiles.reports import latest_run
 from content_factory.utils.prompt_library import (
     qa_card_count,
@@ -407,8 +405,8 @@ def _layer_contract(
     """Resolve one recipe QA name into its contract id, name and stage."""
     canonical = {"mp4": "check_video", "image": "check_image"}.get(name, name)
     try:
-        resolved = production_qa.resolve(name)
-        contract = production_metadata.check_contract(
+        resolved = production.qa.resolve(name)
+        contract = production.metadata.check_contract(
             canonical,
             jade=jade,
             with_context=False,
@@ -441,6 +439,93 @@ def _check_block_for_stage(stage: str) -> PipelineBlock | None:
     }.get(stage)
 
 
+def _jade_threshold(jade: Any | None) -> int:
+    """Return the effective Jade pass score from its contract."""
+    try:
+        contract = production.metadata.check_contract(
+            "jade",
+            jade=jade,
+            with_context=False,
+        )
+    except ProfileError:
+        return PASS_SCORE
+    return contract.pass_score if contract.pass_score is not None else PASS_SCORE
+
+
+def _append_check(
+    seen: set[str],
+    short: list[str],
+    detail: list[str],
+    key: str,
+    short_name: str,
+    detail_name: str,
+) -> None:
+    """Append one check to both lists unless it is already present."""
+    if key in seen:
+        return
+    seen.add(key)
+    short.append(short_name)
+    detail.append(detail_name)
+
+
+def _append_layer_checks(
+    context: _CheckContext,
+    stage: str | None,
+    jade_detail: str,
+    seen: set[str],
+    short: list[str],
+    detail: list[str],
+) -> None:
+    """Append recipe QA checks of one stage; ``None`` accepts every stage."""
+    for qa_name in context.layer_qa:
+        resolved = _layer_contract(qa_name, context.jade)
+        if resolved is None or (stage is not None and resolved[2] != stage):
+            continue
+        canonical_id, contract_name, _resolved_stage = resolved
+        if canonical_id == "jade":
+            _append_check(seen, short, detail, "jade", "Jade", jade_detail)
+        else:
+            _append_check(
+                seen,
+                short,
+                detail,
+                canonical_id.lower(),
+                _short_contract_name(canonical_id, contract_name),
+                contract_name,
+            )
+
+
+def _append_declared_checks(
+    context: _CheckContext,
+    block: PipelineBlock,
+    seen: set[str],
+    short: list[str],
+    detail: list[str],
+) -> None:
+    """Append enabled declarative checks that belong to one pipeline block."""
+    for check in context.checks:
+        if _check_block_for_stage(check.stage) is block:
+            _append_check(seen, short, detail, f"decl:{check.id.lower()}", check.id, check.name)
+
+
+def _append_uniq_qc(
+    profile: ProfileInfo,
+    seen: set[str],
+    short: list[str],
+    detail: list[str],
+) -> None:
+    """Append the uniq QC engine contract when a uniq profile reaches QC."""
+    if profile.method is not ProductionMethod.UNIQUEIZATION or "uniq_qc" in seen:
+        return
+    try:
+        contract = production.metadata.check_contract("uniq_qc", with_context=False)
+    except ProfileError:
+        return
+    seen.add("uniq_qc")
+    short.extend((contract.id, contract.engine or "ffprobe"))
+    detail.append("uniq_qc (контракт, sha256, ffprobe, lease)")
+
+
 def _check_lines(
     profile: ProfileInfo,
     context: _CheckContext,
@@ -449,76 +534,26 @@ def _check_lines(
     short: list[str] = []
     detail: list[str] = []
     seen: set[str] = set()
-    try:
-        jade_pass_score = production_metadata.check_contract(
-            "jade",
-            jade=context.jade,
-            with_context=False,
-        ).pass_score
-    except ProfileError:
-        jade_pass_score = PASS_SCORE
-    jade_detail = f"Jade ≥ {jade_pass_score}"
-
-    def add(key: str, short_name: str, detail_name: str) -> None:
-        if key in seen:
-            return
-        seen.add(key)
-        short.append(short_name)
-        detail.append(detail_name)
-
-    def add_layers(predicate: Any) -> None:
-        for qa_name in context.layer_qa:
-            resolved = _layer_contract(qa_name, context.jade)
-            if resolved is None:
-                continue
-            canonical_id, contract_name, stage = resolved
-            if not predicate(stage):
-                continue
-            if canonical_id == "jade":
-                add("jade", "Jade", jade_detail)
-            else:
-                add(
-                    canonical_id.lower(),
-                    _short_contract_name(canonical_id, contract_name),
-                    contract_name,
-                )
-
-    def add_declared(block: PipelineBlock) -> None:
-        for check in context.checks:
-            if _check_block_for_stage(check.stage) is not block:
-                continue
-            add(f"decl:{check.id.lower()}", check.id, check.name)
-
+    jade_detail = f"Jade ≥ {_jade_threshold(context.jade)}"
     for block in profile.pipeline:
         if block is PipelineBlock.GENERATION:
-            if profile.profile_type is ProfileType.POSTS:
-                add_layers(lambda _stage: True)
-            else:
-                add_layers(lambda stage: stage == production_qa.QA_SOURCE)
-            add_declared(PipelineBlock.GENERATION)
+            stage = None if profile.profile_type is ProfileType.POSTS else production.QA_SOURCE
+            _append_layer_checks(context, stage, jade_detail, seen, short, detail)
         elif block is PipelineBlock.TEXT:
-            add("jade", "Jade", jade_detail)
-            add_declared(PipelineBlock.TEXT)
+            _append_check(seen, short, detail, "jade", "Jade", jade_detail)
         elif block is PipelineBlock.ASSEMBLY:
             if profile.method is not ProductionMethod.UNIQUEIZATION:
-                add_layers(lambda stage: stage == production_qa.QA_FINAL)
-            add_declared(PipelineBlock.ASSEMBLY)
+                _append_layer_checks(
+                    context,
+                    production.QA_FINAL,
+                    jade_detail,
+                    seen,
+                    short,
+                    detail,
+                )
         elif block is PipelineBlock.QC:
-            if profile.method is ProductionMethod.UNIQUEIZATION:
-                try:
-                    contract = production_metadata.check_contract(
-                        "uniq_qc",
-                        with_context=False,
-                    )
-                except ProfileError:
-                    contract = None
-                if contract is not None and "uniq_qc" not in seen:
-                    seen.add("uniq_qc")
-                    short.extend((contract.id, contract.engine or "ffprobe"))
-                    detail.append("uniq_qc (контракт, sha256, ffprobe, lease)")
-            add_declared(PipelineBlock.QC)
-        elif block is PipelineBlock.UNIQ:
-            add_declared(PipelineBlock.UNIQ)
+            _append_uniq_qc(profile, seen, short, detail)
+        _append_declared_checks(context, block, seen, short, detail)
     return short, detail
 
 
@@ -569,7 +604,7 @@ def _source_check_labels(context: _CheckContext) -> list[str]:
         if resolved is None:
             continue
         canonical_id, contract_name, stage = resolved
-        if stage != production_qa.QA_SOURCE:
+        if stage != production.qa.QA_SOURCE:
             continue
         label = _short_contract_name(canonical_id, contract_name)
         if label not in seen:
