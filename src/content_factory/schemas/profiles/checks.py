@@ -77,6 +77,7 @@ class ProfileCheck:
     floors: Mapping[str, int] = field(default_factory=dict)
     pass_score: int | None = None
     model: str | None = None
+    reasoning_effort: str | None = None
     frames: int | None = None
     attempts: int | None = None
     timeout_seconds: float | None = None
