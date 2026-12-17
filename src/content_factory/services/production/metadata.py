@@ -553,6 +553,20 @@ def register_check_metadata(
     return PipelineCheckContract.model_validate(entry)
 
 
+def check_block_for_stage(stage: str) -> PipelineBlock | None:
+    """Map a declarative check stage to the pipeline block that displays it."""
+    return {
+        "generation": PipelineBlock.GENERATION,
+        "source": PipelineBlock.GENERATION,
+        "text": PipelineBlock.TEXT,
+        "assembly": PipelineBlock.ASSEMBLY,
+        "final": PipelineBlock.ASSEMBLY,
+        "delivery": PipelineBlock.ASSEMBLY,
+        "uniq": PipelineBlock.UNIQ,
+        "qc": PipelineBlock.QC,
+    }.get(stage)
+
+
 def check_contract(
     check_id: str,
     *,
@@ -859,6 +873,7 @@ def settings_contract(
 __all__ = [
     "all_checks_metadata",
     "all_producers_metadata",
+    "check_block_for_stage",
     "check_contract",
     "deployment_view",
     "load_prefect_deployments",

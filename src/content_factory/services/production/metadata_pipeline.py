@@ -35,6 +35,7 @@ from content_factory.services.production.metadata import (
     _producer_dict,
     _source,
     _stage_schedule,
+    check_block_for_stage,
     check_contract,
     load_prefect_deployments,
 )
@@ -324,7 +325,7 @@ def _profile_stage_prompts(
     else:
         prompts = []
     for check in checks:
-        if _check_block_for_stage(check.stage) is block:
+        if check_block_for_stage(check.stage) is block:
             for link in _check_prompt_links(check):
                 if link not in prompts:
                     prompts.append(link)
@@ -393,21 +394,6 @@ def _profile_stage_thresholds(
     if block is PipelineBlock.TEXT:
         return {"max_attempts": check_contract("jade", jade=getattr(loaded, "jade", None)).attempts}
     return {}
-
-
-def _check_block_for_stage(stage: str) -> PipelineBlock | None:
-    """Map a declarative check stage to the pipeline block that displays it."""
-    mapping = {
-        "generation": PipelineBlock.GENERATION,
-        "source": PipelineBlock.GENERATION,
-        "text": PipelineBlock.TEXT,
-        "assembly": PipelineBlock.ASSEMBLY,
-        "final": PipelineBlock.ASSEMBLY,
-        "delivery": PipelineBlock.ASSEMBLY,
-        "uniq": PipelineBlock.UNIQ,
-        "qc": PipelineBlock.QC,
-    }
-    return mapping.get(stage)
 
 
 def _check_prompt_links(check: Any) -> list[str]:
@@ -611,7 +597,7 @@ def _profile_checks(
     elif block is PipelineBlock.QC:
         checks.append(check_contract("uniq_qc", with_context=False).model_dump(exclude_unset=True))
     for check in profile_checks:
-        if _check_block_for_stage(check.stage) is block:
+        if check_block_for_stage(check.stage) is block:
             checks.append(_profile_check_descriptor(check, loaded))
     return checks
 

@@ -422,20 +422,6 @@ def _short_contract_name(canonical_id: str, contract_name: str) -> str:
     return contract_name
 
 
-def _check_block_for_stage(stage: str) -> PipelineBlock | None:
-    """Map a declarative check stage to its pipeline block."""
-    return {
-        "generation": PipelineBlock.GENERATION,
-        "source": PipelineBlock.GENERATION,
-        "text": PipelineBlock.TEXT,
-        "assembly": PipelineBlock.ASSEMBLY,
-        "final": PipelineBlock.ASSEMBLY,
-        "delivery": PipelineBlock.ASSEMBLY,
-        "uniq": PipelineBlock.UNIQ,
-        "qc": PipelineBlock.QC,
-    }.get(stage)
-
-
 def _jade_threshold(jade: Any | None) -> int:
     """Return the effective Jade pass score from its contract."""
     try:
@@ -501,7 +487,7 @@ def _append_declared_checks(
 ) -> None:
     """Append enabled declarative checks that belong to one pipeline block."""
     for check in context.checks:
-        if _check_block_for_stage(check.stage) is block:
+        if production.metadata.check_block_for_stage(check.stage) is block:
             _append_check(seen, short, detail, check.id.lower(), check.id, check.name)
 
 
@@ -608,7 +594,7 @@ def _source_check_labels(context: _CheckContext) -> list[str]:
             seen.add(label)
             labels.append(label)
     for check in context.checks:
-        if _check_block_for_stage(check.stage) is not PipelineBlock.GENERATION:
+        if production.metadata.check_block_for_stage(check.stage) is not PipelineBlock.GENERATION:
             continue
         label = check.name or check.id
         if label not in seen:
