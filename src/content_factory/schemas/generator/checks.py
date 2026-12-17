@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from content_factory.schemas.generator.verdict import verdict_summary
+
 
 @dataclass(frozen=True, slots=True)
 class TextCheckVerdict:
@@ -38,9 +40,7 @@ class TextCheckVerdict:
 
     def summary(self) -> str:
         """Return a one-line verdict for logs and error messages."""
-        if self.passed:
-            return f"{self.label} {self.score}/100: принято"
-        return f"{self.label} {self.score}/100: отклонено ({', '.join(self.failed)})"
+        return verdict_summary(self.label, self.score, self.failed)
 
     def feedback(self) -> str:
         """Return the rewrite instruction of this failed check for the writer."""

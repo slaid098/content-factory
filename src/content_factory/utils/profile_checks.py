@@ -211,6 +211,37 @@ def _read_check_fields(
     directory: Path | None,
 ) -> dict[str, Any]:
     """Read and validate every payload field of one check entry."""
+    fields = _read_check_content(item, check_id, kind, stage, label, params, directory)
+    fields.update(
+        model=_check_model(item.get("model", params.get("model")), check_id, label),
+        reasoning_effort=_check_reasoning_effort(
+            item.get("reasoning_effort", params.get("reasoning_effort")),
+            check_id,
+            label,
+        ),
+        frames=_check_optional_int(item.get("frames"), check_id, label, "frames", 1, 48),
+        attempts=_check_optional_int(item.get("attempts"), check_id, label, "attempts", 1, 10),
+        timeout_seconds=_check_optional_timeout(
+            item.get("timeout_seconds", item.get("timeout")),
+            check_id,
+            label,
+        ),
+        name=_optional_check_text(item.get("name"), check_id, label, "name"),
+        description=_optional_check_text(item.get("description"), check_id, label, "description"),
+    )
+    return fields
+
+
+def _read_check_content(
+    item: Mapping[str, object],
+    check_id: str,
+    kind: str,
+    stage: str,
+    label: str,
+    params: Mapping[str, object],
+    directory: Path | None,
+) -> dict[str, Any]:
+    """Read the prompt, criteria, floors and score payload of one check."""
     thresholds = _check_thresholds(item.get("thresholds"), check_id, label)
     prompt, prompt_link, _ = _check_text(item.get("prompt"), check_id, label, "prompt", directory)
     rubric, rubric_link, _ = _check_text(item.get("rubric"), check_id, label, "rubric", directory)
@@ -223,19 +254,6 @@ def _read_check_fields(
     )
     floors = _check_floors(item.get("floors"), check_id, label, params)
     pass_score = _check_pass_score(item.get("pass_score"), check_id, label, params)
-    model = _check_model(item.get("model", params.get("model")), check_id, label)
-    reasoning_effort = _check_reasoning_effort(
-        item.get("reasoning_effort", params.get("reasoning_effort")),
-        check_id,
-        label,
-    )
-    frames = _check_optional_int(item.get("frames"), check_id, label, "frames", 1, 48)
-    attempts = _check_optional_int(item.get("attempts"), check_id, label, "attempts", 1, 10)
-    timeout = _check_optional_timeout(
-        item.get("timeout_seconds", item.get("timeout")),
-        check_id,
-        label,
-    )
     _validate_check_criteria(
         kind,
         stage,
@@ -259,15 +277,6 @@ def _read_check_fields(
         "criteria_prompts": criteria_prompts,
         "floors": floors,
         "pass_score": pass_score,
-        "model": model,
-        "reasoning_effort": reasoning_effort,
-        "frames": frames,
-        "attempts": attempts,
-        "timeout_seconds": timeout,
-        "name": _optional_check_text(item.get("name"), check_id, label, "name"),
-        "description": _optional_check_text(
-            item.get("description"), check_id, label, "description"
-        ),
     }
 
 
