@@ -708,5 +708,5 @@ def test_legacy_profile_without_checks_keeps_old_check_sets(tmp_path: Path) -> N
 
     stages = {stage.id: stage for stage in detail.stages}
     assert [check.id for check in stages["generation"].checks] == ["clef"]
-    assert [check.id for check in stages["text"].checks] == ["jade"]
+    assert [check.id for check in stages["text"].checks] == []
     assert [check.id for check in stages["assembly"].checks] == ["check_video", "titles"]

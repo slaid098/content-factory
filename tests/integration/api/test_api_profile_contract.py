@@ -166,28 +166,7 @@ def test_detail_exposes_ordered_pipeline_stages_and_checks_for_shorts(
     assert text["flow"] == "text_batch"
     assert text["schedule"] == "*/10 * * * *"
     assert text["mode"] == "auto"
-    jade = text["checks"][0]
-    assert jade["id"] == "jade"
-    assert jade["pass_score"] == 80
-    assert jade["floors"] == {
-        "hook": 6,
-        "scene": 6,
-        "punch": 6,
-        "voice": 5,
-        "audience": 5,
-        "variety": 5,
-        "format": 7,
-    }
-    assert jade["attempts"] == 4
-    assert jade["criteria"] == [
-        "hook",
-        "scene",
-        "punch",
-        "voice",
-        "audience",
-        "variety",
-        "format",
-    ]
+    assert text["checks"] == []
 
     assembly = _stage(body["stages"], "assembly")
     assert assembly["flow"] == "assembly_batch"
@@ -351,7 +330,7 @@ def test_posts_profile_pipeline_has_no_image_prompts_or_vision_qa(
     assert generation["checks"] == []
 
     text = _stage(body["stages"], "text")
-    assert [check["id"] for check in text["checks"]] == ["jade"]
+    assert text["checks"] == []
 
     assembly = _stage(body["stages"], "assembly")
     checks = {check["id"]: check for check in assembly["checks"]}
@@ -790,7 +769,7 @@ def test_uniqueization_detail_assigns_uniq_only_to_uniq_and_qc_stages(
         assert stage["producer"] is None
         assert stage["producers"] == []
         assert stage["producer_metadata"] is None
-    assert [check["id"] for check in stages["text"]["checks"]] == ["jade"]
+    assert stages["text"]["checks"] == []
     assert stages["assembly"]["checks"] == []
 
 
@@ -818,12 +797,13 @@ def test_generation_recipe_producers_apply_only_to_generation_stage(data_dir: Pa
         assert stage["producer"] is None
         assert stage["producers"] == []
         assert stage["producer_metadata"] is None
-        assert stage["checks"]
         assert all(check["producer"] is None for check in stage["checks"])
         assert all(check["producers"] == [] for check in stage["checks"])
+    assert stages["text"]["checks"] == []
+    assert stages["assembly"]["checks"]
 
 
-def test_jade_custom_rubric_links_match_stage_and_check(data_dir: Path) -> None:
+def test_jade_custom_rubric_links_stay_on_stage_without_db_check(data_dir: Path) -> None:
     directory = _full_profile(
         data_dir,
         "dating/profile_1",
@@ -838,14 +818,10 @@ def test_jade_custom_rubric_links_match_stage_and_check(data_dir: Path) -> None:
     body = response.json()
     stages = {stage["id"]: stage for stage in body["stages"]}
     text_stage = stages["text"]
-    jade = next(check for check in text_stage["checks"] if check["id"] == "jade")
     assert text_stage["prompts"] == ["text_prompt.txt", "profile:jade.rubric"]
     assert text_stage["prompt_links"] == ["text_prompt.txt", "profile:jade.rubric"]
     assert text_stage["rubric_links"] == ["profile:jade.rubric"]
-    assert jade["rubric"] == "profile:jade.rubric"
-    assert jade["prompts"] == text_stage["prompts"]
-    assert jade["prompt_links"] == text_stage["prompt_links"]
-    assert jade["rubric_links"] == text_stage["rubric_links"]
+    assert text_stage["checks"] == []
 
 
 def test_uniqueization_detail_and_prompts_expose_profile_checks_without_secrets(
@@ -1133,6 +1109,33 @@ def test_profile_without_db_checks_ignores_yaml_and_returns_recipe_checks(
         "topic_window": 50,
         "title_window": 50,
     }
+
+
+def test_text_stage_without_db_checks_has_no_file_jade_check(data_dir: Path) -> None:
+    _full_profile(
+        data_dir,
+        "dating/profile_1",
+        extra={
+            "checks": [
+                {
+                    "id": "jade",
+                    "kind": "llm",
+                    "stage": "text",
+                    "prompt": "YAML JADE",
+                    "criteria": ("hook",),
+                }
+            ]
+        },
+    )
+    client = _client()
+
+    detail = _get(client, f"{_PREFIX}/profile_1")
+    prompts = _get(client, f"{_PREFIX}/profile_1/prompts")
+
+    assert detail.status_code == 200 and prompts.status_code == 200
+    text = _stage(detail.json()["stages"], "text")
+    assert text["checks"] == []
+    assert prompts.json()["checks"] == []
 
 
 def test_create_profile_accepts_checks_and_rejects_engine_keys_in_checks(

@@ -592,16 +592,6 @@ def _profile_checks(
             checks.append(
                 check_contract("titles", with_context=False).model_dump(exclude_unset=True)
             )
-    elif block is PipelineBlock.TEXT:
-        has_db_jade = any(check.id == "jade" for check in profile_checks)
-        if not has_db_jade:
-            checks.append(
-                check_contract(
-                    "jade",
-                    jade=getattr(loaded, "jade", None),
-                    with_context=False,
-                ).model_dump(exclude_unset=True)
-            )
     elif block is PipelineBlock.QC:
         checks.append(check_contract("uniq_qc", with_context=False).model_dump(exclude_unset=True))
     for check in profile_checks:
