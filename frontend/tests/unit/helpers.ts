@@ -60,9 +60,23 @@ export function node<T extends HTMLElement = HTMLElement>(id: string): T {
 }
 
 export async function flush(): Promise<void> {
-  for (let step = 0; step < 10; step += 1) {
+  for (let step = 0; step < 25; step += 1) {
     await Promise.resolve();
   }
+}
+
+export function stopIntervals(): void {
+  const values = Reflect.get(window, "__contentFactoryIntervals");
+  if (Array.isArray(values)) {
+    for (const value of values) {
+      window.clearInterval(value as number);
+    }
+  }
+  Reflect.set(window, "__contentFactoryIntervals", []);
+}
+
+export function fixedNow(iso = "2026-12-15T19:36:00Z"): number {
+  return Date.parse(iso);
 }
 
 export function bodyOf(init: RequestInit | undefined): Record<string, unknown> {

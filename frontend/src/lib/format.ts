@@ -1,47 +1,31 @@
-/** Russian formatting for counts, sizes, statuses and profile contracts. */
+/** Russian formatting for counts, sizes, labels and profile contracts. */
 
 const BYTE_UNITS = ["Б", "КБ", "МБ", "ГБ"] as const;
-const STATUS_NAMES: Record<string, string> = {
-  building: "сборка",
-  ready: "готово",
-  ready_local: "локально",
-  empty: "нет видео",
-  failed: "ошибка",
-  running: "идёт",
-  generating: "генерация",
-  postprocessing: "постобработка",
-  done: "готово",
-  dry_run: "пробный",
-};
+
 const PROFILE_TYPE_NAMES: Record<string, string> = {
   shorts: "Шортсы",
   posts: "Посты",
 };
+
 const METHOD_NAMES: Record<string, string> = {
   generation: "Генерация",
   programmatic: "Программная",
   uniqueization: "Уникализация",
 };
-const ROTATION_NAMES: Record<string, string> = {
-  round_robin: "по кругу",
-  fixed: "фиксированная",
-  none: "нет",
+
+const THEME_NAMES: Record<string, string> = {
+  psychology: "Психология",
+  dating: "Dating",
 };
+
 const ROLE_NAMES: Record<string, string> = {
   text: "Текст",
   video: "Видео",
   image: "Изображение",
   qa: "QA",
 };
-const CONTENT_TYPE_NAMES: Record<string, string> = {
-  video: "Видео",
-  photo: "Фото",
-};
 
-export function formatCount(value: number): string {
-  return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, "\u00a0");
-}
-
+/** Format bytes with a comma decimal separator and one decimal for units above bytes. */
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) {
     return "—";
@@ -57,72 +41,77 @@ export function formatBytes(bytes: number): string {
   return `${value.toFixed(digits).replace(".", ",")} ${suffix}`;
 }
 
+/** Uppercase language code shown on compact profile cards. */
 export function languageName(code: string): string {
   return String(code).toUpperCase();
 }
 
-export function statusLabel(status: string): string {
-  return STATUS_NAMES[status] ?? status;
-}
-
+/** Russian profile type label: ``Шортсы`` or ``Посты``. */
 export function profileTypeLabel(type: string): string {
   return PROFILE_TYPE_NAMES[type] ?? type;
 }
 
+/** Russian production method label. */
 export function methodLabel(method: string): string {
   return METHOD_NAMES[method] ?? method;
 }
 
-export function modeLabel(mode: string): string {
-  if (mode === "auto") {
-    return "Авто";
-  }
-  if (mode === "manual") {
-    return "Пауза";
-  }
-  return mode || "—";
+/** Human theme label used by the catalog card. */
+export function themeLabel(theme: string): string {
+  return THEME_NAMES[theme] ?? theme;
 }
 
-/** Show the human mode label together with the API value for technical clarity. */
-export function modeWithRaw(mode: string): string {
-  if (mode === "") {
-    return "";
-  }
-  const label = modeLabel(mode);
-  return label === mode ? mode : `${label} (${mode})`;
-}
-
-export function rotationLabel(rotation: string): string {
-  return ROTATION_NAMES[rotation] ?? rotation;
-}
-
+/** Human prompt role label. */
 export function roleLabel(role: string): string {
   return ROLE_NAMES[role] ?? role;
 }
 
-export function contentTypeLabel(type: string): string {
-  return CONTENT_TYPE_NAMES[type] ?? type;
+/** Archive content type badge label; a legacy archive without type shows a dash. */
+export function archiveTypeLabel(type: string | null): string {
+  if (type === "video") {
+    return "Шортсы";
+  }
+  if (type === "photo") {
+    return "Посты";
+  }
+  return "—";
 }
 
-/** Format an arbitrary API setting value for compact read-only rows. */
-export function formatSetting(value: unknown): string {
-  if (value === null || value === undefined) {
-    return "—";
+/** Russian plural for profiles. */
+export function pluralProfiles(count: number): string {
+  const m10 = count % 10;
+  const m100 = count % 100;
+  if (m10 === 1 && m100 !== 11) {
+    return "профиль";
   }
-  if (typeof value === "boolean") {
-    return value ? "да" : "нет";
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) {
+    return "профиля";
   }
-  if (Array.isArray(value)) {
-    if (value.length === 0) {
-      return "—";
-    }
-    return value.map((item) => formatSetting(item)).join(", ");
+  return "профилей";
+}
+
+/** Russian plural for files in an archive row. */
+export function pluralFiles(count: number): string {
+  const m10 = count % 10;
+  const m100 = count % 100;
+  if (m10 === 1 && m100 !== 11) {
+    return "файл";
   }
-  if (typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>);
-    return entries.length === 0
-      ? "—"
-      : entries.map(([key, item]) => `${key}: ${formatSetting(item)}`).join(" · ");
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) {
+    return "файла";
   }
-  return String(value);
+  return "файлов";
+}
+
+/** Russian plural for archive retention hours in the mockup note. */
+export function pluralHours(count: number): string {
+  const m10 = count % 10;
+  const m100 = count % 100;
+  if (m10 === 1 && m100 !== 11) {
+    return "час";
+  }
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) {
+    return "часа";
+  }
+  return "часов";
 }

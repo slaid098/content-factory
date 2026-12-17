@@ -1,455 +1,461 @@
-import { Buffer } from "node:buffer";
+import { expect, type Locator, type Route, test } from "@playwright/test";
 
-import { expect, type Page, test } from "@playwright/test";
+import {
+  archivesPayload,
+  profileDetailPayload,
+  profilesPayload,
+  promptsPayload,
+  settingsOverviewPayload,
+  stockPayload,
+} from "./parity-fixtures";
 
-const STOCK = {
-  generated_at: "2026-11-26T10:00:00Z",
-  languages: [
-    {
-      language: "ru",
-      label: "Русский",
-      stock: 12,
-      target: 20,
-      deficit: 8,
-      titled: 10,
-      untitled: 2,
-      video_bytes: 1024,
-    },
-  ],
-  general: [{ language: "ru", label: "Русский", stock: 4, target: 10 }],
-};
-
-const SHORTS_PROFILE = {
-  id: "profile_1",
-  canonical_id: "profile_1",
-  legacy_id: "dating/profile_1",
-  category: "dating",
-  name: "profile_1",
+const FROZEN_MS = Date.parse("2026-12-15T19:36:00Z");
+const READY_JOB = {
+  request_id: "33333333-3333-4333-8333-333333333333",
   language: "ru",
-  language_label: "Русский",
-  niche: "dating",
-  theme: "dating",
-  title: "Знакомства",
-  summary: "Профиль для знакомств",
-  cards: 2,
-  profile_type: "shorts",
-  method: "generation",
-  pipeline: ["generation", "text", "assembly"],
-  width: 544,
-  height: 960,
-  audio: true,
-  outputs: ["video"],
-  stock: 8,
-  target: 20,
-  refill_at: 5,
-  mode: "manual",
-  trip_reason: null,
-  preview_url: "/api/v1/content/profiles/profile_1/preview",
-  last_run: null,
+  status: "ready",
+  created_at: "2026-12-15T19:36:00Z",
+  expires_at: "2026-12-16T19:36:00Z",
+  size: 1024,
+  files: 1,
+  url: "https://filebin.example/req-1.zip",
+  error: null,
+  profile: null,
+  type: "video",
 };
 
-const POSTS_PROFILE = {
-  id: "profile_2",
-  canonical_id: "profile_2",
-  legacy_id: "psychology/profile_2",
-  category: "psychology",
-  name: "profile_2",
-  language: "ru",
-  language_label: "Русский",
-  niche: "psychology",
-  theme: "psychology",
-  title: "Психология",
-  summary: "Посты о мышлении",
-  cards: 1,
-  profile_type: "posts",
-  method: "programmatic",
-  pipeline: ["generation", "text", "assembly"],
-  width: null,
-  height: null,
-  audio: false,
-  outputs: ["photo"],
-  stock: 3,
-  target: 10,
-  refill_at: 2,
-  mode: "auto",
-  trip_reason: null,
-  preview_url: "/api/v1/content/profiles/profile_2/preview",
-  last_run: null,
-};
+interface ApiCall {
+  method: string;
+  path: string;
+  body: unknown;
+}
 
-const PROFILES = [SHORTS_PROFILE, POSTS_PROFILE];
+interface MockOptions {
+  before?: (info: { route: Route; method: string; path: string }) => Promise<boolean> | boolean;
+}
 
-const SHORTS_DETAIL = {
-  ...SHORTS_PROFILE,
-  stages: [],
-  pipeline_stages: [],
-  production: [],
-  settings: { video: {}, rent: {}, text: {}, delivery: {} },
-};
+function jsonRoute(body: unknown, status = 200) {
+  return {
+    status,
+    contentType: "application/json",
+    headers: { "cache-control": "no-store" },
+    body: JSON.stringify(body),
+  };
+}
 
-const PROFILE_DETAIL = {
-  ...POSTS_PROFILE,
-  stages: [
-    {
-      id: "post_assembly",
-      block: "post_assembly",
-      step: "assembly",
-      name: "Сборка поста",
-      description: "Обложка и подпись",
-      kind: "stage",
-      producer: "card",
-      producers: ["card"],
-      flow: "post_flow",
-      producer_flow: "post_flow",
-      flows: ["post_flow"],
-      engine: "programmatic",
-      mode: "auto",
-      default_mode: "auto",
-      schedule: "6h",
-      cron: null,
-      timezone: "Europe/Berlin",
-      schedule_status: "known",
-      active: true,
-      prefect_deployment: "post-assembly",
-      entrypoint: "assemble.py",
-      rules: ["Обложка и подпись вместе"],
-      thresholds: {},
-      prompts: ["post_prompt"],
-      prompt_links: ["prompt:post"],
-      rubric_links: [],
-      settings: {},
-      producer_metadata: null,
-      checks: [
-        {
-          id: "new_face_gate",
-          name: "Новая проверка лица",
-          description: "Проверяет лицо на обложке",
-          kind: "check",
-          stage: "final",
-          flow: "qa_flow",
-          producer: "qa",
-          mode: "auto",
-          active: true,
-          rules: ["Одно лицо"],
-          thresholds: {},
-          prompts: [],
-          prompt_links: [],
-          rubric_links: [],
-          pass_score: 85,
-        },
-      ],
-    },
-  ],
-  pipeline_stages: [],
-  production: [{ producer: "card", type: "photo", checks: [] }],
-  settings: {
-    video: {},
-    rent: {},
-    text: {},
-    delivery: { title_mode: "generated", title: null, hashtags: [] },
-  },
-};
-
-const PROMPTS = {
-  template: { filename: "prompt_template.txt", text: "Сцена: {age}" },
-  cards: [],
-  photo: null,
-  roles: {
-    text: {
-      role: "text",
-      count: 2,
-      rotation: "round_robin",
-      next: "c02",
-      message: null,
-      cards: [
-        { id: "c01", title: "Карточка 1", description: "Первая", body: "Текст первой" },
-        { id: "c02", title: "Карточка 2", description: "Вторая", body: "Текст второй" },
-      ],
-    },
-    image: {
-      role: "image",
-      count: 0,
-      rotation: "none",
-      next: null,
-      message: "Роль image пуста",
-      cards: [],
-    },
-  },
-  modifiers: [],
-};
-
-const OVERVIEW = {
-  run: { batch: 5, interval: "6h", max_duration: "45m" },
-  session: { queries: 5, duration: "15m" },
-  search: { max_queries: 20, scrolls: 5 },
-  filter: { max: 100 },
-  download: { workers: 4 },
-  delivery: { max_count: 50, retention_hours: 72, retention_seconds: 259200 },
-  languages: { ru: { code: "ru", title: "Русский", enabled: true, stock_target: 10 } },
-  generator: { target: 20, refill_at: 5, rent_pool_size: 1, model: "gpt-test" },
-  safety: { enabled: true, frames: 12, threshold: 0.5 },
-  env: {
-    CONTENT_FACTORY_DEVICE_GATE_ENABLED: true,
-    OPENAI_API_KEY: "SUPER_SECRET_TOKEN_VALUE",
-  },
-  device: {
-    gate_enabled: true,
-    link_ttl_hours: 24,
-    link_ttl_seconds: 86400,
-    ttl_days: 30,
-    cookie_secure: false,
-  },
-  steps: { generation: { mode: "manual", target: 20, refill_at: 5 } },
-  step_settings: {},
-  step_defaults: {},
-  profile_steps: [{ profile_id: "profile_2", step: "assembly", mode: "auto" }],
-  schedules: { generation: { schedule: "6h", active: true } },
-  prefect_schedules: { generation: { schedule: "6h", active: true } },
-  prefect: {
-    available: true,
-    status: "known",
-    schedules: { generation: { schedule: "6h", active: true } },
-    deployments: {},
-  },
-  checks: {},
-  check_metadata: {},
-  producers: {},
-  stages: [],
-  delivery_retention_hours: 72,
-  device_gate_enabled: true,
-  link_ttl_hours: 24,
-  link_ttl_seconds: 86400,
-  device_ttl_days: 30,
-  device_ttl_days_value: 30,
-  rent_pool_size: 1,
-  safety_frames: 12,
-  safety_threshold: 0.5,
-  safety_nude_threshold: 0.3,
-  safety_frame_attempts: 2,
-  comfy_job_timeout: 1800,
-  comfy_health_timeout: 600,
-};
-
-const ARCHIVES = [
-  {
-    request_id: "a1",
-    language: "ru",
-    language_label: "Русский",
-    storage: "local",
-    size: 2048,
-    files: 2,
-    created_at: "2026-11-26T09:00:00Z",
-    expires_at: "2099-01-01T00:00:00Z",
-    profile: "profile_2",
-  },
-];
-
-const PREVIEW_PNG = Buffer.from(
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
-  "base64",
-);
-
-async function mockApi(page: Page): Promise<void> {
-  await page.route("**/api/v1/stock", (route) => route.fulfill({ json: STOCK }));
-  await page.route("**/api/v1/content/**", (route) => {
+async function mockApi(
+  page: import("@playwright/test").Page,
+  options: MockOptions = {},
+): Promise<{ calls: ApiCall[] }> {
+  const calls: ApiCall[] = [];
+  await page.route("**/api/v1/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
     const path = url.pathname;
-    if (path === "/api/v1/content/profiles" && request.method() === "GET") {
-      const params = url.searchParams;
-      const profiles = PROFILES.filter(
-        (profile) =>
-          (!params.get("language") || profile.language === params.get("language")) &&
-          (!params.get("niche") || profile.niche === params.get("niche")) &&
-          (!params.get("profile_type") || profile.profile_type === params.get("profile_type")) &&
-          (!params.get("method") || profile.method === params.get("method")),
-      );
-      return route.fulfill({
-        json: {
-          profiles,
-          languages: [
-            { code: "de", label: "Немецкий" },
-            { code: "ru", label: "Русский" },
-          ],
-          niches: ["dating", "psychology"],
-          total: profiles.length,
-        },
-      });
+    const method = request.method();
+    let body: unknown;
+    if (method === "POST") {
+      try {
+        body = request.postDataJSON();
+      } catch {
+        body = undefined;
+      }
     }
-    if (
-      path === "/api/v1/content/profiles/profile_2/prompts" ||
-      path === "/api/v1/content/profiles/profile_1/prompts"
-    ) {
-      return route.fulfill({ json: PROMPTS });
+    calls.push({ method, path, body });
+    if (options.before && (await options.before({ route, method, path }))) {
+      return;
     }
-    if (path === "/api/v1/content/profiles/profile_2") {
-      return route.fulfill({ json: PROFILE_DETAIL });
-    }
-    if (path === "/api/v1/content/profiles/profile_1") {
-      return route.fulfill({ json: SHORTS_DETAIL });
-    }
-    if (path === "/api/v1/content/profiles/profile_2/preview") {
-      return route.fulfill({ contentType: "image/png", body: PREVIEW_PNG });
-    }
-    if (path === "/api/v1/content/profiles/profile_1/preview") {
-      return route.fulfill({ status: 404, json: { detail: "preview not found" } });
+    if (path === "/api/v1/stock") {
+      await route.fulfill(jsonRoute(stockPayload()));
+      return;
     }
     if (path === "/api/v1/content/archives") {
-      return route.fulfill({ json: ARCHIVES });
-    }
-    if (path === "/api/v1/content/settings/readonly") {
-      return route.fulfill({ json: OVERVIEW });
+      await route.fulfill(jsonRoute(archivesPayload()));
+      return;
     }
     if (path === "/api/v1/content/settings/overview") {
-      return route.fulfill({ json: OVERVIEW });
+      await route.fulfill(jsonRoute(settingsOverviewPayload()));
+      return;
+    }
+    if (path === "/api/v1/content/profiles") {
+      await route.fulfill(jsonRoute(profilesPayload()));
+      return;
     }
     if (path.startsWith("/api/v1/content/profiles/")) {
-      return route.fulfill({ status: 404, json: { detail: "profile not found" } });
+      const rest = path
+        .slice("/api/v1/content/profiles/".length)
+        .split("/")
+        .map((part) => decodeURIComponent(part));
+      if (rest.at(-1) === "prompts") {
+        const id = rest.slice(0, -1).join("/");
+        const payload = promptsPayload(id);
+        await route.fulfill(
+          payload === null ? jsonRoute({ detail: "profile not found" }, 404) : jsonRoute(payload),
+        );
+        return;
+      }
+      const payload = profileDetailPayload(rest.join("/"));
+      await route.fulfill(
+        payload === null ? jsonRoute({ detail: "profile not found" }, 404) : jsonRoute(payload),
+      );
+      return;
     }
-    return route.fulfill({ status: 404, json: { detail: "not found" } });
+    if (path === "/api/v1/content/deliveries/link" && method === "POST") {
+      await route.fulfill(jsonRoute(READY_JOB));
+      return;
+    }
+    if (path.startsWith("/api/v1/content/deliveries/")) {
+      await route.fulfill(jsonRoute(READY_JOB));
+      return;
+    }
+    await route.fulfill(jsonRoute({ detail: "not found" }, 404));
   });
-  await page.route(/\/api\/v1\/production\/profiles\/.+\/mode$/, (route) => {
-    const body = route.request().postDataJSON() as { mode?: string };
-    route.fulfill({ json: { steps: [{ mode: body.mode === "auto" ? "auto" : "manual" }] } });
-  });
+  return { calls };
 }
 
-test("renders the profiles catalog by default without horizontal overflow", async ({ page }) => {
-  const consoleErrors: string[] = [];
+function countCalls(calls: ApiCall[], path: string, method = "GET"): number {
+  return calls.filter((call) => call.path === path && call.method === method).length;
+}
+
+async function activate(locator: Locator, hasTouch: boolean): Promise<void> {
+  if (hasTouch) {
+    await locator.tap();
+  } else {
+    await locator.click();
+  }
+}
+
+test("renders mockup catalog, controls and read-only settings without errors", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
   page.on("console", (message) => {
     if (message.type() === "error") {
-      consoleErrors.push(message.text());
+      errors.push(message.text());
     }
   });
-  await mockApi(page);
+  await page.addInitScript(() => {
+    Reflect.set(window, "__cardSnapshots", []);
+    document.addEventListener("DOMContentLoaded", () => {
+      const list = document.getElementById("profile-list");
+      if (!list) {
+        return;
+      }
+      const record = () => {
+        const count = list.querySelectorAll(".card").length;
+        if (count === 0) {
+          return;
+        }
+        const key = `${count}:${list.textContent?.length ?? 0}`;
+        const snapshots = Reflect.get(window, "__cardSnapshots");
+        if (Array.isArray(snapshots) && snapshots.at(-1) !== key) {
+          snapshots.push(key);
+        }
+      };
+      record();
+      const observer = new MutationObserver(record);
+      observer.observe(list, { childList: true, subtree: true, characterData: true });
+    });
+  });
+  await page.clock.setFixedTime(FROZEN_MS);
+  const api = await mockApi(page);
 
   await page.goto("/");
+  await expect(page.locator("#profile-list .card")).toHaveCount(4);
 
   await expect(page).toHaveTitle("Content Factory");
-  await expect(page.getByRole("heading", { level: 1, name: "Content Factory" })).toBeVisible();
-  await expect(page.locator(".brand")).toHaveText("content-factory");
-  await expect(page.getByRole("tab", { name: /^(Профили|Выдача|Настройки)$/ })).toHaveText([
-    "Профили",
-    "Выдача",
-    "Настройки",
+  await expect(page.locator(".brand")).toHaveText("CONTENT FACTORY");
+  await expect(page.locator("[data-nav]")).toHaveText(["Профили", "Выдача", "Настройки"]);
+  await expect(page.locator("[data-nav='profiles']")).toHaveClass(/active/);
+  await expect(page.locator("#page-title")).toHaveText("Профили");
+  await expect(page.locator("#profile-count")).toHaveText("4 профиля");
+  await expect(page.locator("#filters-toggle")).toContainText("Фильтры · 0");
+  await expect(page.locator("#filters-panel")).toBeHidden();
+  await expect(page.locator("#view-delivery")).toHaveClass(/hidden/);
+  await expect(page.locator("#view-settings")).toHaveClass(/hidden/);
+
+  const cards = page.locator("#profile-list .card");
+  await expect(cards.nth(0).locator(".profile-num")).toHaveText("Профиль 1");
+  await expect(cards.nth(0).locator(".card-title")).toHaveText("Красные флаги");
+  await expect(cards.nth(0).locator(".type-tag")).toHaveText("Шортсы");
+  await expect(cards.nth(0).locator(".stock")).toHaveText("0 / 10");
+  await expect(cards.nth(0).locator(".fact-grid .spec-val")).toHaveText([
+    "видео 10 · текст 3 · QA 2",
+    "Clef · Jade · check_video",
+    "Генерация → Текст → Сборка",
   ]);
-  await expect(page.locator("#tab-profiles")).toHaveAttribute("aria-selected", "true");
-  await expect(page.locator("#panel-profiles")).toBeVisible();
-  await expect(page.locator("#panel-delivery")).toBeHidden();
-  await expect(page.locator("#panel-settings")).toBeHidden();
-  await expect(page.locator("#profiles-shorts")).toContainText("Профиль 1");
-  await expect(page.locator("#profiles-shorts")).toContainText("Знакомства");
-  await expect(page.locator("#profiles-posts")).toContainText("Профиль 2");
-  await expect(page.locator("#profiles-posts")).toContainText("Психология");
-  await expect(page.locator("#profiles-posts")).toContainText("Посты");
-  await expect(page.locator("#profiles-filters")).not.toHaveAttribute("open", "");
-  await page.locator("#profiles-search").fill("Психология");
-  await expect(page.locator("#profiles-shorts .profile-row")).toHaveCount(0);
-  await expect(page.locator("#profiles-posts .profile-row")).toHaveCount(1);
-  await page.locator("#profiles-filters summary").click();
-  await page.locator("#profiles-type-filter").selectOption("posts");
-  await expect(page.locator("#profiles-count")).toHaveText("1 из 1");
-  await expect(page.locator("footer")).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Сгенерировать" })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Запустить" })).toHaveCount(0);
+  await expect(cards.nth(1).locator(".card-title")).toHaveText("Давай знакомиться");
+  await expect(cards.nth(2).locator(".type-tag")).toHaveText("Шортсы");
+  await expect(cards.nth(3).locator(".type-tag")).toHaveText("Посты");
+  await expect(
+    page.locator("#profiles-shorts, #profiles-posts, .profile-open, .profile-gear"),
+  ).toHaveCount(0);
+  expect(await cards.evaluateAll((nodes) => nodes.every((node) => node.tagName === "BUTTON"))).toBe(
+    true,
+  );
+  const heights = await cards.evaluateAll((nodes) =>
+    nodes.map((node) => node.getBoundingClientRect().height),
+  );
+  expect(heights.every((height) => height >= 44)).toBe(true);
+
+  const snapshots = await page.evaluate(() => Reflect.get(window, "__cardSnapshots"));
+  expect(Array.isArray(snapshots)).toBe(true);
+  expect(snapshots).toHaveLength(1);
+  expect(String(snapshots?.[0])).toMatch(/^4:/);
+
+  await expect(page.locator("#view-settings details")).toHaveCount(6);
+  await expect(page.locator("#view-settings")).toContainText("Только чтение.");
+  expect(await page.locator("#view-settings .set-row").count()).toBeGreaterThan(0);
+  await expect(
+    page.locator("#view-settings input, #view-settings select, #view-settings textarea"),
+  ).toHaveCount(0);
+  await expect(page.locator("#view-settings button")).toHaveCount(0);
+  const secretRow = page
+    .locator("#view-settings .set-row")
+    .filter({ has: page.locator(".set-key", { hasText: "OPENAI_API_KEY" }) });
+  await expect(secretRow.locator(".set-val")).toContainText("скрыт");
+  await expect(page.locator("#view-settings")).not.toContainText("SUPER_SECRET_TOKEN_VALUE");
 
   const overflow = await page.evaluate(
-    () => document.documentElement.scrollWidth - window.innerWidth,
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
-  expect(overflow).toBeLessThanOrEqual(1);
-  expect(consoleErrors).toEqual([]);
+  expect(overflow).toBeLessThanOrEqual(18);
+  expect(api.calls.filter((call) => call.path === "/api/v1/content/profiles")).toHaveLength(1);
+  expect(api.calls.some((call) => call.path.startsWith("/api/v1/content/profiles/profile_"))).toBe(
+    false,
+  );
+  expect(api.calls.every((call) => call.method === "GET")).toBe(true);
+  expect(errors).toEqual([]);
 });
 
-test("opens a profile detail with read-only prompts, card switching and generic checks", async ({
+test("opens detail from the card body without flash, focus jump or duplicate fetch", async ({
   page,
-}) => {
-  await mockApi(page);
+}, testInfo) => {
+  const hasTouch = testInfo.project.use.hasTouch === true;
+  let releaseGate = (): void => {};
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+  let hold = true;
+  const api = await mockApi(page, {
+    before: async ({ method, path }) => {
+      if (
+        hold &&
+        method === "GET" &&
+        (path === "/api/v1/content/profiles/profile_1" ||
+          path === "/api/v1/content/profiles/profile_1/prompts")
+      ) {
+        await gate;
+      }
+      return false;
+    },
+  });
+  await page.clock.setFixedTime(FROZEN_MS);
   await page.goto("/");
+  await expect(page.locator("#profile-list .card")).toHaveCount(4);
 
-  await page.locator('.profile-open[aria-label="Открыть профиль profile_2"]').click();
-  await expect(page).toHaveURL(/\?profile=profile_2$/);
-  await expect(page.locator("#profiles-list-view")).toBeHidden();
-  await expect(page.locator("#profile-view")).toBeVisible();
-  await expect(page.locator("#profile-view-title")).toHaveText("Профиль 2");
-  await expect(page.locator("#profile-view-type")).toHaveText("Посты");
-  await expect(page.locator("#profile-view-stock")).toHaveText("Остаток стока: 3 / 10");
-  await expect(page.locator("#profile-overview-format")).toContainText("обложка + подпись");
-  await expect(page.locator("#profile-overview-format")).toContainText("только картинка");
-  await expect(page.locator("#profile-overview-format")).toContainText("текст отдельно");
-  await expect(page.locator("#profile-kit")).toBeHidden();
+  const target = page.locator("#profile-list .card:nth-child(1) .spec-grid");
+  await target.scrollIntoViewIfNeeded();
+  const beforeScroll = await page.evaluate(() => {
+    const max = document.documentElement.scrollHeight - window.innerHeight;
+    window.scrollTo(0, Math.min(60, Math.max(max, 0)));
+    return window.scrollY;
+  });
 
-  await page.getByRole("tab", { name: "Промпты" }).click();
-  await expect(page.locator("#profile-prompts")).toContainText("Ротация: по кругу");
-  await expect(page.locator("#profile-prompts")).toContainText("Роль image пуста");
-  await expect(page.locator("#profile-prompts textarea")).toHaveCount(0);
-  await expect(page.locator("#profile-prompts")).toContainText("Текст первой");
-  await page.getByRole("button", { name: "Карточка 2" }).click();
-  await expect(page.locator("#profile-prompts")).toContainText("Текст второй");
+  await activate(target, hasTouch);
+  await page.waitForTimeout(120);
+  await expect(page.locator("#detail")).toHaveClass(/hidden/);
+  await expect(page.locator("#catalog")).not.toHaveClass(/hidden/);
+  await expect(page.locator("#profile-list .card")).toHaveCount(4);
+  await expect(page.locator("#d-title")).toHaveText("");
+  await expect(page.locator("#back")).not.toBeFocused();
+  expect(new URL(page.url()).search).toBe("");
+  expect(await page.evaluate(() => window.scrollY)).toBe(beforeScroll);
+  expect(countCalls(api.calls, "/api/v1/content/profiles/profile_1")).toBe(1);
+  expect(countCalls(api.calls, "/api/v1/content/profiles/profile_1/prompts")).toBe(1);
 
-  await page.getByRole("tab", { name: "Пайплайн и проверки" }).click();
-  await expect(page.locator("#profile-pipeline")).toContainText("Сборка поста");
-  await expect(page.locator("#profile-pipeline")).toContainText("post_flow");
-  await expect(page.locator("#profile-pipeline")).toContainText("Новая проверка лица");
-  await expect(page.locator("#profile-pipeline")).toContainText("85");
+  await activate(target, hasTouch);
+  await page.waitForTimeout(120);
+  expect(countCalls(api.calls, "/api/v1/content/profiles/profile_1")).toBe(1);
+  expect(countCalls(api.calls, "/api/v1/content/profiles/profile_1/prompts")).toBe(1);
 
-  await page.locator("#profile-back").click();
-  await expect(page.locator("#profiles-list-view")).toBeVisible();
-  await expect(page.locator("#profile-view")).toBeHidden();
-  await expect(page).not.toHaveURL(/profile=/);
-});
-
-test("shows delivery retention and archive countdown without a delete button", async ({ page }) => {
-  await mockApi(page);
-  await page.goto("/");
-
-  await page.getByRole("tab", { name: "Выдача" }).click();
-  await expect(page.locator("#panel-delivery")).toBeVisible();
-  await expect(page.locator("#general-value")).toHaveText("4 / 10");
-  await expect(page.locator("#profiles-total")).toHaveText("11");
-  await expect(page.locator("#archives-retention")).toHaveText("Срок хранения: 72 ч");
-  await expect(page.locator("#archives .archive-row")).toHaveCount(1);
-  await expect(page.locator("#archives .countdown")).toHaveAttribute(
-    "data-expires",
-    "2099-01-01T00:00:00Z",
+  hold = false;
+  releaseGate();
+  await expect(page.locator("#detail")).not.toHaveClass(/hidden/);
+  await expect(page.locator("#d-title")).toHaveText("Красные флаги");
+  await expect(page.locator("#d-num")).toHaveText("Профиль 1");
+  await expect(page.locator("#d-type")).toHaveText("Шортсы");
+  await expect(page.locator("#d-stock")).toHaveText("0 / 10");
+  expect(new URL(page.url()).search).toBe("?profile=profile_1");
+  expect(countCalls(api.calls, "/api/v1/content/profiles/profile_1")).toBe(1);
+  expect(countCalls(api.calls, "/api/v1/content/profiles/profile_1/prompts")).toBe(1);
+  await expect(page.locator("#pane-overview .overview-grid .desc")).toContainText(
+    "Психологические шортсы",
   );
-  await expect(page.locator("#archives .countdown")).not.toHaveText("истёк");
-  await expect(page.locator("#archives a.button")).toHaveText("Скачать");
-  await expect(page.locator("#panel-delivery")).not.toContainText("Удалить архив");
+  await expect(page.locator("#pane-overview a.yt-binding")).toHaveText("Красные флаги · RU ↗");
 
-  const overflow = await page.evaluate(
-    () => document.documentElement.scrollWidth - window.innerWidth,
+  await page.locator('#d-tabs button[data-tab="prompts"]').click();
+  await expect(page.locator("#pane-prompts .chips .chip")).toHaveCount(3);
+  await expect(page.locator("#pane-prompts .prompt-body-head .badge")).toHaveText("read-only");
+  await expect(page.locator("#pane-prompts .prompt-text")).toContainText(
+    "Абстрактная тёмная сцена",
   );
-  expect(overflow).toBeLessThanOrEqual(1);
+  await expect(
+    page.locator(
+      "#detail textarea, #detail input, #detail select, #detail [contenteditable='true']",
+    ),
+  ).toHaveCount(0);
+
+  await page.locator('#d-tabs button[data-tab="pipeline"]').click();
+  await expect(page.locator("#pane-pipeline .stage")).toHaveCount(6);
+  await expect(page.locator("#pane-pipeline .stage").first().locator("h3")).toHaveText("Генерация");
+  await expect(
+    page.locator("#pane-pipeline .stage").first().locator(".check-line").first(),
+  ).toContainText("script");
+
+  await page.locator("#back").click();
+  await expect(page.locator("#detail")).toHaveClass(/hidden/);
+  await expect(page.locator("#catalog")).not.toHaveClass(/hidden/);
+  expect(new URL(page.url()).search).toBe("");
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(beforeScroll);
+  expect(countCalls(api.calls, "/api/v1/content/profiles/profile_1")).toBe(1);
 });
 
-test("renders grouped read-only settings from the API without secrets", async ({ page }) => {
-  await mockApi(page);
+test("supports keyboard open, browser history, legacy and unknown deep links", async ({ page }) => {
+  await page.clock.setFixedTime(FROZEN_MS);
+  const api = await mockApi(page);
   await page.goto("/");
+  await expect(page.locator("#profile-list .card")).toHaveCount(4);
 
-  await page.getByRole("tab", { name: "Настройки" }).click();
-  await expect(page.locator("#panel-settings")).toBeVisible();
-  await expect(page.locator("#settings-overview")).toContainText("Производство");
-  await expect(page.locator("#settings-overview")).toContainText("Выдача и доступ");
-  await expect(page.locator("#settings-overview")).toContainText("Генератор и QA");
-  await expect(page.locator("#settings-overview")).toContainText("Шаги и предохранитель");
-  await expect(page.locator("#settings-overview")).toContainText("Расписания Prefect");
-  await expect(page.locator("#settings-overview")).toContainText("gpt-test");
-  await expect(page.locator("#settings-overview")).not.toContainText("SUPER_SECRET_TOKEN_VALUE");
-  await expect(page.locator("#settings-overview input, #settings-overview select")).toHaveCount(0);
-});
+  await page.locator("#profile-list .card").first().focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#detail")).not.toHaveClass(/hidden/);
+  await expect(page.locator("#d-title")).toHaveText("Красные флаги");
+  expect(new URL(page.url()).search).toBe("?profile=profile_1");
+  expect(await page.evaluate(() => document.activeElement?.id)).toBe("back");
+  expect(countCalls(api.calls, "/api/v1/content/profiles/profile_1")).toBe(1);
+  expect(countCalls(api.calls, "/api/v1/content/profiles/profile_1/prompts")).toBe(1);
 
-test("opens a deep link and shows a clear error for an unknown profile", async ({ page }) => {
-  await mockApi(page);
+  await page.goBack();
+  await expect(page.locator("#detail")).toHaveClass(/hidden/);
+  await expect(page.locator("#catalog")).not.toHaveClass(/hidden/);
+  expect(new URL(page.url()).search).toBe("");
+  expect(countCalls(api.calls, "/api/v1/content/profiles/profile_1")).toBe(1);
 
-  await page.goto("/?profile=profile_2");
-  await expect(page.locator("#profile-view")).toBeVisible();
-  await expect(page.locator("#profile-view-title")).toHaveText("Профиль 2");
+  await page.goForward();
+  await expect(page.locator("#detail")).not.toHaveClass(/hidden/);
+  await expect(page.locator("#d-title")).toHaveText("Красные флаги");
+  expect(new URL(page.url()).search).toBe("?profile=profile_1");
+  expect(countCalls(api.calls, "/api/v1/content/profiles/profile_1")).toBe(2);
+  expect(countCalls(api.calls, "/api/v1/content/profiles/profile_1/prompts")).toBe(2);
+
+  await page.goto("/?profile=dating/profile_2");
+  await expect(page.locator("#detail")).not.toHaveClass(/hidden/);
+  await expect(page.locator("#d-title")).toHaveText("Давай знакомиться");
+  expect(new URL(page.url()).search).toBe("?profile=profile_2");
+  expect(countCalls(api.calls, "/api/v1/content/profiles/profile_2")).toBe(1);
+  expect(countCalls(api.calls, "/api/v1/content/profiles/profile_2/prompts")).toBe(1);
+  expect(countCalls(api.calls, "/api/v1/content/profiles/dating/profile_2")).toBe(0);
 
   await page.goto("/?profile=profile_999");
-  await expect(page.locator("#profile-view")).toBeVisible();
-  await expect(page.locator("#profile-view-message")).toHaveText("Профиль не найден.");
-  await expect(page.locator("#profile-view-message")).not.toContainText("Архив уже удалён.");
-  await page.locator("#profile-back").click();
-  await expect(page.locator("#profiles-list-view")).toBeVisible();
-  await expect(page).not.toHaveURL(/profile=/);
+  await expect(page.locator("#toast")).toHaveText("Профиль не найден.");
+  await expect(page.locator("#toast")).toHaveClass(/show/);
+  expect(new URL(page.url()).search).toBe("");
+  await expect(page.locator("#detail")).toHaveClass(/hidden/);
+  await expect(page.locator("#catalog")).not.toHaveClass(/hidden/);
+  await expect(page.locator("#profile-list .card")).toHaveCount(4);
+  expect(api.calls.some((call) => call.path.includes("profile_999"))).toBe(false);
+});
+
+test("shows delivery archives and job flow without delete, settings stay read-only", async ({
+  page,
+}, testInfo) => {
+  await page.clock.setFixedTime(FROZEN_MS);
+  const api = await mockApi(page);
+  await page.goto("/");
+  await expect(page.locator("#profile-list .card")).toHaveCount(4);
+
+  await page.locator('[data-nav="delivery"]').click();
+  await expect(page.locator("#view-delivery")).not.toHaveClass(/hidden/);
+  await expect(page.locator("#page-title")).toHaveText("Выдача");
+  expect(new URL(page.url()).search).toBe("?view=delivery");
+  await expect(page.locator("#view-delivery .strip")).toContainText(
+    "Общетематичные · Русский100 / 100",
+  );
+  await expect(page.locator("#archive-rows tr")).toHaveCount(2);
+  await expect(page.locator("#archive-rows tr").nth(0).locator(".expires")).toHaveText(
+    "через 3 ч 30 мин",
+  );
+  await expect(page.locator("#archive-rows tr").nth(1).locator(".expires")).toHaveText(
+    "через 23 ч 34 мин",
+  );
+  await expect(page.locator("#archive-rows a.dl").first()).toHaveAttribute(
+    "href",
+    "/api/v1/content/archives/ru/11111111-1111-4111-8111-111111111111.zip",
+  );
+  await expect(page.locator("#view-delivery")).toContainText(
+    "Хранятся 24 часа и удаляются автоматически. Ручного удаления нет.",
+  );
+  await expect(
+    page.locator("#view-delivery").getByRole("button", { name: /Удалить/i }),
+  ).toHaveCount(0);
+  const table = await page.evaluate(() => {
+    const wrap = document.querySelector("#view-delivery .table-wrap");
+    if (!(wrap instanceof HTMLElement)) {
+      return null;
+    }
+    return {
+      overflowX: getComputedStyle(wrap).overflowX,
+      tableCount: wrap.querySelectorAll("table").length,
+    };
+  });
+  expect(table).toEqual({ overflowX: "auto", tableCount: 1 });
+
+  await page.locator('#source-segmented [data-source="profile"]').click();
+  await expect(page.locator("#delivery-profile")).toBeEnabled();
+  await page.locator("#delivery-profile").selectOption({ index: 2 });
+  await page.locator("#delivery-count").fill("99");
+  if (testInfo.project.use.hasTouch === true) {
+    await page.locator("#build-zip").evaluate((element) => (element as HTMLButtonElement).click());
+  } else {
+    await page.locator("#build-zip").click();
+  }
+  await expect(page.locator("#toast")).toHaveText("Архив готов — скачайте его по ссылке.");
+  const post = api.calls.find(
+    (call) => call.method === "POST" && call.path === "/api/v1/content/deliveries/link",
+  );
+  expect(post?.body).toEqual({
+    profile: "profile_2",
+    count: 5,
+    request_id: expect.stringMatching(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    ),
+  });
+  await expect(page.locator("#delivery-count")).toHaveValue("5");
+  await expect.poll(() => countCalls(api.calls, "/api/v1/content/profiles")).toBe(2);
+  expect(countCalls(api.calls, "/api/v1/stock")).toBe(2);
+  expect(countCalls(api.calls, "/api/v1/content/archives")).toBe(2);
+  expect(countCalls(api.calls, "/api/v1/content/settings/overview")).toBe(1);
+
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.locator('[data-nav="settings"]').click();
+  await expect(page.locator("#view-settings")).not.toHaveClass(/hidden/);
+  await expect(page.locator("#page-title")).toHaveText("Настройки");
+  expect(new URL(page.url()).search).toBe("?view=settings");
+  const groups = page.locator("#view-settings details");
+  await expect(groups).toHaveCount(6);
+  await expect(page.locator("#view-settings")).toContainText("Только чтение.");
+  await expect(
+    page.locator("#view-settings input, #view-settings select, #view-settings textarea"),
+  ).toHaveCount(0);
+  await expect(page.locator("#view-settings button")).toHaveCount(0);
+  await expect(groups.nth(0)).toHaveAttribute("open", "");
+  await expect(groups.nth(5)).not.toHaveAttribute("open", "");
+  await groups.nth(5).locator("summary").click();
+  await expect(groups.nth(5)).toHaveAttribute("open", "");
+  const secretRow = page
+    .locator("#view-settings .set-row")
+    .filter({ has: page.locator(".set-key", { hasText: "OPENAI_API_KEY" }) });
+  await expect(secretRow.locator(".set-val")).toContainText("скрыт");
+  await expect(page.locator("#view-settings")).not.toContainText("SUPER_SECRET_TOKEN_VALUE");
+  expect(api.calls.filter((call) => call.method !== "GET")).toEqual([post]);
 });

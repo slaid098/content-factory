@@ -199,9 +199,11 @@ def read_profile_prompts(
         template=template,
         cards=cards,
         photo=_photo_prompt(profile),
-        roles=roles,
+        roles=_decorate_roles(profile, roles),
         modifiers=modifiers,
         checks=_check_prompts(profile),
+        role_order=_role_order(profile),
+        readonly=True,
     )
 
 
@@ -407,12 +409,157 @@ def _role(
 
 
 def _qa_cards(profile: _PromptProfile) -> tuple[LibraryCard, ...]:
-    """Return explicit QA cards or the active Jade rubric as one card."""
+    """Return QA cards: explicit cards or Jade, plus declarative check prompts."""
     library = read_library_role(profile.dir, "qa")
     if library:
-        return library
-    custom = bool(profile.jade is not None and profile.jade.rubric)
-    return (qa_card(rubric_text(profile), custom=custom),)
+        cards = list(library)
+    else:
+        custom = bool(profile.jade is not None and profile.jade.rubric)
+        cards = [qa_card(rubric_text(profile), custom=custom)]
+    for check in getattr(profile, "checks", ()) or ():
+        if getattr(check, "kind", "") not in {"clef", "llm"}:
+            continue
+        if getattr(check, "id", "") == "jade":
+            continue
+        cards.append(_check_card(check))
+    return tuple(cards)
+
+
+def _check_card(check: Any) -> LibraryCard:
+    """Build one read-only QA prompt card from a declarative check."""
+    title = str(getattr(check, "name", None) or getattr(check, "id", "check"))
+    description = str(getattr(check, "description", None) or "")
+    parts: list[str] = []
+    for value in (
+        getattr(check, "prompt", None),
+        getattr(check, "rubric", None),
+    ):
+        if isinstance(value, str) and value.strip():
+            parts.append(value.strip())
+    questions = getattr(check, "questions", None) or {}
+    if isinstance(questions, Mapping) and questions:
+        parts.append("Вопросы: " + ", ".join(f"{key}: {q}" for key, q in questions.items()))
+    criteria = getattr(check, "criteria", None) or ()
+    if criteria:
+        parts.append("Критерии: " + ", ".join(str(item) for item in criteria))
+    floors = getattr(check, "floors", None) or {}
+    if floors:
+        parts.append("floors: " + ", ".join(f"{key} {value}" for key, value in floors.items()))
+    thresholds = getattr(check, "thresholds", None) or {}
+    if thresholds:
+        parts.append("Порог: " + ", ".join(f"{key} {value}" for key, value in thresholds.items()))
+    body = "\n".join(parts) or description
+    return LibraryCard(
+        id=str(getattr(check, "id", "check")),
+        title=title,
+        description=description,
+        body=body,
+    )
+
+
+_ROLE_TITLES = {"text": "Текст", "video": "Видео", "image": "Изображение", "qa": "QA"}
+
+
+def _role_order(profile: _PromptProfile) -> tuple[str, ...]:
+    """Return the visible prompt roles in the order of the profile type."""
+    if profile.profile_type is ProfileType.POSTS:
+        return ("text", "image", "qa")
+    return ("text", "video", "qa")
+
+
+def _role_card_number(role: PromptLibraryRole, card_id: str | None) -> str:
+    """Return a two-digit next-card pointer for rotation notes."""
+    if card_id is None:
+        return ""
+    for index, card in enumerate(role.cards, start=1):
+        if card.id == card_id:
+            return f"{index:02d}"
+    return card_id[-2:] if card_id[-2:].isdigit() else card_id
+
+
+def _decorate_roles(
+    profile: _PromptProfile,
+    roles: Mapping[str, PromptLibraryRole],
+) -> dict[str, PromptLibraryRole]:
+    """Add additive labels, notes, zero-card copy and readonly flag."""
+    result: dict[str, PromptLibraryRole] = {}
+    for name, role in roles.items():
+        count = role.count
+        label = f"{_ROLE_TITLES.get(name, name)} ({count})"
+        next_number = _role_card_number(role, role.next)
+        empty_card: PromptLibraryCard | None = None
+        if role.rotation == "round_robin" and next_number:
+            rotation_note = f"ротация по кругу · следующая {next_number}"
+        elif name == "qa":
+            rotation_note = "рубрика Jade"
+        else:
+            rotation_note = ""
+        if name == "qa":
+            has_clef = any(
+                getattr(check, "kind", "") == "clef"
+                for check in getattr(profile, "checks", ()) or ()
+            )
+            if profile.method is ProductionMethod.UNIQUEIZATION:
+                note = "QC копии и рубрика Jade"
+            elif has_clef or profile.profile_type is ProfileType.SHORTS:
+                note = "рубрика Jade и Clef FrameChecker"
+            else:
+                note = rotation_note
+        elif name == "video":
+            note = (
+                f"look-карточки · {rotation_note}" if count > 0 else "источник берётся из sources"
+            )
+        elif name == "image":
+            note = rotation_note if count > 0 else "обложку собирает card/photo из текста"
+        else:
+            note = rotation_note
+        if count == 0:
+            empty_card = _empty_card(name, profile, role.message)
+        result[name] = role.model_copy(
+            update={
+                "label": label,
+                "note": note,
+                "readonly": True,
+                "zero": count == 0,
+                "empty_card": empty_card,
+            }
+        )
+    return result
+
+
+def _empty_card(
+    name: str,
+    profile: _PromptProfile,
+    message: str | None,
+) -> PromptLibraryCard:
+    """Build the explanatory card shown for a role with zero cards."""
+    if name == "video":
+        return PromptLibraryCard(
+            id="empty",
+            title="Видео-промпты не используются",
+            description="Видео приходит из очереди исходников",
+            body=(
+                "Для уникализации видео-промпты не задаются: видео берётся из очереди "
+                "исходников и обрабатывается внешним движком."
+            ),
+        )
+    if name == "image":
+        return PromptLibraryCard(
+            id="empty",
+            title="Изображение не задаётся",
+            description="card/photo рисует обложку из текста",
+            body=(
+                "Для программных постов изображение собирает producer card/photo: фон "
+                "text_bg_color, обложка с текстом, JPEG q90. Отдельные image-промпты не "
+                "используются."
+            ),
+        )
+    return PromptLibraryCard(
+        id="empty",
+        title=message or f"Роль {name} пуста",
+        description="",
+        body=message or "",
+    )
 
 
 def _cursor_root(

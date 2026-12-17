@@ -204,6 +204,7 @@ def _job_archive(
             url=job.url,
             files=job.files,
             profile=job.profile,
+            type=job.type,
         )
     if job.status == "ready_local":
         path = _zip_path(data_dir, job.language, job.request_id)
@@ -225,6 +226,7 @@ def _job_archive(
             storage="local",
             files=job.files,
             profile=job.profile,
+            type=job.type,
         )
     return None
 

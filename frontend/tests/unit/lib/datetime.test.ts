@@ -1,30 +1,45 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { formatDateTime, formatRemaining } from "../../../src/lib/datetime";
+import {
+  expiryTarget,
+  formatDateTime,
+  formatLeft,
+  formatRemaining,
+  formatShortDateTime,
+} from "../../../src/lib/datetime";
 
-describe("formatDateTime", () => {
-  it("formats a valid ISO timestamp in Russian", () => {
-    expect(formatDateTime("2026-11-26T10:05:00Z")).toMatch(/^\d{2}\.\d{2}\.\d{4}, \d{2}:\d{2}$/);
-  });
+const MOMENT = new Date(2026, 11, 15, 19, 36, 0).getTime();
 
-  it("returns a dash for an invalid date", () => {
-    expect(formatDateTime("not-a-date")).toBe("—");
-  });
+afterEach(() => {
+  vi.useRealTimers();
 });
 
-describe("formatRemaining", () => {
-  const now = Date.parse("2026-11-26T10:00:00Z");
-
-  it("shows hours and padded minutes", () => {
-    expect(formatRemaining("2026-11-26T12:05:30Z", now)).toBe("2 ч 05 мин");
+describe("datetime helpers", () => {
+  it("formats local date and time like the mockup", () => {
+    expect(formatDateTime(MOMENT)).toBe("15.12.2026, 19:36");
+    expect(formatShortDateTime(MOMENT)).toBe("15.12, 19:36");
+    expect(formatDateTime("not-a-date")).toBe("—");
+    expect(formatShortDateTime("not-a-date")).toBe("—");
   });
 
-  it("shows minutes and seconds under one hour", () => {
-    expect(formatRemaining("2026-11-26T10:03:09Z", now)).toBe("3:09");
+  it("formats time left with padded minutes", () => {
+    expect(formatLeft((3 * 60 + 30) * 60_000)).toBe("через 3 ч 30 мин");
+    expect(formatLeft(5 * 60_000)).toBe("через 0 ч 05 мин");
+    expect(formatLeft(0)).toBe("истёк");
+    expect(formatLeft(-5)).toBe("истёк");
+    expect(formatLeft(Number.NaN)).toBe("истёк");
   });
 
-  it("marks an expired or invalid value", () => {
-    expect(formatRemaining("2026-11-26T09:59:00Z", now)).toBe("истёк");
-    expect(formatRemaining("oops", now)).toBe("время неизвестно");
+  it("recomputes remaining time from expiry and now", () => {
+    const expires = new Date(MOMENT + 90 * 60_000).toISOString();
+    expect(formatRemaining(expires, MOMENT)).toBe("через 1 ч 30 мин");
+    expect(formatRemaining(MOMENT, MOMENT)).toBe("истёк");
+    expect(formatRemaining("bad", MOMENT)).toBe("истёк");
+
+    vi.useFakeTimers();
+    vi.setSystemTime(MOMENT);
+    expect(formatRemaining(expires)).toBe("через 1 ч 30 мин");
+    expect(expiryTarget(expires)).toBe(MOMENT + 90 * 60_000);
+    expect(expiryTarget("bad")).toBe(0);
   });
 });

@@ -1,0 +1,805 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body{margin:0}
+.cf{
+  --bg:#0f141a; --panel:#171e26; --panel2:#1c2530; --text:#e6edf5; --muted:#9aa8b7;
+  --border:#283340; --border2:#3a4654; --accent:#7fb0ff; --accent-soft:#1a2a42; --accent-text:#08111f;
+  --ok:#78d6a4; --warn:#ffd479; --danger:#ff9b92;
+  --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;
+  font-size:14px; line-height:1.45; padding:18px; border-radius:14px; box-sizing:border-box;
+}
+.cf *,.cf *::before,.cf *::after{box-sizing:border-box}
+.cf h1,.cf h2,.cf h3,.cf p{margin:0}
+.cf button{font:inherit;color:inherit;cursor:pointer}
+.cf button:focus-visible,.cf a:focus-visible,.cf input:focus-visible,.cf select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.cf .top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.cf .brand{font-size:11px;letter-spacing:.12em;color:var(--muted);font-weight:700}
+.cf .top-right{font-size:12px;color:var(--muted);display:flex;gap:10px;align-items:center}
+.cf .link{background:none;border:0;color:var(--accent);padding:0}
+.cf .head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;border-bottom:1px solid var(--border);margin-top:8px}
+.cf h1{font-size:24px;font-weight:700;line-height:1.1;padding-bottom:10px}
+.cf .nav{display:flex;gap:4px}
+.cf .nav button{background:none;border:0;border-bottom:2px solid transparent;padding:10px 12px;color:var(--muted)}
+.cf .nav button.active{color:var(--text);border-bottom-color:var(--accent)}
+.cf .toolbar{display:flex;gap:8px;align-items:center;margin:16px 0 12px;flex-wrap:wrap}
+.cf input[type=search],.cf input[type=number],.cf select{background:var(--panel);border:1px solid var(--border2);border-radius:8px;color:var(--text);padding:8px 10px;font:inherit;min-height:36px}
+.cf input[type=search]{flex:1;min-width:180px}
+.cf .btn{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:7px 11px;color:var(--text);font-size:13px}
+.cf .btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-text);font-weight:700}
+.cf .btn.tiny{padding:4px 8px;font-size:11px;border-radius:6px}
+.cf .count{margin-left:auto;color:var(--muted);font-size:12px}
+.cf .filter-panel{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:12px 14px;margin-bottom:12px;display:grid;gap:10px}
+.cf .filter-panel[hidden]{display:none}
+.cf .filter-row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.cf .filter-label{color:var(--muted);font-size:12px;min-width:72px}
+.cf .chips{display:flex;gap:5px;flex-wrap:wrap}
+.cf .chip{border:1px solid var(--border);background:var(--panel2);color:var(--muted);border-radius:999px;padding:4px 9px;font-size:12px}
+.cf .chip.active{border-color:var(--accent);background:var(--accent-soft);color:var(--text)}
+.cf .chip.plan{border-style:dashed;color:var(--muted)}
+.cf .plan-tag{font-size:10px;opacity:.75;margin-left:4px}
+.cf .list{display:grid;gap:8px}
+.cf .card{width:100%;text-align:left;background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:12px 14px;display:grid;grid-template-columns:1fr auto;gap:10px 14px;align-items:center}
+.cf .card:hover{border-color:var(--border2);background:var(--panel2)}
+.cf .card-main{min-width:0}
+.cf .card-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap}
+.cf .profile-num{font-size:10px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);font-weight:600}
+.cf .title-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:2px}
+.cf .card-title{font-size:15px;font-weight:700}
+.cf .type-tag{border:1px solid #36527a;background:#182a43;color:var(--accent);border-radius:999px;padding:2px 8px;font-size:11px;font-weight:600;white-space:nowrap}
+.cf .card-stock{display:flex;flex-direction:column;align-items:flex-end;gap:2px;flex-shrink:0}
+.cf .stock{font-family:var(--mono);font-size:13px}
+.cf .spec-label{display:block;font-size:10px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+.cf .spec-val{display:block;font-size:12px;color:var(--text);margin-top:2px;overflow-wrap:anywhere}
+.cf .spec-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px 14px;margin-top:10px;padding-top:9px;border-top:1px solid var(--border)}
+.cf .spec{min-width:0}
+.cf .fact-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 14px;margin-top:9px;padding-top:9px;border-top:1px solid var(--border)}
+.cf .fact{min-width:0}
+.cf .chev{color:var(--muted);font-size:18px;line-height:1}
+.cf .back{background:none;border:0;color:var(--accent);padding:0;margin-bottom:10px}
+.cf .detail-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}
+.cf .detail-head h2{font-size:20px;font-weight:700}
+.cf .tabs{display:flex;gap:4px;border-bottom:1px solid var(--border);margin-top:14px;flex-wrap:wrap}
+.cf .tabs button{background:none;border:0;border-bottom:2px solid transparent;padding:8px 11px;color:var(--muted);font-size:13px}
+.cf .tabs button.active{color:var(--text);border-bottom-color:var(--accent)}
+.cf .pane{padding-top:14px}
+.cf .hidden{display:none!important}
+.cf .panel{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px}
+.cf .panel + .panel{margin-top:10px}
+.cf .panel h3{font-size:12px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);margin-bottom:10px}
+.cf .overview-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.cf .overview-grid .panel + .panel{margin-top:0}
+.cf .desc{font-size:13px}
+.cf .flow-wrap{margin-top:14px}
+.cf .mini-label{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin-bottom:6px}
+.cf .flow{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+.cf .step{border:1px solid var(--border);background:var(--panel2);border-radius:8px;padding:4px 8px;font-size:12px}
+.cf .arrow{color:var(--muted);font-size:12px}
+.cf .kv{display:grid;grid-template-columns:120px 1fr;gap:8px 12px;font-size:13px}
+.cf .kv dt{color:var(--muted)}
+.cf .kv dd{margin:0}
+.cf .yt-row{display:grid;grid-template-columns:1fr 1.2fr;gap:12px;align-items:start}
+.cf .yt-binding{display:inline-flex;align-items:center;gap:6px;border:1px solid #36527a;background:#182a43;color:var(--text);text-decoration:none;border-radius:999px;padding:4px 10px;font-size:12px;margin-top:2px}
+.cf .yt-binding:hover{border-color:var(--accent)}
+.cf .yt-binding .ext{color:var(--accent);font-size:11px}
+.cf .link-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:2px}
+.cf .link-row code{font-family:var(--mono);font-size:11px;color:#d7e2ee;background:var(--panel2);border:1px solid var(--border);border-radius:6px;padding:4px 7px;overflow-wrap:anywhere}
+.cf .prompt-wrap{display:grid;grid-template-columns:250px 1fr;gap:12px}
+.cf .prompt-list{display:grid;gap:6px;align-content:start;max-height:460px;overflow:auto;padding-right:2px}
+.cf .prompt-item{text-align:left;background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:8px 10px}
+.cf .prompt-item.active{border-color:var(--accent);background:var(--accent-soft)}
+.cf .prompt-item .pt{font-size:12px;font-weight:600}
+.cf .prompt-item .pd{font-size:11px;color:var(--muted);margin-top:2px}
+.cf .prompt-body{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px;display:flex;flex-direction:column;min-height:310px}
+.cf .prompt-body-head{display:flex;justify-content:space-between;gap:12px;border-bottom:1px solid var(--border);padding-bottom:10px;align-items:flex-start}
+.cf .prompt-body h3{font-size:15px;margin-top:3px}
+.cf .prompt-text{margin-top:12px;font-family:var(--mono);font-size:12px;line-height:1.65;color:#d7e2ee;white-space:pre-wrap}
+.cf .prompt-foot{margin-top:auto;padding-top:12px;color:var(--muted);font-size:11px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center}
+.cf .stage{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:12px 14px}
+.cf .stage + .stage{margin-top:8px}
+.cf .stage-head{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.cf .stage-num{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent);font-weight:700;font-size:12px}
+.cf .stage-head h3{font-size:14px}
+.cf .stage-sub{color:var(--muted);font-size:11px;margin-top:3px}
+.cf .check-list{margin-top:9px;display:grid;gap:0}
+.cf .check-line{display:grid;grid-template-columns:150px 1fr;gap:8px;font-size:12px;color:var(--muted);padding:6px 0;border-top:1px solid var(--border)}
+.cf .check-line:first-child{padding-top:8px}
+.cf .check-line b{color:var(--text);font-weight:600}
+.cf .delivery{display:grid;gap:12px}
+.cf .strip{display:grid;background:var(--panel);border:1px solid var(--border);border-radius:12px;overflow:hidden}
+.cf .strip-row{display:flex;justify-content:space-between;gap:12px;padding:10px 14px;border-top:1px solid var(--border);flex-wrap:wrap;font-size:12px;align-items:center}
+.cf .strip-row:first-child{border-top:0}
+.cf .strip-row .lbl{color:var(--muted)}
+.cf .form-row{display:grid;grid-template-columns:150px 1fr;gap:12px;align-items:center;padding:10px 0;border-top:1px solid var(--border)}
+.cf .form-row:first-of-type{border-top:0;padding-top:0}
+.cf .form-row > label{font-size:12px;color:var(--muted)}
+.cf .form-row .control{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.cf .form-row select,.cf .form-row input{min-width:170px}
+.cf .segmented{display:inline-flex;border:1px solid var(--border2);border-radius:8px;overflow:hidden}
+.cf .segmented button{border:0;background:var(--panel);padding:7px 12px;color:var(--muted);font-size:12px}
+.cf .segmented button.active{background:var(--accent-soft);color:var(--text)}
+.cf .submit-row{display:flex;justify-content:flex-end;padding-top:10px;border-top:1px solid var(--border);margin-top:4px}
+.cf .table-wrap{width:100%;overflow-x:auto}
+.cf .table{width:100%;min-width:620px;border-collapse:collapse;font-size:12px;table-layout:fixed}
+.cf .table th{text-align:left;color:var(--muted);font-weight:500;font-size:11px;padding:0 8px 8px 0;border-bottom:1px solid var(--border)}
+.cf .table td{padding:9px 8px 9px 0;border-bottom:1px solid var(--border);vertical-align:top;overflow-wrap:anywhere}
+.cf .table tr:last-child td{border-bottom:0}
+.cf .sub{color:var(--muted);font-size:11px;margin-top:2px}
+.cf .dl{color:var(--accent);text-decoration:none;font-weight:600}
+.cf .expires{font-family:var(--mono);font-size:12px;color:var(--text)}
+.cf .expires.expired{color:var(--danger)}
+.cf .set-note{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:10px 12px;color:var(--muted);font-size:12px;margin:16px 0 10px}
+.cf details.set-group{background:var(--panel);border:1px solid var(--border);border-radius:12px;margin-top:10px;overflow:hidden}
+.cf details.set-group summary{cursor:pointer;padding:11px 14px;font-size:13px;font-weight:600;display:flex;justify-content:space-between;gap:10px;align-items:center;list-style:none}
+.cf details.set-group summary::-webkit-details-marker{display:none}
+.cf details.set-group summary::after{content:"+";color:var(--muted);font-weight:500;font-size:16px;line-height:1}
+.cf details.set-group[open] summary::after{content:"–"}
+.cf details.set-group summary .sum-src{font-size:11px;color:var(--muted);font-weight:400;margin-left:auto}
+.cf .set-list{padding:0 14px 12px}
+.cf .set-row{display:grid;grid-template-columns:1fr auto;gap:10px 18px;align-items:start;padding:8px 0;border-top:1px solid var(--border)}
+.cf .set-key{font-family:var(--mono);font-size:12px;color:var(--text)}
+.cf .set-desc{font-size:11px;color:var(--muted);margin-top:2px}
+.cf .set-val{font-size:12px;text-align:right;color:var(--text)}
+.cf .src{display:inline-block;margin-left:6px;font-size:10px;color:var(--muted);border:1px solid var(--border);border-radius:999px;padding:1px 5px;vertical-align:middle}
+.cf .toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%) translateY(8px);background:var(--panel2);border:1px solid var(--border2);color:var(--text);padding:8px 12px;border-radius:8px;font-size:12px;opacity:0;pointer-events:none;transition:.18s;z-index:10;box-shadow:0 8px 24px rgba(0,0,0,.35)}
+.cf .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+@media (max-width:620px){
+  .cf{padding:12px;font-size:13px}
+  .cf .card{grid-template-columns:1fr}
+  .cf .card-head{flex-direction:column}
+  .cf .card-stock{align-items:flex-start}
+  .cf .spec-grid{grid-template-columns:1fr 1fr}
+  .cf .fact-grid{grid-template-columns:1fr}
+  .cf .chev{display:none}
+  .cf h1{font-size:21px}
+  .cf .overview-grid,.cf .prompt-wrap,.cf .yt-row,.cf .kv,.cf .form-row,.cf .check-line,.cf .set-row{grid-template-columns:1fr;gap:5px}
+  .cf .form-row > label{font-size:11px;text-transform:uppercase;letter-spacing:.04em}
+  .cf .set-val{text-align:left}
+  .cf .prompt-body{min-height:230px}
+}
+</style>
+</head>
+<body>
+<div class="cf" id="cf">
+  <div class="top">
+    <div class="brand">CONTENT FACTORY</div>
+    <div class="top-right"><span>обновлено 15.12.2026, 19:36</span><button class="link" type="button" id="refresh">Обновить</button></div>
+  </div>
+  <div class="head">
+    <h1 id="page-title">Профили</h1>
+    <div class="nav">
+      <button class="active" data-nav="profiles" type="button">Профили</button>
+      <button data-nav="delivery" type="button">Выдача</button>
+      <button data-nav="settings" type="button">Настройки</button>
+    </div>
+  </div>
+
+  <section id="view-profiles">
+    <div id="catalog">
+      <div class="toolbar">
+        <input id="profile-search" type="search" placeholder="Поиск по названию или номеру" aria-label="Поиск профилей">
+        <button class="btn" id="filters-toggle" type="button">Фильтры <span id="filters-count" style="color:var(--muted)">· 0</span></button>
+        <div class="count" id="profile-count">4 профиля</div>
+      </div>
+      <div class="filter-panel" id="filters-panel" hidden>
+        <div class="filter-row" data-group="type"><span class="filter-label">Тип</span><div class="chips"><button class="chip active" data-value="" type="button">Все</button><button class="chip" data-value="shorts" type="button">Шортсы</button><button class="chip" data-value="posts" type="button">Посты</button></div></div>
+        <div class="filter-row" data-group="method"><span class="filter-label">Способ</span><div class="chips"><button class="chip active" data-value="" type="button">Все</button><button class="chip" data-value="generation" type="button">Генерация</button><button class="chip" data-value="programmatic" type="button">Программная</button><button class="chip" data-value="uniqueization" type="button">Уникализация</button></div></div>
+        <div class="filter-row" data-group="lang"><span class="filter-label">Язык</span><div class="chips"><button class="chip active" data-value="" type="button">Все</button><button class="chip" data-value="ru" type="button">RU</button><button class="chip" data-value="en" type="button">EN</button></div></div>
+        <div class="filter-row" data-group="theme"><span class="filter-label">Тематика</span><div class="chips"><button class="chip active" data-value="" type="button">Все</button><button class="chip" data-value="psychology" type="button">Психология</button><button class="chip" data-value="dating" type="button">Dating</button></div></div>
+      </div>
+      <div class="list" id="profile-list"></div>
+    </div>
+
+    <div id="detail" class="hidden">
+      <button class="back" id="back" type="button">← Все профили</button>
+      <div class="detail-head">
+        <div>
+          <div class="profile-num" id="d-num"></div>
+          <div class="title-row"><h2 id="d-title"></h2><span class="type-tag" id="d-type"></span></div>
+        </div>
+        <div class="card-stock"><span class="spec-label">Готово</span><span class="stock" id="d-stock"></span></div>
+      </div>
+      <div class="tabs" id="d-tabs">
+        <button class="active" data-tab="overview" type="button">Обзор</button>
+        <button data-tab="prompts" type="button">Промпты</button>
+        <button data-tab="pipeline" type="button">Пайплайн и проверки</button>
+      </div>
+      <div class="pane" id="pane-overview"></div>
+      <div class="pane hidden" id="pane-prompts"></div>
+      <div class="pane hidden" id="pane-pipeline"></div>
+    </div>
+  </section>
+
+  <section id="view-delivery" class="hidden">
+    <div class="delivery">
+      <div class="strip">
+        <div class="strip-row"><span class="lbl">Общетематичные · Русский</span><span><b>100</b> / 100</span></div>
+        <div class="strip-row"><span class="lbl">Профильные</span><span>Профиль 1 · Красные флаги <b>0/10</b> · Профиль 2 · Давай знакомиться <b>5/10</b> · Профиль 4 · Цитаты <b>4/20</b></span></div>
+      </div>
+      <div class="panel">
+        <h3>Собрать архив</h3>
+        <div class="form-row"><label>Источник</label><div class="control"><div class="segmented" id="source-segmented"><button class="active" data-source="general" type="button">Общетематичные</button><button data-source="profile" type="button">Профиль</button></div></div></div>
+        <div class="form-row"><label for="delivery-lang">Язык</label><div class="control"><select id="delivery-lang"><option>Русский</option></select></div></div>
+        <div class="form-row"><label for="delivery-profile">Профиль</label><div class="control"><select id="delivery-profile" disabled><option>Выберите профиль</option><option>Профиль 1 · Красные флаги</option><option>Профиль 2 · Давай знакомиться</option><option>Профиль 4 · Цитаты</option></select></div></div>
+        <div class="form-row"><label for="delivery-count">Сколько файлов</label><div class="control"><input id="delivery-count" type="number" value="1" min="1" max="100"><span class="sub">не больше 100 за раз</span></div></div>
+        <div class="submit-row"><button class="btn primary" id="build-zip" type="button">Собрать ZIP</button></div>
+      </div>
+      <div class="panel">
+        <h3>Готовые архивы <span style="float:right;font-weight:400;color:var(--muted)">2 · 14,2 МБ</span></h3>
+        <div class="sub" style="margin:-4px 0 10px">Хранятся 24 часа и удаляются автоматически. Ручного удаления нет.</div>
+        <div class="table-wrap">
+          <table class="table">
+            <colgroup><col style="width:28%"><col style="width:12%"><col style="width:10%"><col style="width:15%"><col style="width:21%"><col style="width:14%"></colgroup>
+            <thead><tr><th>Источник</th><th>Тип</th><th>Размер</th><th>Создан</th><th>Удаление</th><th></th></tr></thead>
+            <tbody id="archive-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-settings" class="hidden">
+    <div class="set-note">Только чтение. Значения собраны из <code style="font-family:var(--mono);font-size:11px">config.yaml</code>, env и настроек шагов в БД. Изменения — через агента или API.</div>
+
+    <details class="set-group" open>
+      <summary>Производство <span class="sum-src">config.yaml · API</span></summary>
+      <div class="set-list">
+        <div class="set-row"><div><div class="set-key">run.batch</div><div class="set-desc">Размер батча сбора</div></div><div class="set-val">20 <span class="src">config</span></div></div>
+        <div class="set-row"><div><div class="set-key">run.interval</div><div class="set-desc">Интервал тика (не cron Prefect)</div></div><div class="set-val">15 мин <span class="src">config</span></div></div>
+        <div class="set-row"><div><div class="set-key">session.queries / session.duration</div><div class="set-desc">Запросы и длительность сессии</div></div><div class="set-val">3 / 5 мин <span class="src">config</span></div></div>
+        <div class="set-row"><div><div class="set-key">generator.target / refill_at</div><div class="set-desc">Цель добора и порог запуска добора</div></div><div class="set-val">20 / 2 <span class="src">config</span></div></div>
+        <div class="set-row"><div><div class="set-key">languages.ru.stock_target</div><div class="set-desc">Цель стока для русского языка</div></div><div class="set-val">150 <span class="src">config</span></div></div>
+        <div class="set-row"><div><div class="set-key">delivery.max_count</div><div class="set-desc">Максимум видео в одном архиве</div></div><div class="set-val">100 <span class="src">config</span></div></div>
+      </div>
+    </details>
+
+    <details class="set-group" open>
+      <summary>Выдача и доступ <span class="sum-src">env</span></summary>
+      <div class="set-list">
+        <div class="set-row"><div><div class="set-key">CONTENT_FACTORY_DELIVERY_RETENTION_HOURS</div><div class="set-desc">Срок хранения архива до автоудаления</div></div><div class="set-val">24 ч <span class="src">env</span></div></div>
+        <div class="set-row"><div><div class="set-key">content link TTL</div><div class="set-desc">Срок жизни ссылки выдачи</div></div><div class="set-val">24 ч <span class="src">env</span></div></div>
+        <div class="set-row"><div><div class="set-key">device cookie TTL</div><div class="set-desc">Срок жизни cookie устройства</div></div><div class="set-val">180 дней <span class="src">env</span></div></div>
+        <div class="set-row"><div><div class="set-key">CONTENT_FACTORY_DEVICE_GATE_ENABLED</div><div class="set-desc">Проверка доступа к страницам и API</div></div><div class="set-val">true <span class="src">env</span></div></div>
+      </div>
+    </details>
+
+    <details class="set-group" open>
+      <summary>Генератор и QA <span class="sum-src">env</span></summary>
+      <div class="set-list">
+        <div class="set-row"><div><div class="set-key">GENERATOR_RENT_POOL_SIZE</div><div class="set-desc">Сколько серверов поднимать одновременно</div></div><div class="set-val">1 <span class="src">env</span></div></div>
+        <div class="set-row"><div><div class="set-key">GENERATOR_SAFETY_ENABLED</div><div class="set-desc">Clef-проверка кадров (FrameChecker)</div></div><div class="set-val">true <span class="src">env</span></div></div>
+        <div class="set-row"><div><div class="set-key">safety.frames / thr / nude</div><div class="set-desc">12 кадров (2–98% + последний); порог 0.5; nude 0.3</div></div><div class="set-val">12 / 0.5 / 0.3 <span class="src">env</span></div></div>
+        <div class="set-row"><div><div class="set-key">safety.attempts</div><div class="set-desc">Попыток при срабатывании проверки</div></div><div class="set-val">2 <span class="src">env</span></div></div>
+        <div class="set-row"><div><div class="set-key">job timeout / health</div><div class="set-desc">Ожидание задания и проверка живости сервера</div></div><div class="set-val">1800 с / 300 с <span class="src">env</span></div></div>
+      </div>
+    </details>
+
+    <details class="set-group" open>
+      <summary>Шаги и предохранитель <span class="sum-src">БД · API шагов</span></summary>
+      <div class="set-list">
+        <div class="set-row"><div><div class="set-key">generation</div><div class="set-desc">Ручной дорогой шаг; план need + запас на брак</div></div><div class="set-val">manual · target 20 · refill 2 · limit 1 <span class="src">БД</span></div></div>
+        <div class="set-row"><div><div class="set-key">text / assembly</div><div class="set-desc">Дешёвые шаги работают автоматически</div></div><div class="set-val">auto · limit 5 <span class="src">БД</span></div></div>
+        <div class="set-row"><div><div class="set-key">uniq_qc</div><div class="set-desc">QC копий уникализации; cron */10 приостановлен</div></div><div class="set-val">manual <span class="src">БД</span></div></div>
+        <div class="set-row"><div><div class="set-key">guard</div><div class="set-desc">Предохранитель: ошибки подряд и простой без прогресса</div></div><div class="set-val">errors 3 · idle 6 <span class="src">БД</span></div></div>
+      </div>
+    </details>
+
+    <details class="set-group">
+      <summary>Расписания Prefect <span class="sum-src">prefect.yaml</span></summary>
+      <div class="set-list">
+        <div class="set-row"><div><div class="set-key">collect / filter / download / queries / refill</div><div class="set-desc">Тики сбора, фильтра, скачивания и добора</div></div><div class="set-val">*/15 мин <span class="src">prefect</span></div></div>
+        <div class="set-row"><div><div class="set-key">titles / text / assembly</div><div class="set-desc">Тики названий, текста и сборки</div></div><div class="set-val">*/10 мин <span class="src">prefect</span></div></div>
+        <div class="set-row"><div><div class="set-key">generation / overlay / uniq_qc</div><div class="set-desc">Дорогие шаги; запускаются вручную</div></div><div class="set-val">manual <span class="src">prefect</span></div></div>
+      </div>
+    </details>
+
+    <details class="set-group">
+      <summary>Секреты и LLM <span class="sum-src">env · только чтение</span></summary>
+      <div class="set-list">
+        <div class="set-row"><div><div class="set-key">OPENAI_BASE_URL</div><div class="set-desc">Адрес LLM-шлюза</div></div><div class="set-val">https://ollama.com/v1 <span class="src">env</span></div></div>
+        <div class="set-row"><div><div class="set-key">OPENAI_API_KEY</div><div class="set-desc">Ключ LLM; в интерфейсе не показывается</div></div><div class="set-val">скрыт <span class="src">env</span></div></div>
+        <div class="set-row"><div><div class="set-key">TITLES_MODEL · GENERATOR_MODEL · GENERATOR_JUDGE_MODEL</div><div class="set-desc">Модели задач: названия, писатель, судья Jade</div></div><div class="set-val">из env <span class="src">env</span></div></div>
+        <div class="set-row"><div><div class="set-key">SUPPLIER_*</div><div class="set-desc">Отбор видео; без задачи не меняем</div></div><div class="set-val">из env <span class="src">env</span></div></div>
+      </div>
+    </details>
+  </section>
+
+  <div class="toast" id="toast"></div>
+</div>
+<script>
+(function(){
+  const $ = (s, root) => (root || document).querySelector(s);
+  const $$ = (s, root) => Array.from((root || document).querySelectorAll(s));
+  function esc(v){
+    return String(v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  }
+  const toastEl = $('#toast');
+  let toastTimer = null;
+  function toast(msg){
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
+  }
+  async function copyText(text, okMsg){
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        toast(okMsg || 'Скопировано');
+        return;
+      }
+    } catch (e) {}
+    toast('Скопируйте вручную: ' + text);
+  }
+
+  const profiles = {
+    p9: {
+      num: 1, id: 'profile_1', title: 'Красные флаги', stock: '0 / 10',
+      typeKey: 'shorts', typeLabel: 'Шортсы', methodKey: 'programmatic', methodLabel: 'Программная',
+      langKey: 'ru', langLabel: 'RU', themeKey: 'psychology', themeLabel: 'Психология', audioValue: 'да',
+      promptSummary: 'видео 10 · текст 3 · QA 2', checkSummary: 'Clef · Jade · check_video', pipelineSummary: 'Генерация → Текст → Сборка',
+      summary: 'Психологические шортсы: нуарные сцены, вопросы и разборы. Язык и тема задаются один раз, дальше работают шаги пайплайна.',
+      facts: [
+        ['Тип','Шортсы · видео'], ['Способ','Программная · script'], ['Язык','Русский (RU)'], ['Тематика','Психология'],
+        ['Аудио','да · audio_approved'], ['Выдача','title: fixed · hashtags: 3'], ['Промпты','видео 10 · текст 3 · QA 2'],
+        ['Проверки','Clef FrameChecker · Jade ≥ 80 · check_video']
+      ],
+      flow: ['Генерация','QA видео (Clef)','Текст','QA текста (Jade)','Сборка','Названия'],
+      defaultRole: 'video',
+      yt: { channel: 'Orhan İsmet', binding: 'Красные флаги · RU', url: 'https://content.slaid098.dev/?profile=profile_1' },
+      prompts: {
+        text: { label: 'Текст (3)', note: 'ротация по кругу · следующая 02', items: [
+          { t: '01 · Вопрос — разбор', d: 'Вопрос по психологии и короткий разбор', body: 'Сгенерируй короткий текст для шортса: вопрос по психологии, затем разбор из 3 пунктов. Пиши просто, без диагнозов и сложных терминов.' },
+          { t: '02 · Три признака', d: 'Перечисление с интригой', body: 'Сгенерируй текст: «3 признака, что...». Каждый пункт — одно предложение. В конце — вопрос аудитории.' },
+          { t: '03 · Миф и факт', d: 'Разбор распространённого мифа', body: 'Сгенерируй текст: миф о психологии и короткий разбор, почему это не так. Без сложных терминов.' }
+        ]},
+        video: { label: 'Видео (10)', note: 'look-карточки · ротация по кругу · следующая 04', items: [
+          { t: '01 · Нуарный фон: тень', d: 'Багровый отсвет сбоку, без людей', body: 'Абстрактная тёмная сцена без людей: глубокая чернота, багровый отсвет сбоку, статичная камера, медленное движение тени, ни лиц, ни текста.' },
+          { t: '02 · Нуарный фон: окно', d: 'Дождь и силуэт за стеклом', body: 'Тёмное окно с дождём, размытый силуэт за стеклом, приглушённый багровый свет, статичная камера, без лиц и текста.' },
+          { t: '03 · Нуарный фон: тень и отсвет', d: 'Тёмная сцена, статичная камера', body: 'Абстрактная тёмная сцена без людей: глубокая чернота, багровый отсвет сбоку, статичная камера, медленное движение тени, ни лиц, ни текста.' },
+          { t: '04 · Нуарный фон: лестница', d: 'Тени на ступенях, без людей', body: 'Тёмная лестница в нуарном свете, длинные тени на ступенях, статичная камера, без людей и текста.' },
+          { t: '05 · Нуарный фон: коридор', d: 'Глубокий коридор, свет из двери', body: 'Тёмный коридор с полосой холодного света из приоткрытой двери, статичная камера, без людей и текста.' },
+          { t: '06 · Нуарный фон: дверь', d: 'Приоткрытая дверь, холодный свет', body: 'Приоткрытая дверь в тёмной комнате, холодный свет из проёма, статичная камера, без людей и текста.' },
+          { t: '07 · Нуарный фон: зеркало', d: 'Тёмное зеркало, отражённый свет', body: 'Тёмное зеркало в полумраке, отражённый багровый свет, статичная камера, без людей и текста.' },
+          { t: '08 · Нуарный фон: свеча', d: 'Одна свеча, тёплый отблеск', body: 'Одна свеча на тёмном столе, тёплый отблеск, статичная камера, без людей и текста.' },
+          { t: '09 · Нуарный фон: дождь', d: 'Капли на стекле, размытые огни', body: 'Капли дождя на тёмном стекле, размытые огни за окном, статичная камера, без людей и текста.' },
+          { t: '10 · Нуарный фон: туман', d: 'Туман и свет фонаря, без людей', body: 'Плотный туман и свет одинокого фонаря, глубокая тень, статичная камера, без людей и текста.' }
+        ]},
+        qa: { label: 'QA (2)', note: 'рубрика Jade и Clef FrameChecker', items: [
+          { t: '01 · Рубрика Jade', d: '7 критериев · порог 80 · floors', body: 'Оцени текст по 7 критериям: hook, scene, punch, voice, audience, variety, format. Порог 80; floors: hook 6, scene 6, punch 6, voice 5, audience 5, variety 5, format 7. Отклонённый текст переписывается с обратной связью судьи.' },
+          { t: '02 · Clef FrameChecker', d: 'Вопросы к кадрам видео', body: 'Проверь 12 кадров (2–98% + последний) вопросами Clef: back, short_skirt, cleavage, all_skin, nude. Порог ≥ 0.5; для nude ≥ 0.3. При срабатывании — preflight/замена.' }
+        ]}
+      },
+      pipeline: [
+        { n: 1, name: 'Генерация', flow: 'script / generate_batch', mode: 'manual', sub: 'Рецепт script · видео без людей. Один проход: план need + запас на брак.', checks: [
+          ['script','сценарий: тема, структура, без людей и текста'],
+          ['mp4','кодек, потоки, fps, длительность, декодирование']
+        ]},
+        { n: 2, name: 'QA видео', flow: 'clef', mode: 'auto', sub: 'Clef FrameChecker · 12 кадров: 2–98% + последний', checks: [
+          ['вопросы','back · short_skirt · cleavage · all_skin · nude'],
+          ['порог','frame ≥ 0.5; nude ≥ 0.3'],
+          ['preflight','проверка до запуска и после генерации; при срабатывании — отказ/повтор']
+        ]},
+        { n: 3, name: 'Текст', flow: 'text_batch', mode: 'auto', sub: '3 карточки · ротация по кругу', checks: [
+          ['промпты','3 карточки, следующая 02'],
+          ['язык','только RU; без смешанных алфавитов']
+        ]},
+        { n: 4, name: 'QA текста', flow: 'Jade', mode: 'auto', sub: 'Судья LLM, temperature 0', checks: [
+          ['рубрика','7 критериев: hook, scene, punch, voice, audience, variety, format'],
+          ['порог','≥ 80; floors 6 / 6 / 6 / 5 / 5 / 5 / 7'],
+          ['попытки','до 4 попыток; отказ → переписывание с обратной связью судьи']
+        ]},
+        { n: 5, name: 'Сборка', flow: 'assembly_batch', mode: 'auto', sub: 'Оверлей, аудио, финальный mp4', checks: [
+          ['overlay','текст и блоки в кадре, без обрезки'],
+          ['check_video','размер ≥ 10 KiB; видео/аудио; W×H профиля; длительность ±max(0.75 с, 15%)'],
+          ['финал','финальный mp4 + YouTube-разметка']
+        ]},
+        { n: 6, name: 'Названия и выдача', flow: 'titles', mode: 'auto', sub: 'LLM по 3 кадрам · sidecar NNN.json', checks: [
+          ['title','15–70 символов, 2–7 слов; язык и запрещённые слова; первый уникальный из 3'],
+          ['sidecar','type, language, profile_id, title + hashtags (3)']
+        ]}
+      ]
+    },
+
+    p1: {
+      num: 2, id: 'profile_2', title: 'Давай знакомиться', stock: '5 / 10',
+      typeKey: 'shorts', typeLabel: 'Шортсы', methodKey: 'generation', methodLabel: 'Генерация',
+      langKey: 'ru', langLabel: 'RU', themeKey: 'dating', themeLabel: 'Dating', audioValue: 'да',
+      promptSummary: 'видео 6 · текст 2 · QA 2', checkSummary: 'Clef · Jade · check_video', pipelineSummary: 'Генерация → Текст → Сборка',
+      summary: 'Короткие видео о знакомствах: сцены с одной героиней, текст поверх видео, фиксированное название и теги.',
+      facts: [
+        ['Тип','Шортсы · видео'], ['Способ','Генерация · Vast'], ['Язык','Русский (RU)'], ['Тематика','Dating'],
+        ['Аудио','да'], ['Выдача','title: generated · hashtags: 3'], ['Промпты','видео 6 · текст 2 · QA 2'],
+        ['Проверки','Clef FrameChecker · Jade ≥ 80 · check_video']
+      ],
+      flow: ['Генерация','QA видео (Clef)','Текст','QA текста (Jade)','Сборка','Названия'],
+      defaultRole: 'video',
+      yt: { channel: 'Dating Notes', binding: 'Давай знакомиться · RU', url: 'https://content.slaid098.dev/?profile=profile_2' },
+      prompts: {
+        text: { label: 'Текст (2)', note: 'ротация по кругу · следующая 02', items: [
+          { t: '01 · Знакомство', d: 'Короткий текст для видео', body: 'Сгенерируй короткий текст для видео-знакомства: 1–2 предложения, простым языком, без встреч и обязательств.' },
+          { t: '02 · Вопрос зрителю', d: 'Вопрос в конце', body: 'Сгенерируй текст с вопросом зрителю в конце, простым языком.' }
+        ]},
+        video: { label: 'Видео (6)', note: 'look-карточки · ротация по кругу · следующая 03', items: [
+          { t: '01 · Сад', d: 'Сцена в саду, мягкий свет', body: 'Medium close-up, chest up, one Russian woman in a garden, static shot, natural light, early-2010s compact camera look, no other people.' },
+          { t: '02 · Кухня', d: 'Сцена на кухне', body: 'Medium close-up, chest up, one Russian woman in a kitchen, static shot, natural light, no other people.' },
+          { t: '03 · Улица', d: 'Сцена на улице вечером', body: 'Medium close-up, chest up, one Russian woman on a quiet evening street, static shot, soft city light, no other people.' },
+          { t: '04 · Кофейня', d: 'Сцена у окна кофейни', body: 'Medium close-up, chest up, one Russian woman by a coffee shop window, static shot, natural light, no other people.' },
+          { t: '05 · Парк', d: 'Сцена в парке', body: 'Medium close-up, chest up, one Russian woman in a green park, static shot, soft daylight, no other people.' },
+          { t: '06 · Дом', d: 'Сцена дома', body: 'Medium close-up, chest up, one Russian woman at home, static shot, warm natural light, no other people.' }
+        ]},
+        qa: { label: 'QA (2)', note: 'рубрика Jade и Clef FrameChecker', items: [
+          { t: '01 · Рубрика Jade', d: '7 критериев · порог 80 · floors', body: 'Оцени текст по 7 критериям: hook, scene, punch, voice, audience, variety, format. Порог 80; floors: hook 6, scene 6, punch 6, voice 5, audience 5, variety 5, format 7.' },
+          { t: '02 · Clef FrameChecker', d: 'Вопросы к кадрам видео', body: 'Проверь 12 кадров (2–98% + последний) вопросами Clef: back, short_skirt, cleavage, all_skin, nude. Порог ≥ 0.5; для nude ≥ 0.3.' }
+        ]}
+      },
+      pipeline: [
+        { n: 1, name: 'Генерация', flow: 'vast / generate_batch', mode: 'auto', sub: 'Vast GPU · один сервер (pool 1) · looks и промпты по кругу', checks: [
+          ['mp4','кодек, потоки, fps, длительность, декодирование'],
+          ['сцена','один человек в кадре, без других людей']
+        ]},
+        { n: 2, name: 'QA видео', flow: 'clef', mode: 'auto', sub: 'Clef FrameChecker · 12 кадров: 2–98% + последний', checks: [
+          ['вопросы','back · short_skirt · cleavage · all_skin · nude'],
+          ['порог','frame ≥ 0.5; nude ≥ 0.3'],
+          ['preflight','проверка до запуска и после генерации; при срабатывании — отказ/повтор']
+        ]},
+        { n: 3, name: 'Текст', flow: 'text_batch', mode: 'auto', sub: '2 карточки · ротация по кругу', checks: [
+          ['промпты','2 карточки, следующая 02'],
+          ['язык','только RU; без смешанных алфавитов']
+        ]},
+        { n: 4, name: 'QA текста', flow: 'Jade', mode: 'auto', sub: 'Судья LLM, temperature 0', checks: [
+          ['рубрика','7 критериев: hook, scene, punch, voice, audience, variety, format'],
+          ['порог','≥ 80; floors 6 / 6 / 6 / 5 / 5 / 5 / 7'],
+          ['попытки','до 4 попыток; отказ → переписывание с обратной связью']
+        ]},
+        { n: 5, name: 'Сборка', flow: 'assembly_batch', mode: 'auto', sub: 'Оверлей, аудио, финальный mp4', checks: [
+          ['overlay','текст и блоки в кадре, без обрезки'],
+          ['check_video','размер ≥ 10 KiB; видео/аудио; W×H профиля; длительность ±max(0.75 с, 15%)'],
+          ['финал','финальный mp4 + YouTube-разметка']
+        ]},
+        { n: 6, name: 'Названия и выдача', flow: 'titles', mode: 'auto', sub: 'LLM по 3 кадрам · sidecar NNN.json', checks: [
+          ['title','15–70 символов, 2–7 слов; язык и запрещённые слова; первый уникальный из 3'],
+          ['sidecar','type, language, profile_id, title + hashtags (3)']
+        ]}
+      ]
+    },
+
+    uniq: {
+      num: 3, id: 'profile_3', title: 'Психология: разборы', stock: '3 / 10',
+      typeKey: 'shorts', typeLabel: 'Шортсы', methodKey: 'uniqueization', methodLabel: 'Уникализация',
+      langKey: 'ru', langLabel: 'RU', themeKey: 'psychology', themeLabel: 'Психология', audioValue: 'из исходника',
+      promptSummary: 'текст 2 · QA 2', checkSummary: 'uniq_qc · ffprobe · Jade', pipelineSummary: 'Уникализация → QC → Сборка',
+      summary: 'Копии из исходников: внешний движок уникализации, QC каждой копии, затем текст, Jade и сборка.',
+      facts: [
+        ['Тип','Шортсы · видео'], ['Способ','Уникализация · uniq/segment-speed-v1'], ['Язык','Русский (RU)'], ['Тематика','Психология'],
+        ['Аудио','из исходника'], ['Выдача','title: fixed · hashtags: 0'], ['Промпты','текст 2 · QA 2'],
+        ['Проверки','uniq_qc (контракт, sha256, ffprobe, lease) · Jade ≥ 80']
+      ],
+      flow: ['Уникализация','QC копии','Текст','QA текста (Jade)','Сборка'],
+      defaultRole: 'text',
+      yt: null,
+      prompts: {
+        text: { label: 'Текст (2)', note: 'ротация по кругу · следующая 02', items: [
+          { t: '01 · Подпись к копии', d: 'Короткий текст для шортса', body: 'Сгенерируй короткую подпись к видео: 1–2 предложения, без выдумок.' },
+          { t: '02 · Вопрос аудитории', d: 'Вопрос в конце', body: 'Сгенерируй вопрос аудитории по теме видео.' }
+        ]},
+        video: { label: 'Видео (0)', zero: true, note: 'источник берётся из sources', items: [
+          { t: 'Видео-промпты не используются', d: 'Видео приходит из очереди исходников', body: 'Для уникализации видео-промпты не задаются: видео берётся из очереди исходников и обрабатывается внешним движком.' }
+        ]},
+        qa: { label: 'QA (2)', note: 'QC копии и рубрика Jade', items: [
+          { t: '01 · QC копии', d: 'Контракт, sha256, ffprobe, lease', body: 'Проверить результат движка: схема, status completed, qc.passed=true, output_sha256 совпадает с claim; файл не пуст; ffprobe: видео, длительность, разрешение, кадры, fps 1–240, длительность 0.25–4× исходника.' },
+          { t: '02 · Рубрика Jade', d: '7 критериев · порог 80 · floors', body: 'Оцени текст по 7 критериям: hook, scene, punch, voice, audience, variety, format. Порог 80; floors: hook 6, scene 6, punch 6, voice 5, audience 5, variety 5, format 7.' }
+        ]}
+      },
+      pipeline: [
+        { n: 1, name: 'Уникализация', flow: 'uniq_batch', mode: 'manual', sub: 'Внешний движок · рецепт uniq/segment-speed-v1', checks: [
+          ['engine','версия движка и рецепта; выходной файл создан'],
+          ['source','исходник цел; sha256 и use_count сходятся']
+        ]},
+        { n: 2, name: 'QC копии', flow: 'uniq_qc', mode: 'manual', sub: 'Проверка до очереди текста и сборки', checks: [
+          ['result_contract','схема 1/2; status completed; qc.passed=true; output_sha256 совпадает с claim'],
+          ['artifact_hash','MP4 не пуст; sha256 == claim; исходник не изменён'],
+          ['ffprobe','видео, длительность, разрешение, кадры; W/H и аудио как у исходника; fps 1–240; длительность 0.25–4×'],
+          ['queue_lease','lease 600 с; transient → retry; permanent → failed'],
+          ['step_guard','max_errors=3; idle=6; manual по умолчанию']
+        ]},
+        { n: 3, name: 'Текст', flow: 'text_batch', mode: 'manual', sub: 'Необязательный шаг · 2 карточки', checks: [
+          ['промпты','2 карточки, следующая 02'],
+          ['язык','только RU; без смешанных алфавитов']
+        ]},
+        { n: 4, name: 'QA текста', flow: 'Jade', mode: 'manual', sub: 'Судья LLM, temperature 0', checks: [
+          ['рубрика','7 критериев: hook, scene, punch, voice, audience, variety, format'],
+          ['порог','≥ 80; floors 6 / 6 / 6 / 5 / 5 / 5 / 7'],
+          ['попытки','до 4 попыток; отказ → переписывание с обратной связью']
+        ]},
+        { n: 5, name: 'Сборка', flow: 'assembly_batch', mode: 'manual', sub: 'Финальный ролик и YouTube-разметка', checks: [
+          ['overlay','текст в кадре, без обрезки'],
+          ['финал','финальный mp4 + sidecar NNN.json']
+        ]}
+      ]
+    },
+
+    p10: {
+      num: 4, id: 'profile_4', title: 'Цитаты', stock: '4 / 20',
+      typeKey: 'posts', typeLabel: 'Посты', methodKey: 'programmatic', methodLabel: 'Программная',
+      langKey: 'ru', langLabel: 'RU', themeKey: 'psychology', themeLabel: 'Психология', audioValue: 'нет',
+      promptSummary: 'текст 3 · QA 1', checkSummary: 'check_image · Jade', pipelineSummary: 'Карточка → Текст → Сборка',
+      summary: 'Посты-карточки: обложка с текстом и подпись к публикации. Изображение собирает card/photo, отдельные image-промпты не нужны.',
+      facts: [
+        ['Тип','Посты · фото'], ['Способ','Программная · card/photo'], ['Язык','Русский (RU)'], ['Тематика','Психология'],
+        ['Аудио','нет'], ['Формат','обложка + подпись (JSON)'], ['Промпты','текст 3 · изображение 0 · QA 1'],
+        ['Проверки','check_image · Jade ≥ 80']
+      ],
+      formatOptions: { active: 'Обложка + подпись', plan: ['Только картинка','Текст отдельно'], note: 'Сейчас card/photo всегда делает обложку и подпись; варианты «только картинка» и «текст отдельно» — задел на будущее.' },
+      flow: ['Карточка','QA изображения','Текст','QA текста (Jade)','Сборка поста'],
+      defaultRole: 'text',
+      yt: { channel: 'Психология заметки', binding: 'Цитаты · RU', url: 'https://content.slaid098.dev/?profile=profile_4' },
+      prompts: {
+        text: { label: 'Текст (3)', note: 'ротация по кругу · следующая 02', items: [
+          { t: '01 · Короткая цитата', d: 'Одна мысль, 1–2 предложения', body: 'Сгенерируй короткую цитату по психологии: одна мысль, 1–2 предложения, простым языком, без диагнозов.' },
+          { t: '02 · Вопрос — ответ', d: 'Вопрос и короткий ответ', body: 'Сгенерируй пост: вопрос по психологии и короткий ответ из 2–3 пунктов.' },
+          { t: '03 · Миф и факт', d: 'Миф и объяснение', body: 'Сгенерируй пост: миф о психологии и короткое объяснение, почему это не так.' }
+        ]},
+        image: { label: 'Изображение (0)', zero: true, note: 'обложку собирает card/photo из текста', items: [
+          { t: 'Изображение не задаётся', d: 'card/photo рисует обложку из текста', body: 'Для программных постов изображение собирает producer card/photo: фон text_bg_color, обложка с текстом, JPEG q90. Отдельные image-промпты не используются.' }
+        ]},
+        qa: { label: 'QA (1)', note: 'рубрика Jade', items: [
+          { t: '01 · Рубрика Jade', d: '7 критериев · порог 80 · floors', body: 'Оцени текст по 7 критериям: hook, scene, punch, voice, audience, variety, format. Порог 80; floors: hook 6, scene 6, punch 6, voice 5, audience 5, variety 5, format 7.' }
+        ]}
+      },
+      pipeline: [
+        { n: 1, name: 'Карточка', flow: 'card / photo', mode: 'manual', sub: 'Рецепт photo: card/photo/[image] · стиль text_bg_color', checks: [
+          ['image','JPEG q90; W×H профиля; не пустой'],
+          ['обложка','текст на картинке, без обрезки']
+        ]},
+        { n: 2, name: 'QA изображения', flow: 'check_image', mode: 'auto', sub: 'Технические проверки; vision-проверок пока нет', checks: [
+          ['check_image','не пустой JPEG; точный W×H профиля'],
+          ['vision','Clef-проверки по фото пока не подключены']
+        ]},
+        { n: 3, name: 'Текст', flow: 'text_batch', mode: 'auto', sub: '3 карточки · ротация по кругу', checks: [
+          ['промпты','3 карточки, следующая 02'],
+          ['язык','только RU; без смешанных алфавитов']
+        ]},
+        { n: 4, name: 'QA текста', flow: 'Jade', mode: 'auto', sub: 'Судья LLM, temperature 0', checks: [
+          ['рубрика','7 критериев: hook, scene, punch, voice, audience, variety, format'],
+          ['порог','≥ 80; floors 6 / 6 / 6 / 5 / 5 / 5 / 7'],
+          ['попытки','до 4 попыток; отказ → переписывание с обратной связью']
+        ]},
+        { n: 5, name: 'Сборка поста', flow: 'assembly_batch', mode: 'auto', sub: 'Обложка + подпись к публикации', checks: [
+          ['sidecar','NNN.json: type=photo, language, profile_id, text'],
+          ['подпись','≤ 4096 байт'],
+          ['формат','обложка + подпись (сейчас); «только картинка» и «текст отдельно» — план']
+        ]}
+      ]
+    }
+  };
+
+  const state = { filters: { type: '', method: '', lang: '', theme: '' }, search: '' };
+  let currentProfile = null;
+  let activeRole = '';
+  let activePrompt = 0;
+
+  function pluralProfiles(n){
+    const m10 = n % 10, m100 = n % 100;
+    if (m10 === 1 && m100 !== 11) return 'профиль';
+    if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return 'профиля';
+    return 'профилей';
+  }
+
+  function renderCatalog(){
+    const list = $('#profile-list');
+    const keys = Object.keys(profiles);
+    list.innerHTML = keys.map(key => {
+      const p = profiles[key];
+      return `<button class="card" type="button" data-key="${key}" data-type="${p.typeKey}" data-method="${p.methodKey}" data-lang="${p.langKey}" data-theme="${p.themeKey}" data-search="${esc((p.id + ' ' + p.title + ' профиль ' + p.num).toLowerCase())}">
+        <div class="card-main">
+          <div class="card-head">
+            <div>
+              <div class="profile-num">Профиль ${p.num}</div>
+              <div class="title-row"><span class="card-title">${esc(p.title)}</span><span class="type-tag">${esc(p.typeLabel)}</span></div>
+            </div>
+            <div class="card-stock"><span class="spec-label">Готово</span><span class="stock">${esc(p.stock)}</span></div>
+          </div>
+          <div class="spec-grid">
+            <div class="spec"><span class="spec-label">Способ</span><span class="spec-val">${esc(p.methodLabel)}</span></div>
+            <div class="spec"><span class="spec-label">Язык</span><span class="spec-val">${esc(p.langLabel)}</span></div>
+            <div class="spec"><span class="spec-label">Тематика</span><span class="spec-val">${esc(p.themeLabel)}</span></div>
+            <div class="spec"><span class="spec-label">Аудио</span><span class="spec-val">${esc(p.audioValue)}</span></div>
+          </div>
+          <div class="fact-grid">
+            <div class="fact"><span class="spec-label">Промпты</span><span class="spec-val">${esc(p.promptSummary)}</span></div>
+            <div class="fact"><span class="spec-label">Проверки</span><span class="spec-val">${esc(p.checkSummary)}</span></div>
+            <div class="fact"><span class="spec-label">Пайплайн</span><span class="spec-val">${esc(p.pipelineSummary)}</span></div>
+          </div>
+        </div>
+        <span class="chev">›</span>
+      </button>`;
+    }).join('');
+    $$('#profile-list .card').forEach(card => card.addEventListener('click', () => openProfile(card.dataset.key)));
+  }
+
+  function applyFilters(){
+    let visible = 0;
+    $$('#profile-list .card').forEach(card => {
+      const okType = !state.filters.type || card.dataset.type === state.filters.type;
+      const okMethod = !state.filters.method || card.dataset.method === state.filters.method;
+      const okLang = !state.filters.lang || card.dataset.lang === state.filters.lang;
+      const okTheme = !state.filters.theme || card.dataset.theme === state.filters.theme;
+      const okSearch = !state.search || card.dataset.search.includes(state.search);
+      const show = okType && okMethod && okLang && okTheme && okSearch;
+      card.classList.toggle('hidden', !show);
+      if (show) visible += 1;
+    });
+    $('#profile-count').textContent = `${visible} ${pluralProfiles(visible)}`;
+    const activeCount = Object.values(state.filters).filter(Boolean).length;
+    $('#filters-count').textContent = '· ' + activeCount;
+  }
+
+  function renderDetailHeader(p){
+    $('#d-num').textContent = 'Профиль ' + p.num;
+    $('#d-title').textContent = p.title;
+    $('#d-type').textContent = p.typeLabel;
+    $('#d-stock').textContent = p.stock;
+  }
+
+  function renderOverview(p){
+    const flowHtml = p.flow.map((s, i) => (i ? '<span class="arrow">→</span>' : '') + `<span class="step">${esc(s)}</span>`).join('');
+    const facts = p.facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
+    let html = `<div class="overview-grid">
+      <div class="panel"><h3>Описание</h3><p class="desc">${esc(p.summary)}</p><div class="flow-wrap"><div class="mini-label">Пайплайн</div><div class="flow">${flowHtml}</div></div></div>
+      <div class="panel"><h3>Параметры</h3><dl class="kv">${facts}</dl></div>
+    </div>`;
+    if (p.formatOptions) {
+      const fo = p.formatOptions;
+      const chips = `<button class="chip active" type="button">${esc(fo.active)}</button>` + fo.plan.map(x => `<button class="chip plan" type="button">${esc(x)}<span class="plan-tag">план</span></button>`).join('');
+      html += `<div class="panel" style="margin-top:10px"><h3>Формат поста</h3><div class="chips">${chips}</div><p class="sub" style="margin-top:8px">${esc(fo.note)}</p></div>`;
+    }
+    if (p.yt) {
+      html += `<div class="panel" style="margin-top:10px"><h3>YouTube Kit</h3>
+        <div class="yt-row">
+          <div><div class="mini-label">Привязка в YouTube Kit</div>
+            <a class="yt-binding" href="#" data-yt="${esc(p.yt.binding)}">${esc(p.yt.binding)} <span class="ext">↗</span></a>
+            <div class="sub" style="margin-top:5px">канал ${esc(p.yt.channel)}</div>
+          </div>
+          <div><div class="mini-label">Ссылка на карточку</div>
+            <div class="link-row"><code>${esc(p.yt.url)}</code><button class="btn tiny" type="button" data-copy="${esc(p.yt.url)}">Копировать</button></div>
+          </div>
+        </div>
+      </div>`;
+    } else {
+      html += `<div class="panel" style="margin-top:10px"><h3>YouTube Kit</h3><p class="sub">Привязок нет</p></div>`;
+    }
+    $('#pane-overview').innerHTML = html;
+    $$('#pane-overview [data-copy]').forEach(btn => btn.addEventListener('click', () => copyText(btn.dataset.copy, 'Ссылка скопирована')));
+    $$('#pane-overview [data-yt]').forEach(a => a.addEventListener('click', (e) => { e.preventDefault(); toast('В YouTube Kit эта привязка ведёт на карточку CF'); }));
+  }
+
+  function renderPrompts(p){
+    const roles = Object.keys(p.prompts);
+    if (!roles.includes(activeRole)) activeRole = roles[0];
+    const role = p.prompts[activeRole];
+    const items = role.items || [];
+    if (activePrompt >= items.length) activePrompt = 0;
+    const roleButtons = roles.map(r => `<button class="chip ${r === activeRole ? 'active' : ''}" data-role="${r}" type="button">${esc(p.prompts[r].label)}</button>`).join('');
+    const list = items.map((it, i) => `<button class="prompt-item ${i === activePrompt ? 'active' : ''}" data-prompt="${i}" type="button"><div class="pt">${esc(it.t)}</div><div class="pd">${esc(it.d)}</div></button>`).join('');
+    const cur = items[activePrompt] || { t: 'Нет карточек', d: '', body: '' };
+    const roleName = role.label.replace(/\s*\(\d+\)/, '');
+    const cardInfo = role.zero ? roleName : `${roleName} · карточка ${String(activePrompt + 1).padStart(2, '0')} из ${items.length}`;
+    $('#pane-prompts').innerHTML = `<div class="toolbar" style="margin:0 0 10px"><div class="chips">${roleButtons}</div><div class="count">${esc(role.note || '')}</div></div>
+      <div class="prompt-wrap">
+        <div class="prompt-list">${list}</div>
+        <div class="prompt-body">
+          <div class="prompt-body-head"><div><div class="mini-label">${esc(cardInfo)}</div><h3>${esc(cur.t)}</h3></div><span class="badge">read-only</span></div>
+          <div class="prompt-text">${esc(cur.body)}</div>
+          <div class="prompt-foot"><span>${esc(cur.d)}</span><button class="btn tiny" type="button" data-copy-prompt="${esc(cur.body)}">Копировать текст</button></div>
+        </div>
+      </div>`;
+    $$('#pane-prompts [data-role]').forEach(btn => btn.addEventListener('click', () => { activeRole = btn.dataset.role; activePrompt = 0; renderPrompts(p); }));
+    $$('#pane-prompts .prompt-item').forEach(btn => btn.addEventListener('click', () => { activePrompt = Number(btn.dataset.prompt); renderPrompts(p); }));
+    $$('#pane-prompts [data-copy-prompt]').forEach(btn => btn.addEventListener('click', () => copyText(btn.dataset.copyPrompt, 'Текст промпта скопирован')));
+  }
+
+  function renderPipeline(p){
+    $('#pane-pipeline').innerHTML = p.pipeline.map(st => {
+      const checks = st.checks.map(([n, d]) => `<div class="check-line"><b>${esc(n)}</b><span>${esc(d)}</span></div>`).join('');
+      return `<div class="stage"><div class="stage-head"><div class="stage-num">${st.n}</div><h3>${esc(st.name)}</h3><span class="badge">${esc(st.flow)}</span><span class="badge ok">${esc(st.mode)}</span></div><div class="stage-sub">${esc(st.sub)}</div><div class="check-list">${checks}</div></div>`;
+    }).join('');
+  }
+
+  function showDetailTab(name){
+    $$('#d-tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+    ['overview','prompts','pipeline'].forEach(x => $('#pane-' + x).classList.toggle('hidden', x !== name));
+  }
+
+  function openProfile(key){
+    const p = profiles[key];
+    if (!p) return;
+    currentProfile = p;
+    activeRole = p.defaultRole || Object.keys(p.prompts)[0];
+    activePrompt = 0;
+    renderDetailHeader(p);
+    renderOverview(p);
+    renderPrompts(p);
+    renderPipeline(p);
+    showDetailTab('overview');
+    $('#catalog').classList.add('hidden');
+    $('#detail').classList.remove('hidden');
+    $('#cf').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  renderCatalog();
+  applyFilters();
+  $('#filters-toggle').addEventListener('click', () => { const panel = $('#filters-panel'); panel.hidden = !panel.hidden; });
+  $$('#filters-panel .filter-row').forEach(row => {
+    const group = row.dataset.group;
+    $$('.chip', row).forEach(chip => chip.addEventListener('click', () => {
+      $$('.chip', row).forEach(x => x.classList.remove('active'));
+      chip.classList.add('active');
+      state.filters[group] = chip.dataset.value;
+      applyFilters();
+    }));
+  });
+  $('#profile-search').addEventListener('input', (e) => { state.search = e.target.value.trim().toLowerCase(); applyFilters(); });
+  $('#back').addEventListener('click', () => { $('#detail').classList.add('hidden'); $('#catalog').classList.remove('hidden'); });
+  $$('#d-tabs button').forEach(b => b.addEventListener('click', () => showDetailTab(b.dataset.tab)));
+
+  $$('[data-nav]').forEach(btn => btn.addEventListener('click', () => {
+    const view = btn.dataset.nav;
+    $$('[data-nav]').forEach(x => x.classList.toggle('active', x === btn));
+    $('#view-profiles').classList.toggle('hidden', view !== 'profiles');
+    $('#view-delivery').classList.toggle('hidden', view !== 'delivery');
+    $('#view-settings').classList.toggle('hidden', view !== 'settings');
+    $('#page-title').textContent = view === 'profiles' ? 'Профили' : view === 'delivery' ? 'Выдача' : 'Настройки';
+  }));
+
+  $$('#source-segmented button').forEach(btn => btn.addEventListener('click', () => {
+    $$('#source-segmented button').forEach(x => x.classList.toggle('active', x === btn));
+    const isProfile = btn.dataset.source === 'profile';
+    $('#delivery-profile').disabled = !isProfile;
+  }));
+  $('#build-zip').addEventListener('click', () => toast('В макете: запуск сборки архива'));
+
+  function formatDate(ts){
+    const d = new Date(ts);
+    const dd = String(d.getDate()).padStart(2, '0');
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    return `${dd}.${mm}, ${hh}:${mi}`;
+  }
+  function formatLeft(ms){
+    if (ms <= 0) return 'истёк';
+    const totalMin = Math.floor(ms / 60000);
+    const h = Math.floor(totalMin / 60);
+    const m = totalMin % 60;
+    return `через ${h} ч ${String(m).padStart(2, '0')} мин`;
+  }
+  const archiveData = [
+    { source: 'Общетематичные', sub: 'Русский · 1 файл', type: 'Шортсы', size: '1,8 МБ', created: '14.12.2026, 23:06', ttlMs: (3 * 3600 + 30 * 60) * 1000 },
+    { source: 'Профиль 1 · Красные флаги', sub: 'profile_1', type: 'Шортсы', size: '12,4 МБ', created: '15.12.2026, 19:10', ttlMs: (23 * 3600 + 34 * 60) * 1000 }
+  ];
+  const now = Date.now();
+  $('#archive-rows').innerHTML = archiveData.map(row => {
+    const target = now + row.ttlMs;
+    return `<tr><td><b>${esc(row.source)}</b><div class="sub">${esc(row.sub)}</div></td><td><span class="badge type">${esc(row.type)}</span></td><td>${esc(row.size)}</td><td>${esc(row.created)}</td><td><div class="expires" data-target="${target}">${formatLeft(row.ttlMs)}</div><div class="sub">до ${formatDate(target)}</div></td><td><a class="dl" href="#" data-zip="1">ZIP ↓</a></td></tr>`;
+  }).join('');
+  $$('#archive-rows [data-zip]').forEach(a => a.addEventListener('click', (e) => { e.preventDefault(); toast('В макете: скачивание ZIP'); }));
+  function tickCountdowns(){
+    $$('.expires').forEach(el => {
+      const left = Number(el.dataset.target) - Date.now();
+      el.textContent = formatLeft(left);
+      el.classList.toggle('expired', left <= 0);
+    });
+  }
+  tickCountdowns();
+  setInterval(tickCountdowns, 1000);
+
+  $('#refresh').addEventListener('click', () => toast('В макете: данные обновлены'));
+})();
+</script>
+</body>
+</html>

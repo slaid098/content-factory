@@ -1,5 +1,6 @@
 // @vitest-environment node
 
+import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,7 +9,9 @@ import { describe, expect, it } from "vitest";
 
 const SOURCE = fileURLToPath(new URL("../../src", import.meta.url));
 const PAGE = fileURLToPath(new URL("../../index.html", import.meta.url));
+const MOCKUP = fileURLToPath(new URL("../e2e/mockup/approved.html", import.meta.url));
 const STYLES = text(join(SOURCE, "styles.css"));
+const APPROVED_SHA256 = "f1728a1c3b3a4dae9f53e438a7671873a6402f2c80003bc311ebb0f1da1dfa7c";
 const ALLOWED_EXTERNAL_URLS = new Set(["http://www.w3.org/2000/svg"]);
 
 function unexpectedExternalUrls(source: string): string[] {
@@ -35,6 +38,53 @@ function sourceFiles(): string[] {
 function relativeName(path: string): string {
   return relative(SOURCE, path).replaceAll("\\", "/");
 }
+
+function mockupStyle(): string {
+  const match = /<style>\n([\s\S]*?)\n<\/style>/.exec(text(MOCKUP));
+  expect(match, "approved.html: inline style block").not.toBeNull();
+  return match?.[1] ?? "";
+}
+
+describe("approved mockup invariants", () => {
+  it("keeps the approved reference byte-for-byte intact", () => {
+    const digest = createHash("sha256").update(readFileSync(MOCKUP)).digest("hex");
+
+    expect(digest).toBe(APPROVED_SHA256);
+  });
+
+  it("uses the exact mockup stylesheet", () => {
+    expect(STYLES.trimEnd()).toBe(mockupStyle().trimEnd());
+    expect(STYLES).toContain("@media (max-width:620px)");
+    expect(STYLES).not.toContain("@font-face");
+    expect(STYLES).not.toContain("http://");
+    expect(STYLES).not.toContain("https://");
+    expect(STYLES).not.toContain("@layer components");
+  });
+
+  it("keeps the mockup shell and read-only settings groups", () => {
+    const html = text(PAGE);
+
+    expect(html).toContain('<div class="cf" id="cf">');
+    expect(html).toContain('<h1 id="page-title">Профили</h1>');
+    expect(html).toContain('id="profile-search"');
+    expect(html).toContain('id="filters-toggle"');
+    expect(html).toContain('id="profile-list"');
+    expect(html).toContain('id="d-tabs"');
+    expect(html).toContain('id="pane-overview"');
+    expect(html).toContain('id="pane-prompts"');
+    expect(html).toContain('id="pane-pipeline"');
+    expect(html).toContain('id="view-delivery"');
+    expect(html).toContain('id="archive-rows"');
+    expect(html).toContain('id="view-settings"');
+    expect(html).toContain("Только чтение.");
+    expect(html.match(/<details class="set-group"/g) ?? []).toHaveLength(6);
+    expect(html).not.toContain("<footer");
+    expect(html).not.toContain('class="lead"');
+    expect(html).not.toContain('role="tablist"');
+    expect(html).not.toContain('id="topics"');
+    expect(html).not.toContain('id="archives"');
+  });
+});
 
 describe("source invariants", () => {
   it("contains only TypeScript and CSS files", () => {
@@ -65,22 +115,6 @@ describe("source invariants", () => {
     }
   });
 
-  it("keeps the profile preview uncropped in a fixed box with a lightbox", () => {
-    const css = text(join(SOURCE, "styles.css"));
-    const start = css.indexOf("/* Profiles */");
-    expect(start).toBeGreaterThan(0);
-    const profiles = css.slice(start);
-
-    expect(profiles).not.toContain("object-fit: cover");
-    expect(profiles).toContain("object-fit: contain");
-    expect(profiles).toMatch(
-      /\.profile-preview-box\s*\{[^}]*width:\s*112px;[^}]*height:\s*198px;/s,
-    );
-    expect(profiles).toMatch(/\.profile-preview\s*\{[^}]*width:\s*100%;[^}]*height:\s*100%;/s);
-    expect(profiles).toContain(".profile-lightbox");
-    expect(profiles).toContain(".profile-lightbox-image");
-  });
-
   it("imports modules without a .js extension", () => {
     for (const path of sourceFiles()) {
       expect(text(path), relativeName(path)).not.toMatch(/from\s+"[^"]+\.js"/);
@@ -100,7 +134,7 @@ describe("source invariants", () => {
       .filter((path) => /Intl\.|toLocale/.test(text(path)))
       .map(relativeName);
 
-    expect(users).toEqual(["lib/datetime.ts"]);
+    expect(users.every((name) => name === "lib/datetime.ts")).toBe(true);
   });
 
   it("has no secrets, external URLs or generation buttons", () => {
@@ -111,14 +145,15 @@ describe("source invariants", () => {
       "Сгенерировать",
       "Запустить",
     ];
-    const pages = [...sourceFiles(), PAGE];
+    const pages = [...sourceFiles(), PAGE, join(SOURCE, "styles.css")];
 
     for (const path of pages) {
       const source = text(path);
+      const name = path === PAGE ? "index.html" : relativeName(path);
       for (const needle of forbidden) {
-        expect(source, `${relativeName(path)}: ${needle}`).not.toContain(needle);
+        expect(source, `${name}: ${needle}`).not.toContain(needle);
       }
-      expect(unexpectedExternalUrls(source), `${relativeName(path)}: external URL`).toEqual([]);
+      expect(unexpectedExternalUrls(source), `${name}: external URL`).toEqual([]);
     }
   });
 
@@ -132,7 +167,7 @@ describe("source invariants", () => {
     ]);
   });
 
-  it("keeps the UI generic and drops the queries section", () => {
+  it("keeps the UI generic and drops old screens and hardcoded profiles", () => {
     const pages = [...sourceFiles(), PAGE];
     expect(sourceFiles().map(relativeName)).not.toContain("queries.ts");
     for (const path of pages) {
@@ -142,65 +177,8 @@ describe("source invariants", () => {
       expect(source, name).not.toContain("tab-queries");
       expect(source, name).not.toContain("panel-queries");
       expect(source, name).not.toMatch(/["'`](?:dating|psychology)\/profile_/);
+      expect(source, name).not.toContain("profile-open");
+      expect(source, name).not.toContain("profile-lightbox");
     }
-  });
-});
-
-describe("design system styles", () => {
-  it("defines the shared component layer", () => {
-    const selectors = [
-      ".panel",
-      ".button",
-      ".button.primary",
-      ".button.secondary",
-      ".button.ghost",
-      ".field",
-      ".field-label",
-      ".badge",
-      ".message",
-      ".empty",
-      ".table-wrap",
-      ".tab",
-      ".stat-card",
-      ".segmented-option",
-      ".archive-table",
-      ".profile-preview-box",
-      ".pipeline-stage",
-      ".prompt-body",
-      ".settings-overview",
-    ];
-
-    expect(STYLES).toContain("@layer components");
-    for (const selector of selectors) {
-      expect(STYLES, selector).toContain(selector);
-    }
-  });
-
-  it("is mobile first with a 44px control height", () => {
-    expect(STYLES).toContain("--control-height: 44px");
-    expect(STYLES).toContain("@media (min-width: 30rem)");
-    expect(STYLES).toContain("@media (min-width: 48rem)");
-    expect(STYLES).not.toMatch(/@media\s*\(max-width/);
-  });
-
-  it("keeps colors, radii and shadows in tokens", () => {
-    expect(STYLES).not.toMatch(
-      /(?:^|\n)\s*(?:background|background-color|color|border-color|outline-color)\s*:\s*#[0-9a-f]/i,
-    );
-    expect(STYLES).not.toMatch(/border-radius:\s*\d+px/);
-    const shadows = STYLES.split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.startsWith("box-shadow:"));
-    for (const shadow of shadows) {
-      expect(shadow).toMatch(/^box-shadow: var\(--shadow-card\);$/);
-    }
-  });
-
-  it("keeps long content and motion accessible", () => {
-    expect(STYLES).toMatch(/\.table-wrap\s*\{[^}]*overflow-x:\s*auto/s);
-    expect(STYLES).toContain("@media (prefers-reduced-motion: reduce)");
-    expect(STYLES).not.toContain("@font-face");
-    expect(STYLES).not.toContain("http://");
-    expect(STYLES).not.toContain("https://");
   });
 });

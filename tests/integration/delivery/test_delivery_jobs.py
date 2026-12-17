@@ -156,6 +156,7 @@ def test_link_returns_building_then_ready_and_removes_zip(
     assert body["request_id"] == REQUEST_ID_TEXT
     assert body["language"] == "ru"
     assert body["profile"] is None
+    assert body["type"] == "video"
     assert body["status"] == "building"
     assert body["size"] == 0
     assert body["files"] == 0
@@ -650,6 +651,7 @@ def test_link_delivers_a_photo_with_its_text(
     final = _wait(client, REQUEST_ID_TEXT, "ready")
 
     assert final["files"] == 1
+    assert final["type"] == "photo"
     assert final["url"] == url
     assert not photo.exists()
     assert not photo.with_suffix(".json").exists()

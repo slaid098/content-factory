@@ -1,60 +1,49 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { byId, el, setMessage, setText, toggle } from "../../src/dom";
+import { byId, el, pad2, setHidden, setText } from "../../src/dom";
+import { createToast } from "../../src/toast";
 
-describe("dom", () => {
-  it("builds an element with a class and text", () => {
-    const span = el("span", "badge", "готово");
+afterEach(() => {
+  vi.useRealTimers();
+});
 
-    expect(span.tagName).toBe("SPAN");
-    expect(span.className).toBe("badge");
-    expect(span.textContent).toBe("готово");
-  });
+describe("DOM helpers", () => {
+  it("builds elements from text, finds by id and toggles state", () => {
+    const node = el("div", "panel", "Текст");
+    document.body.append(node);
+    node.id = "sample";
 
-  it("builds a typed element without a class or text", () => {
-    const input = el("input");
-
-    expect(input.type).toBe("text");
-    expect(input.className).toBe("");
-  });
-
-  it("finds an element by id and throws a Russian error when missing", () => {
-    const known = el("p");
-    known.id = "known";
-    document.body.append(known);
-
-    expect(byId("known")).toBe(known);
+    expect(node.className).toBe("panel");
+    expect(node.textContent).toBe("Текст");
+    expect(byId("sample")).toBe(node);
     expect(() => byId("missing")).toThrow("Не найден элемент #missing");
+
+    setHidden(node, true);
+    expect(node.classList.contains("hidden")).toBe(true);
+    setHidden(node, false);
+    expect(node.classList.contains("hidden")).toBe(false);
+    setText(node, "Другой");
+    expect(node.textContent).toBe("Другой");
+    expect(pad2(3)).toBe("03");
+    expect(pad2(12)).toBe("12");
+    node.remove();
   });
 
-  it("toggles visibility through the hidden attribute", () => {
-    const node = el("div");
+  it("shows a toast for 2.2 seconds and resets the timer", () => {
+    vi.useFakeTimers();
+    const node = document.createElement("div");
+    const toast = createToast(node);
 
-    toggle(node, true);
-    expect(node.hidden).toBe(false);
-    toggle(node, false);
-    expect(node.hidden).toBe(true);
-  });
+    toast.show("Первое");
+    expect(node.textContent).toBe("Первое");
+    expect(node.classList.contains("show")).toBe(true);
 
-  it("shows a message only when it has text", () => {
-    const message = el("p");
-
-    setMessage(message, "ошибка");
-    expect(message.textContent).toBe("ошибка");
-    expect(message.hidden).toBe(false);
-
-    setMessage(message, "");
-    expect(message.textContent).toBe("");
-    expect(message.hidden).toBe(true);
-  });
-
-  it("sets text without touching the hidden attribute", () => {
-    const label = el("span");
-    label.hidden = true;
-
-    setText(label, "4 видео");
-
-    expect(label.textContent).toBe("4 видео");
-    expect(label.hidden).toBe(true);
+    vi.advanceTimersByTime(1000);
+    toast.show("Второе");
+    vi.advanceTimersByTime(1500);
+    expect(node.classList.contains("show")).toBe(true);
+    vi.advanceTimersByTime(700);
+    expect(node.classList.contains("show")).toBe(false);
+    expect(node.textContent).toBe("Второе");
   });
 });

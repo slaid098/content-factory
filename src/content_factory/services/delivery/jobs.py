@@ -525,6 +525,7 @@ def _job_state(
         url=url,
         error=error,
         profile=request.profile,
+        type=request.type,
     )
 
 

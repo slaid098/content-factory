@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Literal, cast
+
+import yaml
 
 from content_factory.constants import language_label
 from content_factory.schemas.config.runtime import GeneratorConfig
@@ -16,6 +19,8 @@ from content_factory.schemas.profiles.api import (
     ProductionStep,
     ProfileContentIdSettings,
     ProfileDeliverySettings,
+    ProfileFact,
+    ProfileFormatOptions,
     ProfileOverlayStyle,
     ProfileRentSettings,
     ProfileResponse,
@@ -24,6 +29,7 @@ from content_factory.schemas.profiles.api import (
     ProfileVideoSettings,
 )
 from content_factory.schemas.profiles.registry import (
+    PipelineBlock,
     ProductionMethod,
     ProfileInfo,
     ProfileType,
@@ -39,6 +45,7 @@ from content_factory.schemas.steps.settings import (
 )
 from content_factory.services import production
 from content_factory.services.profiles.reports import latest_run
+from content_factory.utils.prompt_library import read_image_cards, read_text_cards
 
 
 def _settings_step(profile: ProfileInfo) -> StepName:
@@ -158,6 +165,324 @@ def _language_options(
     )
 
 
+_ROLE_NAMES_LOWER = {"video": "видео", "text": "текст", "image": "изображение", "qa": "QA"}
+_ROLE_ORDER = ("video", "text", "image", "qa")
+_METHOD_NAMES = {
+    ProductionMethod.GENERATION: "Генерация",
+    ProductionMethod.PROGRAMMATIC: "Программная",
+    ProductionMethod.UNIQUEIZATION: "Уникализация",
+}
+_TYPE_NAMES = {ProfileType.SHORTS: "Шортсы", ProfileType.POSTS: "Посты"}
+_BLOCK_SUMMARY = {
+    PipelineBlock.GENERATION: "Генерация",
+    PipelineBlock.TEXT: "Текст",
+    PipelineBlock.ASSEMBLY: "Сборка",
+    PipelineBlock.UNIQ: "Уникализация",
+    PipelineBlock.QC: "QC",
+}
+_NICHE_NAMES = {"psychology": "Психология", "dating": "Dating"}
+_FORMAT_OPTIONS = ProfileFormatOptions(
+    active="Обложка + подпись",
+    plan=("Только картинка", "Текст отдельно"),
+    note=(
+        "Сейчас card/photo всегда делает обложку и подпись; варианты "
+        "«только картинка» и «текст отдельно» — задел на будущее."
+    ),
+)
+
+
+def _profile_number(profile: ProfileInfo) -> int | None:
+    """Return the numeric suffix of a canonical ``profile_<N>`` id."""
+    match = re.search(r"profile_([1-9]\d*)$", profile.public_id)
+    return int(match.group(1)) if match else None
+
+
+def _raw_profile_data(profile: ProfileInfo) -> dict[str, Any]:
+    """Read safe display metadata from profile.yaml without failing a list view."""
+    path = profile.dir / "profile.yaml"
+    try:
+        payload: object = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _raw_checks(raw: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
+    """Return declarative checks from raw profile metadata."""
+    checks = raw.get("checks")
+    if not isinstance(checks, list):
+        return ()
+    return tuple(item for item in checks if isinstance(item, dict))
+
+
+def _raw_producer(raw: Mapping[str, Any]) -> str | None:
+    """Return the first declared production producer, if any."""
+    production = raw.get("production")
+    if not isinstance(production, list) or not production:
+        return None
+    first = production[0]
+    if not isinstance(first, dict):
+        return None
+    producer = first.get("producer")
+    return str(producer) if isinstance(producer, str) and producer else None
+
+
+def _prompt_counts(
+    profile: ProfileInfo, cards: int | None, raw: Mapping[str, Any]
+) -> dict[str, int]:
+    """Count cards of every prompt role from real profile assets."""
+    counts = {"text": 0, "video": 0, "image": 0, "qa": 0}
+    if PipelineBlock.TEXT in profile.pipeline:
+        try:
+            counts["text"] = len(read_text_cards(profile.dir))
+        except Exception:
+            counts["text"] = 0
+    if (
+        profile.profile_type is ProfileType.SHORTS
+        and profile.method is not ProductionMethod.UNIQUEIZATION
+    ):
+        counts["video"] = max(0, cards or 0)
+    if profile.profile_type is ProfileType.POSTS:
+        try:
+            counts["image"] = len(read_image_cards(profile.dir))
+        except Exception:
+            counts["image"] = 0
+    custom_checks = [
+        item
+        for item in _raw_checks(raw)
+        if str(item.get("kind", "")) in {"clef", "llm"} and str(item.get("id", "")) != "jade"
+    ]
+    counts["qa"] = 1 + len(custom_checks)
+    return counts
+
+
+def _prompt_summary(counts: Mapping[str, int]) -> str:
+    """Join non-zero role counts in the compact card summary format."""
+    return " · ".join(
+        f"{_ROLE_NAMES_LOWER[role]} {counts[role]}"
+        for role in _ROLE_ORDER
+        if counts.get(role, 0) > 0
+    )
+
+
+def _check_summary(profile: ProfileInfo, raw: Mapping[str, Any]) -> str:
+    """Build a short list of the checks the profile pipeline runs."""
+    parts: list[str] = []
+    if profile.method is ProductionMethod.UNIQUEIZATION:
+        parts.extend(("uniq_qc", "ffprobe"))
+    elif profile.profile_type is ProfileType.SHORTS:
+        parts.append("Clef")
+    else:
+        parts.append("check_image")
+    if PipelineBlock.TEXT in profile.pipeline:
+        parts.append("Jade")
+    if (
+        profile.profile_type is ProfileType.SHORTS
+        and profile.method is not ProductionMethod.UNIQUEIZATION
+        and PipelineBlock.ASSEMBLY in profile.pipeline
+    ):
+        parts.append("check_video")
+    known = {part.lower() for part in parts}
+    for item in _raw_checks(raw):
+        if str(item.get("kind", "")) not in {"clef", "llm"}:
+            continue
+        name = str(item.get("id", ""))
+        if name and name.lower() not in known and name.lower() != "jade":
+            parts.append(name)
+            known.add(name.lower())
+    return " · ".join(parts)
+
+
+def _detail_prompt_summary(profile: ProfileInfo, counts: Mapping[str, int]) -> str:
+    """Join prompt counts of every applicable role for the detail overview."""
+    if profile.profile_type is ProfileType.POSTS:
+        roles: tuple[str, ...] = ("text", "image", "qa")
+    elif profile.method is ProductionMethod.UNIQUEIZATION:
+        roles = ("text", "qa")
+    else:
+        roles = ("video", "text", "qa")
+    return " · ".join(f"{_ROLE_NAMES_LOWER[role]} {counts.get(role, 0)}" for role in roles)
+
+
+def _detail_check_summary(profile: ProfileInfo, raw: Mapping[str, Any]) -> str:
+    """Build the full check copy shown in the profile overview."""
+    parts: list[str] = []
+    if profile.method is ProductionMethod.UNIQUEIZATION:
+        parts.append("uniq_qc (контракт, sha256, ffprobe, lease)")
+    elif profile.profile_type is ProfileType.SHORTS:
+        parts.append("Clef FrameChecker")
+    else:
+        parts.append("check_image")
+    if PipelineBlock.TEXT in profile.pipeline:
+        parts.append("Jade ≥ 80")
+    if (
+        profile.profile_type is ProfileType.SHORTS
+        and profile.method is not ProductionMethod.UNIQUEIZATION
+        and PipelineBlock.ASSEMBLY in profile.pipeline
+    ):
+        parts.append("check_video")
+    known = {part.split()[0].lower() for part in parts}
+    for item in _raw_checks(raw):
+        if str(item.get("kind", "")) not in {"clef", "llm"}:
+            continue
+        name = str(item.get("id", ""))
+        if name and name.lower() not in known and name.lower() != "jade":
+            parts.append(name)
+            known.add(name.lower())
+    return " · ".join(parts)
+
+
+def _pipeline_summary(profile: ProfileInfo) -> str:
+    """Join the declared pipeline blocks with arrows."""
+    labels: list[str] = []
+    for block in profile.pipeline:
+        if (
+            block is PipelineBlock.GENERATION
+            and profile.profile_type is ProfileType.POSTS
+            and profile.method is ProductionMethod.PROGRAMMATIC
+        ):
+            labels.append("Карточка")
+        else:
+            labels.append(_BLOCK_SUMMARY[block])
+    return " → ".join(labels)
+
+
+def _flow(profile: ProfileInfo) -> tuple[str, ...]:
+    """Build the human pipeline flow shown in the overview."""
+    steps: list[str] = []
+    if profile.method is ProductionMethod.UNIQUEIZATION:
+        if PipelineBlock.UNIQ in profile.pipeline:
+            steps.append("Уникализация")
+        if PipelineBlock.QC in profile.pipeline:
+            steps.append("QC копии")
+        if PipelineBlock.TEXT in profile.pipeline:
+            steps.extend(("Текст", "QA текста (Jade)"))
+        if PipelineBlock.ASSEMBLY in profile.pipeline:
+            steps.append("Сборка")
+        return tuple(steps)
+    if profile.profile_type is ProfileType.POSTS:
+        if PipelineBlock.GENERATION in profile.pipeline:
+            steps.extend(("Карточка", "QA изображения"))
+        if PipelineBlock.TEXT in profile.pipeline:
+            steps.extend(("Текст", "QA текста (Jade)"))
+        if PipelineBlock.ASSEMBLY in profile.pipeline:
+            steps.append("Сборка поста")
+        return tuple(steps)
+    if PipelineBlock.GENERATION in profile.pipeline:
+        steps.extend(("Генерация", "QA видео (Clef)"))
+    if PipelineBlock.TEXT in profile.pipeline:
+        steps.extend(("Текст", "QA текста (Jade)"))
+    if PipelineBlock.ASSEMBLY in profile.pipeline:
+        steps.extend(("Сборка", "Названия"))
+    return tuple(steps)
+
+
+def _audio_label(profile: ProfileInfo, raw: Mapping[str, Any]) -> str:
+    """Describe where audio comes from: profile assets, source or none."""
+    if profile.method is ProductionMethod.UNIQUEIZATION:
+        return "из исходника"
+    if not profile.audio:
+        return "нет"
+    if str(raw.get("audio_dir") or "") == "audio_approved":
+        return "да · audio_approved"
+    return "да"
+
+
+def _method_fact(profile: ProfileInfo, raw: Mapping[str, Any]) -> str:
+    """Describe the production method together with its engine or producer."""
+    base = _METHOD_NAMES[profile.method]
+    if profile.method is ProductionMethod.GENERATION:
+        producer = _raw_producer(raw)
+        return f"{base} · {'Vast' if producer in (None, 'vast') else producer}"
+    if profile.method is ProductionMethod.PROGRAMMATIC:
+        producer = _raw_producer(raw)
+        if producer == "card" and profile.profile_type is ProfileType.POSTS:
+            producer = "card/photo"
+        default_producer = "script" if profile.profile_type is ProfileType.SHORTS else "card/photo"
+        return f"{base} · {producer or default_producer}"
+    return f"{base} · {profile.engine_profile or 'uniq'}"
+
+
+def _facts(
+    profile: ProfileInfo,
+    raw: Mapping[str, Any],
+    *,
+    audio_label: str,
+    prompt_summary: str,
+    check_summary: str,
+) -> tuple[ProfileFact, ...]:
+    """Build the overview parameter list from the real profile contract."""
+    rows: list[tuple[str, str]] = [
+        (
+            "Тип",
+            f"{_TYPE_NAMES[profile.profile_type]} · "
+            f"{'видео' if profile.profile_type is ProfileType.SHORTS else 'фото'}",
+        ),
+        ("Способ", _method_fact(profile, raw)),
+        (
+            "Язык",
+            f"{profile.language_title or language_label(profile.language)} "
+            f"({profile.language.upper()})",
+        ),
+        (
+            "Тематика",
+            _NICHE_NAMES.get(profile.niche, profile.niche.replace("_", " ").capitalize()),
+        ),
+        ("Аудио", audio_label),
+    ]
+    title_mode = profile.delivery.title.mode.value
+    hashtags = len(profile.delivery.hashtags)
+    if title_mode != "none" or hashtags:
+        rows.append(("Выдача", f"title: {title_mode} · hashtags: {hashtags}"))
+    if profile.profile_type is ProfileType.POSTS:
+        rows.append(("Формат", "обложка + подпись (JSON)"))
+    rows.append(("Промпты", prompt_summary or "—"))
+    rows.append(("Проверки", check_summary or "—"))
+    return tuple(ProfileFact(label=label, value=value) for label, value in rows)
+
+
+def _default_role(counts: Mapping[str, int]) -> str:
+    """Pick the default prompt role: video for video profiles, else text."""
+    for role in ("video", "text", "image", "qa"):
+        if counts.get(role, 0) > 0:
+            return role
+    return "text"
+
+
+def _extras(
+    profile: ProfileInfo,
+    stock: int,
+    settings: StepSettings,
+    cards: int | None,
+) -> dict[str, Any]:
+    """Build additive display fields of one profile list or detail row."""
+    raw = _raw_profile_data(profile)
+    counts = _prompt_counts(profile, cards, raw)
+    prompt_summary = _prompt_summary(counts)
+    check_summary = _check_summary(profile, raw)
+    audio_label = _audio_label(profile, raw)
+    return {
+        "number": _profile_number(profile),
+        "deliverable": profile.deliverable,
+        "audio_label": audio_label,
+        "stock_summary": f"{stock} / {settings.target}",
+        "prompt_summary": prompt_summary,
+        "check_summary": check_summary,
+        "pipeline_summary": _pipeline_summary(profile),
+        "facts": _facts(
+            profile,
+            raw,
+            audio_label=audio_label,
+            prompt_summary=_detail_prompt_summary(profile, counts),
+            check_summary=_detail_check_summary(profile, raw),
+        ),
+        "flow": _flow(profile),
+        "format_options": (_FORMAT_OPTIONS if profile.profile_type is ProfileType.POSTS else None),
+        "default_role": _default_role(counts),
+        "yt": None,
+    }
+
+
 def _view(
     profile: ProfileInfo,
     stock: int,
@@ -204,6 +529,7 @@ def _view(
         trip_reason=state.trip_reason,
         preview_url=f"/api/v1/content/profiles/{public_id}/preview",
         last_run=latest_run(output_dir, profile, uniq_output_dir),
+        **_extras(profile, stock, settings, cards),
     )
 
 

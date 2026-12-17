@@ -33,30 +33,63 @@ def test_root_returns_partner_page(client: TestClient) -> None:
     html = response.text
     assert 'lang="ru"' in html
     assert 'name="viewport"' in html
+    assert 'class="cf" id="cf"' in html
     assert 'id="topics"' not in html
-    assert 'id="archives"' in html
-    assert 'id="delivery-form"' in html
-    assert 'id="delivery-source"' in html
-    assert 'id="general-title"' in html
-    assert 'id="profiles-stock"' in html
+    assert 'id="archives"' not in html
+    assert 'id="delivery-form"' not in html
 
 
-def test_root_page_has_three_tabs_and_panels(client: TestClient) -> None:
+def test_root_page_matches_the_approved_mockup_shell(client: TestClient) -> None:
     html = client.get("/").text
 
-    assert 'role="tablist"' in html
-    assert re.findall(r'id="tab-([a-z]+)"', html) == [
-        "profiles",
-        "delivery",
-        "settings",
-    ]
-    for name in ("profiles", "delivery", "settings"):
-        assert f'id="tab-{name}"' in html
-        assert f'id="panel-{name}"' in html
-        assert f'aria-controls="panel-{name}"' in html
-        assert f'aria-labelledby="tab-{name}"' in html
+    assert '<div class="brand">CONTENT FACTORY</div>' in html
+    assert '<h1 id="page-title">Профили</h1>' in html
+    assert re.findall(r'data-nav="([a-z]+)"', html) == ["profiles", "delivery", "settings"]
+    assert re.findall(r'id="view-([a-z]+)"', html) == ["profiles", "delivery", "settings"]
+    for control_id in (
+        "profile-search",
+        "filters-toggle",
+        "filters-panel",
+        "profile-count",
+        "profile-list",
+        "detail",
+        "back",
+        "d-tabs",
+        "pane-overview",
+        "pane-prompts",
+        "pane-pipeline",
+        "delivery-lang",
+        "delivery-profile",
+        "delivery-count",
+        "build-zip",
+        "archive-rows",
+        "toast",
+    ):
+        assert f'id="{control_id}"' in html
+    assert 'role="tablist"' not in html
     assert 'id="tab-queries"' not in html
     assert 'id="panel-queries"' not in html
+    assert 'id="profile-view"' not in html
+    assert 'id="settings-overview"' not in html
+
+
+def test_root_page_has_six_read_only_settings_groups(client: TestClient) -> None:
+    html = client.get("/").text
+
+    assert html.count('<details class="set-group"') == 6
+    summaries = re.findall(r"<summary>(.*?)</summary>", html)
+    assert summaries == [
+        'Производство <span class="sum-src"></span>',
+        'Выдача и доступ <span class="sum-src"></span>',
+        'Генератор и QA <span class="sum-src"></span>',
+        'Шаги и предохранитель <span class="sum-src"></span>',
+        'Расписания Prefect <span class="sum-src"></span>',
+        'Секреты и LLM <span class="sum-src"></span>',
+    ]
+    assert "Только чтение." in html
+    assert 'id="view-delivery"' in html
+    assert "Готовые архивы" in html
+    assert "Собрать ZIP" in html
 
 
 def test_root_page_has_no_hero_or_footer(client: TestClient) -> None:
@@ -67,16 +100,17 @@ def test_root_page_has_no_hero_or_footer(client: TestClient) -> None:
     assert 'class="eyebrow"' not in html
 
 
-def test_profiles_panel_is_open_by_default(client: TestClient) -> None:
+def test_profiles_view_is_open_by_default(client: TestClient) -> None:
     html = client.get("/").text
 
-    profiles = re.search(r'<section[^>]*id="panel-profiles"[^>]*>', html)
+    profiles = re.search(r'<section[^>]*id="view-profiles"[^>]*>', html)
     assert profiles is not None
     assert "hidden" not in profiles.group(0)
     for name in ("delivery", "settings"):
-        panel = re.search(rf'<section[^>]*id="panel-{name}"[^>]*>', html)
+        panel = re.search(rf'<section[^>]*id="view-{name}"[^>]*>', html)
         assert panel is not None
         assert "hidden" in panel.group(0)
+    assert re.search(r'<div id="detail"[^>]*class="hidden"', html) is not None
 
 
 def test_profile_deep_link_serves_the_same_page(client: TestClient) -> None:
@@ -86,8 +120,6 @@ def test_profile_deep_link_serves_the_same_page(client: TestClient) -> None:
     assert page.status_code == 200
     assert page.headers["content-type"].startswith("text/html")
     assert page.text == root.text
-    assert 'id="profile-view"' in page.text
-    assert 'id="settings-overview"' in page.text
 
 
 def test_root_page_does_not_require_token(

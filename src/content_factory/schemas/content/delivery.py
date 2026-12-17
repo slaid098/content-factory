@@ -155,3 +155,4 @@ class DeliveryJobInfo(BaseModel):
     url: str | None = None
     error: str | None = None
     profile: str | None = None
+    type: ContentType | None = None
