@@ -7,6 +7,9 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
+import yaml
+from loguru import logger
+
 from content_factory.constants import language_label
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.content.delivery import ContentType
@@ -39,6 +42,38 @@ from content_factory.schemas.steps.settings import (
 )
 from content_factory.services import production
 from content_factory.services.profiles.reports import latest_run
+
+_LOOKS_FILENAME = "looks.yaml"
+
+
+def _cards(profiles: tuple[ProfileInfo, ...]) -> dict[str, int | None]:
+    """Return the appearance card count of every profile keyed by id."""
+    return {profile.id: _card_count(profile) for profile in profiles}
+
+
+def _card_count(profile: ProfileInfo) -> int | None:
+    """Return the ``looks.yaml`` list length without validating the cards.
+
+    The catalog only needs the number of cards, so prompts and fonts stay
+    unvalidated. A missing file, broken YAML or a value that is not a list is
+    logged and reported as ``None``: the profile keeps its place in the
+    catalog.
+    """
+    path = profile.dir / _LOOKS_FILENAME
+    try:
+        payload: object = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as ex:
+        logger.bind(path=str(path), error=ex, error_type=type(ex).__name__).warning(
+            "Не удалось прочитать looks.yaml профиля {}", profile.id
+        )
+        return None
+    items = payload.get("looks") if isinstance(payload, dict) else payload
+    if not isinstance(items, list):
+        logger.bind(path=str(path)).warning(
+            "В looks.yaml профиля {} нет списка карточек", profile.id
+        )
+        return None
+    return len(items)
 
 
 def _settings_step(profile: ProfileInfo) -> StepName:

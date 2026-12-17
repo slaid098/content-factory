@@ -11,9 +11,12 @@ import type {
   ProfilePrompts,
   ProfileSummary,
   PromptCard,
+  PromptCheck,
   PromptFile,
   PromptLibraryCard,
   PromptRole,
+  PromptTextSettings,
+  PromptTopic,
   StageCheck,
 } from "./profiles-model";
 
@@ -114,6 +117,9 @@ export function normalizePrompts(value: unknown): ProfilePrompts {
     photo: normalizePromptFile(body.photo),
     roles,
     modifiers: list(body.modifiers).filter(isObject).map(normalizeLibraryCard),
+    checks: list(body.checks).filter(isObject).map(normalizePromptCheck),
+    topics: list(body.topics).filter(isObject).map(normalizeTopic),
+    textSettings: normalizeTextSettings(body.text_settings),
   };
 }
 
@@ -178,7 +184,49 @@ function normalizeCheck(value: Record<string, unknown>): StageCheck {
     prompts: stringList(value.prompts),
     promptLinks: stringList(value.prompt_links),
     rubricLinks: stringList(value.rubric_links),
+    reasoningEffort: text(value.reasoning_effort),
     raw: value,
+  };
+}
+
+function normalizePromptCheck(value: Record<string, unknown>): PromptCheck {
+  return {
+    id: text(value.id),
+    kind: text(value.kind),
+    stage: text(value.stage),
+    enabled: value.enabled !== false,
+    name: text(value.name) || text(value.id),
+    description: text(value.description),
+    model: text(value.model),
+    reasoningEffort: text(value.reasoning_effort),
+    prompt: text(value.prompt),
+    criteria: stringList(value.criteria),
+    floors: numberRecord(value.floors),
+    passScore: optionalNumber(value.pass_score),
+    thresholds: numberRecord(value.thresholds),
+    artifact: text(value.artifact),
+    promptLinks: stringList(value.prompt_links),
+    raw: value,
+  };
+}
+
+function normalizeTopic(value: Record<string, unknown>): PromptTopic {
+  return {
+    id: numberValue(value.id),
+    text: text(value.text),
+    active: value.active !== false,
+    useCount: numberValue(value.use_count),
+    lastUsedAt: text(value.last_used_at),
+  };
+}
+
+function normalizeTextSettings(value: unknown): PromptTextSettings {
+  const body = asObject(value);
+  return {
+    writerModel: text(body.writer_model),
+    writerReasoningEffort: text(body.writer_reasoning_effort),
+    topicWindow: optionalNumber(body.topic_window) ?? 50,
+    titleWindow: optionalNumber(body.title_window) ?? 50,
   };
 }
 
@@ -377,6 +425,17 @@ function optionalNumber(value: unknown): number | null {
   }
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+function numberRecord(value: unknown): Record<string, number> {
+  const result: Record<string, number> = {};
+  for (const [key, item] of Object.entries(asObject(value))) {
+    const parsed = Number(item);
+    if (Number.isFinite(parsed)) {
+      result[key] = parsed;
+    }
+  }
+  return result;
 }
 
 function text(value: unknown): string {

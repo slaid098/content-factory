@@ -496,6 +496,15 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/profiles/settings.py"
 reason = "адаптер настроек шага: db.connection и db.steps, ORM-моделей нет"
 
+# prompt_store.py — адаптер текстовых данных профиля: открывает соединение
+# через db.connection и читает/пишет profile_prompts/profile_checks/
+# profile_topics через db.profile_text. ORM-моделей здесь нет; prompts.py и
+# service.py остаются без импортов базы.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/profiles/prompt_store.py"
+reason = "адаптер текстовых данных профиля: db.connection и db.profile_text, ORM-моделей нет"
+
 # Имя модуля миграции начинается с цифры, поэтому статический импорт
 # невозможен: раннер подключает его строкой из MIGRATION_MODULES и вызывает
 # apply(). Это реестр миграций, а не мёртвый модуль.

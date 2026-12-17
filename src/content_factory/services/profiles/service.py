@@ -6,7 +6,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import yaml
 from loguru import logger
 
 from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR
@@ -39,6 +38,7 @@ from content_factory.schemas.steps.settings import (
 from content_factory.services.generator import load_profile, load_uniq_profile
 from content_factory.services.production import metadata as production_metadata
 from content_factory.services.profiles.preview import profile_preview
+from content_factory.services.profiles.prompt_store import load_profile_checks
 from content_factory.services.profiles.prompts import (
     read_profile_prompts,
     write_card_prompt,
@@ -58,6 +58,8 @@ from content_factory.services.profiles.settings import (
 )
 from content_factory.services.profiles.titles import title_policy
 from content_factory.services.profiles.views import (
+    _card_count,
+    _cards,
     _language_options,
     _production,
     _settings,
@@ -73,8 +75,6 @@ from content_factory.services.stock import sync_stock
 
 if TYPE_CHECKING:
     from content_factory.db.connection import Connection
-
-_LOOKS_FILENAME = "looks.yaml"
 
 
 def list_profile_views(
@@ -241,8 +241,13 @@ def get_profile_detail(
     )
     loaded = _load_profile(info, data_dir)
     step_map = _profile_step_map(info, data_dir, global_config)
+    db_checks = load_profile_checks(data_dir, info.canonical_id or info.id)
     stages = production_metadata.profile_pipeline(
-        info, loaded, step_map, global_config=global_config
+        info,
+        loaded,
+        step_map,
+        global_config=global_config,
+        profile_checks=db_checks,
     )
     blocks = tuple(info.pipeline)
     base = view.model_dump()
@@ -450,36 +455,6 @@ def _ready_counts(
         )
         for profile in profiles
     }
-
-
-def _cards(profiles: tuple[ProfileInfo, ...]) -> dict[str, int | None]:
-    """Return the appearance card count of every profile keyed by id."""
-    return {profile.id: _card_count(profile) for profile in profiles}
-
-
-def _card_count(profile: ProfileInfo) -> int | None:
-    """Return the ``looks.yaml`` list length without validating the cards.
-
-    The catalog only needs the number of cards, so prompts and fonts stay
-    unvalidated. A missing file, broken YAML or a value that is not a list is
-    logged and reported as ``None``: the profile keeps its place in the
-    catalog.
-    """
-    path = profile.dir / _LOOKS_FILENAME
-    try:
-        payload: object = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as ex:
-        logger.bind(path=str(path), error=ex, error_type=type(ex).__name__).warning(
-            "Не удалось прочитать looks.yaml профиля {}", profile.id
-        )
-        return None
-    items = payload.get("looks") if isinstance(payload, dict) else payload
-    if not isinstance(items, list):
-        logger.bind(path=str(path)).warning(
-            "В looks.yaml профиля {} нет списка карточек", profile.id
-        )
-        return None
-    return len(items)
 
 
 __all__ = [

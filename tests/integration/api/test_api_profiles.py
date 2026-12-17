@@ -25,6 +25,12 @@ from tests.unit.common.profile_helpers import (
     set_profile_step,
     write_run_report,
 )
+from tests.unit.common.profile_text_helpers import (
+    profile_db_id,
+    prompt_versions,
+    read_text_prompt,
+    seed_text_prompt,
+)
 from tests.unit.generator.helpers import make_profile
 
 from content_factory.api.app import create_app
@@ -1060,13 +1066,19 @@ def test_prompts_are_stable_and_have_no_text_without_a_text_block(
 
 def test_prompts_return_the_text_prompt_only_with_a_text_block(data_dir: Path) -> None:
     _full_profile(data_dir)
+    seed_text_prompt(
+        data_dir,
+        profile_db_id(data_dir, "dating/profile_1"),
+        "Текст из БД.",
+    )
 
     body = _get(_client(), f"{_PREFIX}/dating/profile_1/prompts").json()
 
     assert body["photo"] == {
-        "filename": "text_prompt.txt",
-        "text": "Сгенерируй текст карточки.",
+        "filename": "profile_prompts:main",
+        "text": "Текст из БД.",
     }
+    assert body["roles"]["text"]["cards"][0]["body"] == "Текст из БД."
 
 
 def test_prompts_use_the_legacy_template_file_when_the_new_one_is_absent(
@@ -1195,41 +1207,95 @@ def test_put_card_unknown_look_returns_404_and_writes_nothing(data_dir: Path) ->
     assert not (directory / prompts.OVERRIDES_FILENAME).exists()
 
 
-def test_put_text_writes_the_text_prompt_and_keeps_its_mode(data_dir: Path) -> None:
+def test_put_text_writes_the_main_database_card_and_keeps_files(data_dir: Path) -> None:
     directory = _full_profile(data_dir)
+    profile_id = profile_db_id(data_dir, "dating/profile_1")
     path = directory / "text_prompt.txt"
     path.chmod(0o640)
+    before_text = path.read_text(encoding="utf-8")
+    client = _client()
 
     response = _put(
-        _client(),
+        client,
         f"{_PREFIX}/dating/profile_1/prompts/text",
         {"text": "Новый текст карточки."},
     )
 
     assert response.status_code == 200
     assert response.json() == {
-        "filename": "text_prompt.txt",
+        "filename": "profile_prompts:main",
         "text": "Новый текст карточки.",
     }
-    assert path.read_text(encoding="utf-8") == "Новый текст карточки."
+    assert path.read_text(encoding="utf-8") == before_text
     assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert not (directory / "prompts.yaml").exists()
+    stored = read_text_prompt(data_dir, profile_id)
+    assert stored is not None
+    assert stored.position == 0
+    assert stored.enabled is True
+    assert stored.body == "Новый текст карточки."
+    assert [version.body for version in prompt_versions(data_dir, profile_id)] == [
+        "Новый текст карточки."
+    ]
+
+    repeated = _put(
+        client,
+        f"{_PREFIX}/dating/profile_1/prompts/text",
+        {"text": "Новый текст карточки."},
+    )
+    assert repeated.status_code == 200
+    assert [version.version for version in prompt_versions(data_dir, profile_id)] == [1]
+
+    changed = _put(
+        client,
+        f"{_PREFIX}/profile_1/prompts/text",
+        {"text": "Ещё один текст."},
+    )
+    assert changed.status_code == 200
+    assert changed.json() == {
+        "filename": "profile_prompts:main",
+        "text": "Ещё один текст.",
+    }
+    assert [version.body for version in prompt_versions(data_dir, profile_id)] == [
+        "Новый текст карточки.",
+        "Ещё один текст.",
+    ]
+    prompts_body = _get(client, f"{_PREFIX}/dating/profile_1/prompts").json()
+    assert prompts_body["photo"]["text"] == "Ещё один текст."
+    assert prompts_body["roles"]["text"]["cards"][0]["body"] == "Ещё один текст."
 
 
-def test_put_text_is_missing_without_a_text_block(data_dir: Path) -> None:
+def test_put_text_works_without_a_text_block_and_creates_main(data_dir: Path) -> None:
     _full_profile(data_dir, pipeline=["generation", "assembly"])
+    profile_id = profile_db_id(data_dir, "dating/profile_1")
+    client = _client()
 
     response = _put(
-        _client(),
+        client,
         f"{_PREFIX}/dating/profile_1/prompts/text",
         {"text": "Новый текст карточки."},
     )
 
-    assert response.status_code == 404
+    assert response.status_code == 200
+    assert response.json() == {
+        "filename": "profile_prompts:main",
+        "text": "Новый текст карточки.",
+    }
+    stored = read_text_prompt(data_dir, profile_id)
+    assert stored is not None
+    assert stored.position == 0
+    body = _get(client, f"{_PREFIX}/dating/profile_1/prompts").json()
+    assert body["photo"] is None
+    assert body["roles"]["text"]["cards"][0]["id"] == "main"
+    assert body["roles"]["text"]["cards"][0]["body"] == "Новый текст карточки."
 
 
 @pytest.mark.parametrize("text", ["", "  ", "x" * 20_001])
 def test_put_text_rejects_invalid_text(data_dir: Path, text: str) -> None:
     _full_profile(data_dir)
+    profile_id = profile_db_id(data_dir, "dating/profile_1")
+    seed_text_prompt(data_dir, profile_id, "Исходный текст.")
+    before_versions = prompt_versions(data_dir, profile_id)
 
     response = _put(
         _client(),
@@ -1238,3 +1304,26 @@ def test_put_text_rejects_invalid_text(data_dir: Path, text: str) -> None:
     )
 
     assert response.status_code == 422
+    assert prompt_versions(data_dir, profile_id) == before_versions
+    stored = read_text_prompt(data_dir, profile_id)
+    assert stored is not None
+    assert stored.body == "Исходный текст."
+
+
+def test_put_text_unknown_profile_returns_404_without_writing(data_dir: Path) -> None:
+    _full_profile(data_dir)
+    client = _client()
+
+    legacy = _put(
+        client,
+        f"{_PREFIX}/dating/missing/prompts/text",
+        {"text": "Новый текст."},
+    )
+    canonical = _put(
+        client,
+        f"{_PREFIX}/profile_999/prompts/text",
+        {"text": "Новый текст."},
+    )
+
+    assert legacy.status_code == 404
+    assert canonical.status_code == 404

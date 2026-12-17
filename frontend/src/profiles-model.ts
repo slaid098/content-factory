@@ -66,6 +66,7 @@ export interface StageCheck {
   prompts: string[];
   promptLinks: string[];
   rubricLinks: string[];
+  reasoningEffort: string;
   raw: Record<string, unknown>;
 }
 
@@ -145,12 +146,49 @@ export interface PromptRole {
 
 export interface PromptModifier extends PromptLibraryCard {}
 
+export interface PromptCheck {
+  id: string;
+  kind: string;
+  stage: string;
+  enabled: boolean;
+  name: string;
+  description: string;
+  model: string;
+  reasoningEffort: string;
+  prompt: string;
+  criteria: string[];
+  floors: Record<string, number>;
+  passScore: number | null;
+  thresholds: Record<string, number>;
+  artifact: string;
+  promptLinks: string[];
+  raw: Record<string, unknown>;
+}
+
+export interface PromptTopic {
+  id: number;
+  text: string;
+  active: boolean;
+  useCount: number;
+  lastUsedAt: string;
+}
+
+export interface PromptTextSettings {
+  writerModel: string;
+  writerReasoningEffort: string;
+  topicWindow: number;
+  titleWindow: number;
+}
+
 export interface ProfilePrompts {
   template: PromptFile | null;
   cards: PromptCard[];
   photo: PromptFile | null;
   roles: PromptRole[];
   modifiers: PromptModifier[];
+  checks: PromptCheck[];
+  topics: PromptTopic[];
+  textSettings: PromptTextSettings;
 }
 
 export interface ProfileSettings {
