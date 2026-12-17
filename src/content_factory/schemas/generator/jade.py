@@ -69,6 +69,7 @@ class JadeSettings:
     pass_score: int = PASS_SCORE
     floors: Mapping[str, int] = field(default_factory=lambda: dict(FLOORS))
     model: str | None = None
+    criteria: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +80,7 @@ class JadeVerdict:
     scores: Mapping[str, int]
     reasons: Mapping[str, str]
     failed: tuple[str, ...]
+    criteria: tuple[str, ...] = CRITERIA
 
     @property
     def passed(self) -> bool:
@@ -94,7 +96,7 @@ class JadeVerdict:
     def feedback(self) -> str:
         """Return the rewrite instruction shown to the writer model."""
         lines = [f"Предыдущий текст отклонён гейтом Jade: {self.score}/100."]
-        for name in CRITERIA:
+        for name in self.criteria:
             lines.append(f"- {name} {self.scores[name]}/10: {self.reasons.get(name, '')}")
         lines.append(
             "Перепиши карточку целиком по правилам профиля, исправив в первую "

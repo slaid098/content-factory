@@ -14,20 +14,23 @@ type and method pair.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.generator.pipeline import Layer, artifact_kind
+from content_factory.schemas.profiles.checks import EXECUTABLE_CHECK_STAGES, ProfileCheck
 from content_factory.schemas.profiles.recipe import ProfileRecipe
 from content_factory.schemas.profiles.registry import (
+    PipelineBlock,
     ProductionMethod,
     ProfileIdentity,
     ProfileType,
     content_type_of,
 )
 from content_factory.services.production import qa, registry
-from content_factory.utils.profiles import read_profile_identity
+from content_factory.utils.profiles import read_profile_checks, read_profile_identity
 
 _DEFAULT_QA = ("clef", "mp4")
 _PHOTO_QA = ("image",)
@@ -47,7 +50,72 @@ _ENGINE_KEYS = frozenset(
 )
 
 
-def read_recipe(data: Mapping[str, Any], name: str) -> ProfileRecipe:
+def _validate_declared_checks(checks: tuple[ProfileCheck, ...], label: str) -> None:
+    """Validate the QA list of ``check_declared`` against the process registry."""
+    for check in checks:
+        if check.kind != "deterministic" or check.id != "check_declared":
+            continue
+        raw = check.params.get("checks", check.params.get("qa"))
+        if raw is None:
+            continue
+        if not isinstance(raw, list) or not raw:
+            raise ProfileError(
+                f"проверка {check.id} в профиле {label}: params.checks должен быть непустым списком"
+            )
+        seen: set[str] = set()
+        for value in raw:
+            if not isinstance(value, str) or not value.strip():
+                raise ProfileError(
+                    f"проверка {check.id} в профиле {label}: "
+                    "имя QA-проверки должно быть непустой строкой"
+                )
+            qa_name = value.strip()
+            if qa_name in seen:
+                raise ProfileError(
+                    f"проверка {check.id} в профиле {label}: повтор QA-проверки {qa_name!r}"
+                )
+            seen.add(qa_name)
+            try:
+                declared = qa.resolve(qa_name)
+            except ProfileError as ex:
+                raise ProfileError(f"проверка {check.id} в профиле {label}: {ex}") from ex
+            if declared.stage == qa.QA_FINAL and qa_name != "mp4":
+                raise ProfileError(
+                    f"проверка {check.id} в профиле {label}: нет обработчика QA-проверки {qa_name}"
+                )
+
+
+def _validate_uniq_llm_checks(
+    checks: tuple[ProfileCheck, ...],
+    identity: ProfileIdentity,
+    label: str,
+) -> None:
+    """Reject uniq QC LLM checks whose artifact cannot exist at that stage."""
+    if identity.method is not ProductionMethod.UNIQUEIZATION:
+        return
+    has_text = PipelineBlock.TEXT in identity.pipeline
+    for check in checks:
+        if check.kind != "llm" or check.stage not in EXECUTABLE_CHECK_STAGES:
+            continue
+        if has_text:
+            raise ProfileError(
+                f"проверка {check.id} в профиле {label}: LLM-проверка uniq-профиля "
+                "с шагом text не выполняется в QC: карточка создаётся после QC, "
+                "а vision для такого профиля запрещён"
+            )
+        if check.artifact not in {None, "video"}:
+            raise ProfileError(
+                f"проверка {check.id} в профиле {label}: у uniq-профиля без шага text "
+                f"нет артефакта {check.artifact}; допустим только artifact=video или пропуск"
+            )
+
+
+def read_recipe(
+    data: Mapping[str, Any],
+    name: str,
+    *,
+    directory: Path | None = None,
+) -> ProfileRecipe:
     """Validate the identity and the ``production`` block of a profile.
 
     A ``uniqueization`` profile has no ``production`` block: its copy is made
@@ -62,6 +130,8 @@ def read_recipe(data: Mapping[str, Any], name: str) -> ProfileRecipe:
     Args:
         data: Parsed ``profile.yaml``.
         name: Profile id used in error messages.
+        directory: Profile directory used to resolve relative check prompt
+            files; absent validates the lexical path rules only.
 
     Returns:
         The layers in declaration order and the validated identity.
@@ -75,6 +145,9 @@ def read_recipe(data: Mapping[str, Any], name: str) -> ProfileRecipe:
     """
     identity = read_profile_identity(data, name)
     _reject_engine_keys(data, name, "профиля")
+    checks = read_profile_checks(data, name, directory=directory)
+    _validate_declared_checks(checks, name)
+    _validate_uniq_llm_checks(checks, identity, name)
     if identity.method is ProductionMethod.UNIQUEIZATION:
         if "production" in data:
             raise ProfileError(
@@ -261,6 +334,8 @@ def filter_recipe(
 
     Args:
         name: Profile id used in error messages.
+        directory: Profile directory used to resolve relative check prompt
+            files; absent validates the lexical path rules only.
         layers: Recipe layers in execution order.
         selected: Content type the batch should produce.
 

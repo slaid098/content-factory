@@ -246,6 +246,8 @@ def _profile_data(request: ProfileCreateRequest, profile_id: str) -> dict[str, A
         producer, content_type, checks = _RECIPES[(identity.profile_type, identity.method)]
         data["production"] = [{"producer": producer, "type": content_type, "qa": list(checks)}]
         data["audio"] = request.audio if request.audio is not None else False
+    if request.checks is not None:
+        data["checks"] = [dict(check) for check in request.checks]
     for field in _SCALAR_FIELDS:
         value = getattr(request, field)
         if value is not None:
@@ -312,7 +314,11 @@ def _delivery_data(delivery: ProfileCreateDelivery) -> dict[str, Any]:
     return data
 
 
-def _validate_document(data: Mapping[str, Any], profile_id: str) -> None:
+def _validate_document(
+    data: Mapping[str, Any],
+    profile_id: str,
+    directory: Path | None = None,
+) -> None:
     """Validate the in-memory profile before any file is written.
 
     Raises:
@@ -321,7 +327,7 @@ def _validate_document(data: Mapping[str, Any], profile_id: str) -> None:
     """
     try:
         read_profile_identity(data, profile_id)
-        production.read_recipe(data, profile_id)
+        production.read_recipe(data, profile_id, directory=directory)
         read_profile_content_id(data, profile_id)
         read_profile_delivery(data, profile_id)
         read_profile_title(data, profile_id)

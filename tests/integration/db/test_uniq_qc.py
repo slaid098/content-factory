@@ -883,3 +883,284 @@ def test_reused_claim_closes_the_old_qc_pending_item(tmp_path: Path) -> None:
     assert "заново" in (old_item.error or "")
     assert qc is None
     assert in_flight == 0
+
+
+def test_check_results_and_reason_are_stored_on_qc_and_attempt_rows(tmp_path: Path) -> None:
+    _seed(tmp_path)
+    qc = _claim(tmp_path)
+    assert qc is not None
+    results = '[{"id":"clef_profile","kind":"clef","status":"passed"}]'
+
+    connection = _connect(tmp_path)
+    try:
+        assert uniq_qc.retry_check(
+            connection,
+            qc,
+            owner=qc.owner,
+            reason="проверка clef_profile: Clef недоступен",
+            now=_NOW + timedelta(seconds=10),
+            check_results=results,
+            check_reason="проверка clef_profile: Clef недоступен",
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    retried = _qc(tmp_path)
+    assert retried.check_results == results
+    assert retried.check_reason == "проверка clef_profile: Clef недоступен"
+
+    claimed = _claim(tmp_path, "qc-2", offset=120)
+    assert claimed is not None
+    connection = _connect(tmp_path)
+    try:
+        assert uniq_qc.retry_quality(
+            connection,
+            claimed,
+            owner=claimed.owner,
+            claim_run_id=_RUN_ID,
+            claim_profile=_PROFILE,
+            claim_item=_ITEM,
+            claim_published_path=_PUBLISHED,
+            reason="проверка judge_profile: отклонено",
+            now=_NOW + timedelta(seconds=130),
+            check_results=results,
+            check_reason="проверка judge_profile: отклонено",
+            attempt=1,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    rejected = _qc(tmp_path)
+    assert rejected.check_results == results
+    assert rejected.check_reason == "проверка judge_profile: отклонено"
+    connection = _connect(tmp_path)
+    try:
+        attempts = uniq_qc.list_attempts(connection, _PROFILE, _SOURCE, 1)
+    finally:
+        connection.close()
+    assert attempts and attempts[0].check_results == results
+    assert attempts[0].check_reason == "проверка judge_profile: отклонено"
+
+
+def test_pass_qc_stores_compact_check_results_in_attempt(tmp_path: Path) -> None:
+    _seed(tmp_path)
+    qc = _claim(tmp_path)
+    assert qc is not None
+    results = '[{"id":"clef_profile","kind":"clef","status":"passed"}]'
+    connection = _connect(tmp_path)
+    try:
+        assert uniq_qc.pass_qc(
+            connection,
+            qc,
+            owner=qc.owner,
+            output_sha256=_OUTPUT_SHA,
+            result_sha256=_RESULT_SHA,
+            run_id=_RUN_ID,
+            profile=_PROFILE,
+            file=_ITEM,
+            source_path=_PUBLISHED,
+            release_status=generator_runs.TEXT_READY,
+            frames=119,
+            now=_NOW + timedelta(seconds=10),
+            check_results=results,
+            attempt=1,
+            attempt_status="passed",
+        )
+        connection.commit()
+        attempts = uniq_qc.list_attempts(connection, _PROFILE, _SOURCE, 1)
+    finally:
+        connection.close()
+    assert _qc(tmp_path).check_results == results
+    assert attempts[0].check_results == results
+
+
+def _service_context(tmp_path: Path):
+    from types import SimpleNamespace
+
+    from content_factory.services.production import uniq_qc as service
+
+    return service._CheckContext(
+        data_dir=tmp_path,
+        profile=SimpleNamespace(),
+        config=SimpleNamespace(),
+        settings=SimpleNamespace(safety_frames=12, safety_frame_attempts=2),
+        allow_unchecked_content_id=False,
+    )
+
+
+def test_uniq_qc_runs_profile_checks_only_after_base_and_content_id(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from content_factory.services.production import uniq_qc as service
+
+    _seed(tmp_path)
+    qc = _claim(tmp_path)
+    assert qc is not None
+    context = _service_context(tmp_path)
+    connection = _connect(tmp_path)
+    claim = _claim_row(tmp_path)
+    try:
+        monkeypatch.setattr(
+            service, "_claim_check", lambda *args, **kwargs: service._ClaimCheck(claim, None)
+        )
+        monkeypatch.setattr(service, "_checked_result", lambda *args, **kwargs: (True, _RESULT_SHA))
+        order: list[str] = []
+
+        def artifact(*args, **kwargs):
+            order.append("artifact")
+            return None
+
+        def source(*args, **kwargs):
+            order.append("source")
+            return None
+
+        def content_gate(*args, **kwargs):
+            order.append("content_id")
+            return service._ContentIdGate(True, False, "checked", None)
+
+        def content_transition(*args, **kwargs):
+            order.append("content_transition")
+            return None
+
+        def profile_checks(*args, **kwargs):
+            order.append("profile_checks")
+            from content_factory.services.production.profile_checks import (
+                CheckResult,
+                CheckRun,
+            )
+
+            run = CheckRun(
+                passed=True,
+                results=(CheckResult("clef_qc", "clef", "passed"),),
+            )
+            return run, None
+
+        def finish(*args, **kwargs):
+            order.append("finish")
+            assert kwargs["check_run"] is not None
+            return "passed"
+
+        monkeypatch.setattr(service, "_artifact_gate", artifact)
+        monkeypatch.setattr(service, "_source_gate", source)
+        monkeypatch.setattr(service.uniq_qc, "count_passed", lambda *args, **kwargs: 0)
+        monkeypatch.setattr(service, "_content_id_gate", content_gate)
+        monkeypatch.setattr(service, "_content_id_transition", content_transition)
+        monkeypatch.setattr(service, "_profile_checks", profile_checks)
+        monkeypatch.setattr(service, "_finish_checked", finish)
+
+        assert service._check(connection, context, qc, _NOW) == "passed"
+        assert order == [
+            "artifact",
+            "source",
+            "content_id",
+            "content_transition",
+            "profile_checks",
+            "finish",
+        ]
+
+        order.clear()
+        monkeypatch.setattr(
+            service,
+            "_artifact_gate",
+            lambda *args, **kwargs: order.append("base_failed") or "retry",
+        )
+        monkeypatch.setattr(
+            service, "_profile_checks", lambda *args, **kwargs: order.append("profile_checks")
+        )
+        assert service._check(connection, context, qc, _NOW) == "retry"
+        assert order == ["base_failed", "source"]
+        assert "profile_checks" not in order and "content_id" not in order
+    finally:
+        connection.close()
+
+
+def test_profile_check_outcomes_persist_and_settle_qc(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from content_factory.schemas.profiles.checks import ProfileCheck
+    from content_factory.services.production import uniq_qc as service
+    from content_factory.services.production.profile_checks import CheckResult, CheckRun
+
+    profile = SimpleNamespace(
+        checks=(ProfileCheck(id="clef_qc", kind="clef", enabled=True, stage="qc"),)
+    )
+    monkeypatch.setattr(service, "load_uniq_profile", lambda *args, **kwargs: profile)
+    gate = service._ContentIdGate(True, False, "checked", None)
+    output = tmp_path / "copy.mp4"
+    output.write_bytes(b"copy")
+
+    for outcome, expected in (
+        ("quality", "retry"),
+        ("transient", "retry"),
+    ):
+        root = tmp_path / outcome
+        _seed(root)
+        qc = _claim(root)
+        assert qc is not None
+        claim = _claim_row(root)
+        reason = f"проверка clef_qc: {outcome}"
+        run = CheckRun(
+            passed=False,
+            transient=outcome == "transient",
+            reason=reason,
+            results=(
+                CheckResult(
+                    "clef_qc", "clef", "error" if outcome == "transient" else "failed", reason
+                ),
+            ),
+        )
+        monkeypatch.setattr(service, "run_profile_checks", lambda *args, _run=run, **kwargs: _run)
+        connection = _connect(root)
+        try:
+            check_run, transition = service._profile_checks(
+                connection,
+                _service_context(root),
+                qc,
+                claim,
+                output=output,
+                gate=gate,
+                now=_NOW + timedelta(seconds=10),
+            )
+        finally:
+            connection.close()
+        assert check_run is run and transition == expected
+        row = _qc(root)
+        assert row.check_reason == reason
+        assert row.check_results is not None and "clef_qc" in row.check_results
+        if outcome == "quality":
+            assert _claim_row(root).status == uniq.RETRY
+
+    root = tmp_path / "permanent"
+    _seed(root)
+    qc = _claim(root)
+    assert qc is not None
+    claim = _claim_row(root)
+    reason = "проверка clef_qc: постоянная ошибка"
+    run = CheckRun(
+        passed=False,
+        permanent=True,
+        reason=reason,
+        results=(CheckResult("clef_qc", "clef", "failed", reason),),
+    )
+    monkeypatch.setattr(service, "run_profile_checks", lambda *args, _run=run, **kwargs: _run)
+    connection = _connect(root)
+    try:
+        _, transition = service._profile_checks(
+            connection,
+            _service_context(root),
+            qc,
+            claim,
+            output=output,
+            gate=gate,
+            now=_NOW + timedelta(seconds=10),
+        )
+    finally:
+        connection.close()
+    assert transition == "failed"
+    row = _qc(root)
+    assert row.status == uniq_qc.FAILED and row.check_reason == reason
+    assert _claim_row(root).status == uniq.FAILED

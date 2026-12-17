@@ -24,6 +24,7 @@ from content_factory.schemas.profiles.registry import (
     ProfileIdentity,
     ProfileType,
 )
+from content_factory.utils.profile_checks import read_profile_checks
 
 _PIPELINES: Mapping[tuple[ProfileType, ProductionMethod], tuple[tuple[PipelineBlock, ...], ...]] = {
     (ProfileType.SHORTS, ProductionMethod.GENERATION): (
@@ -535,6 +536,7 @@ def _read_hashtag(raw: object, label: str) -> str:
 
 
 __all__ = [
+    "read_profile_checks",
     "read_profile_delivery",
     "read_profile_engine_profile",
     "read_profile_identity",

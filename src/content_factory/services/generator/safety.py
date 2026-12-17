@@ -110,21 +110,38 @@ def frame_points(duration: float, count: int) -> tuple[float, ...]:
     return tuple(points)
 
 
-def frame_reason(scores: Mapping[str, float], settings: GeneratorSettings) -> str | None:
+def frame_reason(
+    scores: Mapping[str, float],
+    settings: GeneratorSettings | None = None,
+    *,
+    thresholds: Mapping[str, float] | None = None,
+) -> str | None:
     """Return the first unsafe question of one frame, or ``None``.
 
     Args:
         scores: Clef scores keyed by the safety question names.
-        settings: Thresholds of the batch.
+        settings: Thresholds of the batch; used when *thresholds* is absent.
+        thresholds: Per-question thresholds of a profile-driven Clef check.
 
     Returns:
         Human-readable questions and scores that crossed their limits.
+
+    Raises:
+        SafetyError: No thresholds were supplied or a threshold has no score.
     """
-    reasons = [
-        f"{key} {scores[key]:.2f} >= {limit:g}"
-        for key, limit in _limits(settings)
-        if scores[key] >= limit
-    ]
+    if thresholds is not None:
+        limits = tuple(thresholds.items())
+    elif settings is not None:
+        limits = _limits(settings)
+    else:
+        raise SafetyError("не заданы пороги проверки Clef")
+    reasons: list[str] = []
+    for key, limit in limits:
+        value = scores.get(key)
+        if value is None:
+            raise SafetyError(f"Clef не вернул оценку для вопроса {key}")
+        if value >= limit:
+            reasons.append(f"{key} {value:.2f} >= {limit:g}")
     return "; ".join(reasons) or None
 
 
@@ -153,22 +170,62 @@ def verify_source(
     """
     if not settings.safety_enabled:
         return None
-    info = media.probe(source, timeout=_SAFETY_TIMEOUT)
+    return verify_video(
+        client,
+        source,
+        thresholds=dict(_limits(settings)),
+        frames=settings.safety_frames,
+        timeout=_SAFETY_TIMEOUT,
+        label=item.filename,
+        attempt=attempt,
+    )
+
+
+def verify_video(
+    client: _ClefTransport,
+    source: Path,
+    *,
+    thresholds: Mapping[str, float],
+    frames: int,
+    timeout: float = _SAFETY_TIMEOUT,
+    label: str = "",
+    attempt: int = 0,
+) -> str | None:
+    """Check arbitrary frames of one video against profile question thresholds.
+
+    Args:
+        client: Clef transport with the question set of the check.
+        source: Video file to probe and sample.
+        thresholds: Per-question thresholds of the check.
+        frames: Number of frames to sample.
+        timeout: Probe and frame extraction timeout in seconds.
+        label: File label used in log context only.
+        attempt: Attempt number used in log context only.
+
+    Returns:
+        Reason of the first unsafe frame, or ``None`` when every frame passed.
+
+    Raises:
+        SafetyError: The source cannot be probed, ffmpeg cannot extract a
+            frame, Clef fails or an answer is incomplete. The caller fails
+            closed.
+    """
+    info = media.probe(source, timeout=timeout)
     if info is None:
         raise SafetyError(f"не удалось прочитать исходник: {source}")
-    points = frame_points(info.duration, settings.safety_frames)
+    points = frame_points(info.duration, frames)
     for index, seconds in enumerate(points, start=1):
         try:
-            png = media.frame_png(source, seconds, timeout=_SAFETY_TIMEOUT)
+            png = media.frame_png(source, seconds, timeout=timeout)
         except GeneratorError as ex:
             raise SafetyError(
                 f"кадр {index}/{len(points)} не извлечён из {source.name}: {ex}"
             ) from ex
         scores = client.scores(png)
-        reason = frame_reason(scores, settings)
+        reason = frame_reason(scores, thresholds=thresholds)
         if reason is not None:
             logger.bind(
-                file=item.filename,
+                file=label or source.name,
                 attempt=attempt,
                 frame=index,
                 seconds=round(seconds, 2),
@@ -189,4 +246,4 @@ def _limits(settings: GeneratorSettings) -> tuple[tuple[str, float], ...]:
     )
 
 
-__all__ = ["FrameChecker", "frame_points", "frame_reason", "verify_source"]
+__all__ = ["FrameChecker", "frame_points", "frame_reason", "verify_source", "verify_video"]

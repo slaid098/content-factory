@@ -61,6 +61,7 @@ def make_profile(
     frames_jitter: int = 11,
     hug_text: bool | str = False,
     max_text_width: float | str | None = None,
+    checks: list[dict[str, Any]] | None = None,
     extra: dict[str, Any] | None = None,
 ) -> Path:
     """Create a small generation profile under *root* and return its directory."""
@@ -138,6 +139,8 @@ def make_profile(
         data["max_text_width"] = max_text_width
     if audio_dir is not None:
         data["audio_dir"] = audio_dir
+    if checks is not None:
+        data["checks"] = checks
     if extra:
         data.update(extra)
     (directory / "profile.yaml").write_text(
@@ -210,6 +213,7 @@ def make_uniq_profile(
     pipeline: list[str] | None = None,
     text: bool = False,
     engine_profile: str = "uniq/segment-speed-v1",
+    checks: list[dict[str, Any]] | None = None,
     extra: dict[str, Any] | None = None,
 ) -> Path:
     """Create a minimal uniqueization profile and its optional text asset."""
@@ -231,6 +235,8 @@ def make_uniq_profile(
         fonts = root / "_shared" / "fonts"
         fonts.mkdir(parents=True, exist_ok=True)
         (fonts / "arialbd.ttf").write_bytes(b"font")
+    if checks is not None:
+        data["checks"] = checks
     if extra:
         data.update(extra)
     (directory / "profile.yaml").write_text(

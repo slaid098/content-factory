@@ -196,7 +196,9 @@ def _plan_split(
     ):
         return None
     action = _plan_posts_yaml(source_data, split, target_path, blockers)
-    if action is None or not _validate_split(action.data or {}, split.profile_id, blockers):
+    if action is None or not _validate_split(
+        action.data or {}, split.profile_id, target_dir, blockers
+    ):
         return None
     try:
         assets = _split_asset_copies(source_dir, target_dir, profiles_root, source_data)

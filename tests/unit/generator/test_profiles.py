@@ -12,6 +12,7 @@ from tests.unit.generator.helpers import (
     fixture_profile,
     make_profile,
     make_programmatic_profile,
+    make_uniq_profile,
 )
 
 from content_factory.exceptions.generator import ProfileError
@@ -27,11 +28,13 @@ from content_factory.services.generator.profiles import (
     _profile_name,
     build_prompt,
     load_profile,
+    load_uniq_profile,
     parse_names,
     profile_dir,
     prompt_template,
     text_prompt,
 )
+from content_factory.services.production.recipe import read_recipe
 
 _DELETE = object()
 
@@ -973,3 +976,584 @@ def test_broken_look_overrides_are_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(ProfileError, match="overrides"):
         load_profile("dating/profile_2", root)
+
+
+def test_profile_reads_declarative_checks_with_inline_and_file_prompts(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(
+        root,
+        extra={
+            "checks": [
+                {
+                    "id": "clef_profile",
+                    "kind": "clef",
+                    "enabled": True,
+                    "stage": "qc",
+                    "questions": {"glitch": "видны артефакты кадра"},
+                    "thresholds": {"glitch": 0.4},
+                    "frames": 4,
+                    "attempts": 2,
+                    "timeout_seconds": 15,
+                    "model": "clef-custom",
+                }
+            ]
+        },
+    )
+    directory = root / "dating" / "profile_2"
+    (directory / "llm_rubric.md").write_text("Оцени качество копии.", encoding="utf-8")
+    data = yaml.safe_load((directory / "profile.yaml").read_text(encoding="utf-8"))
+    data["checks"].append(
+        {
+            "id": "llm_profile",
+            "kind": "llm",
+            "stage": "qc",
+            "enabled": True,
+            "rubric": "llm_rubric.md",
+            "criteria": {"clarity": "кадр читается", "branding": "нет чужих логотипов"},
+            "floors": {"branding": 7},
+            "pass_score": 75,
+        }
+    )
+    (directory / "profile.yaml").write_text(
+        yaml.safe_dump(data, allow_unicode=True), encoding="utf-8"
+    )
+
+    profile = load_profile("dating/profile_2", root)
+
+    clef, llm = profile.checks
+    assert clef.kind == "clef" and clef.stage == "qc"
+    assert dict(clef.questions) == {"glitch": "видны артефакты кадра"}
+    assert dict(clef.thresholds) == {"glitch": 0.4}
+    assert clef.param_frames == 4 and clef.param_attempts == 2
+    assert clef.param_timeout == 15.0 and clef.model == "clef-custom"
+    assert llm.rubric == "Оцени качество копии."
+    assert llm.rubric_link == "llm_rubric.md"
+    assert set(llm.criteria) == {"clarity", "branding"}
+    assert llm.floors == {"branding": 7} and llm.pass_score == 75
+
+
+def test_profile_check_inline_texts_with_slashes_stay_inline(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(
+        root,
+        extra={
+            "checks": [
+                {
+                    "id": "llm_inline",
+                    "kind": "llm",
+                    "stage": "qc",
+                    "prompt": "Оцени по шкале 0/10",
+                    "rubric": "Оценка 0/10",
+                    "questions": "blur: да/нет",
+                    "criteria": "clarity: да/нет",
+                }
+            ]
+        },
+    )
+
+    profile = load_profile("dating/profile_2", root)
+    check = profile.checks[0]
+
+    assert check.prompt == "Оцени по шкале 0/10"
+    assert check.rubric == "Оценка 0/10"
+    assert check.prompt_link == "profile.yaml#checks.llm_inline.prompt"
+    assert check.rubric_link == "profile.yaml#checks.llm_inline.rubric"
+    assert check.questions_link == "profile.yaml#checks.llm_inline.questions"
+    assert dict(check.questions) == {"blur": "да/нет"}
+    assert check.criteria == ("clarity",)
+    assert check.criteria_link == "profile.yaml#checks.llm_inline.criteria"
+    assert check.criteria_link in check.prompt_links
+    assert dict(check.criteria_prompts) == {"clarity": "да/нет"}
+
+
+def test_profile_check_inline_texts_ending_with_suffix_stay_inline(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(
+        root,
+        extra={
+            "checks": [
+                {
+                    "id": "llm_inline",
+                    "kind": "llm",
+                    "stage": "qc",
+                    "prompt": "Следуй правилам из rubric.md",
+                    "rubric": "Верни ответ в формате .json",
+                    "criteria": "clarity: оцени по criteria.md",
+                }
+            ]
+        },
+    )
+
+    profile = load_profile("dating/profile_2", root)
+    check = profile.checks[0]
+
+    assert check.prompt == "Следуй правилам из rubric.md"
+    assert check.prompt_link == "profile.yaml#checks.llm_inline.prompt"
+    assert check.rubric == "Верни ответ в формате .json"
+    assert check.rubric_link == "profile.yaml#checks.llm_inline.rubric"
+    assert check.criteria == ("clarity",)
+    assert check.criteria_link == "profile.yaml#checks.llm_inline.criteria"
+    assert dict(check.criteria_prompts) == {"clarity": "оцени по criteria.md"}
+
+
+def test_profile_check_suffix_path_is_loaded_or_rejected_when_missing(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(
+        root,
+        extra={
+            "checks": [{"id": "llm_file", "kind": "llm", "stage": "qc", "rubric": "llm_rubric.md"}]
+        },
+    )
+    directory = root / "dating" / "profile_2"
+    (directory / "llm_rubric.md").write_text("РУБРИКА ИЗ ФАЙЛА", encoding="utf-8")
+
+    profile = load_profile("dating/profile_2", root)
+
+    assert profile.checks[0].rubric == "РУБРИКА ИЗ ФАЙЛА"
+    assert profile.checks[0].rubric_link == "llm_rubric.md"
+
+    missing_root = tmp_path / "missing_profiles"
+    make_profile(
+        missing_root,
+        extra={
+            "checks": [{"id": "llm_file", "kind": "llm", "stage": "qc", "rubric": "llm_rubric.md"}]
+        },
+    )
+    with pytest.raises(ProfileError, match="нет файла rubric"):
+        load_profile("dating/profile_2", missing_root)
+
+
+def test_profile_check_existing_path_without_suffix_is_still_a_file(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(
+        root,
+        extra={
+            "checks": [
+                {
+                    "id": "llm_file",
+                    "kind": "llm",
+                    "stage": "qc",
+                    "rubric": "prompts/rubric",
+                }
+            ]
+        },
+    )
+    directory = root / "dating" / "profile_2"
+    (directory / "prompts").mkdir()
+    (directory / "prompts" / "rubric").write_text("Текст из файла", encoding="utf-8")
+
+    profile = load_profile("dating/profile_2", root)
+    check = profile.checks[0]
+
+    assert check.rubric == "Текст из файла"
+    assert check.rubric_link == "prompts/rubric"
+
+
+@pytest.mark.parametrize(
+    ("checks", "message"),
+    [
+        ("bad", "списком"),
+        ([{"id": "a", "kind": "unknown", "stage": "qc"}], "kind"),
+        ([{"id": "a", "kind": "clef", "stage": "unknown"}], "этап"),
+        ([{"id": "bad id", "kind": "clef", "stage": "qc"}], "id"),
+        ([{"id": "a", "kind": "clef", "stage": "qc", "params": {"seed": 1}}], "движка"),
+        ([{"id": "a", "kind": "clef", "stage": "qc", "thresholds": {"q": 1.5}}], "0..1"),
+        ([{"id": "a", "kind": "clef", "stage": "qc", "thresholds": {"q": True}}], "0..1"),
+        (
+            [
+                {"id": "a", "kind": "clef", "stage": "qc"},
+                {"id": "a", "kind": "clef", "stage": "qc"},
+            ],
+            "повтор id",
+        ),
+        (
+            [{"id": "uniq_qc", "kind": "deterministic", "enabled": False, "stage": "qc"}],
+            "нельзя отключить",
+        ),
+        (
+            [{"id": "unknown_det", "kind": "deterministic", "stage": "qc"}],
+            "неизвестная детерминированная",
+        ),
+        (
+            [{"id": "a", "kind": "llm", "stage": "qc", "floors": {"ghost": 5}}],
+            "неизвестных критериев",
+        ),
+        (
+            [
+                {
+                    "id": "a",
+                    "kind": "clef",
+                    "stage": "qc",
+                    "questions": {"glitch": "видны артефакты"},
+                    "thresholds": {"blur": 0.5},
+                }
+            ],
+            "неизвестных вопросов",
+        ),
+        (
+            [{"id": "a", "kind": "clef", "stage": "qc", "thresholds": {"ghost": 0.5}}],
+            "неизвестных вопросов",
+        ),
+        (
+            [
+                {
+                    "id": "check_declared",
+                    "kind": "deterministic",
+                    "stage": "qc",
+                    "params": {"checks": []},
+                }
+            ],
+            "непустым списком",
+        ),
+        (
+            [
+                {
+                    "id": "check_declared",
+                    "kind": "deterministic",
+                    "stage": "qc",
+                    "params": {"checks": ["ghost"]},
+                }
+            ],
+            "неизвестная QA-проверка",
+        ),
+        (
+            [
+                {
+                    "id": "check_declared",
+                    "kind": "deterministic",
+                    "stage": "qc",
+                    "params": {"checks": ["mp4", "image"]},
+                }
+            ],
+            "нет обработчика",
+        ),
+        (
+            [
+                {
+                    "id": "mp4",
+                    "kind": "deterministic",
+                    "stage": "qc",
+                    "params": {"expected_seconds": True},
+                }
+            ],
+            "expected_seconds",
+        ),
+        (
+            [
+                {
+                    "id": "mp4",
+                    "kind": "deterministic",
+                    "stage": "qc",
+                    "params": {"width": 0},
+                }
+            ],
+            "params.width",
+        ),
+        (
+            [
+                {
+                    "id": "mp4",
+                    "kind": "deterministic",
+                    "stage": "qc",
+                    "params": {"expect_audio": "yes"},
+                }
+            ],
+            "expect_audio",
+        ),
+        ([{"id": "a", "kind": "clef", "stage": "qc", "unknown_key": 1}], "неизвестные ключи"),
+        (
+            [{"id": "a", "kind": "llm", "stage": "qc", "artifact": "audio"}],
+            "artifact должен быть одним из",
+        ),
+        (
+            [{"id": "a", "kind": "clef", "stage": "qc", "artifact": "video"}],
+            "artifact допустим только для llm",
+        ),
+        (
+            [{"id": "a", "kind": "llm", "stage": "qc", "params": {"artifact": "video"}}],
+            "полем проверки",
+        ),
+        (
+            [{"id": "a", "kind": "llm", "stage": "qc", "description": "sk-1234567890abcdef"}],
+            "секрет",
+        ),
+        (
+            [{"id": "a", "kind": "llm", "stage": "qc", "rubric": "Bearer abcdefgh12345678"}],
+            "секрет",
+        ),
+        (
+            [
+                {
+                    "id": "a",
+                    "kind": "clef",
+                    "stage": "qc",
+                    "params": {"meta": {"token": "sk-1234567890abcdef"}},
+                }
+            ],
+            "секрет",
+        ),
+        (
+            [
+                {
+                    "id": "a",
+                    "kind": "clef",
+                    "stage": "qc",
+                    "params": {"sk-1234567890abcdef": "value"},
+                }
+            ],
+            "секрет",
+        ),
+        (
+            [
+                {
+                    "id": "a",
+                    "kind": "clef",
+                    "stage": "qc",
+                    "thresholds": {"sk-1234567890abcdef": 0.5},
+                }
+            ],
+            "секрет",
+        ),
+        (
+            [{"id": "a", "kind": "clef", "stage": "qc", "model": "sk-1234567890abcdef"}],
+            "секрет",
+        ),
+        (
+            [
+                {
+                    "id": "a",
+                    "kind": "clef",
+                    "stage": "qc",
+                    "params": {"model": "sk-1234567890abcdef"},
+                }
+            ],
+            "секрет",
+        ),
+    ],
+)
+def test_invalid_profile_checks_fail_before_rent(
+    tmp_path: Path, checks: object, message: str
+) -> None:
+    make_profile(tmp_path / "profiles", extra={"checks": checks})
+
+    with pytest.raises(ProfileError, match=message):
+        load_profile("dating/profile_2", tmp_path / "profiles")
+
+
+def test_uniq_profile_llm_artifact_contract_is_validated(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_uniq_profile(
+        root,
+        "uniq/card_qc",
+        checks=[{"id": "judge", "kind": "llm", "stage": "qc", "artifact": "card"}],
+    )
+    with pytest.raises(ProfileError, match="нет артефакта card"):
+        load_uniq_profile("uniq/card_qc", root)
+
+    make_uniq_profile(
+        root,
+        "uniq/with_text",
+        text=True,
+        checks=[{"id": "judge", "kind": "llm", "stage": "qc"}],
+    )
+    with pytest.raises(ProfileError, match="шагом text"):
+        load_uniq_profile("uniq/with_text", root)
+
+    make_uniq_profile(
+        root,
+        "uniq/vision",
+        checks=[{"id": "judge", "kind": "llm", "stage": "qc", "artifact": "video"}],
+    )
+    vision = load_uniq_profile("uniq/vision", root)
+    assert vision.checks[0].artifact == "video"
+
+    make_uniq_profile(
+        root,
+        "uniq/auto",
+        checks=[{"id": "judge", "kind": "llm", "stage": "qc"}],
+    )
+    auto = load_uniq_profile("uniq/auto", root)
+    assert auto.checks[0].artifact is None
+
+
+def test_profile_check_accepts_known_non_qc_stage(tmp_path: Path) -> None:
+    from content_factory.services.generator import profile_checks
+
+    root = tmp_path / "profiles"
+    make_profile(
+        root,
+        extra={
+            "checks": [
+                {
+                    "id": "text_judge",
+                    "kind": "llm",
+                    "stage": "text",
+                    "criteria": ("clarity",),
+                },
+                {
+                    "id": "mp4",
+                    "kind": "deterministic",
+                    "stage": "assembly",
+                    "params": {"expected_seconds": 5.0},
+                },
+            ]
+        },
+    )
+
+    profile = load_profile("dating/profile_2", root)
+
+    by_id = {check.id: check for check in profile.checks}
+    assert by_id["text_judge"].stage == "text"
+    assert by_id["mp4"].stage == "assembly"
+    assert profile_checks.selected_checks(profile.checks, stages=frozenset({"qc", "uniq"})) == ()
+
+
+@pytest.mark.parametrize(
+    ("profile_kind", "method", "pipeline", "production"),
+    [
+        (
+            "programmatic",
+            "programmatic",
+            ["generation", "assembly"],
+            [{"producer": "script", "type": "video", "qa": ["mp4"]}],
+        ),
+        (
+            "uniq",
+            "uniqueization",
+            ["uniq", "qc", "assembly"],
+            None,
+        ),
+    ],
+)
+def test_profile_check_relative_question_and_criteria_files_load_without_directory(
+    tmp_path: Path,
+    profile_kind: str,
+    method: str,
+    pipeline: list[str],
+    production: list[dict[str, Any]] | None,
+) -> None:
+    root = tmp_path / "profiles"
+    checks = [
+        {
+            "id": "clef_file",
+            "kind": "clef",
+            "stage": "qc",
+            "questions": "questions.yaml",
+            "thresholds": {"glitch": 0.4},
+        },
+        {
+            "id": "judge_file",
+            "kind": "llm",
+            "stage": "qc",
+            "criteria": "criteria.yaml",
+            "floors": {"clarity": 7},
+        },
+    ]
+    if profile_kind == "uniq":
+        directory = make_uniq_profile(root, "uniq/shorts_ru", checks=checks)
+        name = "uniq/shorts_ru"
+    else:
+        directory = make_programmatic_profile(
+            root,
+            "script/shorts_ru",
+            checks=checks,
+            pipeline=pipeline,
+            production=production,
+        )
+        name = "script/shorts_ru"
+    (directory / "questions.yaml").write_text("glitch: видны артефакты\n", encoding="utf-8")
+    (directory / "criteria.yaml").write_text("clarity: текст читается\n", encoding="utf-8")
+    data = yaml.safe_load((directory / "profile.yaml").read_text(encoding="utf-8"))
+    read_recipe(data, name)
+    read_recipe(data, name, directory=directory)
+
+    profile = load_uniq_profile(name, root) if profile_kind == "uniq" else load_profile(name, root)
+    by_id = {check.id: check for check in profile.checks}
+    assert dict(by_id["clef_file"].questions) == {"glitch": "видны артефакты"}
+    assert by_id["clef_file"].questions_link == "questions.yaml"
+    assert by_id["judge_file"].criteria == ("clarity",)
+    assert by_id["judge_file"].criteria_link == "criteria.yaml"
+    assert "criteria.yaml" in by_id["judge_file"].prompt_links
+    assert method == profile.method.value and tuple(pipeline) == tuple(
+        block.value for block in profile.pipeline
+    )
+
+
+def test_profile_check_declared_accepts_registered_recipe_names(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(
+        root,
+        extra={
+            "checks": [
+                {
+                    "id": "check_declared",
+                    "kind": "deterministic",
+                    "stage": "qc",
+                    "params": {
+                        "checks": ["clef", "mp4"],
+                        "expected_seconds": 4.5,
+                        "width": 512,
+                        "height": 896,
+                        "expect_audio": True,
+                    },
+                }
+            ]
+        },
+    )
+
+    profile = load_profile("dating/profile_2", root)
+
+    assert profile.checks[0].id == "check_declared"
+    assert profile.checks[0].stage == "qc"
+
+
+def test_profile_check_prompt_path_traversal_and_symlink_are_rejected(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret rubric", encoding="utf-8")
+
+    make_profile(
+        root,
+        extra={"checks": [{"id": "a", "kind": "llm", "stage": "qc", "rubric": "../outside.txt"}]},
+    )
+    with pytest.raises(ProfileError, match="внутри каталога"):
+        load_profile("dating/profile_2", root)
+
+    directory = root / "dating" / "profile_2"
+    link = directory / "linked.md"
+    link.symlink_to(outside)
+    data = yaml.safe_load((directory / "profile.yaml").read_text(encoding="utf-8"))
+    data["checks"] = [{"id": "a", "kind": "llm", "stage": "qc", "rubric": "linked.md"}]
+    (directory / "profile.yaml").write_text(
+        yaml.safe_dump(data, allow_unicode=True), encoding="utf-8"
+    )
+    with pytest.raises(ProfileError, match="символической"):
+        load_profile("dating/profile_2", root)
+
+
+def test_uniq_profile_checks_and_legacy_jade_keep_their_meaning(tmp_path: Path) -> None:
+    from tests.unit.generator.helpers import make_uniq_profile
+
+    from content_factory.services.generator.profiles import load_uniq_profile
+
+    root = tmp_path / "profiles"
+    make_uniq_profile(
+        root,
+        extra={
+            "checks": [
+                {
+                    "id": "clef_qc",
+                    "kind": "clef",
+                    "stage": "qc",
+                    "questions": {"blur": "кадр размыт"},
+                    "thresholds": {"blur": 0.6},
+                }
+            ]
+        },
+    )
+
+    profile = load_uniq_profile("uniq/shorts_ru", root)
+
+    assert [check.id for check in profile.checks] == ["clef_qc"]
+    assert profile.jade is None
+    assert dict(profile.checks[0].questions) == {"blur": "кадр размыт"}

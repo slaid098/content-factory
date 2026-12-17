@@ -11,12 +11,13 @@ from __future__ import annotations
 import random
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from content_factory.constants import PROFILES_DIR
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.generator.jade import JadeSettings
 from content_factory.schemas.profiles.api import (
+    ProfileCheckPrompt,
     ProfilePrompts,
     PromptCard,
     PromptCardResponse,
@@ -136,6 +137,11 @@ class _PromptProfile(Protocol):
         """Jade gate settings of the profile, when enabled."""
         ...
 
+    @property
+    def checks(self) -> tuple[Any, ...]:
+        """Declarative profile checks in declaration order."""
+        ...
+
 
 def read_profile_prompts(
     data_dir: Path,
@@ -195,6 +201,39 @@ def read_profile_prompts(
         photo=_photo_prompt(profile),
         roles=roles,
         modifiers=modifiers,
+        checks=_check_prompts(profile),
+    )
+
+
+def _check_prompts(profile: _PromptProfile) -> tuple[ProfileCheckPrompt, ...]:
+    """Build read-only prompt descriptors of the profile declarative checks."""
+    return tuple(
+        ProfileCheckPrompt(
+            id=check.id,
+            kind=check.kind,
+            stage=check.stage,
+            enabled=check.enabled,
+            name=check.name,
+            description=check.description,
+            model=check.model,
+            prompt=check.prompt,
+            questions=dict(check.questions),
+            rubric=check.rubric,
+            criteria=tuple(check.criteria),
+            criteria_link=check.criteria_link,
+            criteria_prompts=dict(check.criteria_prompts),
+            floors=dict(check.floors),
+            pass_score=check.pass_score,
+            thresholds=dict(check.thresholds),
+            params=dict(check.params),
+            artifact=check.artifact,
+            frames=check.param_frames,
+            attempts=check.param_attempts,
+            timeout_seconds=check.param_timeout,
+            prompt_links=tuple(check.prompt_links),
+        )
+        for check in getattr(profile, "checks", ()) or ()
+        if check.kind in {"clef", "llm"}
     )
 
 

@@ -840,3 +840,318 @@ def test_jade_custom_rubric_links_match_stage_and_check(data_dir: Path) -> None:
     assert jade["prompts"] == text_stage["prompts"]
     assert jade["prompt_links"] == text_stage["prompt_links"]
     assert jade["rubric_links"] == text_stage["rubric_links"]
+
+
+def test_uniqueization_detail_and_prompts_expose_profile_checks_without_secrets(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-super-secret-key")
+    make_uniq_profile(
+        data_dir / PROFILES_DIR,
+        "uniq/profile_1",
+        extra={
+            "checks": [
+                {
+                    "id": "clef_profile",
+                    "kind": "clef",
+                    "stage": "qc",
+                    "name": "Профильный Clef",
+                    "description": "Проверка копии",
+                    "questions": {"glitch": "видны артефакты кадра"},
+                    "thresholds": {"glitch": 0.4},
+                    "frames": 4,
+                    "model": "clef-x",
+                },
+                {
+                    "id": "judge_profile",
+                    "kind": "llm",
+                    "stage": "qc",
+                    "rubric": "ПОЛНЫЙ ТЕКСТ РУБРИКИ",
+                    "criteria": ("clarity", "branding"),
+                    "floors": {"clarity": 7},
+                    "pass_score": 80,
+                    "model": "judge-x",
+                    "artifact": "video",
+                },
+            ]
+        },
+    )
+    index_profile(data_dir, "uniq/profile_1")
+    client = _client()
+
+    detail = _get(client, f"{_PREFIX}/profile_1")
+    prompts = _get(client, f"{_PREFIX}/profile_1/prompts")
+
+    assert detail.status_code == 200 and prompts.status_code == 200
+    body = detail.json()
+    qc = _stage(body["stages"], "qc")
+    assert [check["id"] for check in qc["checks"]] == [
+        "uniq_qc",
+        "clef_profile",
+        "judge_profile",
+    ]
+    clef = qc["checks"][1]
+    assert clef["questions"] == {"glitch": "видны артефакты кадра"}
+    assert clef["thresholds"]["glitch"] == 0.4
+    assert clef["model"] == "clef-x" and clef["frames"] == 4
+    assert clef["prompt_links"]
+    assert clef["vision"] is True
+    judge = qc["checks"][2]
+    assert judge["rubric"] == "ПОЛНЫЙ ТЕКСТ РУБРИКИ"
+    assert judge["criteria"] == ["clarity", "branding"]
+    assert judge["floors"] == {"clarity": 7}
+    assert judge["model"] == "judge-x"
+    assert judge["artifact"] == "video"
+    assert judge["vision"] is True
+    assert "profile.yaml#checks.judge_profile.criteria" in judge["prompt_links"]
+    assert any("clef_profile" in link for link in qc["prompts"])
+    prompt_body = prompts.json()
+    assert set(prompt_body["roles"]) == {"text", "video", "image", "qa"}
+    checks = {check["id"]: check for check in prompt_body["checks"]}
+    assert checks["clef_profile"]["questions"] == {"glitch": "видны артефакты кадра"}
+    assert checks["judge_profile"]["rubric"] == "ПОЛНЫЙ ТЕКСТ РУБРИКИ"
+    assert checks["judge_profile"]["criteria_link"] == "profile.yaml#checks.judge_profile.criteria"
+    assert checks["judge_profile"]["artifact"] == "video"
+    assert "profile.yaml#checks.judge_profile.criteria" in checks["judge_profile"]["prompt_links"]
+    assert "sk-super-secret-key" not in json.dumps(body)
+    assert "sk-super-secret-key" not in json.dumps(prompt_body)
+
+
+def test_uniqueization_detail_prompt_only_llm_check_has_no_rubric_links(
+    data_dir: Path,
+) -> None:
+    make_uniq_profile(
+        data_dir / PROFILES_DIR,
+        "uniq/profile_1",
+        extra={
+            "checks": [
+                {
+                    "id": "judge_prompt",
+                    "kind": "llm",
+                    "stage": "qc",
+                    "prompt": "Оцени только промпт",
+                    "criteria": ("clarity",),
+                    "pass_score": 70,
+                }
+            ]
+        },
+    )
+    index_profile(data_dir, "uniq/profile_1")
+    client = _client()
+
+    response = _get(client, f"{_PREFIX}/profile_1")
+
+    assert response.status_code == 200
+    qc = _stage(response.json()["stages"], "qc")
+    judge = next(check for check in qc["checks"] if check["id"] == "judge_prompt")
+    assert judge["rubric"] is None
+    assert judge["rubric_links"] == []
+    assert judge["prompt"] == "Оцени только промпт"
+    assert "profile.yaml#checks.judge_prompt.prompt" in judge["prompt_links"]
+
+
+def test_create_profile_accepts_checks_and_rejects_engine_keys_in_checks(
+    data_dir: Path,
+) -> None:
+    from tests.unit.common.profile_helpers import seed_catalog
+
+    seed_catalog(data_dir, themes=("uniq",), languages=("ru",))
+    payload: dict[str, Any] = {
+        "profile_id": "uniq/profile_new",
+        "profile_type": "shorts",
+        "method": "uniqueization",
+        "pipeline": ["uniq", "qc", "assembly"],
+        "language": "ru",
+        "theme": "uniq",
+        "engine_profile": "uniq/segment-speed-v1",
+        "checks": [
+            {
+                "id": "clef_profile",
+                "kind": "clef",
+                "stage": "qc",
+                "questions": {"glitch": "видны артефакты"},
+                "thresholds": {"glitch": 0.4},
+            }
+        ],
+    }
+    client = _client()
+
+    created = client.post(_PREFIX, json=payload, headers=_headers())
+    assert created.status_code == 201, created.text
+    detail = _get(client, f"{_PREFIX}/profile_1")
+    qc = _stage(detail.json()["stages"], "qc")
+    assert [check["id"] for check in qc["checks"]] == ["uniq_qc", "clef_profile"]
+
+    bad = dict(payload, profile_id="uniq/profile_bad")
+    bad["checks"] = [
+        {
+            "id": "clef_profile",
+            "kind": "clef",
+            "stage": "qc",
+            "params": {"seed": 42},
+        }
+    ]
+    rejected = client.post(_PREFIX, json=bad, headers=_headers())
+    assert rejected.status_code == 422
+
+    bad_stage = dict(payload, profile_id="uniq/profile_bad_stage")
+    bad_stage["checks"] = [
+        {
+            "id": "clef_profile",
+            "kind": "clef",
+            "stage": "unknown",
+            "questions": {"glitch": "видны артефакты"},
+        }
+    ]
+    rejected_stage = client.post(_PREFIX, json=bad_stage, headers=_headers())
+    assert rejected_stage.status_code == 422
+
+
+def test_create_profile_checks_resolve_files_written_by_request(data_dir: Path) -> None:
+    from tests.unit.common.profile_helpers import seed_catalog
+
+    seed_catalog(data_dir, themes=("posts",), languages=("ru",))
+    fonts = data_dir / PROFILES_DIR / "_shared" / "fonts"
+    fonts.mkdir(parents=True, exist_ok=True)
+    (fonts / "arialbd.ttf").write_bytes(b"font")
+    payload: dict[str, Any] = {
+        "profile_id": "posts/profile_files",
+        "profile_type": "posts",
+        "method": "programmatic",
+        "pipeline": ["generation", "text", "assembly"],
+        "language": "ru",
+        "theme": "posts",
+        "width": 1080,
+        "height": 1350,
+        "font": "arialbd.ttf",
+        "text_prompt": "Сгенерируй текст поста.",
+        "checks": [
+            {
+                "id": "judge_file",
+                "kind": "llm",
+                "stage": "assembly",
+                "prompt": "text_prompt.txt",
+                "rubric": "text_prompt.txt",
+                "criteria": ["clarity"],
+                "pass_score": 70,
+            }
+        ],
+    }
+    client = _client()
+
+    created = client.post(_PREFIX, json=payload, headers=_headers())
+    assert created.status_code == 201, created.text
+    detail = _get(client, f"{_PREFIX}/{created.json()['id']}")
+    assert detail.status_code == 200
+    assembly = _stage(detail.json()["stages"], "assembly")
+    judge = next(check for check in assembly["checks"] if check["id"] == "judge_file")
+    assert judge["prompt"] == "Сгенерируй текст поста."
+    assert judge["rubric"] == "Сгенерируй текст поста."
+    assert "text_prompt.txt" in judge["prompt_links"]
+    assert judge["vision"] is False
+
+    missing = dict(
+        payload,
+        profile_id="posts/profile_missing",
+        checks=[
+            {
+                "id": "judge_missing",
+                "kind": "llm",
+                "stage": "assembly",
+                "rubric": "missing_rubric.md",
+                "criteria": ["clarity"],
+                "pass_score": 70,
+            }
+        ],
+    )
+    rejected = client.post(_PREFIX, json=missing, headers=_headers())
+    assert rejected.status_code == 422
+
+
+def test_profile_check_secrets_in_params_thresholds_and_model_are_rejected(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit.common.profile_helpers import seed_catalog
+
+    secret = "sk-api-param-secret"
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    seed_catalog(data_dir, themes=("uniq",), languages=("ru",))
+    base: dict[str, Any] = {
+        "profile_type": "shorts",
+        "method": "uniqueization",
+        "pipeline": ["uniq", "qc", "assembly"],
+        "language": "ru",
+        "theme": "uniq",
+        "engine_profile": "uniq/segment-speed-v1",
+    }
+    cases: tuple[dict[str, Any], ...] = (
+        {"params": {"meta": {"token": secret}}},
+        {"params": {secret: "value"}},
+        {"thresholds": {secret: 0.4}},
+        {"model": secret},
+        {"params": {"model": secret}},
+    )
+    client = _client()
+
+    for index, fields in enumerate(cases):
+        profile_id = f"uniq/profile_secret_{index}"
+        payload = dict(
+            base,
+            profile_id=profile_id,
+            checks=[{"id": "clef_profile", "kind": "clef", "stage": "qc"} | fields],
+        )
+        response = client.post(_PREFIX, json=payload, headers=_headers())
+
+        assert response.status_code == 422
+        assert secret not in response.text
+        detail = _get(client, f"{_PREFIX}/uniq/profile_secret_{index}")
+        assert detail.status_code == 404
+        assert secret not in detail.text
+
+
+def test_profile_check_secrets_in_fields_and_path_like_texts_do_not_leak(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    log_records: list[dict[str, Any]],
+) -> None:
+    from tests.unit.common.profile_helpers import seed_catalog
+
+    secret = "sk-field-secret-123"
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    seed_catalog(data_dir, themes=("uniq",), languages=("ru",))
+    base: dict[str, Any] = {
+        "profile_type": "shorts",
+        "method": "uniqueization",
+        "pipeline": ["uniq", "qc", "assembly"],
+        "language": "ru",
+        "theme": "uniq",
+        "engine_profile": "uniq/segment-speed-v1",
+    }
+    cases: tuple[dict[str, Any], ...] = (
+        {"rubric": f"/v1 {secret}"},
+        {"prompt": f"{secret}.txt"},
+        {"floors": {secret: 5}},
+        {secret: "value"},
+        {"id": secret},
+        {"kind": secret},
+        {"stage": secret},
+    )
+    client = _client()
+
+    for index, fields in enumerate(cases):
+        check = {"id": "clef_profile", "kind": "clef", "stage": "qc"} | fields
+        payload = dict(base, profile_id=f"uniq/profile_leak_{index}", checks=[check])
+        response = client.post(_PREFIX, json=payload, headers=_headers())
+
+        assert response.status_code == 422
+        assert secret not in response.text
+        detail = _get(client, f"{_PREFIX}/uniq/profile_leak_{index}")
+        assert detail.status_code == 404
+        assert secret not in detail.text
+    logged = "\n".join(
+        f"{record['message']} {record.get('extra')!r} {record.get('exception')!r}"
+        for record in log_records
+    )
+    assert secret not in logged

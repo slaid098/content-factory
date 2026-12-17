@@ -23,6 +23,7 @@ from content_factory.exceptions.generator import GeneratorError, ProfileError
 from content_factory.schemas.generator.jade import CRITERIA, FLOORS, PASS_SCORE, JadeSettings
 from content_factory.schemas.generator.pipeline import Layer, RecipeProfile
 from content_factory.schemas.generator.server import RentOptions as _RentOptions
+from content_factory.schemas.profiles.checks import ProfileCheck
 from content_factory.schemas.profiles.registry import (
     ContentIdConfig,
     PipelineBlock,
@@ -32,6 +33,7 @@ from content_factory.schemas.profiles.registry import (
 )
 from content_factory.services import production
 from content_factory.utils.profiles import (
+    read_profile_checks,
     read_profile_content_id,
     read_profile_engine_profile,
     read_profile_identity,
@@ -140,6 +142,7 @@ class _Profile:
     production: tuple[Layer, ...] = ()
     engine_profile: str | None = None
     content_id: ContentIdConfig = field(default_factory=ContentIdConfig)
+    checks: tuple[ProfileCheck, ...] = ()
     jade: JadeSettings | None = None
     text_model: str | None = None
     negative_prompt: str | None = None
@@ -239,17 +242,15 @@ def load_profile(name: str, root: Path) -> _Profile:
         raise ProfileError(
             f"профиль {name} — uniqueization: его загружает load_uniq_profile, не load_profile"
         )
-    recipe = production.read_recipe(data, name)
+    recipe = production.read_recipe(data, name, directory=directory)
     generation = identity.method is ProductionMethod.GENERATION
     producers = {layer.producer for layer in recipe.layers}
-    _require_method_fields(name, data, identity, generation)
+    _require_method_fields(name, data, identity, generation, directory)
     if generation:
         missing = [key for key in _REQUIRED_KEYS if key not in data]
         if missing:
             raise ProfileError(f"в профиле {name} нет обязательных ключей: {missing}")
-    renderer = str(data.get("renderer") or "default").strip().lower()
-    if renderer not in _SUPPORTED_RENDERERS:
-        raise ProfileError(f"renderer={renderer!r} не поддержан в v0: допустим только default")
+    renderer = _read_renderer(data, name)
     profile_name = _profile_name(directory, root)
     wants_text = PipelineBlock.TEXT in identity.pipeline
     font, footer_font, width, height, video_source = _read_media_assets(
@@ -279,6 +280,7 @@ def load_profile(name: str, root: Path) -> _Profile:
         audio_tracks=_method_audio(directory, data, generation),
         workflow=_read_workflow(directory, root) if production.VAST_PRODUCER in producers else {},
         production=recipe.layers,
+        checks=read_profile_checks(data, name, directory=directory),
         jade=_read_jade(data.get("jade"), directory),
         text_model=_optional_str(data.get("text_model")),
         negative_prompt=(read_negative_prompt(directory) if generation else None),
@@ -324,7 +326,7 @@ def load_uniq_profile(name: str, root: Path) -> _Profile:
             f"{identity.profile_type.value}/{identity.method.value}"
         )
     reject_uniq_generator_keys(data, name)
-    production.read_recipe(data, name)
+    production.read_recipe(data, name, directory=directory)
     engine_profile = read_profile_engine_profile(data, name)
     content_id = read_profile_content_id(data, name)
     profile_name = _profile_name(directory, root)
@@ -341,6 +343,7 @@ def load_uniq_profile(name: str, root: Path) -> _Profile:
         font=font,
         engine_profile=engine_profile,
         content_id=content_id,
+        checks=read_profile_checks(data, name, directory=directory),
         jade=_read_jade(data.get("jade"), directory),
         text_model=_optional_str(data.get("text_model")),
         style=_overlay_style(data),
@@ -357,11 +360,24 @@ def profile_identity(name: str, root: Path) -> ProfileIdentity:
     return read_profile_identity(data, _profile_name(directory, root))
 
 
+def _read_renderer(data: Mapping[str, Any], name: str) -> str:
+    """Return the supported renderer name of a profile.
+
+    Raises:
+        ProfileError: The renderer is not supported in v0.
+    """
+    renderer = str(data.get("renderer") or "default").strip().lower()
+    if renderer not in _SUPPORTED_RENDERERS:
+        raise ProfileError(f"renderer={renderer!r} не поддержан в v0: допустим только default")
+    return renderer
+
+
 def _require_method_fields(
     name: str,
     data: Mapping[str, Any],
     identity: ProfileIdentity,
     generation: bool,
+    directory: Path,
 ) -> None:
     """Require the fields the declared producers need and forbid a mismatch.
 
@@ -371,7 +387,8 @@ def _require_method_fields(
     """
     if generation:
         return
-    producers = {layer.producer for layer in production.read_recipe(data, name).layers}
+    recipe = production.read_recipe(data, name, directory=directory)
+    producers = {layer.producer for layer in recipe.layers}
     if production.SCRIPT_PRODUCER in producers:
         missing = [key for key in ("width", "height", "frames", "fps") if key not in data]
         if missing:

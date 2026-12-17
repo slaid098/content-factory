@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from loguru import logger
 from tests.unit.common.delivery_helpers import add_title
@@ -58,7 +59,7 @@ from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.generator.journal import RUN_KIND_UNIQ
 from content_factory.schemas.generator.uniqueizer import SourceCandidate
 from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings
-from content_factory.services.generator import postprocess
+from content_factory.services.generator import postprocess, profile_checks
 from content_factory.services.generator import publish as generator_publish
 from content_factory.services.incidents import list_incidents
 from content_factory.services.production import uniq as uniq_production
@@ -472,6 +473,81 @@ def test_canary_copy_gets_frames_and_reaches_stock_after_text_and_assembly(
         connection.close()
     assert done.status == generator_runs.ITEM_DONE
     assert done.final_path == str(tmp_path / "uniq" / "ru" / _SLUG / run_id / "final" / item.file)
+
+
+def test_flow_llm_check_without_text_uses_vision_frames(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Uniq QC auto-selects vision frames for an LLM check without an artifact."""
+    make_uniq_profile(
+        tmp_path / PROFILES_DIR,
+        checks=[
+            {
+                "id": "vision_qc",
+                "kind": "llm",
+                "stage": "qc",
+                "criteria": ["clarity"],
+                "pass_score": 70,
+                "frames": 2,
+            }
+        ],
+    )
+    _set_step(tmp_path)
+    _seed_source(tmp_path)
+    _configure(monkeypatch, tmp_path, tmp_path / "fake-engine.py")
+    outcome = _outcome(uniq_batch.fn(_PROFILE, 1))
+    run_dir = tmp_path / "uniq" / "ru" / _SLUG / outcome["run"]
+    published = next((run_dir / "source").glob("*.mp4"))
+    assert not (run_dir / "text" / f"{published.stem}.json").exists()
+    probes: list[Path] = []
+    frames: list[float] = []
+
+    def probe(path: Path, *, timeout: float = 20.0) -> Any:
+        del timeout
+        probes.append(path)
+        return SimpleNamespace(
+            path=path,
+            duration=5.0,
+            width=1080,
+            height=1920,
+            has_video=True,
+            has_audio=False,
+            size=path.stat().st_size,
+        )
+
+    def frame_png(path: Path, seconds: float, *, timeout: float = 20.0) -> bytes:
+        del path, timeout
+        frames.append(seconds)
+        return f"png-{seconds}".encode()
+
+    monkeypatch.setattr(profile_checks.media, "probe", probe)
+    monkeypatch.setattr(profile_checks.media, "frame_png", frame_png)
+    requests: list[dict[str, Any]] = []
+    answer = json.dumps({"scores": {"clarity": 9}, "reasons": {"clarity": "ясно"}})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": answer}}]}, request=request
+        )
+
+    real_client = httpx.Client
+
+    def client(*, timeout: float | None = None, **kwargs: Any) -> httpx.Client:
+        del kwargs
+        return real_client(transport=httpx.MockTransport(handler), timeout=timeout)
+
+    monkeypatch.setattr(profile_checks.httpx, "Client", client)
+
+    result = _run_qc()
+
+    assert result.startswith("qc:passed=1")
+    assert probes == [published]
+    assert len(frames) == 2
+    assert len(requests) == 1
+    content = requests[0]["messages"][1]["content"]
+    assert len([part for part in content if part["type"] == "image_url"]) == 2
 
 
 def test_canary_copy_without_text_reaches_stock_after_assembly(
