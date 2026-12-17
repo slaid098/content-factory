@@ -704,6 +704,32 @@ def test_write_text_zero_checks_accepts_without_judge(tmp_path: Path) -> None:
     assert records[0].verdict_score is None
 
 
+def test_write_text_all_disabled_checks_accept_without_judge(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    _seed_card(tmp_path, checks=(replace(_check(), enabled=False),))
+    records: list[TextProvenance] = []
+
+    result = postprocess.write_text_result(
+        profile,
+        _item(None),
+        _run_dir(tmp_path),
+        _Writer([_card("Заголовок")]),
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+        judge_for=lambda model, effort: pytest.fail("no judge expected"),
+    )
+
+    assert result.attempts == 1
+    assert result.verdict is None
+    assert _text_path(_run_dir(tmp_path)).is_file()
+    assert records[0].attempts == 1
+    assert records[0].judge_model is None
+    assert records[0].rubric_sha256 is None
+    assert records[0].check_results == ()
+
+
 def test_write_text_ignores_legacy_gate_and_empty_checks_accept(tmp_path: Path) -> None:
     profile = fixture_profile(tmp_path / "profiles")
     _seed_card(tmp_path, checks=())
@@ -751,6 +777,48 @@ def test_write_text_judge_error_is_feedback_and_retried(
     assert "судья лёг" in writer.prompts[1][1]
     assert records[0].attempts == 2
     assert len(records[0].check_results) == 1
+
+
+def test_write_text_second_check_judge_error_is_feedback_and_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    _seed_card(
+        tmp_path,
+        checks=(
+            _check("jade", criteria=("hook",)),
+            _check("logic", criteria=("logic",), name="Logic"),
+        ),
+    )
+    writer = _Writer([_card("Первый"), _card("Второй")])
+    judge = _JudgeWriter(
+        [
+            _judge_json({"hook": 9}),
+            TextError("вторая проверка лёг"),
+            _judge_json({"hook": 9}),
+            _judge_json({"logic": 9}),
+        ]
+    )
+    monkeypatch.setattr(postprocess.texts.time, "sleep", lambda seconds: None)
+    records: list[TextProvenance] = []
+
+    result = postprocess.write_text_result(
+        profile,
+        _item(None),
+        _run_dir(tmp_path),
+        writer,
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+        judge_for=lambda model, effort: judge,
+    )
+
+    assert result.attempts == 2
+    assert writer.prompts[1][1].startswith("судья недоступен:")
+    assert "вторая проверка лёг" in writer.prompts[1][1]
+    assert records[0].attempts == 2
+    assert [entry["check_id"] for entry in records[0].check_results] == ["jade", "logic"]
 
 
 def test_write_text_four_check_failures_raise_and_do_not_touch_cursor(

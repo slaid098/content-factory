@@ -474,6 +474,43 @@ def test_judge_text_error_is_feedback_and_retried(tmp_path: Path) -> None:
     assert outcome.verdict is not None and outcome.verdict.check_id == "jade"
 
 
+def test_second_check_judge_error_is_feedback_and_retried(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    writer = _FeedbackWriter(
+        [
+            "<result><block>Первый вариант</block></result>",
+            "<result><block>Второй вариант</block></result>",
+        ]
+    )
+    factory = _JudgeFactory(
+        _judge_answer({"hook": 9}),
+        TextError("вторая проверка лёг"),
+        _judge_answer({"hook": 9}),
+        _judge_answer({"logic": 9}),
+    )
+    checks = (
+        _check("jade", criteria=("hook",)),
+        _check("logic", criteria=("logic",), name="Logic"),
+    )
+
+    outcome = generate_outcome(
+        profile,
+        writer,
+        checks=checks,
+        judge_for=factory,
+        default_model="default-judge",
+        attempts=2,
+        pause=0,
+        sleep=lambda _: None,
+    )
+
+    assert outcome.attempts == 2
+    assert outcome.overlay.blocks[0].lines == ("Второй вариант",)
+    assert writer.user_prompts[1].startswith("судья недоступен:")
+    assert "вторая проверка лёг" in writer.user_prompts[1]
+    assert [verdict.check_id for verdict in outcome.check_verdicts] == ["jade", "logic"]
+
+
 def test_four_failed_judgements_raise_text_error(tmp_path: Path) -> None:
     profile = fixture_profile(tmp_path / "profiles")
     writer = _FeedbackWriter(
