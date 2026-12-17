@@ -432,3 +432,29 @@ def test_render_json_of_empty_report_is_an_empty_document() -> None:
     report = TextReport(profile=_PROFILE, items=())
 
     assert json.loads(render_json(report)) == {"profile": _PROFILE, "items": []}
+
+
+def test_list_report_rows_falls_back_to_stored_text_title(tmp_path: Path) -> None:
+    db_path = tmp_path / DB_DIR / DB_FILENAME
+    connection = connect(db_path)
+    try:
+        _add_text(
+            connection,
+            run_id="run-new",
+            file="new.mp4",
+            stem="stem_new",
+            created_at=_CREATED_NEW,
+        )
+        connection.execute(
+            "UPDATE generator_texts SET title = ?, topic_text = ?, check_results = ? "
+            "WHERE stock_stem = ?",
+            ("Заголовок из текста", "Тема карточки", "{not json", "stem_new"),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    row = _read_rows(db_path)[0]
+
+    assert row.title == "Заголовок из текста"
+    assert row.stock_stem == "stem_new"

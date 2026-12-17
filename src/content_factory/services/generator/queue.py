@@ -492,13 +492,13 @@ def ensure_source(row: QueueItem) -> None:
 
 
 def load_step_profile(profile_id: str, data_dir: Path) -> _Profile | None:
-    """Load one profile by its identity, returning ``None`` when broken."""
+    """Load one profile for a local queue step without reading legacy text files."""
     root = data_dir / PROFILES_DIR
     try:
         identity = profile_identity(profile_id, root)
         if identity.method is ProductionMethod.UNIQUEIZATION:
-            return load_uniq_profile(profile_id, root)
-        return load_profile(profile_id, root)
+            return load_uniq_profile(profile_id, root, text_from_db=True)
+        return load_profile(profile_id, root, text_from_db=True)
     except (GeneratorError, OSError, ValueError) as ex:
         logger.bind(
             profile_id=profile_id,

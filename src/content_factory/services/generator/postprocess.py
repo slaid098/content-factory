@@ -12,13 +12,11 @@ photo is rendered over its background together with its caption sidecar.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import random
 import shutil
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, replace
-from datetime import UTC, datetime
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,28 +24,46 @@ from loguru import logger
 from PIL import Image, ImageOps
 
 from content_factory.exceptions.errors import LockError
-from content_factory.exceptions.generator import GeneratorError, ProfileError, QaError
+from content_factory.exceptions.generator import (
+    GeneratorError,
+    ProfileError,
+    QaError,
+)
 from content_factory.schemas.content.delivery import ContentType
+from content_factory.schemas.database.port import Connection
+from content_factory.schemas.generator.checks import TextCheckVerdict
 from content_factory.schemas.generator.jade import JadeVerdict
 from content_factory.schemas.generator.pipeline import ArtifactKind, Layer
 from content_factory.schemas.generator.queue import QueueItem
 from content_factory.schemas.generator.text import TextProvenance, TextWriter
-from content_factory.schemas.profiles.prompt_library import LibraryCard
+from content_factory.schemas.profiles.checks import ProfileCheck
 from content_factory.schemas.profiles.registry import PipelineBlock, ProductionMethod
-from content_factory.services import production
-from content_factory.services.generator import jade, media, overlay, qa, rotation, texts
-from content_factory.services.generator.profiles import _Profile, text_prompt
+from content_factory.services.generator import (
+    media,
+    overlay,
+    qa,
+    rotation,
+    text_data,
+    texts,
+)
+from content_factory.services.generator.profiles import _Profile
 from content_factory.services.generator.publish import publish_copy, publish_photo
+from content_factory.services.generator.text_cards import (
+    _generate_for,
+    _judge_factory,
+    _provenance,
+    _resolve_writer_effort,
+    _resolve_writer_model,
+    _title,
+    _write_meta,
+)
 from content_factory.services.generator.texts import _Gate, _Overlay
-from content_factory.utils.prompt_library import read_text_cards
 
 _TEXT_DIR = "text"
 _FINAL_DIR = "final"
 _META_SUFFIX = ".meta.json"
 _JPEG_QUALITY = 90
 _MAX_CAPTION_BYTES = 4096
-_TITLE_TRIES = 3
-
 if TYPE_CHECKING:
     from content_factory.config.settings import GeneratorSettings
 
@@ -67,76 +83,72 @@ class WrittenText:
 
     path: Path
     overlay: _Overlay
-    verdict: JadeVerdict | None
+    verdict: JadeVerdict | TextCheckVerdict | None
     attempts: int
     card_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PromptSelection:
+    """Selected database card with its substituted body and optional topic."""
+
+    cards: tuple[text_data._TextCard, ...]
+    card: text_data._TextCard
+    body: str
+    topic: text_data._TextTopic | None
 
 
 def make_text_handler(
     settings: GeneratorSettings,
     *,
+    connection: Connection,
     record: Callable[[TextProvenance], None] | None = None,
-    require_gate: bool = False,
 ) -> Callable[[_Profile, QueueItem, Path], Path | None]:
-    """Build the per-item text work with a writer, judge and random source.
+    """Build the per-item text work backed by profile data in the database.
 
-    The writer model is ``GENERATOR_MODEL`` unless the profile names its own
-    ``text_model``. The judge model is ``GENERATOR_JUDGE_MODEL`` unless the
-    profile names its own ``jade.model``; one client per model is cached for
-    the whole handler. The optional *record* receives the provenance of a
-    freshly accepted card exactly once; a reused card calls neither the model
-    nor the recorder.
+    A saved ``text/<stem>.json`` is reused before any database read, writer or
+    judge construction. For a new card the writer model, effort, prompt cards,
+    topic pool, checks and title history all come from the database. Writer
+    and judge clients are cached for the lifetime of the handler.
 
     Args:
-        settings: Generator settings with the writer and judge models.
+        settings: Generator settings with the fallback writer and judge models.
+        connection: Open connection to the operational database.
         record: Optional sink for the provenance of an accepted card.
-        require_gate: Keep the judge gate for every profile, even when its
-            ``jade`` key is absent or ``false``. The text step of a pipeline
-            that declares the ``text`` block always passes ``True``: a text
-            card without a passed verdict never reaches the stock.
     """
-    default_writer = texts.TextClient(settings)
-    default_judge = texts.TextClient(settings, model=settings.judge_model, temperature=0.0)
     rng = random.Random()  # noqa: S311 — prompt variety, not secrets
-    writers: dict[str, texts.TextClient] = {}
-    judges: dict[str, texts.TextClient] = {}
+    writers: dict[tuple[str, str | None], texts.TextClient] = {}
+    judge_for = _judge_factory(settings)
 
-    def writer_for(profile: _Profile) -> texts.TextClient:
-        model = profile.text_model
-        if model is None or model == settings.model:
-            return default_writer
-        writer = writers.get(model)
+    def writer_for(model: str, effort: str | None) -> texts.TextClient:
+        key = (model, effort)
+        writer = writers.get(key)
         if writer is None:
-            writer = texts.TextClient(settings, model=model)
-            writers[model] = writer
+            writer = texts.TextClient(settings, model=model, reasoning_effort=effort)
+            writers[key] = writer
         return writer
 
-    def judge_for(profile: _Profile) -> TextWriter:
-        gate = profile.jade
-        model = gate.model if gate is not None else None
-        if model is None or model == settings.judge_model:
-            return default_judge
-        judge = judges.get(model)
-        if judge is None:
-            judge = texts.TextClient(settings, model=model, temperature=0.0)
-            judges[model] = judge
-        return judge
-
     def write(profile: _Profile, item: QueueItem, run_dir: Path) -> None:
-        gate = (
-            jade.card_gate(profile, judge_for(profile))
-            if require_gate or profile.jade is not None
-            else None
-        )
+        if texts.load_overlay(_text_path(run_dir, item.file)) is not None:
+            return
+        profile_id = text_data.resolve_profile_id(connection, profile)
+        options = text_data.load_options(connection, profile_id)
+        writer_model = _resolve_writer_model(profile, settings, options, None)
+        writer_effort = _resolve_writer_effort(options, settings)
         write_text_result(
             profile,
             item,
             run_dir,
-            writer_for(profile),
-            gate,
+            writer_for(writer_model, writer_effort),
+            None,
             rng,
             settings=settings,
             record=record,
+            connection=connection,
+            judge_for=judge_for,
+            profile_id=profile_id,
+            text_settings=options,
+            writer_model=writer_model,
         )
 
     return write
@@ -165,32 +177,34 @@ def write_text(
     writer: TextWriter,
     gate: _Gate | None,
     rng: random.Random,
+    *,
+    connection: Connection | None = None,
+    settings: GeneratorSettings | None = None,
+    record: Callable[[TextProvenance], None] | None = None,
+    judge_for: Callable[[str, str | None], TextWriter] | None = None,
+    profile_id: str | None = None,
+    writer_model: str | None = None,
 ) -> Path:
-    """Write the text of one downloaded item and save it.
+    """Write the text of one downloaded item and return the saved card path.
 
     Works for video and photo items alike. An existing ``text/<stem>.json``
     is reused as is, so a killed tick never spends another model call on the
-    same item. The internal attempts of :func:`texts.generate_outcome` stay
-    the budget of one pass: when they run out the error reaches the caller and
-    the item returns to the queue. This wrapper keeps the old signature and
-    only writes the canonical card; :func:`write_text_result` also writes the
-    provenance sidecar and reports the verdict.
-
-    Args:
-        profile: Loaded profile whose prompt drives the model.
-        item: Journal row of the downloaded item.
-        run_dir: Run directory that holds ``text/``.
-        writer: Text model port.
-        gate: Jade gate of a profile with the gate enabled, or ``None``.
-        rng: Random source for prompt options.
-
-    Returns:
-        Path of the saved ``text/<stem>.json``.
-
-    Raises:
-        GeneratorError: The model, the Jade gate or the file write failed.
+    same item. The database is the only source of prompts, checks and topics.
     """
-    return write_text_result(profile, item, run_dir, writer, gate, rng).path
+    return write_text_result(
+        profile,
+        item,
+        run_dir,
+        writer,
+        gate,
+        rng,
+        connection=connection,
+        settings=settings,
+        record=record,
+        judge_for=judge_for,
+        profile_id=profile_id,
+        writer_model=writer_model,
+    ).path
 
 
 def write_text_result(
@@ -203,69 +217,244 @@ def write_text_result(
     *,
     settings: GeneratorSettings | None = None,
     record: Callable[[TextProvenance], None] | None = None,
+    connection: Connection | None = None,
+    judge_for: Callable[[str, str | None], TextWriter] | None = None,
+    profile_id: str | None = None,
+    writer_model: str | None = None,
+    text_settings: text_data._TextOptions | None = None,
 ) -> WrittenText:
-    """Write the card of one item and, when asked, its provenance.
+    """Write the card of one item from database-driven profile text data.
 
-    Works for video and photo items alike. The canonical ``text/<stem>.json``
-    is written first, then ``text/<stem>.meta.json`` and finally the optional
-    recorder receives the row for the database. A sidecar write error is
-    logged and never fails the item. With *settings* the provenance carries
-    the writer and judge models; without them only the card is written, which
-    keeps the old :func:`write_text` behavior.
-
-    Args:
-        profile: Loaded profile whose prompt drives the model.
-        item: Journal row of the downloaded item.
-        run_dir: Run directory that holds ``text/``.
-        writer: Text model port.
-        gate: Jade gate of a profile with the gate enabled, or ``None``.
-        rng: Random source for prompt options.
-        settings: Generator settings that name the fallback models.
-        record: Optional sink for the provenance of a freshly accepted card.
-
-    Returns:
-        Saved path, accepted card, its verdict and the writer call count.
-
-    Raises:
-        GeneratorError: The model, the Jade gate or the canonical card write
-            failed.
+    The canonical ``text/<stem>.json`` is written first, then the cursor,
+    title and optional provenance sidecar/recorder. A saved card is reused
+    before any database read, writer, judge, topic pick or cursor change.
     """
+    del gate
     path = _text_path(run_dir, item.file)
     saved = texts.load_overlay(path)
     if saved is not None:
         return WrittenText(path=path, overlay=saved, verdict=None, attempts=0)
-    cards = _text_cards(profile)
+    if connection is not None:
+        return _write_fresh(
+            connection,
+            path,
+            profile,
+            item,
+            run_dir,
+            writer,
+            rng,
+            settings,
+            record,
+            judge_for,
+            profile_id,
+            writer_model,
+            text_settings,
+        )
+    active_connection = text_data.open_connection(profile)
+    try:
+        return _write_fresh(
+            active_connection,
+            path,
+            profile,
+            item,
+            run_dir,
+            writer,
+            rng,
+            settings,
+            record,
+            judge_for,
+            profile_id,
+            writer_model,
+            text_settings,
+        )
+    finally:
+        active_connection.close()
+
+
+def _write_fresh(
+    connection: Connection,
+    path: Path,
+    profile: _Profile,
+    item: QueueItem,
+    run_dir: Path,
+    writer: TextWriter,
+    rng: random.Random,
+    settings: GeneratorSettings | None,
+    record: Callable[[TextProvenance], None] | None,
+    judge_for: Callable[[str, str | None], TextWriter] | None,
+    profile_id: str | None,
+    writer_model: str | None,
+    text_settings: text_data._TextOptions | None,
+) -> WrittenText:
+    """Generate, save and record one fresh database-backed text card."""
+    db_profile_id = profile_id or text_data.resolve_profile_id(connection, profile)
+    options = (
+        text_settings
+        if text_settings is not None
+        else text_data.load_options(connection, db_profile_id)
+    )
+    resolved_writer_model = _resolve_writer_model(profile, settings, options, writer_model)
+    selection = _prepare_prompt(connection, profile, db_profile_id, run_dir)
+    checks = text_data.load_checks(connection, db_profile_id)
+    outcome = _generate_for(
+        profile,
+        item,
+        run_dir,
+        writer,
+        rng,
+        connection,
+        db_profile_id,
+        selection.body,
+        checks,
+        judge_for or _judge_factory(settings),
+        settings,
+    )
+    _accept_outcome(
+        connection,
+        profile,
+        db_profile_id,
+        item,
+        run_dir,
+        selection,
+        outcome,
+        checks,
+        resolved_writer_model,
+        record,
+    )
+    return WrittenText(
+        path,
+        outcome.overlay,
+        outcome.verdict,
+        outcome.attempts,
+        selection.card.card_id,
+    )
+
+
+def _accept_outcome(
+    connection: Connection,
+    profile: _Profile,
+    profile_id: str,
+    item: QueueItem,
+    run_dir: Path,
+    selection: _PromptSelection,
+    outcome: texts.TextOutcome,
+    checks: tuple[ProfileCheck, ...],
+    writer_model: str,
+    record: Callable[[TextProvenance], None] | None,
+) -> None:
+    """Save, record title and persist provenance of one accepted card."""
+    title = _title(outcome.overlay) or None
+    title_key_value = text_data.safe_title_key(title) if title is not None else None
+    _save_accepted(
+        connection,
+        profile,
+        profile_id,
+        item,
+        run_dir,
+        selection,
+        outcome,
+        title,
+        title_key_value,
+    )
+    _record_accepted(
+        connection,
+        profile,
+        item,
+        run_dir,
+        outcome,
+        checks,
+        selection,
+        writer_model,
+        title,
+        record,
+    )
+
+
+def _record_accepted(
+    connection: Connection,
+    profile: _Profile,
+    item: QueueItem,
+    run_dir: Path,
+    outcome: texts.TextOutcome,
+    checks: tuple[ProfileCheck, ...],
+    selection: _PromptSelection,
+    writer_model: str,
+    title: str | None,
+    record: Callable[[TextProvenance], None] | None,
+) -> None:
+    """Build and persist the provenance sidecar of an accepted card."""
+    if text_data.has_provenance(connection, item.run_id, item.profile, item.file):
+        return
+    provenance = _provenance(
+        profile,
+        item,
+        outcome,
+        writer_model=writer_model,
+        checks=checks,
+        card=selection.card,
+        prompt_version=text_data.prompt_version(connection, selection.card.id),
+        topic=selection.topic,
+        title=title,
+    )
+    _write_meta(_meta_path(run_dir, item.file), provenance)
+    if record is not None:
+        record(provenance)
+
+
+def _prepare_prompt(
+    connection: Connection,
+    profile: _Profile,
+    profile_id: str,
+    run_dir: Path,
+) -> _PromptSelection:
+    """Load the next card and substitute its topic placeholder when present."""
+    cards = text_data.load_cards(connection, profile_id)
+    if not cards:
+        raise ProfileError(f"у профиля {profile.name} нет текстовых карточек")
     cursor_path = _text_cursor_path(run_dir)
     card = _select_text_card(cards, cursor_path)
-    outcome = _generate_card(profile, item, run_dir, writer, gate, rng, card=card)
-    texts.save_overlay(path, outcome.overlay)
+    if card is None:
+        raise ProfileError(f"у профиля {profile.name} нет текстовых карточек")
+    body = card.body.strip()
+    topic: text_data._TextTopic | None = None
+    if "{{topic}}" in body:
+        topic = text_data.pick_profile_topic(connection, profile_id)
+        if topic is None:
+            raise ProfileError(
+                f"у профиля {profile.name} нет активных тем для плейсхолдера {{{{topic}}}}"
+            )
+        body = body.replace("{{topic}}", topic.text)
+    return _PromptSelection(cards=cards, card=card, body=body, topic=topic)
+
+
+def _save_accepted(
+    connection: Connection,
+    profile: _Profile,
+    profile_id: str,
+    item: QueueItem,
+    run_dir: Path,
+    selection: _PromptSelection,
+    outcome: texts.TextOutcome,
+    title: str | None,
+    title_key_value: str | None,
+) -> None:
+    """Save an accepted card, advance the card cursor and record its title."""
+    texts.save_overlay(_text_path(run_dir, item.file), outcome.overlay)
     _advance_text_cursor(
-        cards,
-        card,
-        cursor_path=cursor_path,
-        run_id=getattr(item, "run_id", run_dir.name),
+        selection.cards,
+        selection.card,
+        cursor_path=_text_cursor_path(run_dir),
+        run_id=str(getattr(item, "run_id", run_dir.name)),
         profile_name=profile.name,
     )
-    if settings is not None:
-        provenance = _provenance(settings, profile, item, outcome)
-        _write_meta(_meta_path(run_dir, item.file), provenance)
-        if record is not None:
-            record(provenance)
-    return WrittenText(
-        path=path,
-        overlay=outcome.overlay,
-        verdict=outcome.verdict,
-        attempts=outcome.attempts,
-        card_id=None if card is None else card.id,
-    )
-
-
-def _text_cards(profile: _Profile) -> tuple[LibraryCard, ...]:
-    """Read the current text cards of a profile from disk."""
-    directory = getattr(profile, "dir", None)
-    if not isinstance(directory, Path):
-        return ()
-    return read_text_cards(directory)
+    if title is not None and title_key_value is not None:
+        text_data.record_text_title(
+            connection,
+            profile_id,
+            title,
+            run_id=getattr(item, "run_id", None),
+            file=getattr(item, "file", None),
+        )
 
 
 def _text_cursor_path(run_dir: Path) -> Path:
@@ -274,20 +463,20 @@ def _text_cursor_path(run_dir: Path) -> Path:
 
 
 def _select_text_card(
-    cards: tuple[LibraryCard, ...],
+    cards: tuple[text_data._TextCard, ...],
     cursor_path: Path,
-) -> LibraryCard | None:
+) -> text_data._TextCard | None:
     """Pick the next text card, normalizing a cursor after card edits."""
     if not cards:
         return None
     state = rotation.read_text_cursor_state(cursor_path)
-    next_id = rotation.resolve_text_card_id(tuple(card.id for card in cards), state)
-    return next((card for card in cards if card.id == next_id), cards[0])
+    next_id = rotation.resolve_text_card_id(tuple(card.card_id for card in cards), state)
+    return next((card for card in cards if card.card_id == next_id), cards[0])
 
 
 def _advance_text_cursor(
-    cards: tuple[LibraryCard, ...],
-    card: LibraryCard | None,
+    cards: tuple[text_data._TextCard, ...],
+    card: text_data._TextCard | None,
     *,
     cursor_path: Path,
     run_id: str,
@@ -299,143 +488,19 @@ def _advance_text_cursor(
     try:
         rotation.advance_text_cursor(
             cursor_path,
-            card_ids=tuple(entry.id for entry in cards),
-            card_id=card.id,
+            card_ids=tuple(entry.card_id for entry in cards),
+            card_id=card.card_id,
             run_id=run_id,
         )
     except (OSError, LockError) as ex:
         logger.bind(
             profile=profile_name,
-            card_id=card.id,
+            card_id=card.card_id,
             error=str(ex),
             error_type=type(ex).__name__,
         ).warning(
             "Курсор текстовых карточек не обновлён — следующий запуск может повторить карточку"
         )
-
-
-def _generate_card(
-    profile: _Profile,
-    item: QueueItem,
-    run_dir: Path,
-    writer: TextWriter,
-    gate: _Gate | None,
-    rng: random.Random,
-    *,
-    card: LibraryCard | None = None,
-) -> texts.TextOutcome:
-    """Generate one card, keeping script titles distinct within the run.
-
-    The old script producer asked again when the first block repeated a title
-    already saved in the run. Vast and photo items keep a single model call.
-    The attempts of every writer call are summed, because each one costs
-    money and belongs to the accepted card of the item.
-    """
-    prompt = None if card is None else card.body.strip()
-    effective_gate = gate
-    if gate is not None and prompt is not None:
-        effective_gate = jade.bind_gate_rules(gate, prompt)
-    outcome = texts.generate_outcome(
-        profile,
-        writer,
-        gate=effective_gate,
-        rng=rng,
-        prompt=prompt,
-    )
-    if item.producer != production.SCRIPT_PRODUCER:
-        return outcome
-    used_titles = _saved_titles(run_dir)
-    total = outcome.attempts
-    for _ in range(_TITLE_TRIES - 1):
-        title = _title(outcome.overlay)
-        if not title or title not in used_titles:
-            return replace(outcome, attempts=total)
-        logger.bind(profile=profile.name, title=title).warning("Заголовок повторился — ещё текст")
-        outcome = texts.generate_outcome(
-            profile,
-            writer,
-            gate=effective_gate,
-            rng=rng,
-            prompt=prompt,
-        )
-        total += outcome.attempts
-    return replace(outcome, attempts=total)
-
-
-def _provenance(
-    settings: GeneratorSettings,
-    profile: _Profile,
-    item: QueueItem,
-    outcome: texts.TextOutcome,
-) -> TextProvenance:
-    """Build the stored provenance of one freshly accepted card."""
-    verdict = outcome.verdict
-    judge_enabled = verdict is not None
-    gate = profile.jade
-    judge_model = None
-    rubric_sha256 = None
-    if judge_enabled:
-        model = gate.model if gate is not None else None
-        judge_model = model or settings.judge_model
-        rubric_sha256 = _sha256(jade.rubric_text(profile))
-    return TextProvenance(
-        run_id=item.run_id,
-        profile=item.profile,
-        file=item.file,
-        stock_stem=Path(item.file).stem,
-        text_json=texts.overlay_json(outcome.overlay),
-        writer_model=profile.text_model or settings.model,
-        judge_model=judge_model,
-        prompt_sha256=_sha256(outcome.prompt_text or text_prompt(profile)),
-        rubric_sha256=rubric_sha256,
-        verdict_score=None if verdict is None else verdict.score,
-        verdict_scores={} if verdict is None else dict(verdict.scores),
-        verdict_reasons={} if verdict is None else dict(verdict.reasons),
-        verdict_failed=() if verdict is None else verdict.failed,
-        attempts=outcome.attempts,
-        created_at=datetime.now(UTC).isoformat(),
-    )
-
-
-def _write_meta(path: Path, provenance: TextProvenance) -> None:
-    """Write the provenance sidecar, logging a write error without failing."""
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(asdict(provenance), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-    except OSError as ex:
-        logger.bind(path=str(path), error=str(ex), error_type=type(ex).__name__).warning(
-            "Sidecar provenance текста не записан"
-        )
-
-
-def _sha256(text: str) -> str:
-    """Return the hex SHA-256 of a UTF-8 text."""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _saved_titles(run_dir: Path) -> set[str]:
-    """Return the normalised titles of the cards saved in this run."""
-    directory = run_dir / _TEXT_DIR
-    if not directory.is_dir():
-        return set()
-    titles: set[str] = set()
-    for path in sorted(directory.glob("*.json")):
-        if path.name.endswith(_META_SUFFIX):
-            continue
-        title = _title(texts.load_overlay(path))
-        if title:
-            titles.add(title)
-    return titles
-
-
-def _title(card: _Overlay | None) -> str:
-    """Return the normalised first block of a card as its title."""
-    if card is None or not card.blocks:
-        return ""
-    return " ".join(card.blocks[0].lines).strip().casefold()
 
 
 def assemble_video(

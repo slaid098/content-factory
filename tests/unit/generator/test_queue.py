@@ -4,14 +4,21 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from tests.unit.generator.helpers import make_profile, make_uniq_profile
+import yaml
+from tests.unit.generator.helpers import (
+    make_profile,
+    make_uniq_profile,
+    seed_text_profile,
+)
 
 from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR
-from content_factory.db import generator_runs
+from content_factory.db import generator_runs, generator_texts
 from content_factory.db.connection import connect
+from content_factory.db.profile_text import record_title
 from content_factory.db.steps import get_settings, get_state, upsert_settings
 from content_factory.exceptions.generator import ProfileError, QaError
 from content_factory.schemas.config.runtime import GeneratorConfig
@@ -22,12 +29,14 @@ from content_factory.schemas.generator.journal import (
     RUN_KIND_UNIQ,
     JournalPlanItem,
 )
+from content_factory.schemas.generator.text import DEFAULT_USER_MESSAGE
+from content_factory.schemas.profiles.checks import ProfileCheck
 from content_factory.schemas.steps.settings import (
     StepMode,
     StepName,
     StepSettings,
 )
-from content_factory.services.generator import queue, service
+from content_factory.services.generator import postprocess, queue, service
 from content_factory.services.steps import service as steps_service
 from content_factory.utils.run_id import profile_run_dir
 
@@ -66,6 +75,26 @@ def _settings(
 def _profile(tmp_path: Path) -> Path:
     make_profile(tmp_path / PROFILES_DIR)
     return tmp_path / PROFILES_DIR
+
+
+def _profile_without_legacy_text(tmp_path: Path) -> None:
+    """Remove legacy text files and point profile checks and Jade at absent files."""
+    root = _profile(tmp_path)
+    directory = root / "dating" / "profile_2"
+    (directory / "text_prompt.txt").unlink()
+    path = directory / "profile.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["jade"] = {"rubric": "jade_rubric.txt"}
+    data["checks"] = [
+        {
+            "id": "legacy",
+            "kind": "llm",
+            "stage": "text",
+            "rubric": "text_check.md",
+            "criteria": {"hook": "крючок"},
+        }
+    ]
+    path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
 
 
 def _run_dir(tmp_path: Path, file: str = "a.mp4") -> Path:
@@ -781,3 +810,190 @@ def test_unknown_step_is_rejected(tmp_path: Path) -> None:
 )
 def test_report_code(report: queue.TickReport, code: str) -> None:
     assert report.code() == code
+
+
+class _QueueWriter:
+    """Text client fake used by queue ticks with the real text handler."""
+
+    def __init__(self, answers: list[str]) -> None:
+        self.answers = answers
+        self.calls = 0
+        self.prompts: list[str] = []
+
+    def write(self, system_prompt: str, user_prompt: str = DEFAULT_USER_MESSAGE) -> str:
+        del user_prompt
+        self.prompts.append(system_prompt)
+        answer = self.answers[min(self.calls, len(self.answers) - 1)]
+        self.calls += 1
+        return answer
+
+
+def _queue_settings() -> Any:
+    return SimpleNamespace(
+        model="writer-model",
+        judge_model="judge-model",
+        reasoning_effort="none",
+        judge_reasoning_effort="high",
+        output_dir=Path("/tmp/generated"),
+        uniq_output_dir=Path("/tmp/uniq"),
+    )
+
+
+def _tick_with_text_handler(
+    tmp_path: Path, answers: list[str], monkeypatch: pytest.MonkeyPatch
+) -> queue.TickReport:
+    writer = _QueueWriter(answers)
+    monkeypatch.setattr(postprocess.texts, "TextClient", lambda *args, **kwargs: writer)
+    connection = _connect(tmp_path)
+    try:
+        handler = postprocess.make_text_handler(
+            _queue_settings(),
+            connection=connection,
+            record=lambda provenance: generator_texts.save_text(connection, provenance),
+        )
+        return service.tick(
+            connection,
+            step=StepName.TEXT,
+            run_kind=RUN_KIND_GENERATION,
+            producers=GENERATION_PRODUCERS,
+            data_dir=tmp_path,
+            output_dir=tmp_path / "generated",
+            uniq_output_dir=tmp_path / "uniq",
+            config=_CONFIG,
+            now=_NOW,
+            scheduled=True,
+            handler=handler,
+        )
+    finally:
+        connection.close()
+
+
+def test_text_tick_uses_db_prompts_and_records_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path)
+    profile_id = seed_text_profile(tmp_path, _PROFILE, cards=(("main", "Промпт из БД."),))
+    writer_answer = "<result><block>Заголовок из БД</block><block>напиши мне</block></result>"
+
+    report = _tick_with_text_handler(tmp_path, [writer_answer], monkeypatch)
+
+    assert (report.claimed, report.advanced, report.failed) == (1, 1, 0)
+    row = _rows(tmp_path)[0]
+    assert row.status == generator_runs.TEXT_READY
+    card = _run_dir(tmp_path) / "text" / "a.json"
+    assert card.is_file()
+    connection = _connect(tmp_path)
+    try:
+        stored = generator_texts.load_text(connection, _RUN_ID, _PROFILE, "a.mp4")
+        titles = connection.execute(
+            "SELECT title, source FROM profile_titles WHERE profile_id = ?",
+            (profile_id,),
+        ).fetchall()
+    finally:
+        connection.close()
+    assert stored is not None
+    assert stored.title == "Заголовок из БД"
+    assert stored.prompt_card_id == "main"
+    assert [tuple(title) for title in titles] == [("Заголовок из БД", "text")]
+
+
+def test_text_tick_title_exhaustion_releases_item_to_the_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path)
+    profile_id = seed_text_profile(tmp_path, _PROFILE)
+    connection = _connect(tmp_path)
+    try:
+        record_title(connection, profile_id, "Повтор", "import")
+    finally:
+        connection.close()
+    answer = "<result><block>Повтор</block><block>напиши мне</block></result>"
+
+    report = _tick_with_text_handler(tmp_path, [answer], monkeypatch)
+
+    assert (report.claimed, report.advanced, report.failed) == (1, 0, 1)
+    row = _rows(tmp_path)[0]
+    assert row.status == generator_runs.DOWNLOADED
+    assert row.error is not None and "TextError" in row.error
+
+
+def test_text_tick_without_db_cards_fails_the_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _profile(tmp_path)
+    _seed(tmp_path)
+
+    report = _tick_with_text_handler(tmp_path, ["unused"], monkeypatch)
+
+    assert (report.claimed, report.advanced, report.failed) == (1, 0, 1)
+    row = _rows(tmp_path)[0]
+    assert row.status == generator_runs.ITEM_FAILED
+    assert row.error is not None and "нет текстовых карточек" in row.error
+
+
+def test_text_tick_uses_db_data_without_legacy_text_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _profile_without_legacy_text(tmp_path)
+    _seed(tmp_path)
+    check = ProfileCheck(
+        id="db_judge",
+        kind="llm",
+        enabled=True,
+        stage="text",
+        prompt="Рубрика из БД.",
+        criteria=("hook",),
+    )
+    profile_id = seed_text_profile(
+        tmp_path,
+        _PROFILE,
+        cards=(("main", "Тема: {{topic}}."),),
+        checks=(check,),
+        topics=("Тема из БД",),
+    )
+    writer_answer = "<result><block>Заголовок из БД</block><block>напиши мне</block></result>"
+    judge_answer = '{"scores": {"hook": 9}, "reasons": {"hook": "ok"}}'
+
+    report = _tick_with_text_handler(tmp_path, [writer_answer, judge_answer], monkeypatch)
+
+    assert (report.claimed, report.advanced, report.failed) == (1, 1, 0)
+    assert _rows(tmp_path)[0].status == generator_runs.TEXT_READY
+    card = _run_dir(tmp_path) / "text" / "a.json"
+    assert card.is_file()
+    connection = _connect(tmp_path)
+    try:
+        stored = generator_texts.load_text(connection, _RUN_ID, _PROFILE, "a.mp4")
+        titles = connection.execute(
+            "SELECT title, source FROM profile_titles WHERE profile_id = ?",
+            (profile_id,),
+        ).fetchall()
+    finally:
+        connection.close()
+    assert stored is not None
+    assert stored.topic_text == "Тема из БД"
+    assert stored.check_results[0]["check_id"] == "db_judge"
+    assert [tuple(title) for title in titles] == [("Заголовок из БД", "text")]
+
+
+def test_text_tick_reuses_saved_card_without_legacy_text_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _profile_without_legacy_text(tmp_path)
+    _seed(tmp_path)
+    card = _run_dir(tmp_path) / "text" / "a.json"
+    card.parent.mkdir(parents=True)
+    saved = '{"blocks": [{"lines": ["Сохранённый текст"]}, {"lines": ["напиши мне"]}]}'
+    card.write_text(saved, encoding="utf-8")
+
+    report = _tick_with_text_handler(
+        tmp_path,
+        ["<result><block>Новый</block><block>новый</block></result>"],
+        monkeypatch,
+    )
+
+    assert (report.claimed, report.advanced, report.failed) == (1, 1, 0)
+    assert _rows(tmp_path)[0].status == generator_runs.TEXT_READY
+    assert card.read_text(encoding="utf-8") == saved
+    assert not card.with_name("a.meta.json").exists()

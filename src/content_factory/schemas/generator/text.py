@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 DEFAULT_USER_MESSAGE = "Сгенерируй один текст для одного видео."
 
@@ -41,6 +41,12 @@ class TextProvenance:
     verdict_failed: tuple[str, ...]
     attempts: int
     created_at: str
+    title: str | None = None
+    topic_id: int | None = None
+    topic_text: str | None = None
+    prompt_card_id: str | None = None
+    prompt_version: int | None = None
+    check_results: tuple[Mapping[str, Any], ...] = ()
 
 
 __all__ = ["DEFAULT_USER_MESSAGE", "TextProvenance", "TextWriter"]
