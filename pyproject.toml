@@ -263,6 +263,15 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/generator/publish.py"
 reason = "адаптер публикации: файл стока и metadata uniq под одним db.lock, ORM-моделей нет"
 
+# text_data.py — адаптер текстового шага: карточки, проверки, темы, история
+# заголовков и настройки читаются через db.profile_text по открытому
+# соединению. ORM-моделей и обхода слоя в ядре капсулы нет: postprocess
+# работает с простыми записями и схемами.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/generator/text_data.py"
+reason = "адаптер текстового шага: чтение profile_text и connection через db-порт, ORM-моделей нет"
+
 [[tool.audit.ignore]]
 check_id = "orm_in_core"
 path = "src/content_factory/services/supplier/downloader.py"

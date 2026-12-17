@@ -252,6 +252,42 @@ def generate_outcome(
     check_list = tuple(checks or ())
     if check_mode and check_list and judge_for is None:
         raise ProfileError("для текстовых проверок не задана фабрика судьи")
+    return _generate_loop(
+        profile,
+        writer,
+        model_prompt=model_prompt,
+        check_mode=check_mode,
+        check_list=check_list,
+        gate=gate,
+        judge_for=judge_for,
+        rules_text=rules_text,
+        default_effort=default_effort,
+        default_model=default_model,
+        source=source,
+        attempts=attempts,
+        waiter=waiter,
+        pause=pause,
+    )
+
+
+def _generate_loop(
+    profile: _Profile,
+    writer: TextWriter,
+    *,
+    model_prompt: str,
+    check_mode: bool,
+    check_list: tuple[ProfileCheck, ...],
+    gate: _Gate | None,
+    judge_for: Callable[[str, str | None], TextWriter] | None,
+    rules_text: str,
+    default_effort: str | None,
+    default_model: str | None,
+    source: str,
+    attempts: int,
+    waiter: Callable[[float], None],
+    pause: float,
+) -> TextOutcome:
+    """Run writer attempts until a card is accepted or the budget ends."""
     feedback = ""
     last = "пустой ответ"
     verdict: JadeVerdict | TextCheckVerdict | None
