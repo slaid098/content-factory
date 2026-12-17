@@ -1066,6 +1066,63 @@ def test_profile_check_inline_texts_with_slashes_stay_inline(tmp_path: Path) -> 
     assert dict(check.criteria_prompts) == {"clarity": "да/нет"}
 
 
+def test_profile_check_inline_texts_ending_with_suffix_stay_inline(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(
+        root,
+        extra={
+            "checks": [
+                {
+                    "id": "llm_inline",
+                    "kind": "llm",
+                    "stage": "qc",
+                    "prompt": "Следуй правилам из rubric.md",
+                    "rubric": "Верни ответ в формате .json",
+                    "criteria": "clarity: оцени по criteria.md",
+                }
+            ]
+        },
+    )
+
+    profile = load_profile("dating/profile_2", root)
+    check = profile.checks[0]
+
+    assert check.prompt == "Следуй правилам из rubric.md"
+    assert check.prompt_link == "profile.yaml#checks.llm_inline.prompt"
+    assert check.rubric == "Верни ответ в формате .json"
+    assert check.rubric_link == "profile.yaml#checks.llm_inline.rubric"
+    assert check.criteria == ("clarity",)
+    assert check.criteria_link == "profile.yaml#checks.llm_inline.criteria"
+    assert dict(check.criteria_prompts) == {"clarity": "оцени по criteria.md"}
+
+
+def test_profile_check_suffix_path_is_loaded_or_rejected_when_missing(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    make_profile(
+        root,
+        extra={
+            "checks": [{"id": "llm_file", "kind": "llm", "stage": "qc", "rubric": "llm_rubric.md"}]
+        },
+    )
+    directory = root / "dating" / "profile_2"
+    (directory / "llm_rubric.md").write_text("РУБРИКА ИЗ ФАЙЛА", encoding="utf-8")
+
+    profile = load_profile("dating/profile_2", root)
+
+    assert profile.checks[0].rubric == "РУБРИКА ИЗ ФАЙЛА"
+    assert profile.checks[0].rubric_link == "llm_rubric.md"
+
+    missing_root = tmp_path / "missing_profiles"
+    make_profile(
+        missing_root,
+        extra={
+            "checks": [{"id": "llm_file", "kind": "llm", "stage": "qc", "rubric": "llm_rubric.md"}]
+        },
+    )
+    with pytest.raises(ProfileError, match="нет файла rubric"):
+        load_profile("dating/profile_2", missing_root)
+
+
 def test_profile_check_existing_path_without_suffix_is_still_a_file(tmp_path: Path) -> None:
     root = tmp_path / "profiles"
     make_profile(

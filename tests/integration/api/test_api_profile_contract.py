@@ -896,12 +896,14 @@ def test_uniqueization_detail_and_prompts_expose_profile_checks_without_secrets(
     assert clef["thresholds"]["glitch"] == 0.4
     assert clef["model"] == "clef-x" and clef["frames"] == 4
     assert clef["prompt_links"]
+    assert clef["vision"] is True
     judge = qc["checks"][2]
     assert judge["rubric"] == "ПОЛНЫЙ ТЕКСТ РУБРИКИ"
     assert judge["criteria"] == ["clarity", "branding"]
     assert judge["floors"] == {"clarity": 7}
     assert judge["model"] == "judge-x"
     assert judge["artifact"] == "video"
+    assert judge["vision"] is True
     assert "profile.yaml#checks.judge_profile.criteria" in judge["prompt_links"]
     assert any("clef_profile" in link for link in qc["prompts"])
     prompt_body = prompts.json()
@@ -1004,6 +1006,67 @@ def test_create_profile_accepts_checks_and_rejects_engine_keys_in_checks(
     ]
     rejected_stage = client.post(_PREFIX, json=bad_stage, headers=_headers())
     assert rejected_stage.status_code == 422
+
+
+def test_create_profile_checks_resolve_files_written_by_request(data_dir: Path) -> None:
+    from tests.unit.common.profile_helpers import seed_catalog
+
+    seed_catalog(data_dir, themes=("posts",), languages=("ru",))
+    fonts = data_dir / PROFILES_DIR / "_shared" / "fonts"
+    fonts.mkdir(parents=True, exist_ok=True)
+    (fonts / "arialbd.ttf").write_bytes(b"font")
+    payload: dict[str, Any] = {
+        "profile_id": "posts/profile_files",
+        "profile_type": "posts",
+        "method": "programmatic",
+        "pipeline": ["generation", "text", "assembly"],
+        "language": "ru",
+        "theme": "posts",
+        "width": 1080,
+        "height": 1350,
+        "font": "arialbd.ttf",
+        "text_prompt": "Сгенерируй текст поста.",
+        "checks": [
+            {
+                "id": "judge_file",
+                "kind": "llm",
+                "stage": "assembly",
+                "prompt": "text_prompt.txt",
+                "rubric": "text_prompt.txt",
+                "criteria": ["clarity"],
+                "pass_score": 70,
+            }
+        ],
+    }
+    client = _client()
+
+    created = client.post(_PREFIX, json=payload, headers=_headers())
+    assert created.status_code == 201, created.text
+    detail = _get(client, f"{_PREFIX}/{created.json()['id']}")
+    assert detail.status_code == 200
+    assembly = _stage(detail.json()["stages"], "assembly")
+    judge = next(check for check in assembly["checks"] if check["id"] == "judge_file")
+    assert judge["prompt"] == "Сгенерируй текст поста."
+    assert judge["rubric"] == "Сгенерируй текст поста."
+    assert "text_prompt.txt" in judge["prompt_links"]
+    assert judge["vision"] is False
+
+    missing = dict(
+        payload,
+        profile_id="posts/profile_missing",
+        checks=[
+            {
+                "id": "judge_missing",
+                "kind": "llm",
+                "stage": "assembly",
+                "rubric": "missing_rubric.md",
+                "criteria": ["clarity"],
+                "pass_score": 70,
+            }
+        ],
+    )
+    rejected = client.post(_PREFIX, json=missing, headers=_headers())
+    assert rejected.status_code == 422
 
 
 def test_profile_check_secrets_in_params_thresholds_and_model_are_rejected(

@@ -498,6 +498,7 @@ def test_profile_detail_exposes_selected_declarative_checks_with_full_texts(
     assert clef.thresholds["glitch"] == 0.4
     assert clef.frames == 6 and clef.model == "clef-x"
     assert clef.prompt_links
+    assert clef.vision is True
     judge = qc.checks[2]
     assert judge.rubric == "ПОЛНЫЙ ТЕКСТ РУБРИКИ"
     assert judge.criteria == ("clarity", "branding")
@@ -505,7 +506,90 @@ def test_profile_detail_exposes_selected_declarative_checks_with_full_texts(
     assert judge.temperature == 0
     assert judge.model == "judge-x"
     assert judge.artifact == "video"
+    assert judge.vision is True
     assert "profile.yaml#checks.judge_profile.criteria" in judge.prompt_links
+
+
+def test_profile_check_vision_follows_resolved_artifact(tmp_path: Path) -> None:
+    from tests.unit.generator.helpers import make_uniq_profile
+
+    root = tmp_path / PROFILES_DIR
+    make_uniq_profile(
+        root,
+        "uniq/shorts_ru",
+        extra={
+            "checks": [
+                {"id": "clef_profile", "kind": "clef", "stage": "qc"},
+                {"id": "judge_auto", "kind": "llm", "stage": "qc"},
+                {
+                    "id": "judge_video",
+                    "kind": "llm",
+                    "stage": "qc",
+                    "artifact": "video",
+                },
+                {
+                    "id": "check_declared",
+                    "kind": "deterministic",
+                    "stage": "qc",
+                    "params": {"checks": ["mp4"]},
+                },
+            ]
+        },
+    )
+    make_profile(
+        root,
+        "dating/profile_2",
+        extra={
+            "checks": [
+                {"id": "judge_card", "kind": "llm", "stage": "assembly"},
+                {
+                    "id": "judge_text",
+                    "kind": "llm",
+                    "stage": "assembly",
+                    "artifact": "text",
+                },
+                {
+                    "id": "check_declared",
+                    "kind": "deterministic",
+                    "stage": "assembly",
+                    "params": {"checks": ["mp4"], "expected_seconds": 5.0},
+                },
+            ]
+        },
+    )
+
+    uniq = get_profile_detail(
+        tmp_path,
+        "uniq/shorts_ru",
+        output_dir=tmp_path / "generated",
+        global_config=default_config().generator,
+    )
+    uniq_checks = {
+        check.id: check
+        for stage in uniq.stages
+        for check in stage.checks
+        if check.id.startswith(("clef_", "judge_", "check_"))
+    }
+    assert uniq_checks["clef_profile"].vision is True
+    assert uniq_checks["judge_auto"].vision is True
+    assert uniq_checks["judge_video"].vision is True
+    assert uniq_checks["check_declared"].vision is False
+
+    text = get_profile_detail(
+        tmp_path,
+        "dating/profile_2",
+        output_dir=tmp_path / "generated",
+        global_config=default_config().generator,
+    )
+    text_checks = {
+        check.id: check
+        for stage in text.stages
+        for check in stage.checks
+        if check.id.startswith(("judge_", "check_"))
+    }
+    assert text_checks["judge_card"].vision is False
+    assert text_checks["judge_text"].vision is False
+    assert text_checks["check_declared"].vision is False
 
 
 def test_profile_detail_keeps_prompt_only_llm_check_out_of_rubric(tmp_path: Path) -> None:

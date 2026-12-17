@@ -155,7 +155,7 @@ def create_profile(data_dir: Path, request: ProfileCreateRequest) -> ProfileInfo
     data = _profile_data(request, profile_id)
     _validate_font_names(request, profile_id)
     _validate_prompts(request)
-    _validate_document(data, profile_id, final_dir)
+    _validate_document(data, profile_id)
     staging_root = _staging_root(profiles_root)
     try:
         staging_profile = staging_root / category / name

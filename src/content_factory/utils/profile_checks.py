@@ -492,11 +492,11 @@ def _looks_like_check_file(value: str, directory: Path | None) -> bool:
         return True
     if stripped.startswith(("./", "../", ".\\", "..\\")):
         return True
-    if path.suffix.lower() in _CHECK_FILE_SUFFIXES:
+    if directory is not None and _check_path_entry_exists(directory, path):
         return True
-    if directory is None:
+    if any(char.isspace() for char in stripped):
         return False
-    return _check_path_entry_exists(directory, path)
+    return path.suffix.lower() in _CHECK_FILE_SUFFIXES
 
 
 def _check_path_entry_exists(directory: Path, relative: Path) -> bool:

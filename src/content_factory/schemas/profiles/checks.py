@@ -121,6 +121,19 @@ class ProfileCheck:
         return tuple(links)
 
 
+def resolve_llm_artifact(check: ProfileCheck, profile: Any) -> str:
+    """Resolve an explicit LLM artifact or pick one from the profile pipeline."""
+    if check.artifact is not None:
+        return check.artifact
+    method = getattr(profile, "method", None)
+    value = getattr(method, "value", method)
+    pipeline = getattr(profile, "pipeline", ()) or ()
+    stages = {getattr(block, "value", block) for block in pipeline}
+    if value == "uniqueization" and "text" not in stages:
+        return "video"
+    return "card"
+
+
 @dataclass(frozen=True, slots=True)
 class CheckContext:
     """Everything a profile check may read about one checked copy."""
@@ -198,4 +211,5 @@ __all__ = [
     "CheckResult",
     "CheckRun",
     "ProfileCheck",
+    "resolve_llm_artifact",
 ]

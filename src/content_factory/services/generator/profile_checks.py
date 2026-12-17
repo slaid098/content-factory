@@ -39,6 +39,7 @@ from content_factory.schemas.profiles.checks import (
     CheckResult,
     CheckRun,
     ProfileCheck,
+    resolve_llm_artifact,
 )
 from content_factory.services.generator import clef as generator_clef
 from content_factory.services.generator import jade as jade_service
@@ -388,15 +389,7 @@ def _clef_thresholds(
 
 def _llm_artifact(check: ProfileCheck, context: CheckContext) -> str:
     """Resolve an explicit LLM artifact or pick one from the profile pipeline."""
-    if check.artifact is not None:
-        return check.artifact
-    method = getattr(context.profile, "method", None)
-    value = getattr(method, "value", method)
-    pipeline = getattr(context.profile, "pipeline", ()) or ()
-    stages = {getattr(block, "value", block) for block in pipeline}
-    if value == "uniqueization" and "text" not in stages:
-        return "video"
-    return "card"
+    return resolve_llm_artifact(check, context.profile)
 
 
 def _run_llm(

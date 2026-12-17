@@ -16,6 +16,7 @@ from content_factory.config.runtime import default_config
 from content_factory.config.settings import GeneratorSettings, Settings
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
+from content_factory.schemas.profiles.checks import resolve_llm_artifact
 from content_factory.schemas.profiles.delivery import TitleMode
 from content_factory.schemas.profiles.pipeline import (
     PipelineCheckContract,
@@ -423,7 +424,16 @@ def _check_prompt_links(check: Any) -> list[str]:
     return prompt_links
 
 
-def _profile_check_descriptor(check: Any) -> dict[str, Any]:
+def _profile_check_vision(check: Any, loaded: Any) -> bool:
+    """Return whether a declarative check actually sends frames to a model."""
+    if check.kind == "clef":
+        return True
+    if check.kind != "llm":
+        return False
+    return resolve_llm_artifact(check, loaded) == "video"
+
+
+def _profile_check_descriptor(check: Any, loaded: Any) -> dict[str, Any]:
     """Build the read-only API descriptor of one declarative profile check."""
     prompt_links = _check_prompt_links(check)
     rubric_value = check.rubric or check.rubric_link
@@ -453,7 +463,7 @@ def _profile_check_descriptor(check: Any) -> dict[str, Any]:
         "implementation": implementation,
         "source": _source("production.profile_checks"),
         "source_location": "content_factory.services.production.profile_checks",
-        "vision": check.kind in {"clef", "llm"},
+        "vision": _profile_check_vision(check, loaded),
         "enabled": check.enabled,
         "profile_check": True,
         "thresholds": thresholds,
@@ -533,7 +543,7 @@ def _profile_checks(
         checks.append(check_contract("uniq_qc", with_context=False).model_dump(exclude_unset=True))
     for check in getattr(loaded, "checks", ()) or ():
         if _check_block_for_stage(check.stage) is block:
-            checks.append(_profile_check_descriptor(check))
+            checks.append(_profile_check_descriptor(check, loaded))
     return checks
 
 
