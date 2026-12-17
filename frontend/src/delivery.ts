@@ -186,12 +186,11 @@ export function createDeliveryView(
     const profileValue = el("span");
     const profiles = deliverableProfiles();
     profiles.forEach((profile, index) => {
-      if (index > 0) {
-        profileValue.append(document.createTextNode(" · "));
-      }
+      const separator = index > 0 ? " · " : "";
       const number = profile.number === null ? "" : `Профиль ${profile.number} · `;
+      // One text node per segment keeps font shaping identical to the mockup.
       profileValue.append(
-        document.createTextNode(`${number}${profile.title} `),
+        document.createTextNode(`${separator}${number}${profile.title} `),
         el("b", "", `${profile.stock}/${profile.target}`),
       );
     });
