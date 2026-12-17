@@ -27,6 +27,7 @@ from content_factory.db.profile_text import (
     upsert_text_settings,
     upsert_topics,
 )
+from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.profiles.checks import ProfileCheck
 
@@ -247,7 +248,7 @@ def test_checks_serialize_json_fields_and_filter_by_stage_and_enabled(
     assert updated.reasoning_effort == "low"
     assert len(list_checks(connection, _PROFILE, stage="text")) == 2
 
-    with pytest.raises(ValueError, match="reasoning_effort"):
+    with pytest.raises(ProfileError, match="reasoning_effort"):
         upsert_check(connection, _PROFILE, _check("bad", reasoning_effort="medium"))
     with pytest.raises(ValueError, match="pass_score"):
         upsert_check(connection, _PROFILE, _check("bad", pass_score=101))

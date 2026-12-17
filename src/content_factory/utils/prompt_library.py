@@ -18,7 +18,7 @@ generator read the same cards instead of parsing prompt files in two places.
 from __future__ import annotations
 
 import random
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -251,6 +251,40 @@ def qa_card(body: str, *, custom: bool) -> LibraryCard:
     )
 
 
+def _qa_custom_checks(checks: Iterable[Any]) -> tuple[Any, ...]:
+    """Return declarative checks that add a QA prompt card besides Jade."""
+    selected: list[Any] = []
+    for check in checks:
+        if isinstance(check, Mapping):
+            kind = check.get("kind", "")
+            check_id = check.get("id", "")
+        else:
+            kind = getattr(check, "kind", "")
+            check_id = getattr(check, "id", "")
+        if str(kind) in {"clef", "llm"} and str(check_id) != "jade":
+            selected.append(check)
+    return tuple(selected)
+
+
+def qa_role_parts(
+    directory: Path, checks: Iterable[Any]
+) -> tuple[tuple[LibraryCard, ...], tuple[Any, ...]]:
+    """Return explicit QA cards and the custom checks adding QA cards.
+
+    Explicit QA cards from ``prompts.yaml`` replace the one base Jade card;
+    without them the caller adds one Jade card. Every custom Clef or LLM
+    check without the id ``jade`` adds one more card.
+    """
+    return read_library_role(directory, "qa"), _qa_custom_checks(checks)
+
+
+def qa_card_count(directory: Path, checks: Iterable[Any]) -> int:
+    """Count QA role cards the same way the QA role builds them."""
+    library, custom_checks = qa_role_parts(directory, checks)
+    base = len(library) if library else 1
+    return base + len(custom_checks)
+
+
 def write_text_card(directory: Path, text: str) -> str:
     """Replace the primary text card in storage and return its file name.
 
@@ -430,6 +464,8 @@ __all__ = [
     "NEGATIVE_PROMPT_FILENAME",
     "PROMPT_ROLES",
     "qa_card",
+    "qa_card_count",
+    "qa_role_parts",
     "read_image_cards",
     "read_library_role",
     "read_modifiers",

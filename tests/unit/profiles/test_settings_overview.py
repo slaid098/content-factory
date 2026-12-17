@@ -63,6 +63,11 @@ def test_defaults_are_safe_and_do_not_create_files(
     assert result.generator["target"] == 20
     assert result.generator["refill_at"] == 2
     assert result.languages["ru"] == {"enabled": True, "stock_target": 150}
+    groups = {group.key: group for group in result.groups}
+    production_rows = {row.key: row for row in groups["production"].rows}
+    assert (
+        production_rows["languages.ru.stock_target"].description == "Цель стока для русского языка"
+    )
     assert result.delivery["max_count"] == 100
     assert result.delivery["retention_hours"] == 24
     assert result.delivery_retention_hours == 24

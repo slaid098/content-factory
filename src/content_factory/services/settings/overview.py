@@ -14,7 +14,12 @@ from content_factory.config.settings import (
     load_generator_settings,
     load_titles_settings,
 )
-from content_factory.constants import DB_DIR, DB_FILENAME, language_label
+from content_factory.constants import (
+    DB_DIR,
+    DB_FILENAME,
+    language_for_phrase,
+    language_label,
+)
 from content_factory.db.connection import connect_readonly, db_exists
 from content_factory.db.errors import DatabaseError
 from content_factory.exceptions.errors import ConfigError
@@ -384,7 +389,7 @@ def _production_group(
             rows.append(
                 _row(
                     f"languages.{code}.stock_target",
-                    f"Цель стока для языка {title.lower() if title else title}",
+                    f"Цель стока для {language_for_phrase(str(code), title)}",
                     entry.get("stock_target", "—"),
                     "config",
                 )

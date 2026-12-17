@@ -41,6 +41,7 @@ from content_factory.services.profiles.registry import get_profile
 from content_factory.utils.prompt_library import (
     LIBRARY_FILENAME,
     qa_card,
+    qa_role_parts,
     read_image_cards,
     read_library_role,
     read_modifiers,
@@ -410,17 +411,14 @@ def _role(
 
 def _qa_cards(profile: _PromptProfile) -> tuple[LibraryCard, ...]:
     """Return QA cards: explicit cards or Jade, plus declarative check prompts."""
-    library = read_library_role(profile.dir, "qa")
+    checks = getattr(profile, "checks", ()) or ()
+    library, custom_checks = qa_role_parts(profile.dir, checks)
     if library:
         cards = list(library)
     else:
         custom = bool(profile.jade is not None and profile.jade.rubric)
         cards = [qa_card(rubric_text(profile), custom=custom)]
-    for check in getattr(profile, "checks", ()) or ():
-        if getattr(check, "kind", "") not in {"clef", "llm"}:
-            continue
-        if getattr(check, "id", "") == "jade":
-            continue
+    for check in custom_checks:
         cards.append(_check_card(check))
     return tuple(cards)
 
@@ -440,8 +438,32 @@ def _check_card(check: Any) -> LibraryCard:
     if isinstance(questions, Mapping) and questions:
         parts.append("Вопросы: " + ", ".join(f"{key}: {q}" for key, q in questions.items()))
     criteria = getattr(check, "criteria", None) or ()
+    criteria_prompts = getattr(check, "criteria_prompts", None) or {}
     if criteria:
-        parts.append("Критерии: " + ", ".join(str(item) for item in criteria))
+        if isinstance(criteria_prompts, Mapping) and criteria_prompts:
+            labels: list[str] = []
+            seen: set[str] = set()
+            for item in criteria:
+                name = str(item)
+                seen.add(name)
+                description_text = criteria_prompts.get(name)
+                labels.append(f"{name}: {description_text}" if description_text else name)
+            for name, description_text in criteria_prompts.items():
+                if str(name) not in seen:
+                    labels.append(f"{name}: {description_text}")
+            parts.append("Критерии: " + "; ".join(labels))
+        else:
+            parts.append("Критерии: " + ", ".join(str(item) for item in criteria))
+    elif isinstance(criteria_prompts, Mapping) and criteria_prompts:
+        parts.append(
+            "Критерии: "
+            + "; ".join(
+                f"{name}: {description_text}" for name, description_text in criteria_prompts.items()
+            )
+        )
+    pass_score = getattr(check, "pass_score", None)
+    if pass_score is not None:
+        parts.append(f"Порог прохождения: {pass_score}")
     floors = getattr(check, "floors", None) or {}
     if floors:
         parts.append("floors: " + ", ".join(f"{key} {value}" for key, value in floors.items()))

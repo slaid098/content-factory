@@ -13,7 +13,9 @@ from tests.unit.generator.helpers import make_profile
 
 from content_factory.exceptions.errors import ProfileStorageError, ProfileValidationError
 from content_factory.exceptions.generator import ProfileError
+from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.services.profiles.prompts import read_profile_prompts
+from content_factory.services.profiles.service import get_profile_view
 from content_factory.utils import prompts
 
 
@@ -191,3 +193,76 @@ def test_prompt_view_exposes_check_prompts_without_changing_legacy_roles(tmp_pat
     assert by_id["judge_profile"].criteria == ("clarity",)
     assert by_id["judge_profile"].criteria_link == "profile.yaml#checks.judge_profile.criteria"
     assert "profile.yaml#checks.judge_profile.criteria" in by_id["judge_profile"].prompt_links
+
+
+def test_qa_check_card_includes_pass_score_and_full_criteria_prompts(tmp_path: Path) -> None:
+    make_uniq_profile(
+        tmp_path,
+        checks=[
+            {
+                "id": "judge_profile",
+                "kind": "llm",
+                "stage": "qc",
+                "name": "Судья копии",
+                "rubric": "Оцени качество копии.",
+                "criteria": {
+                    "clarity": "Полный текст критерия ясности.",
+                    "branding": "Полный текст критерия бренда.",
+                },
+                "floors": {"clarity": 7},
+                "pass_score": 85,
+            }
+        ],
+    )
+
+    result = read_profile_prompts(tmp_path, "uniq/shorts_ru")
+
+    qa = result.roles["qa"]
+    assert qa.count == 2
+    card = next(card for card in qa.cards if card.id == "judge_profile")
+    assert "Порог прохождения: 85" in card.body
+    assert "clarity: Полный текст критерия ясности." in card.body
+    assert "branding: Полный текст критерия бренда." in card.body
+
+
+def test_qa_count_matches_explicit_library_cards_and_custom_checks(tmp_path: Path) -> None:
+    directory = make_uniq_profile(
+        tmp_path,
+        checks=[
+            {
+                "id": "judge_profile",
+                "kind": "llm",
+                "stage": "qc",
+                "rubric": "Оцени качество копии.",
+            }
+        ],
+    )
+    (directory / "prompts.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "qa": [
+                    {"id": "first", "title": "Первая", "body": "Первая рубрика."},
+                    {"id": "second", "title": "Вторая", "body": "Вторая рубрика."},
+                ]
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+
+    result = read_profile_prompts(tmp_path, "uniq/shorts_ru")
+    view = get_profile_view(
+        tmp_path,
+        "uniq/shorts_ru",
+        output_dir=tmp_path / "generated",
+        global_config=GeneratorConfig(target=20, refill_at=2),
+    )
+
+    assert [card.id for card in result.roles["qa"].cards] == [
+        "first",
+        "second",
+        "judge_profile",
+    ]
+    assert result.roles["qa"].count == 3
+    assert view.prompt_summary == "QA 3"
+    assert view.facts[-2].value == "текст 0 · QA 3"

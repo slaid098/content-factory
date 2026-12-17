@@ -45,7 +45,11 @@ from content_factory.schemas.steps.settings import (
 )
 from content_factory.services import production
 from content_factory.services.profiles.reports import latest_run
-from content_factory.utils.prompt_library import read_image_cards, read_text_cards
+from content_factory.utils.prompt_library import (
+    qa_card_count,
+    read_image_cards,
+    read_text_cards,
+)
 
 
 def _settings_step(profile: ProfileInfo) -> StepName:
@@ -247,12 +251,10 @@ def _prompt_counts(
             counts["image"] = len(read_image_cards(profile.dir))
         except Exception:
             counts["image"] = 0
-    custom_checks = [
-        item
-        for item in _raw_checks(raw)
-        if str(item.get("kind", "")) in {"clef", "llm"} and str(item.get("id", "")) != "jade"
-    ]
-    counts["qa"] = 1 + len(custom_checks)
+    try:
+        counts["qa"] = qa_card_count(profile.dir, _raw_checks(raw))
+    except Exception:
+        counts["qa"] = 1
     return counts
 
 

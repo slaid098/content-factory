@@ -235,6 +235,14 @@ test("opens detail from the card body without flash, focus jump or duplicate fet
   const gate = new Promise<void>((resolve) => {
     releaseGate = resolve;
   });
+  let detailStartedResolve = (): void => {};
+  const detailStarted = new Promise<void>((resolve) => {
+    detailStartedResolve = resolve;
+  });
+  let promptsStartedResolve = (): void => {};
+  const promptsStarted = new Promise<void>((resolve) => {
+    promptsStartedResolve = resolve;
+  });
   let hold = true;
   const api = await mockApi(page, {
     before: async ({ method, path }) => {
@@ -244,6 +252,11 @@ test("opens detail from the card body without flash, focus jump or duplicate fet
         (path === "/api/v1/content/profiles/profile_1" ||
           path === "/api/v1/content/profiles/profile_1/prompts")
       ) {
+        if (path === "/api/v1/content/profiles/profile_1") {
+          detailStartedResolve();
+        } else {
+          promptsStartedResolve();
+        }
         await gate;
       }
       return false;
@@ -262,7 +275,7 @@ test("opens detail from the card body without flash, focus jump or duplicate fet
   });
 
   await activate(target, hasTouch);
-  await page.waitForTimeout(120);
+  await Promise.all([detailStarted, promptsStarted]);
   await expect(page.locator("#detail")).toHaveClass(/hidden/);
   await expect(page.locator("#catalog")).not.toHaveClass(/hidden/);
   await expect(page.locator("#profile-list .card")).toHaveCount(4);
@@ -274,7 +287,9 @@ test("opens detail from the card body without flash, focus jump or duplicate fet
   expect(countCalls(api.calls, "/api/v1/content/profiles/profile_1/prompts")).toBe(1);
 
   await activate(target, hasTouch);
-  await page.waitForTimeout(120);
+  await expect(page.locator("#detail")).toHaveClass(/hidden/);
+  await expect(page.locator("#catalog")).not.toHaveClass(/hidden/);
+  expect(new URL(page.url()).search).toBe("");
   expect(countCalls(api.calls, "/api/v1/content/profiles/profile_1")).toBe(1);
   expect(countCalls(api.calls, "/api/v1/content/profiles/profile_1/prompts")).toBe(1);
 
