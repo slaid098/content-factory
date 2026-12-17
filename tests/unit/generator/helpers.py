@@ -9,9 +9,18 @@ from typing import Any
 
 import yaml
 
-from content_factory.constants import PROFILES_DIR
+from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR
+from content_factory.db.connection import connect
+from content_factory.db.profile_text import (
+    add_topic,
+    upsert_check,
+    upsert_prompt,
+    upsert_text_settings,
+)
+from content_factory.db.profiles import get_registry_profile
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.generator.server import ServerConnection, ServerInfo
+from content_factory.schemas.profiles.checks import ProfileCheck
 from content_factory.services.generator.profiles import _Profile, load_profile
 from content_factory.services.profiles.registry import index_profile
 
@@ -163,6 +172,53 @@ def make_profile(
         )
     _index_when_profiles_root(root, name)
     return directory
+
+
+def resolve_text_profile_id(data_dir: Path, profile_name: str) -> str:
+    """Return the profile id under which the text tables are seeded."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        row = get_registry_profile(connection, profile_name)
+        if row is None:
+            return profile_name
+        return row.canonical_id or row.profile_id
+    finally:
+        connection.close()
+
+
+def seed_text_profile(
+    data_dir: Path,
+    profile_name: str = "dating/profile_2",
+    *,
+    cards: list[tuple[str, str]] | tuple[tuple[str, str], ...] = (
+        ("main", "Сгенерируй текст карточки."),
+    ),
+    checks: list[ProfileCheck] | tuple[ProfileCheck, ...] = (),
+    topics: list[str] | tuple[str, ...] = (),
+    settings: dict[str, Any] | None = None,
+) -> str:
+    """Seed prompt cards, checks, topics and settings for one profile."""
+    profile_id = resolve_text_profile_id(data_dir, profile_name)
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        for position, (card_id, body) in enumerate(cards):
+            upsert_prompt(
+                connection,
+                profile_id,
+                "text",
+                card_id,
+                body,
+                position=position,
+            )
+        for position, check in enumerate(checks):
+            upsert_check(connection, profile_id, check, position=position)
+        for topic in topics:
+            add_topic(connection, profile_id, topic)
+        if settings is not None:
+            upsert_text_settings(connection, profile_id, **settings)
+        return profile_id
+    finally:
+        connection.close()
 
 
 def _index_when_profiles_root(root: Path, name: str) -> None:

@@ -7,7 +7,7 @@ import random
 import re
 import time
 import unicodedata
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -16,9 +16,11 @@ import httpx
 from loguru import logger
 
 from content_factory.config.settings import GeneratorSettings
-from content_factory.exceptions.generator import TextError
+from content_factory.exceptions.generator import ProfileError, TextError
+from content_factory.schemas.generator.checks import TextCheckVerdict
 from content_factory.schemas.generator.jade import JadeVerdict
 from content_factory.schemas.generator.text import DEFAULT_USER_MESSAGE, TextWriter
+from content_factory.schemas.profiles.checks import ProfileCheck
 from content_factory.services.generator.auth import bearer_header
 from content_factory.services.generator.profiles import _Profile, text_prompt
 
@@ -52,12 +54,13 @@ class _Overlay:
 
 @dataclass(frozen=True, slots=True)
 class TextOutcome:
-    """Accepted card, its Jade verdict and the writer calls it took."""
+    """Accepted card, its first verdict and the writer calls it took."""
 
     overlay: _Overlay
-    verdict: JadeVerdict | None
+    verdict: JadeVerdict | TextCheckVerdict | None
     attempts: int
     prompt_text: str | None = None
+    check_verdicts: tuple[TextCheckVerdict, ...] = ()
 
 
 class TextClient:
@@ -202,6 +205,11 @@ def generate_outcome(
     writer: TextWriter,
     *,
     gate: _Gate | None = None,
+    checks: Sequence[ProfileCheck] | None = None,
+    judge_for: Callable[[str, str | None], TextWriter] | None = None,
+    default_effort: str | None = None,
+    default_model: str | None = None,
+    rules: str | None = None,
     attempts: int = _TEXT_ATTEMPTS,
     pause: float = _TEXT_PAUSE,
     rng: random.Random | None = None,
@@ -213,9 +221,13 @@ def generate_outcome(
     Args:
         profile: _Profile whose text card drives the model.
         writer: Text model port.
-        gate: Jade gate that scores a parsed card; a rejected card is
-            rewritten with the verdict as feedback. ``None`` skips the gate
-            for photo posts and tests.
+        gate: Legacy Jade gate; ignored when *checks* is passed explicitly.
+        checks: Declarative text checks from the database; an empty sequence
+            accepts the card without a judge. ``None`` keeps the legacy gate.
+        judge_for: Factory returning a judge model for a model and effort.
+        default_effort: Effort used when a check does not override it.
+        default_model: Judge model used when a check does not override it.
+        rules: Rules sent to the checks; defaults to the prompt text.
         attempts: Total attempts before the item fails.
         pause: Seconds between attempts.
         rng: Random source for prompt spin options.
@@ -224,8 +236,8 @@ def generate_outcome(
             text card of the profile.
 
     Returns:
-        Accepted overlay, its verdict when the gate is set, and the number of
-        writer calls spent on it.
+        Accepted overlay, its verdict when a gate or checks ran, and the number
+        of writer calls spent on it.
 
     Raises:
         TextError: Every attempt failed. Sources on disk are kept, so the
@@ -234,22 +246,78 @@ def generate_outcome(
     randomizer = rng or random.Random()  # noqa: S311 — prompt variety, not secrets
     waiter = sleep or time.sleep
     source = (prompt if prompt is not None else text_prompt(profile)).strip()
+    rules_text = source if rules is None else rules
     model_prompt = _spin(source, randomizer)
+    check_mode = checks is not None
+    check_list = tuple(checks or ())
+    if check_mode and check_list and judge_for is None:
+        raise ProfileError("для текстовых проверок не задана фабрика судьи")
+    return _generate_loop(
+        profile,
+        writer,
+        model_prompt=model_prompt,
+        check_mode=check_mode,
+        check_list=check_list,
+        gate=gate,
+        judge_for=judge_for,
+        rules_text=rules_text,
+        default_effort=default_effort,
+        default_model=default_model,
+        source=source,
+        attempts=attempts,
+        waiter=waiter,
+        pause=pause,
+    )
+
+
+def _generate_loop(
+    profile: _Profile,
+    writer: TextWriter,
+    *,
+    model_prompt: str,
+    check_mode: bool,
+    check_list: tuple[ProfileCheck, ...],
+    gate: _Gate | None,
+    judge_for: Callable[[str, str | None], TextWriter] | None,
+    rules_text: str,
+    default_effort: str | None,
+    default_model: str | None,
+    source: str,
+    attempts: int,
+    waiter: Callable[[float], None],
+    pause: float,
+) -> TextOutcome:
+    """Run writer attempts until a card is accepted or the budget ends."""
     feedback = ""
     last = "пустой ответ"
+    verdict: JadeVerdict | TextCheckVerdict | None
+    overlay: _Overlay | None
     for attempt in range(1, max(1, attempts) + 1):
         try:
             raw = writer.write(model_prompt, feedback) if feedback else writer.write(model_prompt)
         except TextError as ex:
             last = str(ex)
         else:
-            overlay, verdict, feedback, last = _candidate(profile, raw, gate)
+            if check_mode:
+                overlay, verdict, feedback, last, verdicts = _candidate_checks(
+                    profile,
+                    raw,
+                    check_list,
+                    judge_for=judge_for,
+                    rules=rules_text,
+                    default_effort=default_effort,
+                    default_model=default_model,
+                )
+            else:
+                overlay, verdict, feedback, last = _candidate(profile, raw, gate)
+                verdicts = ()
             if overlay is not None:
                 return TextOutcome(
                     overlay=overlay,
                     verdict=verdict,
                     attempts=attempt,
                     prompt_text=source,
+                    check_verdicts=verdicts,
                 )
         logger.bind(profile=profile.name, attempt=attempt, error=last).warning(
             "Текст не получен — повтор"
@@ -274,13 +342,70 @@ def _candidate(
     try:
         verdict = gate(overlay)
     except TextError as ex:
-        return None, None, "", f"судья недоступен: {ex}"
+        reason = f"судья недоступен: {ex}"
+        return None, None, reason, reason
     if verdict.passed:
         return overlay, verdict, "", ""
     logger.bind(profile=profile.name, score=verdict.score, failed=verdict.failed).warning(
         "Jade: текст отклонён"
     )
     return None, verdict, verdict.feedback(), verdict.summary()
+
+
+def _candidate_checks(
+    profile: _Profile,
+    raw: str,
+    checks: tuple[ProfileCheck, ...],
+    *,
+    judge_for: Callable[[str, str | None], TextWriter] | None,
+    rules: str,
+    default_effort: str | None,
+    default_model: str | None,
+) -> tuple[
+    _Overlay | None,
+    TextCheckVerdict | None,
+    str,
+    str,
+    tuple[TextCheckVerdict, ...],
+]:
+    """Judge one parsed candidate by every database check in order."""
+    overlays = parse_overlays(raw)
+    if not overlays:
+        return None, None, "", "ответ модели не разобрался", ()
+    overlay = overlays[0]
+    if not checks:
+        return overlay, None, "", "", ()
+    if judge_for is None:
+        raise ProfileError("для текстовых проверок не задана фабрика судьи")
+    from content_factory.services.generator.profile_checks import run_text_checks
+
+    try:
+        result = run_text_checks(
+            checks,
+            text=_render_overlay(overlay),
+            rules=rules,
+            judge_for=judge_for,
+            default_effort=default_effort,
+            default_model=default_model,
+        )
+    except TextError as ex:
+        reason = f"судья недоступен: {ex}"
+        return None, None, reason, reason, ()
+    first = result.verdicts[0] if result.verdicts else None
+    if result.passed:
+        return overlay, first, "", "", result.verdicts
+    failed = [verdict for verdict in result.verdicts if not verdict.passed]
+    logger.bind(
+        profile=profile.name,
+        failed=[verdict.check_id for verdict in failed],
+    ).warning("Текст отклонён проверками")
+    reason = "; ".join(verdict.summary() for verdict in failed)
+    return None, first, result.feedback(), reason, result.verdicts
+
+
+def _render_overlay(overlay: _Overlay) -> str:
+    """Render card blocks the way judges receive them."""
+    return "\n".join(f"<block>\n{chr(10).join(block.lines)}\n</block>" for block in overlay.blocks)
 
 
 def parse_overlays(raw: str) -> tuple[_Overlay, ...]:

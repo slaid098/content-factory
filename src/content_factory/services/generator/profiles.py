@@ -215,7 +215,7 @@ def _read_media_assets(
     return font, footer_font, width, height, video_source
 
 
-def load_profile(name: str, root: Path) -> _Profile:
+def load_profile(name: str, root: Path, *, text_from_db: bool = False) -> _Profile:
     """Read and validate a generation or programmatic profile.
 
     A uniqueization profile never passes through this loader: it declares
@@ -225,6 +225,7 @@ def load_profile(name: str, root: Path) -> _Profile:
     Args:
         name: Profile name, for example ``dating/profile_2``.
         root: Directory of all profiles.
+        text_from_db: Skip file prompts, checks and Jade rubric for a DB-driven step.
 
     Returns:
         Frozen profile with the assets its method and producers use.
@@ -242,10 +243,10 @@ def load_profile(name: str, root: Path) -> _Profile:
         raise ProfileError(
             f"профиль {name} — uniqueization: его загружает load_uniq_profile, не load_profile"
         )
-    recipe = production.read_recipe(data, name, directory=directory)
+    recipe = production.read_recipe(data, name, directory=None if text_from_db else directory)
     generation = identity.method is ProductionMethod.GENERATION
     producers = {layer.producer for layer in recipe.layers}
-    _require_method_fields(name, data, identity, generation, directory)
+    _require_method_fields(name, data, identity, generation, producers)
     if generation:
         missing = [key for key in _REQUIRED_KEYS if key not in data]
         if missing:
@@ -280,8 +281,8 @@ def load_profile(name: str, root: Path) -> _Profile:
         audio_tracks=_method_audio(directory, data, generation),
         workflow=_read_workflow(directory, root) if production.VAST_PRODUCER in producers else {},
         production=recipe.layers,
-        checks=read_profile_checks(data, name, directory=directory),
-        jade=_read_jade(data.get("jade"), directory),
+        checks=() if text_from_db else read_profile_checks(data, name, directory=directory),
+        jade=None if text_from_db else _read_jade(data.get("jade"), directory),
         text_model=_optional_str(data.get("text_model")),
         negative_prompt=(read_negative_prompt(directory) if generation else None),
         cfg=_optional_float(data, "cfg") if generation else None,
@@ -290,12 +291,12 @@ def load_profile(name: str, root: Path) -> _Profile:
     )
     if production.VAST_PRODUCER in producers:
         prompt_template(profile)
-    if wants_text:
+    if wants_text and not text_from_db:
         text_prompt(profile)
     return profile
 
 
-def load_uniq_profile(name: str, root: Path) -> _Profile:
+def load_uniq_profile(name: str, root: Path, *, text_from_db: bool = False) -> _Profile:
     """Read and validate a minimal uniqueization profile.
 
     Such a profile declares its type, method, language, engine profile and
@@ -305,6 +306,7 @@ def load_uniq_profile(name: str, root: Path) -> _Profile:
     Args:
         name: Profile name, for example ``uniq/shorts_ru``.
         root: Directory of all profiles.
+        text_from_db: Skip file prompts, checks and Jade rubric for a DB-driven step.
 
     Returns:
         Frozen profile with the engine identity, font and text settings.
@@ -326,7 +328,7 @@ def load_uniq_profile(name: str, root: Path) -> _Profile:
             f"{identity.profile_type.value}/{identity.method.value}"
         )
     reject_uniq_generator_keys(data, name)
-    production.read_recipe(data, name, directory=directory)
+    production.read_recipe(data, name, directory=None if text_from_db else directory)
     engine_profile = read_profile_engine_profile(data, name)
     content_id = read_profile_content_id(data, name)
     profile_name = _profile_name(directory, root)
@@ -343,12 +345,12 @@ def load_uniq_profile(name: str, root: Path) -> _Profile:
         font=font,
         engine_profile=engine_profile,
         content_id=content_id,
-        checks=read_profile_checks(data, name, directory=directory),
-        jade=_read_jade(data.get("jade"), directory),
+        checks=() if text_from_db else read_profile_checks(data, name, directory=directory),
+        jade=None if text_from_db else _read_jade(data.get("jade"), directory),
         text_model=_optional_str(data.get("text_model")),
         style=_overlay_style(data),
     )
-    if wants_text:
+    if wants_text and not text_from_db:
         text_prompt(profile)
     return profile
 
@@ -377,7 +379,7 @@ def _require_method_fields(
     data: Mapping[str, Any],
     identity: ProfileIdentity,
     generation: bool,
-    directory: Path,
+    producers: set[str],
 ) -> None:
     """Require the fields the declared producers need and forbid a mismatch.
 
@@ -387,8 +389,6 @@ def _require_method_fields(
     """
     if generation:
         return
-    recipe = production.read_recipe(data, name, directory=directory)
-    producers = {layer.producer for layer in recipe.layers}
     if production.SCRIPT_PRODUCER in producers:
         missing = [key for key in ("width", "height", "frames", "fps") if key not in data]
         if missing:

@@ -15,8 +15,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from content_factory.exceptions.generator import ProfileError
-
 CHECK_KINDS: tuple[str, ...] = ("deterministic", "clef", "llm")
 """Kinds of a declarative profile check."""
 
@@ -88,21 +86,6 @@ class ProfileCheck:
     timeout_seconds: float | None = None
     name: str | None = None
     description: str | None = None
-
-    def __post_init__(self) -> None:
-        """Reject an unknown reasoning effort even for a row built outside YAML.
-
-        Raises:
-            ProfileError: ``reasoning_effort`` is neither ``None`` nor one of
-                the allowed reasoning effort values.
-        """
-        if self.reasoning_effort is None:
-            return
-        if self.reasoning_effort not in REASONING_EFFORTS:
-            allowed = ", ".join(REASONING_EFFORTS)
-            raise ProfileError(
-                f"проверка {self.id}: reasoning_effort должен быть одним из {allowed}"
-            )
 
     @property
     def param_frames(self) -> int | None:

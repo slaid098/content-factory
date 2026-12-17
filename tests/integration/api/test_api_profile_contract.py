@@ -11,11 +11,17 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from tests.unit.common.profile_helpers import add_profile
+from tests.unit.common.profile_text_helpers import (
+    profile_db_id,
+    seed_check,
+    set_raw_reasoning_effort,
+)
 from tests.unit.generator.helpers import make_profile, make_uniq_profile
 
 from content_factory.api.app import create_app
 from content_factory.constants import PROFILES_DIR
 from content_factory.schemas.generator.pipeline import ArtifactKind
+from content_factory.services.generator.profiles import load_profile, load_uniq_profile
 from content_factory.services.production import metadata
 from content_factory.services.production import qa as production_qa
 from content_factory.services.production import registry as producer_registry
@@ -160,28 +166,7 @@ def test_detail_exposes_ordered_pipeline_stages_and_checks_for_shorts(
     assert text["flow"] == "text_batch"
     assert text["schedule"] == "*/10 * * * *"
     assert text["mode"] == "auto"
-    jade = text["checks"][0]
-    assert jade["id"] == "jade"
-    assert jade["pass_score"] == 80
-    assert jade["floors"] == {
-        "hook": 6,
-        "scene": 6,
-        "punch": 6,
-        "voice": 5,
-        "audience": 5,
-        "variety": 5,
-        "format": 7,
-    }
-    assert jade["attempts"] == 4
-    assert jade["criteria"] == [
-        "hook",
-        "scene",
-        "punch",
-        "voice",
-        "audience",
-        "variety",
-        "format",
-    ]
+    assert text["checks"] == []
 
     assembly = _stage(body["stages"], "assembly")
     assert assembly["flow"] == "assembly_batch"
@@ -345,7 +330,7 @@ def test_posts_profile_pipeline_has_no_image_prompts_or_vision_qa(
     assert generation["checks"] == []
 
     text = _stage(body["stages"], "text")
-    assert [check["id"] for check in text["checks"]] == ["jade"]
+    assert text["checks"] == []
 
     assembly = _stage(body["stages"], "assembly")
     checks = {check["id"]: check for check in assembly["checks"]}
@@ -800,7 +785,7 @@ def test_uniqueization_detail_assigns_uniq_only_to_uniq_and_qc_stages(
         assert stage["producer"] is None
         assert stage["producers"] == []
         assert stage["producer_metadata"] is None
-    assert [check["id"] for check in stages["text"]["checks"]] == ["jade"]
+    assert stages["text"]["checks"] == []
     assert stages["assembly"]["checks"] == []
 
 
@@ -828,12 +813,13 @@ def test_generation_recipe_producers_apply_only_to_generation_stage(data_dir: Pa
         assert stage["producer"] is None
         assert stage["producers"] == []
         assert stage["producer_metadata"] is None
-        assert stage["checks"]
         assert all(check["producer"] is None for check in stage["checks"])
         assert all(check["producers"] == [] for check in stage["checks"])
+    assert stages["text"]["checks"] == []
+    assert stages["assembly"]["checks"]
 
 
-def test_jade_custom_rubric_links_match_stage_and_check(data_dir: Path) -> None:
+def test_jade_custom_rubric_links_stay_on_stage_without_db_check(data_dir: Path) -> None:
     directory = _full_profile(
         data_dir,
         "dating/profile_1",
@@ -848,14 +834,10 @@ def test_jade_custom_rubric_links_match_stage_and_check(data_dir: Path) -> None:
     body = response.json()
     stages = {stage["id"]: stage for stage in body["stages"]}
     text_stage = stages["text"]
-    jade = next(check for check in text_stage["checks"] if check["id"] == "jade")
     assert text_stage["prompts"] == ["text_prompt.txt", "profile:jade.rubric"]
     assert text_stage["prompt_links"] == ["text_prompt.txt", "profile:jade.rubric"]
     assert text_stage["rubric_links"] == ["profile:jade.rubric"]
-    assert jade["rubric"] == "profile:jade.rubric"
-    assert jade["prompts"] == text_stage["prompts"]
-    assert jade["prompt_links"] == text_stage["prompt_links"]
-    assert jade["rubric_links"] == text_stage["rubric_links"]
+    assert text_stage["checks"] == []
 
 
 def test_uniqueization_detail_and_prompts_expose_profile_checks_without_secrets(
@@ -872,28 +854,61 @@ def test_uniqueization_detail_and_prompts_expose_profile_checks_without_secrets(
                     "id": "clef_profile",
                     "kind": "clef",
                     "stage": "qc",
-                    "name": "Профильный Clef",
-                    "description": "Проверка копии",
-                    "questions": {"glitch": "видны артефакты кадра"},
-                    "thresholds": {"glitch": 0.4},
-                    "frames": 4,
-                    "model": "clef-x",
+                    "questions": {"glitch": "YAML вопрос"},
+                    "thresholds": {"glitch": 0.9},
                 },
                 {
                     "id": "judge_profile",
                     "kind": "llm",
                     "stage": "qc",
-                    "rubric": "ПОЛНЫЙ ТЕКСТ РУБРИКИ",
-                    "criteria": ("clarity", "branding"),
-                    "floors": {"clarity": 7},
-                    "pass_score": 80,
-                    "model": "judge-x",
-                    "artifact": "video",
+                    "rubric": "YAML РУБРИКА",
+                    "criteria": ("clarity",),
+                },
+                {
+                    "id": "yaml_only",
+                    "kind": "llm",
+                    "stage": "qc",
+                    "prompt": "YAML ONLY",
+                    "criteria": ("clarity",),
                 },
             ]
         },
     )
     index_profile(data_dir, "uniq/profile_1")
+    profile_id = profile_db_id(data_dir, "uniq/profile_1")
+    seed_check(
+        data_dir,
+        profile_id,
+        check_id="clef_profile",
+        kind="clef",
+        stage="qc",
+        position=0,
+        name="Профильный Clef",
+        description="Проверка копии",
+        model="clef-x",
+        reasoning_effort=None,
+        prompt="Проверь артефакты кадра.",
+        thresholds={"glitch": 0.4},
+        frames=4,
+        pass_score=None,
+    )
+    seed_check(
+        data_dir,
+        profile_id,
+        check_id="judge_profile",
+        kind="llm",
+        stage="qc",
+        position=1,
+        name="Профильный судья",
+        description="Судья копии",
+        model="judge-x",
+        reasoning_effort="high",
+        prompt="ПОЛНЫЙ ТЕКСТ РУБРИКИ",
+        criteria=("clarity", "branding"),
+        floors={"clarity": 7},
+        pass_score=80,
+        artifact="video",
+    )
     client = _client()
 
     detail = _get(client, f"{_PREFIX}/profile_1")
@@ -908,26 +923,36 @@ def test_uniqueization_detail_and_prompts_expose_profile_checks_without_secrets(
         "judge_profile",
     ]
     clef = qc["checks"][1]
-    assert clef["questions"] == {"glitch": "видны артефакты кадра"}
+    assert clef["questions"] == {}
+    assert clef["prompt"] == "Проверь артефакты кадра."
     assert clef["thresholds"]["glitch"] == 0.4
     assert clef["model"] == "clef-x" and clef["frames"] == 4
-    assert clef["prompt_links"]
+    assert "profile.yaml#checks.clef_profile.prompt" in clef["prompt_links"]
     assert clef["vision"] is True
     judge = qc["checks"][2]
-    assert judge["rubric"] == "ПОЛНЫЙ ТЕКСТ РУБРИКИ"
+    assert judge["prompt"] == "ПОЛНЫЙ ТЕКСТ РУБРИКИ"
+    assert judge["rubric"] is None
     assert judge["criteria"] == ["clarity", "branding"]
     assert judge["floors"] == {"clarity": 7}
+    assert judge["pass_score"] == 80
     assert judge["model"] == "judge-x"
+    assert judge["reasoning_effort"] == "high"
     assert judge["artifact"] == "video"
     assert judge["vision"] is True
+    assert "profile.yaml#checks.judge_profile.prompt" in judge["prompt_links"]
     assert "profile.yaml#checks.judge_profile.criteria" in judge["prompt_links"]
     assert any("clef_profile" in link for link in qc["prompts"])
+    assert "yaml_only" not in json.dumps(body)
     prompt_body = prompts.json()
     assert set(prompt_body["roles"]) == {"text", "video", "image", "qa"}
     checks = {check["id"]: check for check in prompt_body["checks"]}
-    assert checks["clef_profile"]["questions"] == {"glitch": "видны артефакты кадра"}
-    assert checks["judge_profile"]["rubric"] == "ПОЛНЫЙ ТЕКСТ РУБРИКИ"
+    assert set(checks) == {"clef_profile", "judge_profile"}
+    assert checks["clef_profile"]["questions"] == {}
+    assert checks["clef_profile"]["prompt"] == "Проверь артефакты кадра."
+    assert checks["judge_profile"]["prompt"] == "ПОЛНЫЙ ТЕКСТ РУБРИКИ"
+    assert checks["judge_profile"]["rubric"] is None
     assert checks["judge_profile"]["criteria_link"] == "profile.yaml#checks.judge_profile.criteria"
+    assert checks["judge_profile"]["reasoning_effort"] == "high"
     assert checks["judge_profile"]["artifact"] == "video"
     assert "profile.yaml#checks.judge_profile.criteria" in checks["judge_profile"]["prompt_links"]
     assert "sk-super-secret-key" not in json.dumps(body)
@@ -940,20 +965,25 @@ def test_uniqueization_detail_prompt_only_llm_check_has_no_rubric_links(
     make_uniq_profile(
         data_dir / PROFILES_DIR,
         "uniq/profile_1",
-        extra={
-            "checks": [
-                {
-                    "id": "judge_prompt",
-                    "kind": "llm",
-                    "stage": "qc",
-                    "prompt": "Оцени только промпт",
-                    "criteria": ("clarity",),
-                    "pass_score": 70,
-                }
-            ]
-        },
     )
     index_profile(data_dir, "uniq/profile_1")
+    profile_id = profile_db_id(data_dir, "uniq/profile_1")
+    seed_check(
+        data_dir,
+        profile_id,
+        check_id="judge_prompt",
+        kind="llm",
+        stage="qc",
+        position=0,
+        name=None,
+        description=None,
+        model=None,
+        reasoning_effort=None,
+        prompt="Оцени только промпт",
+        criteria=("clarity",),
+        floors={},
+        pass_score=70,
+    )
     client = _client()
 
     response = _get(client, f"{_PREFIX}/profile_1")
@@ -965,6 +995,163 @@ def test_uniqueization_detail_prompt_only_llm_check_has_no_rubric_links(
     assert judge["rubric_links"] == []
     assert judge["prompt"] == "Оцени только промпт"
     assert "profile.yaml#checks.judge_prompt.prompt" in judge["prompt_links"]
+    assert "profile.yaml#checks.judge_prompt.criteria" in judge["prompt_links"]
+
+
+def test_detail_reads_profile_checks_from_database_with_reasoning_effort(
+    data_dir: Path,
+) -> None:
+    _full_profile(data_dir)
+    profile_id = profile_db_id(data_dir, "dating/profile_1")
+    seed_check(
+        data_dir,
+        profile_id,
+        check_id="jade",
+        stage="text",
+        position=0,
+        name="Jade DB",
+        description="Jade из БД",
+        model="judge-db",
+        reasoning_effort="high",
+        prompt="РУБРИКА JADE ИЗ БД",
+        criteria=("clarity",),
+        floors={"clarity": 6},
+        pass_score=85,
+    )
+    seed_check(
+        data_dir,
+        profile_id,
+        check_id="logic",
+        stage="text",
+        position=1,
+        name="Логика",
+        description="Проверка логики из БД",
+        model="logic-model",
+        reasoning_effort="low",
+        prompt="Промпт логики из БД",
+        criteria=("clarity",),
+        floors={"clarity": 5},
+        pass_score=75,
+    )
+    seed_check(
+        data_dir,
+        profile_id,
+        check_id="disabled_db",
+        stage="text",
+        position=2,
+        enabled=False,
+        reasoning_effort=None,
+        prompt="Выключенная проверка из БД",
+    )
+    seed_check(
+        data_dir,
+        profile_id,
+        check_id="broken_effort",
+        stage="text",
+        position=3,
+        reasoning_effort="high",
+        prompt="Проверка с битым reasoning_effort",
+    )
+    set_raw_reasoning_effort(data_dir, profile_id, "broken_effort", "extreme")
+    client = _client()
+
+    response = _get(client, f"{_PREFIX}/dating/profile_1")
+    canonical = _get(client, f"{_PREFIX}/profile_1")
+    prompts = _get(client, f"{_PREFIX}/profile_1/prompts")
+
+    assert response.status_code == 200
+    assert canonical.status_code == 200
+    assert canonical.json() == response.json()
+    body = canonical.json()
+    text = _stage(body["stages"], "text")
+    assert [check["id"] for check in text["checks"]] == [
+        "jade",
+        "logic",
+        "disabled_db",
+        "broken_effort",
+    ]
+    checks = {check["id"]: check for check in text["checks"]}
+    assert checks["jade"]["prompt"] == "РУБРИКА JADE ИЗ БД"
+    assert checks["jade"]["model"] == "judge-db"
+    assert checks["jade"]["reasoning_effort"] == "high"
+    assert checks["jade"]["criteria"] == ["clarity"]
+    assert checks["jade"]["floors"] == {"clarity": 6}
+    assert checks["jade"]["pass_score"] == 85
+    assert checks["logic"]["reasoning_effort"] == "low"
+    assert checks["logic"]["prompt"] == "Промпт логики из БД"
+    assert checks["disabled_db"]["enabled"] is False
+    assert checks["broken_effort"]["reasoning_effort"] == "extreme"
+    assert "profile.yaml#checks.jade.prompt" in checks["jade"]["prompt_links"]
+    prompt_body = prompts.json()
+    assert prompt_body["roles"]["qa"]["cards"][0]["body"] == "РУБРИКА JADE ИЗ БД"
+
+
+def test_profile_without_db_checks_ignores_yaml_and_returns_recipe_checks(
+    data_dir: Path,
+) -> None:
+    make_uniq_profile(
+        data_dir / PROFILES_DIR,
+        "uniq/profile_1",
+        extra={
+            "checks": [
+                {
+                    "id": "yaml_only",
+                    "kind": "llm",
+                    "stage": "qc",
+                    "prompt": "YAML ONLY",
+                    "criteria": ("clarity",),
+                }
+            ]
+        },
+    )
+    client = _client()
+
+    detail = _get(client, f"{_PREFIX}/profile_1")
+    prompts = _get(client, f"{_PREFIX}/profile_1/prompts")
+
+    assert detail.status_code == 200 and prompts.status_code == 200
+    qc = _stage(detail.json()["stages"], "qc")
+    assert [check["id"] for check in qc["checks"]] == ["uniq_qc"]
+    prompt_body = prompts.json()
+    assert prompt_body["checks"] == []
+    assert prompt_body["roles"]["qa"]["count"] == 0
+    assert prompt_body["roles"]["qa"]["rotation"] == "none"
+    assert prompt_body["roles"]["qa"]["next"] is None
+    assert prompt_body["roles"]["qa"]["message"]
+    assert prompt_body["topics"] == []
+    assert prompt_body["text_settings"] == {
+        "writer_model": None,
+        "writer_reasoning_effort": None,
+        "topic_window": 50,
+        "title_window": 50,
+    }
+
+
+def test_text_stage_without_db_checks_has_no_file_jade_check(data_dir: Path) -> None:
+    _full_profile(
+        data_dir,
+        "dating/profile_1",
+        extra={
+            "checks": [
+                {
+                    "id": "jade",
+                    "kind": "llm",
+                    "stage": "text",
+                    "prompt": "YAML JADE",
+                    "criteria": ("hook",),
+                }
+            ]
+        },
+    )
+    client = _client()
+
+    detail = _get(client, f"{_PREFIX}/profile_1")
+    prompts = _get(client, f"{_PREFIX}/profile_1/prompts")
+
+    assert detail.status_code == 200 and prompts.status_code == 200
+    text = _stage(detail.json()["stages"], "text")
+    assert text["checks"] == []
+    assert prompts.json()["checks"] == []
 
 
 def test_create_profile_accepts_checks_and_rejects_engine_keys_in_checks(
@@ -995,9 +1182,11 @@ def test_create_profile_accepts_checks_and_rejects_engine_keys_in_checks(
 
     created = client.post(_PREFIX, json=payload, headers=_headers())
     assert created.status_code == 201, created.text
+    loaded = load_uniq_profile("uniq/profile_new", data_dir / PROFILES_DIR)
+    assert [check.id for check in loaded.checks] == ["clef_profile"]
     detail = _get(client, f"{_PREFIX}/profile_1")
     qc = _stage(detail.json()["stages"], "qc")
-    assert [check["id"] for check in qc["checks"]] == ["uniq_qc", "clef_profile"]
+    assert [check["id"] for check in qc["checks"]] == ["uniq_qc"]
 
     bad = dict(payload, profile_id="uniq/profile_bad")
     bad["checks"] = [
@@ -1058,14 +1247,15 @@ def test_create_profile_checks_resolve_files_written_by_request(data_dir: Path) 
 
     created = client.post(_PREFIX, json=payload, headers=_headers())
     assert created.status_code == 201, created.text
+    loaded = load_profile("posts/profile_files", data_dir / PROFILES_DIR)
+    judge = next(check for check in loaded.checks if check.id == "judge_file")
+    assert judge.prompt == "Сгенерируй текст поста."
+    assert judge.rubric == "Сгенерируй текст поста."
+    assert "text_prompt.txt" in judge.prompt_links
     detail = _get(client, f"{_PREFIX}/{created.json()['id']}")
     assert detail.status_code == 200
     assembly = _stage(detail.json()["stages"], "assembly")
-    judge = next(check for check in assembly["checks"] if check["id"] == "judge_file")
-    assert judge["prompt"] == "Сгенерируй текст поста."
-    assert judge["rubric"] == "Сгенерируй текст поста."
-    assert "text_prompt.txt" in judge["prompt_links"]
-    assert judge["vision"] is False
+    assert all(check["id"] != "judge_file" for check in assembly["checks"])
 
     missing = dict(
         payload,

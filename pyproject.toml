@@ -263,6 +263,15 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/generator/publish.py"
 reason = "адаптер публикации: файл стока и metadata uniq под одним db.lock, ORM-моделей нет"
 
+# text_data.py — адаптер текстового шага: карточки, проверки, темы, история
+# заголовков и настройки читаются через db.profile_text по открытому
+# соединению. ORM-моделей и обхода слоя в ядре капсулы нет: postprocess
+# работает с простыми записями и схемами.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/generator/text_data.py"
+reason = "адаптер текстового шага: чтение profile_text и connection через db-порт, ORM-моделей нет"
+
 [[tool.audit.ignore]]
 check_id = "orm_in_core"
 path = "src/content_factory/services/supplier/downloader.py"
@@ -495,6 +504,15 @@ reason = "синхронизация индекса stock_items через db.co
 check_id = "orm_in_core"
 path = "src/content_factory/services/profiles/settings.py"
 reason = "адаптер настроек шага: db.connection и db.steps, ORM-моделей нет"
+
+# prompt_store.py — адаптер текстовых данных профиля: открывает соединение
+# через db.connection и читает/пишет profile_prompts/profile_checks/
+# profile_topics через db.profile_text. ORM-моделей здесь нет; prompts.py и
+# service.py остаются без импортов базы.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/profiles/prompt_store.py"
+reason = "адаптер текстовых данных профиля: db.connection и db.profile_text, ORM-моделей нет"
 
 # Имя модуля миграции начинается с цифры, поэтому статический импорт
 # невозможен: раннер подключает его строкой из MIGRATION_MODULES и вызывает

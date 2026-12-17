@@ -8,14 +8,17 @@ from pathlib import Path
 
 import pytest
 import yaml
-from tests.unit.common.profile_helpers import make_uniq_profile
-from tests.unit.generator.helpers import make_profile
+from tests.unit.common.profile_text_helpers import (
+    profile_db_id,
+    seed_check,
+    set_raw_reasoning_effort,
+)
+from tests.unit.generator.helpers import make_profile, make_uniq_profile
 
+from content_factory.constants import PROFILES_DIR
 from content_factory.exceptions.errors import ProfileStorageError, ProfileValidationError
 from content_factory.exceptions.generator import ProfileError
-from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.services.profiles.prompts import read_profile_prompts
-from content_factory.services.profiles.service import get_profile_view
 from content_factory.utils import prompts
 
 
@@ -43,7 +46,7 @@ def test_empty_template_is_rejected(tmp_path: Path) -> None:
 
 
 def test_uniq_profile_has_no_template_or_card_prompts(tmp_path: Path) -> None:
-    make_uniq_profile(tmp_path)
+    make_uniq_profile(tmp_path / PROFILES_DIR, "uniq/shorts_ru")
 
     result = read_profile_prompts(tmp_path, "uniq/shorts_ru")
 
@@ -161,80 +164,126 @@ def test_render_prompt_fills_placeholders_and_spin_options() -> None:
 
 def test_prompt_view_exposes_check_prompts_without_changing_legacy_roles(tmp_path: Path) -> None:
     make_uniq_profile(
-        tmp_path,
+        tmp_path / PROFILES_DIR,
+        "uniq/shorts_ru",
         checks=[
             {
-                "id": "clef_profile",
-                "kind": "clef",
-                "stage": "qc",
-                "questions": {"glitch": "видны артефакты"},
-                "thresholds": {"glitch": 0.4},
-            },
-            {
-                "id": "judge_profile",
+                "id": "yaml_only",
                 "kind": "llm",
                 "stage": "qc",
-                "rubric": "Оцени качество копии.",
-                "criteria": ("clarity",),
-            },
-            {"id": "mp4", "kind": "deterministic", "stage": "qc"},
+                "rubric": "YAML rubric must be ignored.",
+            }
         ],
     )
+    profile_id = profile_db_id(tmp_path, "uniq/shorts_ru")
+    seed_check(
+        tmp_path,
+        profile_id,
+        check_id="clef_profile",
+        kind="clef",
+        stage="qc",
+        position=0,
+        name="Clef Profile",
+        description="Проверка копии",
+        model="clef-x",
+        reasoning_effort=None,
+        prompt=None,
+        thresholds={"glitch": 0.4},
+        frames=4,
+        pass_score=None,
+    )
+    seed_check(
+        tmp_path,
+        profile_id,
+        check_id="judge_profile",
+        kind="llm",
+        stage="qc",
+        position=1,
+        name="Judge Profile",
+        description="Судья копии",
+        model="judge-x",
+        reasoning_effort="high",
+        prompt="Оцени качество копии.",
+        criteria=("clarity",),
+        floors={"clarity": 7},
+        pass_score=80,
+    )
+    seed_check(
+        tmp_path,
+        profile_id,
+        check_id="judge_disabled",
+        kind="llm",
+        stage="qc",
+        enabled=False,
+        position=2,
+        name=None,
+        description=None,
+        model=None,
+        reasoning_effort=None,
+        prompt="Выключенная проверка.",
+        criteria=(),
+        floors={},
+        pass_score=None,
+    )
+    seed_check(
+        tmp_path,
+        profile_id,
+        check_id="judge_broken_effort",
+        kind="llm",
+        stage="qc",
+        position=3,
+        name=None,
+        description=None,
+        model=None,
+        reasoning_effort="high",
+        prompt="Проверка с битым значением в БД.",
+        criteria=(),
+        floors={},
+        pass_score=None,
+    )
+    set_raw_reasoning_effort(tmp_path, profile_id, "judge_broken_effort", "extreme")
 
     result = read_profile_prompts(tmp_path, "uniq/shorts_ru")
 
     assert result.template is None and result.cards == () and result.photo is None
     assert set(result.roles) == {"text", "video", "image", "qa"}
+    assert [check.id for check in result.checks] == [
+        "clef_profile",
+        "judge_profile",
+        "judge_disabled",
+        "judge_broken_effort",
+    ]
     by_id = {check.id: check for check in result.checks}
-    assert set(by_id) == {"clef_profile", "judge_profile"}
-    assert by_id["clef_profile"].questions == {"glitch": "видны артефакты"}
+    assert "yaml_only" not in by_id
+    assert by_id["clef_profile"].reasoning_effort is None
+    assert by_id["clef_profile"].questions == {}
     assert by_id["clef_profile"].thresholds == {"glitch": 0.4}
-    assert by_id["judge_profile"].rubric == "Оцени качество копии."
+    assert by_id["clef_profile"].frames == 4
+    assert by_id["clef_profile"].model == "clef-x"
+    assert by_id["judge_profile"].reasoning_effort == "high"
+    assert by_id["judge_profile"].prompt == "Оцени качество копии."
+    assert by_id["judge_profile"].rubric is None
     assert by_id["judge_profile"].criteria == ("clarity",)
+    assert by_id["judge_profile"].floors == {"clarity": 7}
+    assert by_id["judge_profile"].pass_score == 80
     assert by_id["judge_profile"].criteria_link == "profile.yaml#checks.judge_profile.criteria"
     assert "profile.yaml#checks.judge_profile.criteria" in by_id["judge_profile"].prompt_links
-
-
-def test_qa_check_card_includes_pass_score_and_full_criteria_prompts(tmp_path: Path) -> None:
-    make_uniq_profile(
-        tmp_path,
-        checks=[
-            {
-                "id": "judge_profile",
-                "kind": "llm",
-                "stage": "qc",
-                "name": "Судья копии",
-                "rubric": "Оцени качество копии.",
-                "criteria": {
-                    "clarity": "Полный текст критерия ясности.",
-                    "branding": "Полный текст критерия бренда.",
-                },
-                "floors": {"clarity": 7},
-                "pass_score": 85,
-            }
-        ],
-    )
-
-    result = read_profile_prompts(tmp_path, "uniq/shorts_ru")
-
-    qa = result.roles["qa"]
-    assert qa.count == 2
-    card = next(card for card in qa.cards if card.id == "judge_profile")
-    assert "Порог прохождения: 85" in card.body
-    assert "clarity: Полный текст критерия ясности." in card.body
-    assert "branding: Полный текст критерия бренда." in card.body
+    assert "profile.yaml#checks.judge_profile.prompt" in by_id["judge_profile"].prompt_links
+    assert by_id["judge_disabled"].enabled is False
+    assert by_id["judge_disabled"].reasoning_effort is None
+    assert by_id["judge_broken_effort"].reasoning_effort == "extreme"
 
 
 def test_script_profile_without_clef_has_an_honest_qa_note(tmp_path: Path) -> None:
     make_profile(
-        tmp_path / "profiles",
+        tmp_path / PROFILES_DIR,
         "script/profile_1",
         method="programmatic",
         pipeline=["generation", "text", "assembly"],
         production=[{"producer": "script", "type": "video", "qa": ["mp4"]}],
     )
     make_profile(
-        tmp_path / "profiles",
+        tmp_path / PROFILES_DIR,
         "script/profile_2",
         method="programmatic",
         pipeline=["generation", "assembly"],
@@ -250,7 +299,11 @@ def test_script_profile_without_clef_has_an_honest_qa_note(tmp_path: Path) -> No
 
 
 def test_uniq_profile_without_text_describes_only_its_real_qa_work(tmp_path: Path) -> None:
-    make_uniq_profile(tmp_path, "uniq", "plain", pipeline=["uniq", "qc", "assembly"])
+    make_uniq_profile(
+        tmp_path / PROFILES_DIR,
+        "uniq/plain",
+        pipeline=["uniq", "qc", "assembly"],
+    )
 
     result = read_profile_prompts(tmp_path, "uniq/plain")
 
@@ -259,91 +312,99 @@ def test_uniq_profile_without_text_describes_only_its_real_qa_work(tmp_path: Pat
     assert "Clef" not in result.roles["qa"].note
 
 
-def test_disabled_declarative_checks_are_omitted_from_qa_cards_and_count(
+def test_disabled_declarative_checks_are_omitted_from_qa_role_and_note(
     tmp_path: Path,
 ) -> None:
-    make_uniq_profile(
+    make_profile(
+        tmp_path / PROFILES_DIR,
+        "script/profile_1",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "script", "type": "video", "qa": ["mp4"]}],
+    )
+    profile_id = profile_db_id(tmp_path, "script/profile_1")
+    seed_check(
         tmp_path,
-        checks=[
-            {
-                "id": "clef_off",
-                "kind": "clef",
-                "stage": "qc",
-                "enabled": False,
-                "questions": {"glitch": "видны артефакты"},
-                "thresholds": {"glitch": 0.4},
-            },
-            {
-                "id": "judge_off",
-                "kind": "llm",
-                "stage": "qc",
-                "enabled": False,
-                "rubric": "Отключённая проверка.",
-            },
-            {
-                "id": "judge_on",
-                "kind": "llm",
-                "stage": "qc",
-                "enabled": True,
-                "rubric": "Активная проверка.",
-            },
-        ],
+        profile_id,
+        check_id="clef_off",
+        kind="clef",
+        stage="generation",
+        enabled=False,
+        position=0,
+        name="Отключённый Clef",
+        description=None,
+        model=None,
+        reasoning_effort=None,
+        prompt="Выключенная проверка кадров.",
+        criteria=(),
+        floors={},
+        pass_score=None,
+        thresholds={"glitch": 0.4},
+    )
+    seed_check(
+        tmp_path,
+        profile_id,
+        check_id="logic_off",
+        kind="llm",
+        stage="text",
+        enabled=False,
+        position=1,
+        name="Отключённая логика",
+        description=None,
+        model=None,
+        reasoning_effort=None,
+        prompt="Выключенная проверка.",
+        criteria=(),
+        floors={},
+        pass_score=None,
+    )
+    seed_check(
+        tmp_path,
+        profile_id,
+        check_id="jade",
+        kind="llm",
+        stage="text",
+        enabled=True,
+        position=2,
+        name="Активный Jade",
+        description="Активная рубрика",
+        model="judge-x",
+        reasoning_effort="high",
+        prompt="Активная рубрика.",
+        criteria=("clarity",),
+        floors={"clarity": 6},
+        pass_score=85,
     )
 
-    result = read_profile_prompts(tmp_path, "uniq/shorts_ru")
-    view = get_profile_view(
-        tmp_path,
-        "uniq/shorts_ru",
-        output_dir=tmp_path / "generated",
-        global_config=GeneratorConfig(target=20, refill_at=2),
-    )
+    result = read_profile_prompts(tmp_path, "script/profile_1")
 
     qa = result.roles["qa"]
-    assert [card.id for card in qa.cards] == ["jade", "judge_on"]
-    assert qa.count == 2
-    assert qa.note == "QC копии"
-    assert view.prompt_summary == "QA 2"
-    assert view.facts[-2].value == "текст 0 · QA 2"
+    assert [card.id for card in qa.cards] == ["jade"]
+    assert qa.cards[0].title == "Активный Jade"
+    assert qa.cards[0].body == "Активная рубрика."
+    assert qa.count == 1
+    assert qa.note == "рубрика Jade"
+    by_id = {check.id: check for check in result.checks}
+    assert by_id["clef_off"].enabled is False
+    assert by_id["logic_off"].enabled is False
+    assert by_id["jade"].pass_score == 85
+    assert by_id["jade"].criteria == ("clarity",)
 
 
-def test_qa_count_matches_explicit_library_cards_and_custom_checks(tmp_path: Path) -> None:
-    directory = make_uniq_profile(
+def test_disabled_jade_row_leaves_qa_role_empty(tmp_path: Path) -> None:
+    make_profile(tmp_path / PROFILES_DIR, "dating/profile_1")
+    profile_id = profile_db_id(tmp_path, "dating/profile_1")
+    seed_check(
         tmp_path,
-        checks=[
-            {
-                "id": "judge_profile",
-                "kind": "llm",
-                "stage": "qc",
-                "rubric": "Оцени качество копии.",
-            }
-        ],
-    )
-    (directory / "prompts.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "qa": [
-                    {"id": "first", "title": "Первая", "body": "Первая рубрика."},
-                    {"id": "second", "title": "Вторая", "body": "Вторая рубрика."},
-                ]
-            },
-            allow_unicode=True,
-        ),
-        encoding="utf-8",
+        profile_id,
+        check_id="jade",
+        stage="text",
+        enabled=False,
+        prompt="Выключенная рубрика Jade.",
     )
 
-    result = read_profile_prompts(tmp_path, "uniq/shorts_ru")
-    view = get_profile_view(
-        tmp_path,
-        "uniq/shorts_ru",
-        output_dir=tmp_path / "generated",
-        global_config=GeneratorConfig(target=20, refill_at=2),
-    )
+    result = read_profile_prompts(tmp_path, "dating/profile_1")
 
-    assert [card.id for card in result.roles["qa"].cards] == [
-        "first",
-        "second",
-        "judge_profile",
-    ]
-    assert result.roles["qa"].count == 3
-    assert view.prompt_summary == "QA 3"
-    assert view.facts[-2].value == "текст 0 · QA 3"
+    assert result.roles["qa"].count == 0
+    assert result.roles["qa"].cards == ()
+    assert result.roles["qa"].message

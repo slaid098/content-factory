@@ -215,6 +215,7 @@ def _profile_stage(
     *,
     global_config: GeneratorConfig,
     path: Path | None = None,
+    profile_checks: tuple[Any, ...] = (),
 ) -> PipelineStageContract:
     """Build one ordered stage contract of a concrete profile."""
     step = _step_for_block(block)
@@ -224,8 +225,8 @@ def _profile_stage(
     producer_meta = _producer_dict(producer) if producer else None
     schedule = _stage_schedule(block, is_uniq, path)
     default = default_settings(info.id, step, global_config)
-    checks = _profile_checks(block, info, loaded, layers)
-    prompts = _profile_stage_prompts(block, producer, info, loaded)
+    checks = _profile_checks(block, info, loaded, layers, profile_checks)
+    prompts = _profile_stage_prompts(block, producer, info, loaded, profile_checks)
     rules = _profile_stage_rules(block, producer, info, loaded)
     engine = _profile_stage_engine(block, producer, loaded)
     name, description = _stage_labels(block)
@@ -302,6 +303,7 @@ def _profile_stage_prompts(
     producer: str | None,
     info: ProfileInfo,
     loaded: Any,
+    checks: tuple[Any, ...] = (),
 ) -> list[str]:
     """Return prompt and rubric links of one stage."""
     prompts: list[str]
@@ -321,7 +323,7 @@ def _profile_stage_prompts(
         prompts = [f"profile.yaml#engine_profile={engine_profile}"] if engine_profile else []
     else:
         prompts = []
-    for check in getattr(loaded, "checks", ()) or ():
+    for check in checks:
         if _check_block_for_stage(check.stage) is block:
             for link in _check_prompt_links(check):
                 if link not in prompts:
@@ -480,6 +482,7 @@ def _profile_check_descriptor(check: Any, loaded: Any) -> dict[str, Any]:
         "attempts": check.param_attempts,
         "timeout_seconds": check.param_timeout,
         "model": check.model,
+        "reasoning_effort": getattr(check, "reasoning_effort", None),
         "prompts": prompt_links,
         "prompt_links": prompt_links,
         "rubric": rubric_value,
@@ -501,11 +504,69 @@ def _pipeline_check(name: str, loaded: Any) -> PipelineCheckContract:
     return check_contract(canonical, with_context=False)
 
 
+def _param_positive_int(params: Mapping[str, object], key: str) -> int | None:
+    """Read one positive integer from check params."""
+    value = params.get(key)
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def _param_timeout(params: Mapping[str, object]) -> float | None:
+    """Read one positive timeout from check params."""
+    for key in ("timeout_seconds", "timeout"):
+        value = params.get(key)
+        if isinstance(value, int | float) and not isinstance(value, bool) and value > 0:
+            return float(value)
+    return None
+
+
+def _db_check_adapter(record: Any) -> Any:
+    """Convert a database check record into the descriptor shape."""
+    if not hasattr(record, "check_id"):
+        return record
+    params = dict(getattr(record, "params", {}) or {})
+    frames = getattr(record, "frames", None)
+    attempts = getattr(record, "attempts", None)
+    timeout = getattr(record, "timeout_seconds", None)
+    return SimpleNamespace(
+        id=record.check_id,
+        kind=record.kind,
+        stage=record.stage,
+        enabled=record.enabled,
+        name=record.name,
+        description=record.description,
+        model=record.model,
+        reasoning_effort=record.reasoning_effort,
+        prompt=record.prompt,
+        questions={},
+        rubric=None,
+        criteria=tuple(getattr(record, "criteria", ()) or ()),
+        criteria_link=None,
+        criteria_prompts={},
+        floors=dict(getattr(record, "floors", {}) or {}),
+        pass_score=getattr(record, "pass_score", None),
+        thresholds=dict(getattr(record, "thresholds", {}) or {}),
+        params=params,
+        artifact=getattr(record, "artifact", None),
+        prompt_link=None,
+        questions_link=None,
+        rubric_link=None,
+        prompt_links=(),
+        param_frames=frames if frames is not None else _param_positive_int(params, "frames"),
+        param_attempts=(
+            attempts if attempts is not None else _param_positive_int(params, "attempts")
+        ),
+        param_timeout=(timeout if timeout is not None else _param_timeout(params)),
+    )
+
+
 def _profile_checks(
     block: PipelineBlock,
     info: ProfileInfo,
     loaded: Any,
     layers: tuple[Any, ...],
+    profile_checks: tuple[Any, ...] = (),
 ) -> list[dict[str, Any]]:
     """Build ordered check metadata of one profile stage."""
     checks: list[dict[str, Any]] = []
@@ -531,17 +592,9 @@ def _profile_checks(
             checks.append(
                 check_contract("titles", with_context=False).model_dump(exclude_unset=True)
             )
-    elif block is PipelineBlock.TEXT:
-        checks.append(
-            check_contract(
-                "jade",
-                jade=getattr(loaded, "jade", None),
-                with_context=False,
-            ).model_dump(exclude_unset=True)
-        )
     elif block is PipelineBlock.QC:
         checks.append(check_contract("uniq_qc", with_context=False).model_dump(exclude_unset=True))
-    for check in getattr(loaded, "checks", ()) or ():
+    for check in profile_checks:
         if _check_block_for_stage(check.stage) is block:
             checks.append(_profile_check_descriptor(check, loaded))
     return checks
@@ -554,8 +607,10 @@ def profile_pipeline(
     *,
     global_config: GeneratorConfig,
     path: Path | None = None,
+    profile_checks: tuple[Any, ...] = (),
 ) -> tuple[PipelineStageContract, ...]:
     """Return the ordered pipeline stages with checks of one profile."""
+    adapted = tuple(_db_check_adapter(check) for check in profile_checks)
     stages: list[PipelineStageContract] = []
     for block in info.pipeline:
         step = _step_for_block(block)
@@ -568,6 +623,7 @@ def profile_pipeline(
                 effective,
                 global_config=global_config,
                 path=path,
+                profile_checks=adapted,
             )
         )
     return tuple(stages)

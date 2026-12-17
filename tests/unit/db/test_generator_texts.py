@@ -151,3 +151,57 @@ def test_same_stock_stem_in_another_run_is_a_separate_row(tmp_path: Path) -> Non
 
     assert count is not None
     assert count[0] == 2
+
+
+def test_new_provenance_fields_round_trip(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        provenance = _provenance(
+            title="Заголовок",
+            topic_id=7,
+            topic_text="Тема",
+            prompt_card_id="main",
+            prompt_version=3,
+            check_results=(
+                {
+                    "check_id": "jade",
+                    "score": 90,
+                    "scores": {"hook": 9},
+                    "reasons": {"hook": "ok"},
+                    "failed": [],
+                    "issues": [],
+                    "model": "judge-model",
+                    "reasoning_effort": "high",
+                    "criteria": ["hook"],
+                },
+            ),
+        )
+        save_text(connection, provenance)
+        loaded = load_text(connection, _RUN_ID, _PROFILE, _FILE)
+    finally:
+        connection.close()
+
+    assert loaded == provenance
+    assert loaded is not None
+    assert loaded.title == "Заголовок"
+    assert loaded.topic_id == 7
+    assert loaded.topic_text == "Тема"
+    assert loaded.prompt_card_id == "main"
+    assert loaded.prompt_version == 3
+    assert loaded.check_results[0]["check_id"] == "jade"
+    assert loaded.check_results[0]["failed"] == []
+
+
+def test_duplicate_insert_keeps_the_first_provenance(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        first = _provenance(title="Первый", prompt_version=1)
+        save_text(connection, first)
+        save_text(connection, _provenance(title="Второй", prompt_version=2))
+        loaded = load_text(connection, _RUN_ID, _PROFILE, _FILE)
+        count = connection.execute("SELECT COUNT(*) FROM generator_texts").fetchone()
+    finally:
+        connection.close()
+
+    assert count is not None and count[0] == 1
+    assert loaded == first

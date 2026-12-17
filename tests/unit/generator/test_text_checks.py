@@ -422,9 +422,17 @@ def test_profile_check_accepts_known_reasoning_efforts(effort: str) -> None:
     assert check.reasoning_effort == effort
 
 
-def test_profile_check_rejects_unknown_reasoning_effort() -> None:
+def test_text_checks_reject_unknown_reasoning_effort() -> None:
+    factory = _JudgeFactory()
+
     with pytest.raises(ProfileError, match="reasoning_effort"):
-        _check(reasoning_effort="extreme")
+        run_text_checks(
+            [_check(reasoning_effort="extreme")],
+            text="ТЕКСТ",
+            rules="ПРАВИЛА",
+            judge_for=factory,
+        )
+    assert factory.calls == []
 
 
 def test_profile_loader_validates_text_check_reasoning_effort_and_criteria(

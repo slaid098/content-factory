@@ -10,13 +10,19 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import yaml
-from tests.unit.generator.helpers import make_profile
+from tests.unit.generator.helpers import (
+    make_profile,
+    resolve_text_profile_id,
+    seed_text_profile,
+)
 
-from content_factory.constants import PROFILES_DIR
+from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR
+from content_factory.db.connection import connect
+from content_factory.db.profile_text import upsert_prompt
 from content_factory.exceptions.generator import TextError
 from content_factory.schemas.generator.text import DEFAULT_USER_MESSAGE
-from content_factory.services.generator import jade, postprocess, rotation
+from content_factory.schemas.profiles.checks import ProfileCheck
+from content_factory.services.generator import postprocess, rotation
 from content_factory.services.generator.profiles import load_profile
 
 _RUN_ID = "20260101T000000Z"
@@ -28,7 +34,7 @@ _FILE3 = f"dating_profile_2_{_RUN_ID}_003.mp4"
 class _RecordingWriter:
     """Writer fake that records system prompts and returns cards."""
 
-    def __init__(self, answer: str = "<result><block>Текст карточки</block></result>") -> None:
+    def __init__(self, answer: str | None = None) -> None:
         self.answer = answer
         self.prompts: list[str] = []
         self.calls = 0
@@ -37,7 +43,9 @@ class _RecordingWriter:
         del user_prompt
         self.calls += 1
         self.prompts.append(system_prompt)
-        return self.answer
+        if self.answer is not None:
+            return self.answer
+        return f"<result><block>Текст карточки {self.calls}</block></result>"
 
 
 class _FailingWriter:
@@ -70,29 +78,24 @@ class _JudgeWriter:
         )
 
 
+_CARDS = (
+    ("first", "Пиши первый вариант."),
+    ("second", "Пиши второй вариант."),
+)
+
+
 def _profile(tmp_path: Path):
     directory = make_profile(tmp_path / PROFILES_DIR)
-    (directory / "prompts.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "text": [
-                    {
-                        "id": "first",
-                        "title": "Первый",
-                        "description": "Первый вариант",
-                        "body": "Пиши первый вариант.",
-                    },
-                    {
-                        "id": "second",
-                        "title": "Второй",
-                        "description": "Второй вариант",
-                        "body": "Пиши второй вариант.",
-                    },
-                ]
-            },
-            allow_unicode=True,
-        ),
-        encoding="utf-8",
+    seed_text_profile(
+        tmp_path,
+        "dating/profile_2",
+        cards=_CARDS,
+        settings={
+            "writer_model": None,
+            "writer_reasoning_effort": None,
+            "topic_window": 50,
+            "title_window": 50,
+        },
     )
     return load_profile("dating/profile_2", tmp_path / PROFILES_DIR), directory
 
@@ -114,7 +117,12 @@ def _item(file: str = _FILE):
 
 
 def _settings() -> SimpleNamespace:
-    return SimpleNamespace(model="writer-model", judge_model="judge-model")
+    return SimpleNamespace(
+        model="writer-model",
+        judge_model="judge-model",
+        reasoning_effort="none",
+        judge_reasoning_effort="high",
+    )
 
 
 def _cursor(run_dir: Path) -> dict[str, object]:
@@ -194,24 +202,19 @@ def test_repeated_item_reuses_saved_card_and_does_not_advance_cursor(tmp_path: P
 
 
 def test_card_edit_normalizes_the_stale_text_cursor(tmp_path: Path) -> None:
-    profile, directory = _profile(tmp_path)
+    profile, _ = _profile(tmp_path)
     run_dir = _run_dir(tmp_path)
     writer = _RecordingWriter()
     postprocess.write_text_result(profile, _item(_FILE), run_dir, writer, None, random.Random(1))
     assert _cursor(run_dir)["next_card_id"] == "second"
 
-    (directory / "prompts.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "text": [
-                    {"id": "first", "body": "Пиши первый вариант."},
-                    {"id": "third", "body": "Пиши третий вариант."},
-                ]
-            },
-            allow_unicode=True,
-        ),
-        encoding="utf-8",
-    )
+    db_id = resolve_text_profile_id(tmp_path, "dating/profile_2")
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        upsert_prompt(connection, db_id, "text", "second", "Пиши второй.", enabled=False)
+        upsert_prompt(connection, db_id, "text", "third", "Пиши третий вариант.", position=1)
+    finally:
+        connection.close()
 
     result = postprocess.write_text_result(
         profile, _item(_FILE2), run_dir, writer, None, random.Random(1)
@@ -222,45 +225,75 @@ def test_card_edit_normalizes_the_stale_text_cursor(tmp_path: Path) -> None:
     assert _cursor(run_dir)["next_card_id"] == "first"
 
 
-def test_selected_text_card_reaches_jade_and_provenance(tmp_path: Path) -> None:
-    directory = make_profile(tmp_path / PROFILES_DIR, extra={"jade": True})
-    (directory / "prompts.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "text": [
-                    {"id": "first", "body": "Правила первого варианта."},
-                    {"id": "second", "body": "Правила второго варианта."},
-                ]
-            },
-            allow_unicode=True,
-        ),
-        encoding="utf-8",
+def test_selected_text_card_reaches_judge_and_provenance(tmp_path: Path) -> None:
+    directory = make_profile(tmp_path / PROFILES_DIR)
+    check = ProfileCheck(
+        id="jade",
+        kind="llm",
+        enabled=True,
+        stage="text",
+        prompt="Рубрика Jade из БД.",
+        criteria=("hook",),
+        floors={"hook": 6},
+        pass_score=80,
+        model="jade-model",
+        reasoning_effort="high",
     )
+    seed_text_profile(
+        tmp_path,
+        "dating/profile_2",
+        cards=(
+            ("first", "Правила первого варианта."),
+            ("second", "Правила второго варианта."),
+        ),
+        checks=(check,),
+    )
+    del directory
     profile = load_profile("dating/profile_2", tmp_path / PROFILES_DIR)
     run_dir = _run_dir(tmp_path)
     writer = _RecordingWriter()
     records: list[object] = []
     judge = _JudgeWriter()
 
-    postprocess.write_text_result(profile, _item(_FILE), run_dir, writer, None, random.Random(1))
+    postprocess.write_text_result(
+        profile,
+        _item(_FILE),
+        run_dir,
+        writer,
+        None,
+        random.Random(1),
+        settings=_settings(),
+        judge_for=lambda model, effort: judge,
+    )
+    calls: list[tuple[str, str | None]] = []
+
+    def judge_for(model: str, effort: str | None) -> _JudgeWriter:
+        calls.append((model, effort))
+        return judge
+
     second = postprocess.write_text_result(
         profile,
         _item(_FILE2),
         run_dir,
         writer,
-        jade.card_gate(profile, judge),
+        None,
         random.Random(1),
         settings=_settings(),
         record=records.append,
+        judge_for=judge_for,
     )
 
     meta = json.loads(
         (run_dir / "text" / f"{Path(_FILE2).stem}.meta.json").read_text(encoding="utf-8")
     )
     assert second.card_id == "second"
-    assert "Правила второго варианта." in judge.prompts[0]
-    assert "Правила первого варианта." not in judge.prompts[0]
+    assert calls == [("jade-model", "high")]
+    assert "Правила второго варианта." in judge.prompts[-1]
+    assert "Правила первого варианта." not in judge.prompts[-1]
     assert meta["prompt_sha256"] == hashlib.sha256("Правила второго варианта.".encode()).hexdigest()
+    assert meta["rubric_sha256"] == hashlib.sha256("Рубрика Jade из БД.".encode()).hexdigest()
+    assert meta["prompt_card_id"] == "second"
+    assert meta["prompt_version"] == 1
     assert len(records) == 1
 
 
@@ -347,20 +380,15 @@ def test_posts_profile_uses_the_same_text_rotation(tmp_path: Path) -> None:
         height=1350,
         audio=False,
     )
-    (directory / "text_prompt.txt").unlink()
     (directory / "looks.yaml").unlink()
     (directory / "prompt_template.txt").unlink()
-    (directory / "prompts.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "text": [
-                    {"id": "post_a", "body": "Текст первого поста."},
-                    {"id": "post_b", "body": "Текст второго поста."},
-                ]
-            },
-            allow_unicode=True,
+    seed_text_profile(
+        tmp_path,
+        "dating/posts_1",
+        cards=(
+            ("post_a", "Текст первого поста."),
+            ("post_b", "Текст второго поста."),
         ),
-        encoding="utf-8",
     )
     profile = load_profile("dating/posts_1", tmp_path / PROFILES_DIR)
     run_dir = tmp_path / "generated" / "ru" / "dating_posts_1" / _RUN_ID

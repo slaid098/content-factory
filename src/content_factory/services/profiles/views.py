@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 import yaml
+from loguru import logger
 
 from content_factory.constants import language_label
 from content_factory.exceptions.generator import ProfileError
@@ -48,12 +49,45 @@ from content_factory.schemas.steps.settings import (
     is_applicable,
 )
 from content_factory.services import production
+from content_factory.services.profiles.prompt_store import load_profile_checks
 from content_factory.services.profiles.reports import latest_run
 from content_factory.utils.prompt_library import (
     qa_card_count,
     read_image_cards,
     read_text_cards,
 )
+
+_LOOKS_FILENAME = "looks.yaml"
+
+
+def _cards(profiles: tuple[ProfileInfo, ...]) -> dict[str, int | None]:
+    """Return the appearance card count of every profile keyed by id."""
+    return {profile.id: _card_count(profile) for profile in profiles}
+
+
+def _card_count(profile: ProfileInfo) -> int | None:
+    """Return the ``looks.yaml`` list length without validating the cards.
+
+    The catalog only needs the number of cards, so prompts and fonts stay
+    unvalidated. A missing file, broken YAML or a value that is not a list is
+    logged and reported as ``None``: the profile keeps its place in the
+    catalog.
+    """
+    path = profile.dir / _LOOKS_FILENAME
+    try:
+        payload: object = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as ex:
+        logger.bind(path=str(path), error=ex, error_type=type(ex).__name__).warning(
+            "Не удалось прочитать looks.yaml профиля {}", profile.id
+        )
+        return None
+    items = payload.get("looks") if isinstance(payload, dict) else payload
+    if not isinstance(items, list):
+        logger.bind(path=str(path)).warning(
+            "В looks.yaml профиля {} нет списка карточек", profile.id
+        )
+        return None
+    return len(items)
 
 
 def _settings_step(profile: ProfileInfo) -> StepName:
@@ -364,24 +398,28 @@ def _raw_declared_checks(raw: Mapping[str, Any]) -> tuple[_DeclaredCheck, ...]:
     return tuple(selected)
 
 
-def _check_context(profile: ProfileInfo) -> tuple[Mapping[str, Any], _CheckContext]:
-    """Read recipe checks and Jade settings from the loaded profile or raw YAML."""
-    raw = _raw_profile_data(profile)
-    loaded = _load_profile_for_view(profile)
-    if loaded is None:
-        return raw, _CheckContext(
-            layer_qa=_raw_layer_checks(raw),
-            checks=_raw_declared_checks(raw),
-            jade=_raw_jade(raw),
+def _stored_declared_checks(profile: ProfileInfo) -> tuple[_DeclaredCheck, ...]:
+    """Return enabled declarative checks stored in the database of a profile."""
+    data_dir = profile.dir.parents[2]
+    try:
+        records = load_profile_checks(data_dir, profile.canonical_id or profile.id)
+    except Exception:
+        return ()
+    return tuple(
+        _DeclaredCheck(
+            id=str(getattr(check, "check_id", "")),
+            name=str(getattr(check, "name", None) or getattr(check, "check_id", "")),
+            kind=str(getattr(check, "kind", "")),
+            stage=str(getattr(check, "stage", "")),
         )
-    layers = getattr(loaded, "production", ()) or ()
-    layer_qa = tuple(
-        str(name).strip()
-        for layer in layers
-        for name in (getattr(layer, "checks", ()) or ())
-        if str(name).strip()
+        for check in records
+        if getattr(check, "check_id", "") and getattr(check, "enabled", True) is not False
     )
-    checks = tuple(
+
+
+def _loaded_declared_checks(loaded: Any) -> tuple[_DeclaredCheck, ...]:
+    """Return enabled checks of a legacy loaded profile."""
+    return tuple(
         _DeclaredCheck(
             id=str(check.id),
             name=str(check.name or check.id),
@@ -391,9 +429,30 @@ def _check_context(profile: ProfileInfo) -> tuple[Mapping[str, Any], _CheckConte
         for check in (getattr(loaded, "checks", ()) or ())
         if getattr(check, "enabled", True) is not False
     )
+
+
+def _check_context(profile: ProfileInfo) -> tuple[Mapping[str, Any], _CheckContext]:
+    """Read recipe checks and Jade settings from DB, loaded profile or raw YAML."""
+    raw = _raw_profile_data(profile)
+    loaded = _load_profile_for_view(profile)
+    stored = _stored_declared_checks(profile)
+    if loaded is None:
+        checks = stored or _raw_declared_checks(raw)
+        return raw, _CheckContext(
+            layer_qa=_raw_layer_checks(raw),
+            checks=checks,
+            jade=_raw_jade(raw),
+        )
+    layers = getattr(loaded, "production", ()) or ()
+    layer_qa = tuple(
+        str(name).strip()
+        for layer in layers
+        for name in (getattr(layer, "checks", ()) or ())
+        if str(name).strip()
+    )
     return raw, _CheckContext(
         layer_qa=layer_qa,
-        checks=checks,
+        checks=stored or _loaded_declared_checks(loaded),
         jade=getattr(loaded, "jade", None),
     )
 
