@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+from content_factory.schemas.generator.verdict import verdict_summary
+
 CRITERIA: tuple[str, ...] = ("hook", "scene", "punch", "voice", "audience", "variety", "format")
 """Criteria of the rubric in report order."""
 
@@ -89,9 +91,7 @@ class JadeVerdict:
 
     def summary(self) -> str:
         """Return a one-line verdict for logs and error messages."""
-        if self.passed:
-            return f"Jade {self.score}/100: принято"
-        return f"Jade {self.score}/100: отклонено ({', '.join(self.failed)})"
+        return verdict_summary("Jade", self.score, self.failed)
 
     def feedback(self) -> str:
         """Return the rewrite instruction shown to the writer model."""

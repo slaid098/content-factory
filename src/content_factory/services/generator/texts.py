@@ -71,6 +71,7 @@ class TextClient:
         timeout: float = _REQUEST_TIMEOUT,
         model: str | None = None,
         temperature: float = 0.9,
+        reasoning_effort: str | None = None,
     ) -> None:
         """Store settings; the HTTP client is created on the first request.
 
@@ -82,12 +83,15 @@ class TextClient:
                 judge passes ``settings.judge_model`` here.
             temperature: Sampling temperature. The writer keeps the creative
                 default; the judge passes ``0.0`` for a stable verdict.
+            reasoning_effort: Optional reasoning effort sent to the model;
+                ``None`` or a blank value omits the field from the payload.
         """
         self._settings = settings
         self._client = client
         self._timeout = timeout
         self._model = model if model is not None else settings.model
         self._temperature = temperature
+        self._reasoning_effort = reasoning_effort
 
     def write(self, system_prompt: str, user_prompt: str = DEFAULT_USER_MESSAGE) -> str:
         """Ask the model for one answer and return its raw text.
@@ -110,7 +114,13 @@ class TextClient:
         if authorization is not None:
             headers["Authorization"] = authorization
         url = f"{self._settings.api_url.rstrip('/')}/chat/completions"
-        payload = _payload(system_prompt, self._model, user_prompt, self._temperature)
+        payload = _payload(
+            system_prompt,
+            self._model,
+            user_prompt,
+            self._temperature,
+            self._reasoning_effort,
+        )
         try:
             if self._client is None:
                 with httpx.Client(timeout=self._timeout) as http:
@@ -438,9 +448,10 @@ def _payload(
     model: str,
     user_prompt: str = DEFAULT_USER_MESSAGE,
     temperature: float = 0.9,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     """Build the OpenAI-compatible chat-completions payload."""
-    return {
+    payload: dict[str, Any] = {
         "model": model,
         "messages": [
             {"role": "system", "content": system_prompt[:_MAX_DATA_LENGTH]},
@@ -449,6 +460,9 @@ def _payload(
         "temperature": temperature,
         "stream": False,
     }
+    if reasoning_effort is not None and reasoning_effort.strip():
+        payload["reasoning_effort"] = reasoning_effort.strip()
+    return payload
 
 
 def _content(response: httpx.Response) -> str:

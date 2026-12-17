@@ -304,6 +304,8 @@ class GeneratorSettings(_OpenAIEndpointSettings):
     vast_api_token: SecretStr | None = Field(default=None, validation_alias="VAST_API_TOKEN")
     model: str = Field(default="deepseek-v4.1-flash", min_length=1)
     judge_model: str = Field(default="deepseek-v4.1-flash", min_length=1)
+    reasoning_effort: Literal["none", "low", "high", "max"] = "none"
+    judge_reasoning_effort: Literal["none", "low", "high", "max"] = "high"
     server_ready_timeout: int = Field(default=3600, ge=60)
     rent_pool_size: int = Field(default=1, ge=1, le=8)
     videos_per_server: int = Field(default=7, ge=1, le=100)
