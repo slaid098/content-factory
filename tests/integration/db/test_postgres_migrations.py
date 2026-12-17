@@ -43,6 +43,12 @@ _TABLES = (
     "flow_state",
     "stock_uniqueization",
     "uniq_qc",
+    "profile_prompts",
+    "profile_prompt_versions",
+    "profile_checks",
+    "profile_topics",
+    "profile_text_settings",
+    "profile_titles",
 )
 
 
@@ -95,6 +101,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0027",
             "0028",
             "0029",
+            "0030",
         )
     finally:
         first.close()
@@ -132,6 +139,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0027",
             "0028",
             "0029",
+            "0030",
         )
     finally:
         second.close()
@@ -359,9 +367,18 @@ def test_profile_registry_migration_upgrades_a_populated_database(
         connection.execute("DROP TABLE IF EXISTS profiles CASCADE")
         connection.execute("DROP TABLE IF EXISTS themes CASCADE")
         connection.execute("DROP TABLE IF EXISTS languages CASCADE")
+        for table in (
+            "profile_prompt_versions",
+            "profile_prompts",
+            "profile_checks",
+            "profile_topics",
+            "profile_text_settings",
+            "profile_titles",
+        ):
+            connection.execute(f"DROP TABLE IF EXISTS {table} CASCADE")
         connection.execute(
-            "DELETE FROM schema_migrations WHERE version IN (?, ?, ?, ?)",
-            ("0026", "0027", "0028", "0029"),
+            "DELETE FROM schema_migrations WHERE version IN (?, ?, ?, ?, ?)",
+            ("0026", "0027", "0028", "0029", "0030"),
         )
         now = "2026-05-01T12:00:00+00:00"
         connection.execute(
@@ -377,12 +394,14 @@ def test_profile_registry_migration_upgrades_a_populated_database(
 
         applied = apply_migrations(connection, db_path=pg)
 
-        assert applied == ("0026", "0027", "0028", "0029")
-        assert applied_versions(connection)[-1] == "0029"
+        assert applied == ("0026", "0027", "0028", "0029", "0030")
+        assert applied_versions(connection)[-1] == "0030"
         assert connection.has_table("themes")
         assert connection.has_table("languages")
         assert connection.has_table("profiles")
         assert connection.has_table("profile_aliases")
+        assert connection.has_table("profile_prompts")
+        assert connection.has_table("profile_titles")
         row = connection.execute(
             "SELECT path, language, niche FROM stock_items WHERE path = ?",
             ("content/general/ru/kept.mp4",),
