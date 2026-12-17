@@ -8,6 +8,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
+from content_factory.schemas.content.delivery import ContentType
+
 
 class ArchiveInfo(BaseModel):
     """One live delivery archive, stored locally or on Filebin."""
@@ -24,3 +26,4 @@ class ArchiveInfo(BaseModel):
     url: str | None = None
     files: int | None = None
     profile: str | None = None
+    type: ContentType | None = None

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from content_factory.schemas.steps.settings import StepMode
 
@@ -96,6 +96,15 @@ class PipelineCheckContract(BaseModel):
     source_location: str | None = None
 
 
+class PipelineCheckLine(BaseModel):
+    """Display line of one stage check: short name and full description."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    description: str = ""
+
+
 class PipelineStageContract(BaseModel):
     """Stable metadata of one ordered stage of a profile pipeline."""
 
@@ -132,6 +141,31 @@ class PipelineStageContract(BaseModel):
     settings: dict[str, Any] = Field(default_factory=dict)
     producer_metadata: PipelineCheckContract | None = None
     checks: tuple[PipelineCheckContract, ...] = ()
+    flow_label: str | None = None
+    subtitle: str = ""
+    display_checks: tuple[PipelineCheckLine, ...] = ()
+
+    @model_validator(mode="after")
+    def _fill_display_copy(self) -> PipelineStageContract:
+        """Fill additive display copy from the contract fields when absent."""
+        if self.flow_label is None:
+            object.__setattr__(
+                self,
+                "flow_label",
+                self.flow or self.producer_flow or self.block,
+            )
+        if not self.subtitle:
+            object.__setattr__(self, "subtitle", self.description)
+        if not self.display_checks:
+            lines = tuple(
+                PipelineCheckLine(
+                    name=check.name or check.id,
+                    description=check.description or "; ".join(check.rules),
+                )
+                for check in self.checks
+            )
+            object.__setattr__(self, "display_checks", lines)
+        return self
 
 
-__all__ = ["PipelineCheckContract", "PipelineStageContract"]
+__all__ = ["PipelineCheckContract", "PipelineCheckLine", "PipelineStageContract"]

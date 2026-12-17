@@ -35,6 +35,7 @@ from content_factory.services.production.metadata import (
     _producer_dict,
     _source,
     _stage_schedule,
+    check_block_for_stage,
     check_contract,
     load_prefect_deployments,
 )
@@ -324,7 +325,7 @@ def _profile_stage_prompts(
     else:
         prompts = []
     for check in checks:
-        if _check_block_for_stage(check.stage) is block:
+        if check_block_for_stage(check.stage) is block:
             for link in _check_prompt_links(check):
                 if link not in prompts:
                     prompts.append(link)
@@ -393,21 +394,6 @@ def _profile_stage_thresholds(
     if block is PipelineBlock.TEXT:
         return {"max_attempts": check_contract("jade", jade=getattr(loaded, "jade", None)).attempts}
     return {}
-
-
-def _check_block_for_stage(stage: str) -> PipelineBlock | None:
-    """Map a declarative check stage to the pipeline block that displays it."""
-    mapping = {
-        "generation": PipelineBlock.GENERATION,
-        "source": PipelineBlock.GENERATION,
-        "text": PipelineBlock.TEXT,
-        "assembly": PipelineBlock.ASSEMBLY,
-        "final": PipelineBlock.ASSEMBLY,
-        "delivery": PipelineBlock.ASSEMBLY,
-        "uniq": PipelineBlock.UNIQ,
-        "qc": PipelineBlock.QC,
-    }
-    return mapping.get(stage)
 
 
 def _check_prompt_links(check: Any) -> list[str]:
@@ -529,8 +515,24 @@ def _db_check_adapter(record: Any) -> Any:
     frames = getattr(record, "frames", None)
     attempts = getattr(record, "attempts", None)
     timeout = getattr(record, "timeout_seconds", None)
+    check_id = str(record.check_id)
+    prompt = getattr(record, "prompt", None)
+    questions = dict(getattr(record, "questions", {}) or {})
+    rubric = getattr(record, "rubric", None)
+    criteria = tuple(getattr(record, "criteria", ()) or ())
+    criteria_prompts = dict(getattr(record, "criteria_prompts", {}) or {})
+    links = (
+        (f"profile.yaml#checks.{check_id}.prompt", bool(prompt)),
+        (f"profile.yaml#checks.{check_id}.questions", bool(questions)),
+        (f"profile.yaml#checks.{check_id}.criteria", bool(criteria or criteria_prompts)),
+        (f"profile.yaml#checks.{check_id}.rubric", bool(rubric)),
+    )
+    prompt_link, questions_link, criteria_link, rubric_link = (
+        link if present else None for link, present in links
+    )
+    prompt_links = tuple(link for link, present in links if present)
     return SimpleNamespace(
-        id=record.check_id,
+        id=check_id,
         kind=record.kind,
         stage=record.stage,
         enabled=record.enabled,
@@ -538,21 +540,21 @@ def _db_check_adapter(record: Any) -> Any:
         description=record.description,
         model=record.model,
         reasoning_effort=record.reasoning_effort,
-        prompt=record.prompt,
-        questions={},
-        rubric=None,
-        criteria=tuple(getattr(record, "criteria", ()) or ()),
-        criteria_link=None,
-        criteria_prompts={},
+        prompt=prompt,
+        questions=questions,
+        rubric=rubric,
+        criteria=criteria,
+        criteria_link=criteria_link,
+        criteria_prompts=criteria_prompts,
         floors=dict(getattr(record, "floors", {}) or {}),
         pass_score=getattr(record, "pass_score", None),
         thresholds=dict(getattr(record, "thresholds", {}) or {}),
         params=params,
         artifact=getattr(record, "artifact", None),
-        prompt_link=None,
-        questions_link=None,
-        rubric_link=None,
-        prompt_links=(),
+        prompt_link=prompt_link,
+        questions_link=questions_link,
+        rubric_link=rubric_link,
+        prompt_links=prompt_links,
         param_frames=frames if frames is not None else _param_positive_int(params, "frames"),
         param_attempts=(
             attempts if attempts is not None else _param_positive_int(params, "attempts")
@@ -595,7 +597,7 @@ def _profile_checks(
     elif block is PipelineBlock.QC:
         checks.append(check_contract("uniq_qc", with_context=False).model_dump(exclude_unset=True))
     for check in profile_checks:
-        if _check_block_for_stage(check.stage) is block:
+        if check_block_for_stage(check.stage) is block:
             checks.append(_profile_check_descriptor(check, loaded))
     return checks
 

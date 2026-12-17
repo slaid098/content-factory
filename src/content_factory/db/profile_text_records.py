@@ -83,7 +83,10 @@ class CheckRecord:
     model: str | None
     reasoning_effort: str | None
     prompt: str | None
+    questions: dict[str, str]
+    rubric: str | None
     criteria: tuple[str, ...]
+    criteria_prompts: dict[str, str]
     floors: dict[str, int]
     pass_score: int | None
     thresholds: dict[str, float]

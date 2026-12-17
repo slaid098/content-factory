@@ -1,5 +1,6 @@
 """Production capsule door: the layered pipeline, its checks and reports."""
 
+from content_factory.services.production import metadata
 from content_factory.services.production.groups import group_profiles
 from content_factory.services.production.pipeline import run_pipeline
 from content_factory.services.production.qa import QA_FINAL, QA_SOURCE, default_checks
@@ -22,6 +23,6 @@ __all__ = (
     "CARD_PRODUCER", "QA_FINAL", "QA_SOURCE", "SCRIPT_PRODUCER",
     "VAST_PRODUCER", "ProducerRegistry", "UniqProducer", "UniqShadowProducer",
     "build_report", "card_producer", "default_checks", "default_producers",
-    "filter_recipe", "group_profiles", "is_incompatibility", "preflight",
-    "read_recipe", "run_pipeline", "run_qa",
+    "filter_recipe", "group_profiles", "is_incompatibility", "metadata",
+    "preflight", "read_recipe", "run_pipeline", "run_qa",
 )  # fmt: skip

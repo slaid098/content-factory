@@ -17,20 +17,34 @@ export default defineConfig({
   use: {
     baseURL: `http://127.0.0.1:${port}`,
     extraHTTPHeaders: { Authorization: `Bearer ${token}` },
+    timezoneId: "UTC",
+    locale: "ru-RU",
     trace: "on-first-retry",
   },
   projects: [
     {
       name: "mobile-360",
-      use: { ...devices["Desktop Chrome"], viewport: { width: 360, height: 800 } },
+      use: {
+        ...devices["Desktop Chrome"],
+        viewport: { width: 360, height: 800 },
+        hasTouch: true,
+        isMobile: true,
+      },
     },
     {
       name: "desktop-1280",
       use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 900 } },
     },
+    {
+      name: "firefox-360",
+      use: {
+        ...devices["Desktop Firefox"],
+        viewport: { width: 360, height: 800 },
+      },
+    },
   ],
   webServer: {
-    command: `python -m uvicorn main:app --host 127.0.0.1 --port ${port}`,
+    command: `${process.env.PYTHON ?? "python3"} -m uvicorn main:app --host 127.0.0.1 --port ${port}`,
     cwd: root,
     url: `http://127.0.0.1:${port}/api/v1/stock`,
     reuseExistingServer: !process.env.CI,
@@ -40,6 +54,9 @@ export default defineConfig({
         process.env.CONTENT_FACTORY_DATA_DIR ??
         join(tmpdir(), `content-factory-playwright-${process.pid}`),
       CONTENT_FACTORY_DELIVERY_TOKEN: token,
+      CONTENT_FACTORY_DEVICE_GATE_ENABLED:
+        process.env.CONTENT_FACTORY_DEVICE_GATE_ENABLED ?? "false",
+      PYTHONPATH: join(root, "src"),
     },
   },
 });

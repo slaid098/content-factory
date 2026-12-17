@@ -980,6 +980,7 @@ def test_profile_registry_migration_upgrades_a_populated_database(
                 "0028_uniq_content_id",
                 "0029_uniq_profile_checks",
                 "0030_profile_text_data",
+                "0031_profile_check_prompts",
             )
         )
     )
@@ -1004,8 +1005,8 @@ def test_profile_registry_migration_upgrades_a_populated_database(
         monkeypatch.undo()
         applied = runner.apply_migrations(connection, db_path=db_path)
 
-        assert applied == ("0026", "0027", "0028", "0029", "0030")
-        assert applied_versions(connection)[-1] == "0030"
+        assert applied == ("0026", "0027", "0028", "0029", "0030", "0031")
+        assert applied_versions(connection)[-1] == "0031"
         assert connection.has_table("profile_prompts")
         assert connection.has_table("themes")
         assert connection.has_table("languages")
@@ -1028,6 +1029,31 @@ def test_profile_registry_migration_upgrades_a_populated_database(
         connection.close()
 
 
+def test_profile_check_prompts_migration_adds_missing_columns_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "db" / "db.sqlite3"
+    connection = connect(db_path)
+    try:
+        for column in ("questions", "rubric", "criteria_prompts"):
+            connection.execute(f"ALTER TABLE profile_checks DROP COLUMN {column}")
+        connection.commit()
+        assert not {"questions", "rubric", "criteria_prompts"} & connection.columns(
+            "profile_checks"
+        )
+
+        migration = importlib.import_module(
+            "content_factory.db.migrations.0031_profile_check_prompts"
+        )
+        migration.apply(connection)
+        migration.apply(connection)
+        connection.commit()
+
+        assert {"questions", "rubric", "criteria_prompts"} <= connection.columns("profile_checks")
+    finally:
+        connection.close()
+
+
 def test_profile_text_data_migration_creates_tables_columns_and_is_idempotent(
     tmp_path: Path,
 ) -> None:
@@ -1035,6 +1061,7 @@ def test_profile_text_data_migration_creates_tables_columns_and_is_idempotent(
     connection = connect(db_path)
     try:
         assert "0030" in applied_versions(connection)
+        assert "0031" in applied_versions(connection)
         expected_columns = {
             "profile_prompts": {
                 "id",
@@ -1070,7 +1097,10 @@ def test_profile_text_data_migration_creates_tables_columns_and_is_idempotent(
                 "model",
                 "reasoning_effort",
                 "prompt",
+                "questions",
+                "rubric",
                 "criteria",
+                "criteria_prompts",
                 "floors",
                 "pass_score",
                 "thresholds",

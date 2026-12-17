@@ -565,7 +565,6 @@ def test_readonly_settings_api_returns_safe_values_and_hides_secrets(
     ):
         assert secret not in text
     for key in (
-        "OPENAI_API_KEY",
         "VAST_API_TOKEN",
         "TELEGRAM_BOT_TOKEN",
         "TELEGRAM_CHAT_ID",
@@ -573,6 +572,18 @@ def test_readonly_settings_api_returns_safe_values_and_hides_secrets(
         "CONTENT_FACTORY_DATABASE_URL",
     ):
         assert key not in text
+    groups = {group["key"]: group for group in body["groups"]}
+    assert [group["key"] for group in body["groups"]] == [
+        "production",
+        "delivery_access",
+        "generator_qa",
+        "steps_guard",
+        "prefect",
+        "secrets_llm",
+    ]
+    secrets_rows = {row["key"]: row["value"] for row in groups["secrets_llm"]["rows"]}
+    assert secrets_rows["OPENAI_API_KEY"] == "скрыт"
+    assert secrets_rows["OPENAI_BASE_URL"] == "https://ollama.com/v1"
 
 
 def test_readonly_settings_api_requires_token(data_dir: Path) -> None:
@@ -611,20 +622,25 @@ def test_readonly_settings_api_does_not_write_to_a_fresh_data_dir(data_dir: Path
     assert not data_dir.exists() or list(data_dir.iterdir()) == []
 
 
-def test_readonly_settings_api_does_not_contain_literal_secret_names_in_metadata(
+def test_readonly_settings_api_masks_secret_names_in_metadata(
     data_dir: Path,
 ) -> None:
     response = _get(_client(), f"{_SETTINGS_PREFIX}/readonly")
 
     assert response.status_code == 200
-    payload = json.dumps(response.json(), ensure_ascii=False)
+    body = response.json()
+    payload = json.dumps(body, ensure_ascii=False)
     for name in (
-        "openai_api_key",
         "vast_api_token",
         "telegram_bot_token",
         "delivery_token",
     ):
         assert name not in payload.lower()
+    groups = {group["key"]: group for group in body["groups"]}
+    secrets_rows = {row["key"]: row for row in groups["secrets_llm"]["rows"]}
+    key_row = secrets_rows["OPENAI_API_KEY"]
+    assert key_row["value"] == "не задан"
+    assert key_row["src"] == "env"
 
 
 def _frontend_profile_url(profile_id: str) -> str:

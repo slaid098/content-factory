@@ -9,13 +9,26 @@ from typing import Any
 import yaml
 
 from content_factory.config.runtime import load_runtime_config
-from content_factory.config.settings import get_settings, load_generator_settings
-from content_factory.constants import DB_DIR, DB_FILENAME
+from content_factory.config.settings import (
+    get_settings,
+    load_generator_settings,
+    load_titles_settings,
+)
+from content_factory.constants import (
+    DB_DIR,
+    DB_FILENAME,
+    language_for_phrase,
+    language_label,
+)
 from content_factory.db.connection import connect_readonly, db_exists
 from content_factory.db.errors import DatabaseError
 from content_factory.exceptions.errors import ConfigError
 from content_factory.schemas.config.runtime import RuntimeConfig
-from content_factory.schemas.settings.overview import SettingsOverviewResponse
+from content_factory.schemas.settings.overview import (
+    SettingGroup,
+    SettingRow,
+    SettingsOverviewResponse,
+)
 from content_factory.schemas.steps.settings import StepName, default_settings
 from content_factory.services.production import metadata
 from content_factory.services.settings.document import settings_path
@@ -47,7 +60,16 @@ def read_only_settings(data_dir: Path) -> SettingsOverviewResponse:
         runtime=runtime,
     )
     payload = _base_payload(data_dir, runtime, editable, generator, contract)
-    payload.update(_production_payload(data_dir, runtime))
+    production_payload = _production_payload(data_dir, runtime)
+    payload.update(production_payload)
+    payload["groups"] = _settings_groups(
+        runtime=runtime,
+        editable=editable,
+        generator=generator,
+        contract=contract,
+        payload=payload,
+        production_payload=production_payload,
+    )
     return SettingsOverviewResponse(**payload)
 
 
@@ -289,6 +311,393 @@ def _group_schedules(schedules: Mapping[str, Any]) -> dict[str, list[str]]:
             tick = "unknown"
         grouped.setdefault(tick, []).append(name)
     return grouped
+
+
+def _settings_groups(
+    *,
+    runtime: RuntimeConfig,
+    editable: Any,
+    generator: Any,
+    contract: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    production_payload: Mapping[str, Any],
+) -> tuple[SettingGroup, ...]:
+    """Build the six ordered read-only settings groups shown by the UI."""
+    return (
+        _production_group(runtime, editable, payload),
+        _delivery_access_group(contract),
+        _generator_qa_group(generator, contract),
+        _steps_group(production_payload),
+        _prefect_group(production_payload),
+        _secrets_llm_group(generator),
+    )
+
+
+def _row(key: str, description: str, value: object, src: str) -> SettingRow:
+    """Build one rendered setting row."""
+    return SettingRow(key=key, description=description, value=str(value), src=src)
+
+
+def _duration_ru(text: object) -> str:
+    """Render a config duration such as ``15m`` in the Russian UI format."""
+    raw = str(text or "").strip()
+    if not raw:
+        return "—"
+    if raw.endswith("m"):
+        return f"{raw[:-1]} мин"
+    if raw.endswith("h"):
+        return f"{raw[:-1]} ч"
+    if raw.endswith("s"):
+        return f"{raw[:-1]} с"
+    return raw
+
+
+def _production_group(
+    runtime: RuntimeConfig,
+    editable: Any,
+    payload: Mapping[str, Any],
+) -> SettingGroup:
+    """Build the production config group."""
+    rows = [
+        _row("run.batch", "Размер батча сбора", editable.run.batch, "config"),
+        _row(
+            "run.interval",
+            "Интервал тика (не cron Prefect)",
+            _duration_ru(editable.run.interval),
+            "config",
+        ),
+        _row(
+            "session.queries / session.duration",
+            "Запросы и длительность сессии",
+            f"{editable.session.queries} / {_duration_ru(editable.session.duration)}",
+            "config",
+        ),
+        _row(
+            "generator.target / refill_at",
+            "Цель добора и порог запуска добора",
+            f"{runtime.generator.target} / {runtime.generator.refill_at}",
+            "config",
+        ),
+    ]
+    languages = payload.get("languages")
+    if isinstance(languages, Mapping):
+        for code in sorted(languages):
+            entry = languages[code]
+            if not isinstance(entry, Mapping):
+                continue
+            title = str(entry.get("title") or language_label(str(code)))
+            rows.append(
+                _row(
+                    f"languages.{code}.stock_target",
+                    f"Цель стока для {language_for_phrase(str(code), title)}",
+                    entry.get("stock_target", "—"),
+                    "config",
+                )
+            )
+    rows.append(
+        _row(
+            "delivery.max_count",
+            "Максимум видео в одном архиве",
+            editable.delivery.max_count,
+            "config",
+        )
+    )
+    return SettingGroup(
+        key="production",
+        title="Производство",
+        source="config.yaml · API",
+        open=True,
+        rows=tuple(rows),
+    )
+
+
+def _delivery_access_group(contract: Mapping[str, Any]) -> SettingGroup:
+    """Build the delivery and access environment group."""
+    delivery = contract.get("delivery", {})
+    device = contract.get("device", {})
+    rows = (
+        _row(
+            "CONTENT_FACTORY_DELIVERY_RETENTION_HOURS",
+            "Срок хранения архива до автоудаления",
+            f"{delivery.get('retention_hours', '—')} ч",
+            "env",
+        ),
+        _row(
+            "content link TTL",
+            "Срок жизни ссылки выдачи",
+            f"{device.get('link_ttl_hours', '—')} ч",
+            "env",
+        ),
+        _row(
+            "device cookie TTL",
+            "Срок жизни cookie устройства",
+            f"{device.get('ttl_days', '—')} дней",
+            "env",
+        ),
+        _row(
+            "CONTENT_FACTORY_DEVICE_GATE_ENABLED",
+            "Проверка доступа к страницам и API",
+            str(bool(device.get("gate_enabled"))).lower(),
+            "env",
+        ),
+    )
+    return SettingGroup(
+        key="delivery_access",
+        title="Выдача и доступ",
+        source="env",
+        open=True,
+        rows=rows,
+    )
+
+
+def _generator_qa_group(generator: Any, contract: Mapping[str, Any]) -> SettingGroup:
+    """Build the generator and QA environment group."""
+    safety = contract.get("safety", {})
+    rows = (
+        _row(
+            "GENERATOR_RENT_POOL_SIZE",
+            "Сколько серверов поднимать одновременно",
+            generator.rent_pool_size,
+            "env",
+        ),
+        _row(
+            "GENERATOR_SAFETY_ENABLED",
+            "Clef-проверка кадров (FrameChecker)",
+            str(bool(generator.safety_enabled)).lower(),
+            "env",
+        ),
+        _row(
+            "safety.frames / thr / nude",
+            (
+                f"{safety.get('frames', generator.safety_frames)} кадров "
+                "(2–98% + последний); порог "
+                f"{safety.get('threshold', generator.safety_threshold)}; nude "
+                f"{safety.get('nude_threshold', generator.safety_nude_threshold)}"
+            ),
+            (
+                f"{safety.get('frames', generator.safety_frames)} / "
+                f"{safety.get('threshold', generator.safety_threshold)} / "
+                f"{safety.get('nude_threshold', generator.safety_nude_threshold)}"
+            ),
+            "env",
+        ),
+        _row(
+            "safety.attempts",
+            "Попыток при срабатывании проверки",
+            safety.get("frame_attempts", generator.safety_frame_attempts),
+            "env",
+        ),
+        _row(
+            "job timeout / health",
+            "Ожидание задания и проверка живости сервера",
+            (
+                f"{safety.get('job_timeout_seconds', generator.comfy_job_timeout)} с / "
+                f"{safety.get('health_timeout_seconds', generator.comfy_health_timeout)} с"
+            ),
+            "env",
+        ),
+    )
+    return SettingGroup(
+        key="generator_qa",
+        title="Генератор и QA",
+        source="env",
+        open=True,
+        rows=rows,
+    )
+
+
+def _step_row(
+    step: str,
+    steps: Mapping[str, Any],
+    profile_steps: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Merge the step defaults with the first stored profile step row."""
+    default = steps.get(step)
+    merged = dict(default) if isinstance(default, Mapping) else {}
+    for item in profile_steps:
+        if item.get("step") == step:
+            merged["mode"] = item.get("mode", merged.get("mode"))
+            if step == "generation":
+                merged["target"] = item.get("target", merged.get("target"))
+                merged["refill_at"] = item.get("refill_at", merged.get("refill_at"))
+            break
+    return merged
+
+
+def _steps_group(production_payload: Mapping[str, Any]) -> SettingGroup:
+    """Build the steps and guard group from defaults and stored step rows."""
+    steps = production_payload.get("steps")
+    steps_map = steps if isinstance(steps, Mapping) else {}
+    raw_rows = production_payload.get("profile_steps")
+    profile_steps = raw_rows if isinstance(raw_rows, list) else []
+    generation = _step_row("generation", steps_map, profile_steps)
+    text = _step_row("text", steps_map, profile_steps)
+    assembly = _step_row("assembly", steps_map, profile_steps)
+    uniq_qc = _step_row("uniq_qc", steps_map, profile_steps)
+    raw_guard = generation.get("guard")
+    guard: Mapping[str, Any] = raw_guard if isinstance(raw_guard, Mapping) else {}
+    max_errors = guard.get("max_errors", generation.get("max_errors", "—"))
+    max_idle = guard.get("max_idle_ticks", generation.get("max_idle_ticks", "—"))
+    text_mode = text.get("mode", "—")
+    assembly_mode = assembly.get("mode", "—")
+    text_value = (
+        f"{text_mode} · limit {text.get('limit', '—')}"
+        if text_mode == assembly_mode
+        else (
+            f"{text_mode}/{assembly_mode} · limit "
+            f"{text.get('limit', '—')}/{assembly.get('limit', '—')}"
+        )
+    )
+    rows = (
+        _row(
+            "generation",
+            "Ручной дорогой шаг; план need + запас на брак",
+            (
+                f"{generation.get('mode', '—')} · target {generation.get('target', '—')} · "
+                f"refill {generation.get('refill_at', '—')} · limit {generation.get('limit', '—')}"
+            ),
+            "БД",
+        ),
+        _row(
+            "text / assembly",
+            "Дешёвые шаги работают автоматически",
+            text_value,
+            "БД",
+        ),
+        _row(
+            "uniq_qc",
+            "QC копий уникализации; cron */10 приостановлен",
+            uniq_qc.get("mode", "—"),
+            "БД",
+        ),
+        _row(
+            "guard",
+            "Предохранитель: ошибки подряд и простой без прогресса",
+            f"errors {max_errors} · idle {max_idle}",
+            "БД",
+        ),
+    )
+    return SettingGroup(
+        key="steps_guard",
+        title="Шаги и предохранитель",
+        source="БД · API шагов",
+        open=True,
+        rows=rows,
+    )
+
+
+def _tick_label(view: object) -> str:
+    """Render one Prefect schedule view as a short tick label."""
+    if not isinstance(view, Mapping):
+        return "manual"
+    schedule = view.get("schedule")
+    if schedule == "manual" or view.get("manual") is True:
+        return "manual"
+    if isinstance(schedule, str) and schedule:
+        match = schedule.split()
+        if match and match[0].startswith("*/") and match[0][2:].isdigit():
+            return f"{match[0]} мин"
+        return schedule
+    if view.get("active") is False:
+        return "manual"
+    return "—"
+
+
+def _prefect_group(production_payload: Mapping[str, Any]) -> SettingGroup:
+    """Build Prefect schedule rows from the deployment overview."""
+    prefect = production_payload.get("prefect")
+    schedules = prefect.get("schedules") if isinstance(prefect, Mapping) else {}
+    views = schedules if isinstance(schedules, Mapping) else {}
+
+    def first(names: tuple[str, ...]) -> str:
+        for name in names:
+            if name in views:
+                return _tick_label(views[name])
+        return "—"
+
+    rows = (
+        _row(
+            "collect / filter / download / queries / refill",
+            "Тики сбора, фильтра, скачивания и добора",
+            first(("collect", "filter", "download", "queries", "profile_refill")),
+            "prefect",
+        ),
+        _row(
+            "titles / text / assembly",
+            "Тики названий, текста и сборки",
+            first(("titles", "text_batch", "assembly_batch")),
+            "prefect",
+        ),
+        _row(
+            "generation / overlay / uniq_qc",
+            "Дорогие шаги; запускаются вручную",
+            " / ".join(
+                dict.fromkeys(
+                    _tick_label(views.get(name))
+                    for name in ("generate_batch", "overlay_batch", "uniq_qc")
+                    if name in views
+                )
+            )
+            or "manual",
+            "prefect",
+        ),
+    )
+    return SettingGroup(
+        key="prefect",
+        title="Расписания Prefect",
+        source="prefect.yaml",
+        open=False,
+        rows=rows,
+    )
+
+
+def _secrets_llm_group(generator: Any) -> SettingGroup:
+    """Build the LLM and secrets group without exposing any secret value."""
+    api_url = "из env"
+    api_key_value = "не задан"
+    titles_model = "из env"
+    try:
+        titles = load_titles_settings()
+    except Exception:
+        titles = None
+    if titles is not None:
+        api_url = titles.api_url
+        api_key_value = "скрыт" if titles.api_key is not None else "не задан"
+        titles_model = titles.model
+    models = (
+        " · ".join(
+            value for value in (titles_model, generator.model, generator.judge_model) if value
+        )
+        or "из env"
+    )
+    rows = (
+        _row("OPENAI_BASE_URL", "Адрес LLM-шлюза", api_url, "env"),
+        _row(
+            "OPENAI_API_KEY",
+            "Ключ LLM; в интерфейсе не показывается",
+            api_key_value,
+            "env",
+        ),
+        _row(
+            "TITLES_MODEL · GENERATOR_MODEL · GENERATOR_JUDGE_MODEL",
+            "Модели задач: названия, писатель, судья Jade",
+            models,
+            "env",
+        ),
+        _row(
+            "SUPPLIER_*",
+            "Отбор видео; без задачи не меняем",
+            "из env",
+            "env",
+        ),
+    )
+    return SettingGroup(
+        key="secrets_llm",
+        title="Секреты и LLM",
+        source="env · только чтение",
+        open=False,
+        rows=rows,
+    )
 
 
 __all__ = ["read_only_settings"]

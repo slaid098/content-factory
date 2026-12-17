@@ -84,9 +84,9 @@ jobs:
       - name: Tests
         run: python -m pytest
 
-      - name: Install browser
+      - name: Install browsers
         working-directory: frontend
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install --with-deps chromium firefox
 
       - name: E2E
         working-directory: frontend

@@ -221,6 +221,7 @@ def _build_plan(data_dir: Path, profile_id: str) -> _Plan:
     directory = data_dir / PROFILES_DIR / category / name
     data = _read_yaml(directory / "profile.yaml", profile_id)
     prompt_text = _read_required(directory, "text_prompt.txt", profile_id)
+    checks: tuple[tuple[int, ProfileCheck], ...]
     if profile_id in _TOPIC_PROFILES:
         body, topics = _split_topic_prompt(prompt_text, profile_id)
         rubric = _read_required(directory, "jade_rubric.txt", profile_id)

@@ -5,6 +5,7 @@ from content_factory.constants.languages import (
     LANGUAGE_LABELS,
     LANGUAGES,
     NICHE_CODE_RE,
+    language_for_phrase,
     language_label,
 )
 from content_factory.constants.paths import (
@@ -43,5 +44,6 @@ __all__ = [
     "QUERIES_DIR",
     "SOURCES_DIR",
     "UNIQUE_DIR",
+    "language_for_phrase",
     "language_label",
 ]

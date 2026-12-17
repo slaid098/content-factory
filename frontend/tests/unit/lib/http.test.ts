@@ -1,159 +1,194 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { copyText } from "../../../src/lib/clipboard";
+import { errorMessage } from "../../../src/lib/errors";
+import { ApiError, MESSAGES, request, requestJson } from "../../../src/lib/http";
 
-import { ApiError, MESSAGES, READ_TIMEOUT_MS, requestJson } from "../../../src/lib/http";
-import { brokenJsonResponse, jsonResponse, mockFetch } from "../helpers";
+function response(body: unknown, status = 200): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+  } as unknown as Response;
+}
 
 afterEach(() => {
-  vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
-describe("requestJson", () => {
-  it("requests JSON with a same-origin Accept header", async () => {
-    const fetched = mockFetch(() => jsonResponse({ ok: true }));
+describe("http helpers", () => {
+  it("requests JSON with Accept header and parses the body", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(response({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
 
-    const data = await requestJson("/api/v1/stock");
-
-    expect(data).toEqual({ ok: true });
-    expect(fetched.calls()[0]?.url).toBe("/api/v1/stock");
-    expect(fetched.calls()[0]?.init?.headers).toMatchObject({ Accept: "application/json" });
-    expect(READ_TIMEOUT_MS).toBe(15000);
-  });
-
-  it("keeps custom headers and the request method", async () => {
-    const fetched = mockFetch(() => jsonResponse({ created: true }));
-
-    await requestJson("/api/v1/content/queries", {
+    const body = await requestJson("/api/test", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: "{}",
     });
 
-    expect(fetched.calls()[0]?.init?.method).toBe("POST");
-    expect(fetched.calls()[0]?.init?.headers).toMatchObject({
-      Accept: "application/json",
-      "Content-Type": "application/json",
-    });
+    expect(body).toEqual({ ok: true });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/test",
+      expect.objectContaining({
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+      }),
+    );
   });
 
-  it.each([
-    [401, MESSAGES.unauthorized],
-    [409, MESSAGES.busy],
-    [503, MESSAGES.disabled],
-  ])("maps status %i to a fixed Russian message", async (status, message) => {
-    mockFetch(() => jsonResponse({ detail: "server text" }, status));
-
-    await expect(requestJson("/api/v1/content/x")).rejects.toMatchObject({
-      name: "ApiError",
-      message,
-      status,
+  it("maps unsupported statuses to Russian messages", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({}, 401)));
+    await expect(requestJson("/api")).rejects.toMatchObject({
+      status: 401,
+      message: MESSAGES.unauthorized,
     });
-  });
 
-  it("maps 404 by the server detail instead of calling every missing resource an archive", async () => {
-    mockFetch(() => jsonResponse({ detail: "archive not found" }, 404));
-    await expect(requestJson("/api/v1/content/archives/ru/id.zip")).rejects.toMatchObject({
-      name: "ApiError",
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({}, 503)));
+    await expect(requestJson("/api")).rejects.toMatchObject({
+      status: 503,
+      message: MESSAGES.disabled,
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(response({ detail: "archive not found" }, 404)),
+    );
+    await expect(requestJson("/api")).rejects.toMatchObject({
+      status: 404,
       message: MESSAGES.archiveGone,
-      status: 404,
-      detail: "archive not found",
     });
 
-    vi.unstubAllGlobals();
-    mockFetch(() => jsonResponse({ detail: "profile not found" }, 404));
-    await expect(requestJson("/api/v1/content/profiles/x/y")).rejects.toMatchObject({
-      name: "ApiError",
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(response({ detail: "profile not found" }, 404)),
+    );
+    await expect(requestJson("/api")).rejects.toMatchObject({
+      status: 404,
       message: MESSAGES.profileMissing,
-      status: 404,
-      detail: "profile not found",
     });
 
-    vi.unstubAllGlobals();
-    mockFetch(() => jsonResponse({ detail: "server text" }, 404));
-    await expect(requestJson("/api/v1/content/x")).rejects.toMatchObject({
-      name: "ApiError",
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ detail: "other" }, 404)));
+    await expect(requestJson("/api")).rejects.toMatchObject({
+      status: 404,
       message: MESSAGES.notFound,
-      status: 404,
-      detail: "server text",
     });
 
-    vi.unstubAllGlobals();
-    mockFetch(() => jsonResponse({}, 404));
-    await expect(requestJson("/api/v1/content/x")).rejects.toMatchObject({
-      name: "ApiError",
-      message: MESSAGES.notFound,
-      status: 404,
-      detail: "",
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({}, 409)));
+    await expect(requestJson("/api")).rejects.toMatchObject({
+      status: 409,
+      message: MESSAGES.busy,
     });
-  });
 
-  it("uses the server detail for 422 and the generic fallback without it", async () => {
-    mockFetch(() => jsonResponse({ detail: "Поле обязательно" }, 422));
-    await expect(requestJson("/x")).rejects.toMatchObject({
-      message: "Поле обязательно",
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ detail: "bad field" }, 422)));
+    await expect(requestJson("/api")).rejects.toMatchObject({
       status: 422,
+      message: "bad field",
     });
 
-    vi.unstubAllGlobals();
-    mockFetch(() => jsonResponse({}, 422));
-    await expect(requestJson("/x")).rejects.toMatchObject({
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({}, 422)));
+    await expect(requestJson("/api")).rejects.toMatchObject({
+      status: 422,
       message: MESSAGES.invalid,
-      status: 422,
     });
-  });
 
-  it("uses the server detail for other errors and falls back to the status text", async () => {
-    mockFetch(() => jsonResponse({ detail: "Внутренняя ошибка" }, 500));
-    await expect(requestJson("/x")).rejects.toMatchObject({
-      message: "Внутренняя ошибка",
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ detail: "boom" }, 500)));
+    await expect(requestJson("/api")).rejects.toMatchObject({
       status: 500,
+      detail: "boom",
+      message: "boom",
     });
 
-    vi.unstubAllGlobals();
-    mockFetch(() => jsonResponse({}, 500));
-    await expect(requestJson("/x")).rejects.toMatchObject({
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({}, 500)));
+    await expect(requestJson("/api")).rejects.toMatchObject({
+      status: 500,
       message: "Сервер вернул ошибку (код 500).",
-      status: 500,
     });
   });
 
-  it("turns an unreadable body into a bad-response error", async () => {
-    mockFetch(() => brokenJsonResponse(200));
+  it("handles non-JSON error bodies and invalid success JSON", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 400,
+        json: async () => {
+          throw new SyntaxError("bad");
+        },
+      }),
+    );
+    await expect(requestJson("/api")).rejects.toMatchObject({ status: 400 });
 
-    await expect(requestJson("/x")).rejects.toMatchObject({
-      message: MESSAGES.badResponse,
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new SyntaxError("bad");
+        },
+      }),
+    );
+    await expect(requestJson("/api")).rejects.toMatchObject({
       status: 200,
+      message: MESSAGES.badResponse,
     });
   });
 
-  it("turns a network failure into the offline message", async () => {
-    mockFetch(() => {
-      throw new TypeError("network down");
-    });
+  it("maps network failures and aborts", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("network")));
+    await expect(request("/api")).rejects.toMatchObject({ message: MESSAGES.offline });
 
-    const error = await requestJson("/x").catch((caught: unknown) => caught);
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new DOMException("aborted", "AbortError")));
+    await expect(request("/api")).rejects.toMatchObject({ message: MESSAGES.timeout });
 
-    expect(error).toBeInstanceOf(ApiError);
-    expect(error).toMatchObject({ message: MESSAGES.offline, status: 0 });
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new ApiError("existing", 418)));
+    await expect(request("/api")).rejects.toMatchObject({ message: "existing", status: 418 });
   });
 
-  it("aborts after the timeout and reports it as a timeout", async () => {
+  it("aborts a slow request by timeout", async () => {
     vi.useFakeTimers();
-    mockFetch(
-      (_input, init) =>
-        new Promise<Response>((_resolve, reject) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string, init?: RequestInit) => {
+        return new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener("abort", () => {
             reject(new DOMException("aborted", "AbortError"));
           });
-        }),
+        });
+      }),
     );
 
-    const pending = expect(requestJson("/x", {}, 10)).rejects.toMatchObject({
-      message: MESSAGES.timeout,
-      status: 0,
-    });
-    await vi.advanceTimersByTimeAsync(10);
+    const pending = requestJson("/api", {}, 50);
+    const assertion = expect(pending).rejects.toMatchObject({ message: MESSAGES.timeout });
+    await vi.advanceTimersByTimeAsync(50);
+    await assertion;
+  });
 
-    await pending;
+  it("copies text with an honest fallback result", async () => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: vi.fn().mockResolvedValue(undefined) },
+    });
+    expect(await copyText("hello")).toBe(true);
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith("hello");
+
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: vi.fn().mockRejectedValue(new Error("denied")),
+      },
+    });
+    expect(await copyText("hello")).toBe(false);
+
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: undefined,
+    });
+    expect(await copyText("hello")).toBe(false);
+  });
+
+  it("turns thrown values into message text", () => {
+    expect(errorMessage(new Error("boom"))).toBe("boom");
+    expect(errorMessage("raw")).toBe("raw");
   });
 });

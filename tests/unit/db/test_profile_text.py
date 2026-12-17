@@ -61,7 +61,10 @@ def _check(
         "model": "deepseek-v4.1-flash",
         "reasoning_effort": "high",
         "prompt": f"rubric {check_id}",
+        "questions": {f"{check_id}_question": "вопрос"},
+        "rubric": f"rubric {check_id}",
         "criteria": ("hook", "voice"),
+        "criteria_prompts": {"hook": "крючок"},
         "floors": {"hook": 6, "voice": 5},
         "pass_score": 80,
         "thresholds": {"min_length": 0.5},
@@ -210,13 +213,17 @@ def test_checks_serialize_json_fields_and_filter_by_stage_and_enabled(
     )
 
     raw = connection.execute(
-        "SELECT criteria, floors, thresholds, params, reasoning_effort FROM profile_checks "
-        "WHERE profile_id = ? AND check_id = ?",
+        "SELECT questions, rubric, criteria, criteria_prompts, floors, thresholds, params, "
+        "reasoning_effort FROM profile_checks WHERE profile_id = ? AND check_id = ?",
         (_PROFILE, "jade"),
     ).fetchone()
     assert raw is not None
+    assert isinstance(raw["questions"], str)
+    assert json.loads(raw["questions"]) == {"jade_question": "вопрос"}
+    assert raw["rubric"] == "rubric jade"
     assert isinstance(raw["criteria"], str)
     assert json.loads(raw["criteria"]) == ["hook", "voice"]
+    assert json.loads(raw["criteria_prompts"]) == {"hook": "крючок"}
     assert json.loads(raw["floors"]) == {"hook": 6, "voice": 5}
     assert json.loads(raw["thresholds"]) == {"min_length": 0.5}
     assert json.loads(raw["params"]) == {"temperature": 0}
@@ -232,7 +239,10 @@ def test_checks_serialize_json_fields_and_filter_by_stage_and_enabled(
     assert list_checks(connection, _PROFILE, stage="qc") == [qc]
     all_checks = list_checks(connection, _PROFILE, enabled_only=False)
     assert [item.check_id for item in all_checks] == ["disabled", "jade", "mp4", "logic"]
+    assert text_checks[0].questions == {"jade_question": "вопрос"}
+    assert text_checks[0].rubric == "rubric jade"
     assert text_checks[0].criteria == ("hook", "voice")
+    assert text_checks[0].criteria_prompts == {"hook": "крючок"}
     assert text_checks[0].floors == {"hook": 6, "voice": 5}
     assert text_checks[0].thresholds == {"min_length": 0.5}
     assert text_checks[0].params == {"temperature": 0}

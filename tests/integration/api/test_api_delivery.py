@@ -712,6 +712,7 @@ def test_archives_lists_created_archive_with_expiry(data_dir: Path) -> None:
     item = body[0]
     assert item["language"] == "ru"
     assert item["request_id"] == REQUEST_ID_TEXT
+    assert item["type"] is None
     assert item["size"] == archive_path.stat().st_size
     created_at = datetime.fromisoformat(item["created_at"])
     expires_at = datetime.fromisoformat(item["expires_at"])
@@ -758,7 +759,34 @@ def test_archives_lists_remote_sidecar_without_zip(data_dir: Path) -> None:
     assert body[0]["url"] == url
     assert body[0]["size"] == 303
     assert body[0]["files"] == 2
+    assert body[0]["type"] is None
     assert _TOKEN not in response.text
+
+
+def test_archives_carries_photo_type_from_job_sidecar(data_dir: Path) -> None:
+    moment = datetime.now(UTC)
+    _touch_archive(data_dir, REQUEST_ID, b"zip", moment)
+    save_job(
+        data_dir,
+        DeliveryJobInfo(
+            request_id=REQUEST_ID,
+            language="ru",
+            status="ready_local",
+            created_at=moment,
+            expires_at=moment + timedelta(hours=24),
+            size=10,
+            files=1,
+            url=None,
+            profile="dating/profile_1",
+            type="photo",
+        ),
+    )
+
+    body = _get(_client(), "/api/v1/content/archives").json()
+
+    assert body[0]["type"] == "photo"
+    assert body[0]["profile"] == "dating/profile_1"
+    assert datetime.fromisoformat(body[0]["expires_at"]) > moment
 
 
 def test_archives_lists_legacy_local_archive_as_local(data_dir: Path) -> None:
@@ -769,6 +797,7 @@ def test_archives_lists_legacy_local_archive_as_local(data_dir: Path) -> None:
     assert body[0]["storage"] == "local"
     assert body[0]["url"] is None
     assert body[0]["files"] is None
+    assert body[0]["type"] is None
 
 
 def test_download_remote_archive_redirects_to_filebin(data_dir: Path) -> None:

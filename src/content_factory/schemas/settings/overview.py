@@ -4,12 +4,35 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from content_factory.schemas.profiles.pipeline import (
     PipelineCheckContract,
     PipelineStageContract,
 )
+
+
+class SettingRow(BaseModel):
+    """One read-only setting row: key, description, rendered value and source."""
+
+    model_config = ConfigDict(frozen=True)
+
+    key: str
+    description: str
+    value: str
+    src: str
+
+
+class SettingGroup(BaseModel):
+    """One ordered read-only settings group shown as a ``details`` block."""
+
+    model_config = ConfigDict(frozen=True)
+
+    key: str
+    title: str
+    source: str
+    open: bool = False
+    rows: tuple[SettingRow, ...] = Field(default_factory=tuple)
 
 
 class SettingsOverviewResponse(BaseModel):
@@ -56,6 +79,7 @@ class SettingsOverviewResponse(BaseModel):
     safety_frame_attempts: int
     comfy_job_timeout: int
     comfy_health_timeout: int
+    groups: tuple[SettingGroup, ...] = ()
 
 
-__all__ = ["SettingsOverviewResponse"]
+__all__ = ["SettingGroup", "SettingRow", "SettingsOverviewResponse"]

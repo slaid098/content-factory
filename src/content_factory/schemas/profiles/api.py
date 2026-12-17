@@ -85,6 +85,35 @@ class ProfileContentIdSettings(BaseModel):
     max_copy_similarity: float | None = None
 
 
+class ProfileFact(BaseModel):
+    """One labelled parameter row of the profile overview."""
+
+    model_config = ConfigDict(frozen=True)
+
+    label: str
+    value: str
+
+
+class ProfileFormatOptions(BaseModel):
+    """Post format choices shown in the overview of a photo profile."""
+
+    model_config = ConfigDict(frozen=True)
+
+    active: str
+    plan: tuple[str, ...]
+    note: str
+
+
+class ProfileYouTubeBinding(BaseModel):
+    """YouTube Kit binding of one profile when a real source provides it."""
+
+    model_config = ConfigDict(frozen=True)
+
+    channel: str
+    binding: str
+    url: str
+
+
 class ProfileBaseResponse(BaseModel):
     """Shared safe fields of a profile list row and a profile detail."""
 
@@ -116,6 +145,18 @@ class ProfileBaseResponse(BaseModel):
     trip_reason: str | None = None
     preview_url: str
     last_run: ProfileLastRun | None
+    number: int | None = None
+    deliverable: bool = True
+    audio_label: str = ""
+    stock_summary: str = ""
+    prompt_summary: str = ""
+    check_summary: str = ""
+    pipeline_summary: str = ""
+    facts: tuple[ProfileFact, ...] = ()
+    flow: tuple[str, ...] = ()
+    format_options: ProfileFormatOptions | None = None
+    default_role: str | None = None
+    yt: ProfileYouTubeBinding | None = None
 
 
 class ProfileResponse(ProfileBaseResponse):
@@ -307,6 +348,11 @@ class PromptLibraryRole(BaseModel):
     next: str | None = None
     cards: tuple[PromptLibraryCard, ...]
     message: str | None = None
+    label: str = ""
+    note: str = ""
+    readonly: bool = True
+    zero: bool = False
+    empty_card: PromptLibraryCard | None = None
 
 
 class PromptModifier(BaseModel):
@@ -384,6 +430,8 @@ class ProfilePrompts(BaseModel):
     roles: dict[str, PromptLibraryRole] = Field(default_factory=dict)
     modifiers: tuple[PromptModifier, ...] = ()
     checks: tuple[ProfileCheckPrompt, ...] = ()
+    role_order: tuple[str, ...] = ()
+    readonly: bool = True
     topics: tuple[PromptTopic, ...] = ()
     text_settings: PromptTextSettings = Field(default_factory=PromptTextSettings)
 
@@ -538,6 +586,8 @@ __all__ = [
     "ProfileDeliverySettings",
     "ProfileBaseResponse",
     "ProfileDetailResponse",
+    "ProfileFact",
+    "ProfileFormatOptions",
     "ProfileLastRun",
     "ProfileOverlayStyle",
     "ProfilePrompts",
@@ -547,6 +597,7 @@ __all__ = [
     "ProfileTextSettings",
     "ProfileUpdateRequest",
     "ProfileVideoSettings",
+    "ProfileYouTubeBinding",
     "ProfilesResponse",
     "PromptCard",
     "PromptCardResponse",

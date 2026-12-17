@@ -1,327 +1,128 @@
 <!doctype html>
 <html lang="ru">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Content Factory</title>
-  <script type="module" src="/src/app.ts"></script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Content Factory</title>
+<script type="module" src="/src/app.ts"></script>
 </head>
 <body>
-  <div class="page">
-    <header class="page-head">
-      <div class="page-head-text">
-        <p class="brand">content-factory</p>
-        <h1>Content Factory</h1>
-      </div>
-      <div class="page-head-meta">
-        <p class="muted" id="stock-updated" aria-live="polite"></p>
-        <button type="button" class="button ghost" id="refresh">Обновить</button>
-      </div>
-    </header>
-
-    <nav class="tabs" role="tablist" aria-label="Разделы страницы">
-      <button type="button" class="tab is-active" id="tab-profiles" role="tab"
-              aria-selected="true" aria-controls="panel-profiles" tabindex="0">Профили</button>
-      <button type="button" class="tab" id="tab-delivery" role="tab"
-              aria-selected="false" aria-controls="panel-delivery" tabindex="-1">Выдача</button>
-      <button type="button" class="tab" id="tab-settings" role="tab"
-              aria-selected="false" aria-controls="panel-settings" tabindex="-1">Настройки</button>
-    </nav>
-
-    <main class="layout">
-      <section class="tab-panel" id="panel-profiles" role="tabpanel"
-               aria-labelledby="tab-profiles" tabindex="0">
-        <div id="profiles-list-view">
-          <section class="panel" aria-labelledby="profiles-title">
-            <div class="panel-head">
-              <h2 id="profiles-title">Профили</h2>
-              <button type="button" class="button ghost" id="profiles-refresh">Обновить</button>
-            </div>
-
-            <div class="profiles-toolbar">
-              <div class="field profiles-search-field">
-                <label class="field-label" for="profiles-search">Поиск</label>
-                <input id="profiles-search" type="search" autocomplete="off"
-                       placeholder="Название или номер профиля">
-              </div>
-              <p class="hint profiles-count" id="profiles-count"></p>
-            </div>
-
-            <details class="profiles-filters" id="profiles-filters">
-              <summary>Фильтры</summary>
-              <div class="filters-grid">
-                <div class="field">
-                  <label class="field-label" for="profiles-type-filter">Тип</label>
-                  <select id="profiles-type-filter"></select>
-                </div>
-                <div class="field">
-                  <label class="field-label" for="profiles-method-filter">Способ</label>
-                  <select id="profiles-method-filter"></select>
-                </div>
-                <div class="field">
-                  <label class="field-label" for="profiles-language-filter">Язык</label>
-                  <select id="profiles-language-filter"></select>
-                </div>
-                <div class="field">
-                  <label class="field-label" for="profiles-niche-filter">Тематика</label>
-                  <select id="profiles-niche-filter"></select>
-                </div>
-              </div>
-            </details>
-
-            <p class="status" id="profiles-loading" role="status" aria-live="polite" hidden></p>
-            <p class="message is-error" id="profiles-message"
-               role="status" aria-live="polite" hidden></p>
-
-            <div id="profiles-list">
-              <section class="profile-group" id="profiles-shorts-group"
-                       aria-labelledby="profiles-shorts-title">
-                <h3 class="group-title" id="profiles-shorts-title">Шортсы</h3>
-                <ul class="profile-list" id="profiles-shorts"></ul>
-              </section>
-              <section class="profile-group" id="profiles-posts-group"
-                       aria-labelledby="profiles-posts-title">
-                <h3 class="group-title" id="profiles-posts-title">Посты</h3>
-                <ul class="profile-list" id="profiles-posts"></ul>
-              </section>
-            </div>
-            <p class="empty" id="profiles-empty" hidden>Профилей пока нет.</p>
-          </section>
-        </div>
-
-        <div class="profile-view" id="profile-view" hidden>
-          <section class="panel" aria-labelledby="profile-view-title">
-            <div class="profile-view-head">
-              <button type="button" class="button ghost" id="profile-back">← Назад</button>
-              <div class="profile-view-heading">
-                <h2 id="profile-view-title">Профиль</h2>
-                <p class="profile-title" id="profile-view-name" hidden></p>
-                <p class="profile-type" id="profile-view-type" hidden></p>
-                <p class="profile-stock" id="profile-view-stock" hidden></p>
-                <p class="hint" id="profile-view-meta"></p>
-              </div>
-              <button type="button" class="button ghost" id="profile-view-refill"></button>
-            </div>
-
-            <p class="message is-error" id="profile-view-message"
-               role="status" aria-live="polite" hidden></p>
-
-            <div class="profile-trip" id="profile-trip" role="status" hidden>
-              <p class="profile-trip-reason" id="profile-trip-reason"></p>
-              <button type="button" class="button secondary" id="profile-trip-reset">Вернуть в авто</button>
-            </div>
-
-            <div class="profile-view-body">
-              <div class="profile-preview-column">
-                <button type="button" class="button ghost profile-preview-box" id="profile-preview"
-                        aria-label="Открыть превью профиля">
-                  <img class="profile-preview" id="profile-preview-image" alt="" hidden>
-                  <span class="profile-preview-fallback" id="profile-preview-fallback">Нет превью</span>
-                </button>
-              </div>
-
-              <div class="profile-view-main">
-                <div class="segmented profile-tabs" id="profile-tabs" role="tablist"
-                     aria-label="Разделы профиля">
-                  <button type="button" class="segmented-option profile-tab is-active"
-                          id="profile-tab-overview" role="tab" aria-selected="true"
-                          aria-controls="profile-panel-overview" tabindex="0">Обзор</button>
-                  <button type="button" class="segmented-option profile-tab"
-                          id="profile-tab-prompts" role="tab" aria-selected="false"
-                          aria-controls="profile-panel-prompts" tabindex="-1">Промпты</button>
-                  <button type="button" class="segmented-option profile-tab"
-                          id="profile-tab-pipeline" role="tab" aria-selected="false"
-                          aria-controls="profile-panel-pipeline" tabindex="-1">Пайплайн и проверки</button>
-                </div>
-
-                <div class="profile-tab-panel" id="profile-panel-overview" role="tabpanel"
-                     aria-labelledby="profile-tab-overview">
-                  <section class="overview-section" aria-labelledby="profile-overview-description-title">
-                    <h3 id="profile-overview-description-title">Описание</h3>
-                    <p class="profile-overview-description" id="profile-overview-description"></p>
-                  </section>
-                  <section class="overview-section" aria-labelledby="profile-overview-pipeline-title">
-                    <h3 id="profile-overview-pipeline-title">Пайплайн</h3>
-                    <div id="profile-overview-pipeline"></div>
-                  </section>
-                  <section class="overview-section" aria-labelledby="profile-overview-format-title">
-                    <h3 id="profile-overview-format-title">Формат поста</h3>
-                    <div id="profile-overview-format" hidden></div>
-                  </section>
-                  <section class="overview-section" aria-labelledby="profile-overview-params-title">
-                    <h3 id="profile-overview-params-title">Параметры</h3>
-                    <div id="profile-overview-params"></div>
-                  </section>
-                  <section class="profile-kit" id="profile-kit" hidden></section>
-                </div>
-
-                <div class="profile-tab-panel" id="profile-panel-prompts" role="tabpanel"
-                     aria-labelledby="profile-tab-prompts" hidden>
-                  <p class="message is-error" id="profile-prompts-message"
-                     role="status" aria-live="polite" hidden></p>
-                  <div class="profile-prompts" id="profile-prompts"></div>
-                </div>
-
-                <div class="profile-tab-panel" id="profile-panel-pipeline" role="tabpanel"
-                     aria-labelledby="profile-tab-pipeline" hidden>
-                  <p class="message is-error" id="profile-pipeline-message"
-                     role="status" aria-live="polite" hidden></p>
-                  <div class="profile-pipeline" id="profile-pipeline"></div>
-                </div>
-              </div>
-            </div>
-          </section>
-        </div>
-
-        <dialog class="profile-lightbox" id="profile-lightbox"
-                aria-labelledby="profile-lightbox-title">
-          <div class="profile-lightbox-head">
-            <h2 id="profile-lightbox-title">Превью профиля</h2>
-            <button type="button" class="button ghost" id="profile-lightbox-close">Закрыть</button>
-          </div>
-          <img class="profile-lightbox-image" id="profile-lightbox-image" alt="">
-        </dialog>
-      </section>
-
-      <section class="tab-panel" id="panel-delivery" role="tabpanel"
-               aria-labelledby="tab-delivery" tabindex="0" hidden>
-        <section class="stats" id="stock-panel" aria-label="Остаток на диске">
-          <p class="loading" id="stock-loading" role="status" aria-live="polite" hidden>
-            Загружаем остаток…
-          </p>
-          <p class="message is-error" id="stock-message" role="status" aria-live="polite" hidden></p>
-
-          <article class="stat-card" aria-labelledby="general-title">
-            <div class="stat-head">
-              <h2 id="general-title">Общетематичные</h2>
-              <span class="badge" id="general-language"></span>
-            </div>
-            <p class="stat-value" id="general-value">0 / 0</p>
-            <div class="bar" id="general-bar" role="progressbar"
-                 aria-label="Общетематичные: 0 из 0"
-                 aria-valuemin="0" aria-valuemax="0" aria-valuenow="0">
-              <span class="bar-fill" id="general-bar-fill"></span>
-            </div>
-            <p class="hint" id="general-hint"></p>
-          </article>
-
-          <article class="stat-card" aria-labelledby="profiles-stat-title">
-            <div class="stat-head">
-              <h2 id="profiles-stat-title">Профильные</h2>
-              <span class="badge" id="profiles-total">0</span>
-            </div>
-            <p class="hint" id="profiles-stat-hint"></p>
-            <ul class="mini-list" id="profiles-stock"></ul>
-            <p class="message is-error" id="profiles-stock-message"
-               role="status" aria-live="polite" hidden></p>
-          </article>
-        </section>
-
-        <div class="delivery-grid">
-          <section class="panel" aria-labelledby="delivery-title">
-            <div class="panel-head">
-              <h2 id="delivery-title">Собрать архив</h2>
-              <span class="muted" id="available"></span>
-            </div>
-
-            <form id="delivery-form" novalidate>
-              <div class="field">
-                <span class="field-label" id="source-label">Источник</span>
-                <div class="segmented" id="delivery-source" role="group"
-                     aria-labelledby="source-label">
-                  <button type="button" class="segmented-option is-active" id="source-general"
-                          aria-pressed="true">Общетематичные</button>
-                  <button type="button" class="segmented-option" id="source-profile"
-                          aria-pressed="false">Профиль</button>
-                </div>
-              </div>
-
-              <div class="field" id="language-field">
-                <label class="field-label" for="language">Язык</label>
-                <select id="language" name="language"></select>
-              </div>
-
-              <div class="field" id="profile-field" hidden>
-                <label class="field-label" for="delivery-profile">Профиль</label>
-                <select id="delivery-profile" name="profile"></select>
-              </div>
-
-              <div class="field">
-                <label class="field-label" for="count">Сколько файлов</label>
-                <input id="count" name="count" type="number" inputmode="numeric"
-                       min="1" max="100" step="1" value="1">
-                <p class="hint" id="count-hint"></p>
-              </div>
-
-              <div class="actions">
-                <button type="submit" class="button primary" id="deliver">Собрать</button>
-                <span class="status" id="delivery-status" role="status" aria-live="polite"></span>
-              </div>
-            </form>
-
-            <article class="job" id="delivery-job" aria-live="polite" hidden>
-              <div class="panel-head">
-                <h3 id="job-title">Сборка архива</h3>
-                <span class="badge" id="job-state"></span>
-              </div>
-              <p class="status" id="job-message"></p>
-              <div class="job-foot">
-                <span class="timer" id="job-timer" hidden></span>
-                <a class="button primary" id="job-link" hidden>Скачать архив</a>
-                <button type="button" class="button ghost" id="job-check" hidden>Проверить</button>
-              </div>
-            </article>
-          </section>
-
-          <section class="panel" aria-labelledby="archives-title">
-            <div class="panel-head">
-              <h2 id="archives-title">Готовые архивы</h2>
-              <span class="muted" id="archives-summary">0</span>
-            </div>
-            <p class="hint" id="archives-retention">Срок хранения: —</p>
-            <p class="loading" id="archives-loading" role="status" aria-live="polite" hidden>
-              Загружаем архивы…
-            </p>
-            <p class="message is-error" id="archives-message"
-               role="status" aria-live="polite" hidden></p>
-            <div class="table-wrap">
-              <table class="archive-table">
-                <thead>
-                  <tr>
-                    <th scope="col">Источник</th>
-                    <th scope="col">Файлы</th>
-                    <th scope="col">Размер</th>
-                    <th scope="col">Создан</th>
-                    <th scope="col">Удаление</th>
-                    <th scope="col">Скачать</th>
-                  </tr>
-                </thead>
-                <tbody id="archives"></tbody>
-              </table>
-            </div>
-            <p class="empty" id="archives-empty" hidden>Архивов пока нет.</p>
-          </section>
-        </div>
-      </section>
-
-      <section class="tab-panel" id="panel-settings" role="tabpanel"
-               aria-labelledby="tab-settings" tabindex="0" hidden>
-        <section class="panel" aria-labelledby="settings-title">
-          <div class="panel-head">
-            <h2 id="settings-title">Настройки</h2>
-            <button type="button" class="button ghost" id="settings-refresh">Обновить</button>
-          </div>
-          <p class="hint" id="settings-hint">
-            Только чтение. Значения приходят из API, секреты скрыты.
-          </p>
-          <p class="status" id="settings-loading" role="status" aria-live="polite" hidden></p>
-          <p class="message is-error" id="settings-message"
-             role="status" aria-live="polite" hidden></p>
-          <div class="settings-overview" id="settings-overview"></div>
-        </section>
-      </section>
-    </main>
+<div class="cf" id="cf">
+  <div class="top">
+    <div class="brand">CONTENT FACTORY</div>
+    <div class="top-right"><span>обновлено —</span><button class="link" type="button" id="refresh">Обновить</button></div>
   </div>
-  <noscript><p class="no-script">Для работы страницы нужен JavaScript.</p></noscript>
+  <div class="head">
+    <h1 id="page-title">Профили</h1>
+    <div class="nav">
+      <button class="active" data-nav="profiles" type="button">Профили</button>
+      <button data-nav="delivery" type="button">Выдача</button>
+      <button data-nav="settings" type="button">Настройки</button>
+    </div>
+  </div>
+
+  <section id="view-profiles">
+    <div id="catalog">
+      <div class="toolbar">
+        <input id="profile-search" type="search" placeholder="Поиск по названию или номеру" aria-label="Поиск профилей">
+        <button class="btn" id="filters-toggle" type="button">Фильтры <span id="filters-count" style="color:var(--muted)">· 0</span></button>
+        <div class="count" id="profile-count">4 профиля</div>
+      </div>
+      <div class="filter-panel" id="filters-panel" hidden>
+        <div class="filter-row" data-group="type"><span class="filter-label">Тип</span><div class="chips"></div></div>
+        <div class="filter-row" data-group="method"><span class="filter-label">Способ</span><div class="chips"></div></div>
+        <div class="filter-row" data-group="lang"><span class="filter-label">Язык</span><div class="chips"></div></div>
+        <div class="filter-row" data-group="theme"><span class="filter-label">Тематика</span><div class="chips"></div></div>
+      </div>
+      <div class="list" id="profile-list"></div>
+    </div>
+
+    <div id="detail" class="hidden">
+      <button class="back" id="back" type="button">← Все профили</button>
+      <div class="detail-head">
+        <div>
+          <div class="profile-num" id="d-num"></div>
+          <div class="title-row"><h2 id="d-title"></h2><span class="type-tag" id="d-type"></span></div>
+        </div>
+        <div class="card-stock"><span class="spec-label">Готово</span><span class="stock" id="d-stock"></span></div>
+      </div>
+      <div class="tabs" id="d-tabs">
+        <button class="active" data-tab="overview" type="button">Обзор</button>
+        <button data-tab="prompts" type="button">Промпты</button>
+        <button data-tab="pipeline" type="button">Пайплайн и проверки</button>
+      </div>
+      <div class="pane" id="pane-overview"></div>
+      <div class="pane hidden" id="pane-prompts"></div>
+      <div class="pane hidden" id="pane-pipeline"></div>
+    </div>
+  </section>
+
+  <section id="view-delivery" class="hidden">
+    <div class="delivery">
+      <div class="strip"></div>
+      <div class="panel">
+        <h3>Собрать архив</h3>
+        <div class="form-row"><label>Источник</label><div class="control"><div class="segmented" id="source-segmented"><button class="active" data-source="general" type="button">Общетематичные</button><button data-source="profile" type="button">Профиль</button></div></div></div>
+        <div class="form-row"><label for="delivery-lang">Язык</label><div class="control"><select id="delivery-lang"></select></div></div>
+        <div class="form-row"><label for="delivery-profile">Профиль</label><div class="control"><select id="delivery-profile" disabled></select></div></div>
+        <div class="form-row"><label for="delivery-count">Сколько файлов</label><div class="control"><input id="delivery-count" type="number" value="1" min="1" max="100"><span class="sub">не больше 100 за раз</span></div></div>
+        <div class="submit-row"><button class="btn primary" id="build-zip" type="button">Собрать ZIP</button></div>
+      </div>
+      <div class="panel">
+        <h3>Готовые архивы <span style="float:right;font-weight:400;color:var(--muted)"></span></h3>
+        <div class="sub" style="margin:-4px 0 10px"></div>
+        <div class="table-wrap">
+          <table class="table">
+            <colgroup><col style="width:28%"><col style="width:12%"><col style="width:10%"><col style="width:15%"><col style="width:21%"><col style="width:14%"></colgroup>
+            <thead><tr><th>Источник</th><th>Тип</th><th>Размер</th><th>Создан</th><th>Удаление</th><th></th></tr></thead>
+            <tbody id="archive-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-settings" class="hidden">
+    <div class="set-note">Только чтение. Значения собраны из <code style="font-family:var(--mono);font-size:11px">config.yaml</code>, env и настроек шагов в БД. Изменения — через агента или API.</div>
+
+    <details class="set-group" open>
+      <summary>Производство <span class="sum-src"></span></summary>
+      <div class="set-list">
+      </div>
+    </details>
+
+    <details class="set-group" open>
+      <summary>Выдача и доступ <span class="sum-src"></span></summary>
+      <div class="set-list">
+      </div>
+    </details>
+
+    <details class="set-group" open>
+      <summary>Генератор и QA <span class="sum-src"></span></summary>
+      <div class="set-list">
+      </div>
+    </details>
+
+    <details class="set-group" open>
+      <summary>Шаги и предохранитель <span class="sum-src"></span></summary>
+      <div class="set-list">
+      </div>
+    </details>
+
+    <details class="set-group">
+      <summary>Расписания Prefect <span class="sum-src"></span></summary>
+      <div class="set-list">
+      </div>
+    </details>
+
+    <details class="set-group">
+      <summary>Секреты и LLM <span class="sum-src"></span></summary>
+      <div class="set-list">
+      </div>
+    </details>
+  </section>
+
+  <div class="toast" id="toast"></div>
+</div>
 </body>
 </html>

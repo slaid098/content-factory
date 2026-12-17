@@ -63,6 +63,11 @@ def test_defaults_are_safe_and_do_not_create_files(
     assert result.generator["target"] == 20
     assert result.generator["refill_at"] == 2
     assert result.languages["ru"] == {"enabled": True, "stock_target": 150}
+    groups = {group.key: group for group in result.groups}
+    production_rows = {row.key: row for row in groups["production"].rows}
+    assert (
+        production_rows["languages.ru.stock_target"].description == "Цель стока для русского языка"
+    )
     assert result.delivery["max_count"] == 100
     assert result.delivery["retention_hours"] == 24
     assert result.delivery_retention_hours == 24
@@ -179,7 +184,6 @@ def test_environment_overrides_are_read_and_secrets_never_returned(
     ):
         assert secret not in payload
     for forbidden_key in (
-        "OPENAI_API_KEY",
         "VAST_API_TOKEN",
         "TELEGRAM_BOT_TOKEN",
         "TELEGRAM_CHAT_ID",
@@ -188,6 +192,10 @@ def test_environment_overrides_are_read_and_secrets_never_returned(
     ):
         assert forbidden_key not in result.env
         assert forbidden_key not in payload
+    groups = {group.key: group for group in result.groups}
+    secrets_rows = {row.key: row.value for row in groups["secrets_llm"].rows}
+    assert secrets_rows["OPENAI_API_KEY"] == "скрыт"
+    assert secrets_rows["OPENAI_BASE_URL"] == "https://ollama.com/v1"
 
 
 def test_database_languages_steps_and_canonical_profile_ids_are_exposed(

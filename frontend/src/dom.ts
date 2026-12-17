@@ -30,18 +30,10 @@ export function byId<T extends HTMLElement = HTMLElement>(id: string): T {
 }
 
 /**
- * Show or hide one element without touching its content.
+ * Toggle the mockup ``hidden`` class.
  */
-export function toggle(node: HTMLElement, visible: boolean): void {
-  node.hidden = !visible;
-}
-
-/**
- * Show a text message, or hide the node when the text is empty.
- */
-export function setMessage(node: HTMLElement, text: string): void {
-  node.textContent = text;
-  node.hidden = !text;
+export function setHidden(node: HTMLElement, hidden: boolean): void {
+  node.classList.toggle("hidden", hidden);
 }
 
 /**
@@ -49,4 +41,11 @@ export function setMessage(node: HTMLElement, text: string): void {
  */
 export function setText(node: HTMLElement, text: string): void {
   node.textContent = text;
+}
+
+/**
+ * Parse a two-digit display number used by prompt cards.
+ */
+export function pad2(value: number): string {
+  return String(value).padStart(2, "0");
 }

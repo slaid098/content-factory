@@ -57,7 +57,6 @@ def test_profile_text_roles_load_from_database_without_changing_files(tmp_path: 
         directory,
         {
             "text": [{"id": "legacy_file", "body": "Текст из prompts.yaml."}],
-            "qa": {"id": "judge", "title": "Судья", "body": "РУБРИКА ИЗ prompts.yaml"},
         },
     )
     profile_id = profile_db_id(tmp_path, "psychology/profile_9")
@@ -110,13 +109,33 @@ def test_profile_text_roles_load_from_database_without_changing_files(tmp_path: 
     assert result.photo.text == "Голос из базы: спокойный и живой.\n"
 
 
-def test_missing_jade_row_leaves_qa_role_empty_without_file_fallback(tmp_path: Path) -> None:
+def test_explicit_library_qa_card_is_served_without_database_rows(tmp_path: Path) -> None:
     directory = make_profile(tmp_path / PROFILES_DIR, "dating/profile_2")
     (directory / "jade_rubric.txt").write_text("ФАЙЛОВАЯ РУБРИКА", encoding="utf-8")
     _write_library(
         directory,
         {"qa": {"id": "judge", "title": "Судья", "body": "РУБРИКА ИЗ БИБЛИОТЕКИ"}},
     )
+
+    result = read_profile_prompts(tmp_path, "dating/profile_2")
+
+    qa = result.roles["qa"]
+    assert qa.count == 1
+    assert [card.id for card in qa.cards] == ["judge"]
+    assert qa.cards[0].title == "Судья"
+    assert qa.cards[0].body == "РУБРИКА ИЗ БИБЛИОТЕКИ"
+    assert qa.rotation == "fixed"
+    assert qa.next == "judge"
+    assert qa.message is None
+    assert result.checks == ()
+    assert result.topics == ()
+    assert result.roles["text"].count == 0
+    assert result.photo is None
+
+
+def test_missing_jade_row_leaves_qa_role_empty_without_file_fallback(tmp_path: Path) -> None:
+    directory = make_profile(tmp_path / PROFILES_DIR, "dating/profile_2")
+    (directory / "jade_rubric.txt").write_text("ФАЙЛОВАЯ РУБРИКА", encoding="utf-8")
 
     result = read_profile_prompts(tmp_path, "dating/profile_2")
 
