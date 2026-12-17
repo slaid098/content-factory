@@ -155,7 +155,7 @@ def create_profile(data_dir: Path, request: ProfileCreateRequest) -> ProfileInfo
     data = _profile_data(request, profile_id)
     _validate_font_names(request, profile_id)
     _validate_prompts(request)
-    _validate_document(data, profile_id)
+    _validate_document(data, profile_id, final_dir)
     staging_root = _staging_root(profiles_root)
     try:
         staging_profile = staging_root / category / name
@@ -314,7 +314,11 @@ def _delivery_data(delivery: ProfileCreateDelivery) -> dict[str, Any]:
     return data
 
 
-def _validate_document(data: Mapping[str, Any], profile_id: str) -> None:
+def _validate_document(
+    data: Mapping[str, Any],
+    profile_id: str,
+    directory: Path | None = None,
+) -> None:
     """Validate the in-memory profile before any file is written.
 
     Raises:
@@ -323,7 +327,7 @@ def _validate_document(data: Mapping[str, Any], profile_id: str) -> None:
     """
     try:
         read_profile_identity(data, profile_id)
-        production.read_recipe(data, profile_id)
+        production.read_recipe(data, profile_id, directory=directory)
         read_profile_content_id(data, profile_id)
         read_profile_delivery(data, profile_id)
         read_profile_title(data, profile_id)

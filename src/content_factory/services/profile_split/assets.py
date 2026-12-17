@@ -150,7 +150,7 @@ def _validate_active(
         identity = read_profile_identity(data, profile_id)
         read_profile_theme(data, profile_id)
         read_profile_language(data, profile_id)
-        read_recipe(data, profile_id)
+        read_recipe(data, profile_id, directory=directory)
         read_profile_positive_int(data, "width", profile_id)
         read_profile_positive_int(data, "height", profile_id)
     except ProfileError as ex:
@@ -175,7 +175,7 @@ def _validate_uniq(
         read_profile_engine_profile(data, profile_id)
         read_profile_language(data, profile_id)
         read_profile_theme(data, profile_id)
-        read_recipe(data, profile_id)
+        read_recipe(data, profile_id, directory=directory)
     except ProfileError as ex:
         blockers.append(f"uniq-профиль {profile_id} не станет валидным: {ex}")
         return False
@@ -187,6 +187,7 @@ def _validate_uniq(
 def _validate_split(
     data: dict[str, Any],
     profile_id: str,
+    directory: Path,
     blockers: list[str],
 ) -> bool:
     """Validate a posts profile before apply."""
@@ -194,7 +195,7 @@ def _validate_split(
         read_profile_identity(data, profile_id)
         read_profile_theme(data, profile_id)
         read_profile_language(data, profile_id)
-        read_recipe(data, profile_id)
+        read_recipe(data, profile_id, directory=directory)
         read_profile_positive_int(data, "width", profile_id)
         read_profile_positive_int(data, "height", profile_id)
     except ProfileError as ex:

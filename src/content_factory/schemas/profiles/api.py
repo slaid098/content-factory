@@ -336,6 +336,7 @@ class ProfileCheckPrompt(BaseModel):
     questions: dict[str, str] = Field(default_factory=dict)
     rubric: str | None = None
     criteria: tuple[str, ...] = ()
+    criteria_link: str | None = None
     criteria_prompts: dict[str, str] = Field(default_factory=dict)
     floors: dict[str, int] = Field(default_factory=dict)
     pass_score: int | None = None

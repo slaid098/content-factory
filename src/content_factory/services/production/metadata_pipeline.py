@@ -413,6 +413,7 @@ def _check_prompt_links(check: Any) -> list[str]:
     for field, has_value, link in (
         ("prompt", bool(check.prompt), check.prompt_link),
         ("questions", bool(check.questions), check.questions_link),
+        ("criteria", bool(check.criteria or check.criteria_prompts), check.criteria_link),
         ("rubric", bool(check.rubric), check.rubric_link),
     ):
         if has_value and not link:
@@ -460,6 +461,7 @@ def _profile_check_descriptor(check: Any) -> dict[str, Any]:
         "questions": dict(check.questions),
         "question_ids": list(check.questions),
         "criteria": list(check.criteria),
+        "criteria_link": check.criteria_link,
         "floors": dict(check.floors),
         "pass_score": check.pass_score,
         "frames": check.param_frames,

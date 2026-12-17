@@ -189,3 +189,5 @@ def test_prompt_view_exposes_check_prompts_without_changing_legacy_roles(tmp_pat
     assert by_id["clef_profile"].thresholds == {"glitch": 0.4}
     assert by_id["judge_profile"].rubric == "Оцени качество копии."
     assert by_id["judge_profile"].criteria == ("clarity",)
+    assert by_id["judge_profile"].criteria_link == "profile.yaml#checks.judge_profile.criteria"
+    assert "profile.yaml#checks.judge_profile.criteria" in by_id["judge_profile"].prompt_links

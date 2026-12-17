@@ -68,6 +68,7 @@ class ProfileCheck:
     rubric: str | None = None
     rubric_link: str | None = None
     criteria: tuple[str, ...] = ()
+    criteria_link: str | None = None
     criteria_prompts: Mapping[str, str] = field(default_factory=dict)
     floors: Mapping[str, int] = field(default_factory=dict)
     pass_score: int | None = None
@@ -107,6 +108,10 @@ class ProfileCheck:
             links.append(self.prompt_link)
         if self.questions_link:
             links.append(self.questions_link)
+        if self.criteria_link:
+            links.append(self.criteria_link)
+        elif self.criteria or self.criteria_prompts:
+            links.append(f"profile.yaml#checks.{self.id}.criteria")
         if self.rubric_link:
             links.append(self.rubric_link)
         return tuple(links)

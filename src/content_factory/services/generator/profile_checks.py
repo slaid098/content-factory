@@ -54,6 +54,7 @@ from content_factory.services.generator.texts import TextClient, load_overlay
 
 _CHECK_STAGES = frozenset(EXECUTABLE_CHECK_STAGES)
 _DEFAULT_VISION_TIMEOUT = 120.0
+_DEFAULT_TEXT_TIMEOUT = 120.0
 _DEFAULT_VISION_MODEL = "deepseek-v4.1-flash"
 _PASSED = "passed"
 _FAILED = "failed"
@@ -393,38 +394,30 @@ def _run_llm(
     vision_client: httpx.Client | None,
     text_client: TextClient | None,
 ) -> None:
-    """Judge a video copy by frames or a text artifact by the text model."""
-    artifact = str(check.params.get("artifact", "video"))
+    """Judge a text/card artifact by the text model or an explicit video by frames."""
+    artifact = str(check.params.get("artifact") or "card")
     verdict_settings = _jade_settings(check, settings)
     rubric = check.rubric or _default_rubric(check)
     if artifact in {"text", "card"}:
         text = _artifact_text(context)
-        if text:
-            rules = str(check.params.get("rules") or "")
-            judge = text_client or TextClient(
-                settings,
-                model=verdict_settings.model,
-                temperature=0.0,
-            )
-            verdict = jade_service.judge_text(
-                rules,
-                text,
-                judge,
-                verdict_settings,
-                rubric=rubric,
-            )
-        elif not context.output_path.is_file():
+        if not text:
             raise _QualityFailure("у копии нет текстового артефакта для LLM-проверки")
-        else:
-            verdict = _vision_verdict(
-                check,
-                context,
-                settings,
-                verdict_settings=verdict_settings,
-                rubric=rubric,
-                client=vision_client,
-            )
-    else:
+        rules = str(check.params.get("rules") or "")
+        judge = text_client or TextClient(
+            settings,
+            model=verdict_settings.model,
+            temperature=0.0,
+            timeout=check.param_timeout or _DEFAULT_TEXT_TIMEOUT,
+        )
+        verdict = jade_service.judge_text(
+            rules,
+            text,
+            judge,
+            verdict_settings,
+            rubric=rubric,
+        )
+    elif artifact == "video":
+        _require_vision_copy(context)
         verdict = _vision_verdict(
             check,
             context,
@@ -433,12 +426,26 @@ def _run_llm(
             rubric=rubric,
             client=vision_client,
         )
+    else:
+        raise _PermanentFailure(f"неизвестный артефакт LLM-проверки {artifact!r}")
     if not verdict.passed:
         reasons = "; ".join(
             f"{name} {verdict.scores.get(name, 0)}/10" for name in verdict.failed if name != "total"
         )
         detail = f"{verdict.summary()} ({reasons})" if reasons else verdict.summary()
         raise _QualityFailure(detail)
+
+
+def _require_vision_copy(context: CheckContext) -> None:
+    """Allow frame judging only for a uniq copy that has no text step."""
+    method = getattr(context.profile, "method", None)
+    value = getattr(method, "value", method)
+    if value != "uniqueization":
+        raise _QualityFailure("vision-проверка допустима только для uniq-копии")
+    pipeline = getattr(context.profile, "pipeline", ()) or ()
+    stages = {getattr(block, "value", block) for block in pipeline}
+    if "text" in stages:
+        raise _QualityFailure("у uniq-профиля с text-шагом LLM-проверка судит карточку, а не кадры")
 
 
 def _artifact_text(context: CheckContext) -> str:

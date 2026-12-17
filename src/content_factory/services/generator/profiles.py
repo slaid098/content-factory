@@ -245,7 +245,7 @@ def load_profile(name: str, root: Path) -> _Profile:
     recipe = production.read_recipe(data, name, directory=directory)
     generation = identity.method is ProductionMethod.GENERATION
     producers = {layer.producer for layer in recipe.layers}
-    _require_method_fields(name, data, identity, generation)
+    _require_method_fields(name, data, identity, generation, directory)
     if generation:
         missing = [key for key in _REQUIRED_KEYS if key not in data]
         if missing:
@@ -377,6 +377,7 @@ def _require_method_fields(
     data: Mapping[str, Any],
     identity: ProfileIdentity,
     generation: bool,
+    directory: Path,
 ) -> None:
     """Require the fields the declared producers need and forbid a mismatch.
 
@@ -386,7 +387,8 @@ def _require_method_fields(
     """
     if generation:
         return
-    producers = {layer.producer for layer in production.read_recipe(data, name).layers}
+    recipe = production.read_recipe(data, name, directory=directory)
+    producers = {layer.producer for layer in recipe.layers}
     if production.SCRIPT_PRODUCER in producers:
         missing = [key for key in ("width", "height", "frames", "fps") if key not in data]
         if missing:

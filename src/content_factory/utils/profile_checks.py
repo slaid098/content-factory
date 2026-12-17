@@ -18,7 +18,6 @@ from content_factory.schemas.profiles.checks import (
     CHECK_KINDS,
     CHECK_STAGES,
     DETERMINISTIC_IDS,
-    EXECUTABLE_CHECK_STAGES,
     MANDATORY_DETERMINISTIC_IDS,
     ProfileCheck,
 )
@@ -173,11 +172,6 @@ def _read_check_header(
             f"неизвестный этап проверки {check_id} в профиле {label}; допустимы {allowed}"
         )
     stage = stage.strip()
-    if stage not in EXECUTABLE_CHECK_STAGES:
-        allowed = ", ".join(EXECUTABLE_CHECK_STAGES)
-        raise ProfileError(
-            f"этап проверки {check_id} в профиле {label} не исполняется: допустимы {allowed}"
-        )
     enabled = item.get("enabled", True)
     if not isinstance(enabled, bool):
         raise ProfileError(
@@ -214,8 +208,12 @@ def _read_check_fields(
     prompt, prompt_link, _ = _check_text(item.get("prompt"), check_id, label, "prompt", directory)
     rubric, rubric_link, _ = _check_text(item.get("rubric"), check_id, label, "rubric", directory)
     questions, questions_link = _check_questions(item.get("questions"), check_id, label, directory)
-    _validate_threshold_questions(kind, check_id, thresholds, questions, label)
-    criteria, criteria_prompts = _check_criteria(item.get("criteria"), check_id, label, directory)
+    unresolved_questions = directory is None and bool(questions_link) and not questions
+    if not unresolved_questions:
+        _validate_threshold_questions(kind, check_id, thresholds, questions, label)
+    criteria, criteria_prompts, criteria_link = _check_criteria(
+        item.get("criteria"), check_id, label, directory
+    )
     floors = _check_floors(item.get("floors"), check_id, label, params)
     pass_score = _check_pass_score(item.get("pass_score"), check_id, label, params)
     model = _check_model(item.get("model", params.get("model")), check_id, label)
@@ -226,8 +224,9 @@ def _read_check_fields(
         check_id,
         label,
     )
+    unresolved_criteria = directory is None and bool(criteria_link) and not criteria
     effective_criteria = criteria or (CRITERIA if kind == "llm" else ())
-    if ceilings := sorted(set(floors) - set(effective_criteria)):
+    if not unresolved_criteria and (ceilings := sorted(set(floors) - set(effective_criteria))):
         raise ProfileError(
             f"проверка {check_id} в профиле {label}: floors заданы для неизвестных критериев "
             f"{', '.join(ceilings)}"
@@ -241,6 +240,7 @@ def _read_check_fields(
         "rubric": rubric,
         "rubric_link": rubric_link,
         "criteria": criteria,
+        "criteria_link": criteria_link,
         "criteria_prompts": criteria_prompts,
         "floors": floors,
         "pass_score": pass_score,
@@ -553,6 +553,8 @@ def _check_questions(
     if isinstance(value, str):
         text, link, from_file = _check_text(value, check_id, label, "questions", directory)
         if from_file:
+            if directory is None:
+                return {}, link
             try:
                 raw = yaml.safe_load(text or "")
             except yaml.YAMLError as ex:
@@ -594,13 +596,17 @@ def _check_criteria(
     check_id: str,
     label: str,
     directory: Path | None,
-) -> tuple[tuple[str, ...], Mapping[str, str]]:
-    """Resolve the criteria names and optional descriptions of an LLM check."""
+) -> tuple[tuple[str, ...], Mapping[str, str], str | None]:
+    """Resolve the criteria names, descriptions and source link of an LLM check."""
     if value is None:
-        return (), {}
-    raw = (
-        _criteria_from_text(value, check_id, label, directory) if isinstance(value, str) else value
-    )
+        return (), {}, None
+    link: str | None = f"profile.yaml#checks.{check_id}.criteria"
+    if isinstance(value, str):
+        raw, link = _criteria_from_text(value, check_id, label, directory)
+        if raw is None:
+            return (), {}, link
+    else:
+        raw = value
     prompts: dict[str, str] = {}
     names: list[str] = []
     if isinstance(raw, Mapping):
@@ -633,7 +639,7 @@ def _check_criteria(
         raise ProfileError(f"проверка {check_id} в профиле {label}: criteria пуст")
     if len(names) != len(set(names)):
         raise ProfileError(f"проверка {check_id} в профиле {label}: повтор критерия")
-    return tuple(names), prompts
+    return tuple(names), prompts, link
 
 
 def _criteria_from_text(
@@ -641,12 +647,14 @@ def _criteria_from_text(
     check_id: str,
     label: str,
     directory: Path | None,
-) -> object:
+) -> tuple[object, str | None]:
     """Load criteria from a relative file or parse inline names and prompts."""
-    text, _, from_file = _check_text(value, check_id, label, "criteria", directory)
+    text, link, from_file = _check_text(value, check_id, label, "criteria", directory)
     if from_file:
+        if directory is None:
+            return None, link
         try:
-            return yaml.safe_load(text or "")
+            return yaml.safe_load(text or ""), link
         except yaml.YAMLError as ex:
             raise ProfileError(
                 f"проверка {check_id} в профиле {label}: битые criteria: {ex}"
@@ -659,7 +667,7 @@ def _criteria_from_text(
         if not clean:
             continue
         parsed[clean] = description.strip() if sep else ""
-    return parsed
+    return parsed, link
 
 
 def _check_floors(

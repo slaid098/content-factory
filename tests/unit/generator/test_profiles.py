@@ -12,6 +12,7 @@ from tests.unit.generator.helpers import (
     fixture_profile,
     make_profile,
     make_programmatic_profile,
+    make_uniq_profile,
 )
 
 from content_factory.exceptions.generator import ProfileError
@@ -27,11 +28,13 @@ from content_factory.services.generator.profiles import (
     _profile_name,
     build_prompt,
     load_profile,
+    load_uniq_profile,
     parse_names,
     profile_dir,
     prompt_template,
     text_prompt,
 )
+from content_factory.services.production.recipe import read_recipe
 
 _DELETE = object()
 
@@ -1058,6 +1061,8 @@ def test_profile_check_inline_texts_with_slashes_stay_inline(tmp_path: Path) -> 
     assert check.questions_link == "profile.yaml#checks.llm_inline.questions"
     assert dict(check.questions) == {"blur": "да/нет"}
     assert check.criteria == ("clarity",)
+    assert check.criteria_link == "profile.yaml#checks.llm_inline.criteria"
+    assert check.criteria_link in check.prompt_links
     assert dict(check.criteria_prompts) == {"clarity": "да/нет"}
 
 
@@ -1093,8 +1098,6 @@ def test_profile_check_existing_path_without_suffix_is_still_a_file(tmp_path: Pa
         ("bad", "списком"),
         ([{"id": "a", "kind": "unknown", "stage": "qc"}], "kind"),
         ([{"id": "a", "kind": "clef", "stage": "unknown"}], "этап"),
-        ([{"id": "a", "kind": "clef", "stage": "text"}], "не исполняется"),
-        ([{"id": "a", "kind": "llm", "stage": "assembly"}], "не исполняется"),
         ([{"id": "bad id", "kind": "clef", "stage": "qc"}], "id"),
         ([{"id": "a", "kind": "clef", "stage": "qc", "params": {"seed": 1}}], "движка"),
         ([{"id": "a", "kind": "clef", "stage": "qc", "thresholds": {"q": 1.5}}], "0..1"),
@@ -1266,6 +1269,109 @@ def test_invalid_profile_checks_fail_before_rent(
 
     with pytest.raises(ProfileError, match=message):
         load_profile("dating/profile_2", tmp_path / "profiles")
+
+
+def test_profile_check_accepts_known_non_qc_stage(tmp_path: Path) -> None:
+    from content_factory.services.generator import profile_checks
+
+    root = tmp_path / "profiles"
+    make_profile(
+        root,
+        extra={
+            "checks": [
+                {
+                    "id": "text_judge",
+                    "kind": "llm",
+                    "stage": "text",
+                    "criteria": ("clarity",),
+                },
+                {
+                    "id": "mp4",
+                    "kind": "deterministic",
+                    "stage": "assembly",
+                    "params": {"expected_seconds": 5.0},
+                },
+            ]
+        },
+    )
+
+    profile = load_profile("dating/profile_2", root)
+
+    by_id = {check.id: check for check in profile.checks}
+    assert by_id["text_judge"].stage == "text"
+    assert by_id["mp4"].stage == "assembly"
+    assert profile_checks.selected_checks(profile.checks, stages=frozenset({"qc", "uniq"})) == ()
+
+
+@pytest.mark.parametrize(
+    ("profile_kind", "method", "pipeline", "production"),
+    [
+        (
+            "programmatic",
+            "programmatic",
+            ["generation", "assembly"],
+            [{"producer": "script", "type": "video", "qa": ["mp4"]}],
+        ),
+        (
+            "uniq",
+            "uniqueization",
+            ["uniq", "qc", "assembly"],
+            None,
+        ),
+    ],
+)
+def test_profile_check_relative_question_and_criteria_files_load_without_directory(
+    tmp_path: Path,
+    profile_kind: str,
+    method: str,
+    pipeline: list[str],
+    production: list[dict[str, Any]] | None,
+) -> None:
+    root = tmp_path / "profiles"
+    checks = [
+        {
+            "id": "clef_file",
+            "kind": "clef",
+            "stage": "qc",
+            "questions": "questions.yaml",
+            "thresholds": {"glitch": 0.4},
+        },
+        {
+            "id": "judge_file",
+            "kind": "llm",
+            "stage": "qc",
+            "criteria": "criteria.yaml",
+            "floors": {"clarity": 7},
+        },
+    ]
+    if profile_kind == "uniq":
+        directory = make_uniq_profile(root, "uniq/shorts_ru", checks=checks)
+        name = "uniq/shorts_ru"
+    else:
+        directory = make_programmatic_profile(
+            root,
+            "script/shorts_ru",
+            checks=checks,
+            pipeline=pipeline,
+            production=production,
+        )
+        name = "script/shorts_ru"
+    (directory / "questions.yaml").write_text("glitch: видны артефакты\n", encoding="utf-8")
+    (directory / "criteria.yaml").write_text("clarity: текст читается\n", encoding="utf-8")
+    data = yaml.safe_load((directory / "profile.yaml").read_text(encoding="utf-8"))
+    read_recipe(data, name)
+    read_recipe(data, name, directory=directory)
+
+    profile = load_uniq_profile(name, root) if profile_kind == "uniq" else load_profile(name, root)
+    by_id = {check.id: check for check in profile.checks}
+    assert dict(by_id["clef_file"].questions) == {"glitch": "видны артефакты"}
+    assert by_id["clef_file"].questions_link == "questions.yaml"
+    assert by_id["judge_file"].criteria == ("clarity",)
+    assert by_id["judge_file"].criteria_link == "criteria.yaml"
+    assert "criteria.yaml" in by_id["judge_file"].prompt_links
+    assert method == profile.method.value and tuple(pipeline) == tuple(
+        block.value for block in profile.pipeline
+    )
 
 
 def test_profile_check_declared_accepts_registered_recipe_names(tmp_path: Path) -> None:

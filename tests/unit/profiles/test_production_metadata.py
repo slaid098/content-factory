@@ -503,6 +503,7 @@ def test_profile_detail_exposes_selected_declarative_checks_with_full_texts(
     assert judge.floors == {"clarity": 8} and judge.pass_score == 85
     assert judge.temperature == 0
     assert judge.model == "judge-x"
+    assert "profile.yaml#checks.judge_profile.criteria" in judge.prompt_links
 
 
 def test_profile_detail_keeps_prompt_only_llm_check_out_of_rubric(tmp_path: Path) -> None:

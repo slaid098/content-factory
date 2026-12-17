@@ -479,6 +479,22 @@ def _check_context(tmp_path: Path):
     )
 
 
+def _vision_context(tmp_path: Path, *, with_text: bool = False):
+    from types import SimpleNamespace
+
+    from content_factory.schemas.profiles.registry import PipelineBlock, ProductionMethod
+
+    pipeline = (
+        (PipelineBlock.UNIQ, PipelineBlock.QC, PipelineBlock.TEXT, PipelineBlock.ASSEMBLY)
+        if with_text
+        else (PipelineBlock.UNIQ, PipelineBlock.QC, PipelineBlock.ASSEMBLY)
+    )
+    return replace(
+        _check_context(tmp_path),
+        profile=SimpleNamespace(method=ProductionMethod.UNIQUEIZATION, pipeline=pipeline),
+    )
+
+
 def test_profile_clef_adapter_uses_profile_questions_thresholds_and_model(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -797,32 +813,19 @@ def test_profile_deterministic_errors_are_permanent(tmp_path: Path, monkeypatch)
         assert str(error) in (run.reason or "")
 
 
-def test_profile_llm_text_check_uses_video_when_card_is_absent(tmp_path: Path, monkeypatch) -> None:
+def test_profile_llm_text_check_fails_closed_when_card_is_missing(
+    tmp_path: Path, monkeypatch
+) -> None:
     from content_factory.schemas.profiles.checks import ProfileCheck
     from content_factory.services.generator import profile_checks
 
     (tmp_path / "copy.mp4").write_bytes(b"video")
-    monkeypatch.setattr(
-        media,
-        "probe",
-        lambda path, *, timeout=20.0: media._MediaInfo(
-            path=path,
-            duration=4.0,
-            width=512,
-            height=896,
-            has_video=True,
-            has_audio=False,
-            size=20_000,
-        ),
-    )
-    monkeypatch.setattr(media, "frame_png", lambda path, seconds, *, timeout=20.0: b"png")
-    answer = json.dumps({"scores": {"clarity": 9}, "reasons": {"clarity": "ясно"}})
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200, json={"choices": [{"message": {"content": answer}}]}, request=request
-        )
+    def no_vision(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("vision не должен вызываться для card-проверки")
 
+    monkeypatch.setattr(media, "probe", no_vision)
+    monkeypatch.setattr(media, "frame_png", no_vision)
     check = ProfileCheck(
         id="text_qc",
         kind="llm",
@@ -832,12 +835,47 @@ def test_profile_llm_text_check_uses_video_when_card_is_absent(tmp_path: Path, m
         pass_score=70,
         params={"artifact": "card", "rules": "ПРАВИЛА ПРОФИЛЯ"},
     )
-    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
-        run = profile_checks.run_profile_checks(
-            [check], _check_context(tmp_path), settings=_settings(), vision_client=http
-        )
+
+    run = profile_checks.run_profile_checks([check], _check_context(tmp_path), settings=_settings())
+
+    assert run.passed is False and run.transient is False and run.permanent is False
+    assert "текстов" in (run.reason or "")
+
+
+def test_profile_llm_text_check_passes_profile_timeout_to_text_client(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from content_factory.schemas.profiles.checks import ProfileCheck
+    from content_factory.services.generator import profile_checks
+
+    captured: dict[str, Any] = {}
+    answer = json.dumps({"scores": {"clarity": 9}, "reasons": {"clarity": "ясно"}})
+
+    class _FakeClient:
+        def __init__(self, settings: GeneratorSettings, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+        def write(self, system_prompt: str, user_prompt: str = "") -> str:
+            return answer
+
+    monkeypatch.setattr(profile_checks, "TextClient", _FakeClient)
+    context = replace(_check_context(tmp_path), artifact_text="Текст карточки")
+    check = ProfileCheck(
+        id="text_qc",
+        kind="llm",
+        enabled=True,
+        stage="qc",
+        criteria=("clarity",),
+        pass_score=70,
+        timeout_seconds=17.5,
+        params={"artifact": "text"},
+    )
+
+    run = profile_checks.run_profile_checks([check], context, settings=_settings())
 
     assert run.passed is True
+    assert captured["timeout"] == pytest.approx(17.5)
+    assert captured["temperature"] == 0.0
 
 
 def test_profile_clef_adapter_fails_closed_on_client_error(tmp_path: Path, monkeypatch) -> None:
@@ -928,11 +966,12 @@ def test_profile_vision_adapter_sends_frames_and_parses_custom_verdict(
         model="vision-model",
         frames=2,
         timeout_seconds=30,
+        params={"artifact": "video"},
     )
     with httpx.Client(transport=httpx.MockTransport(handler)) as http:
         run = profile_checks.run_profile_checks(
             [check],
-            _check_context(tmp_path),
+            _vision_context(tmp_path),
             settings=_settings(),
             vision_client=http,
         )
@@ -979,6 +1018,7 @@ def test_profile_vision_adapter_rejects_bad_verdict_and_http_errors(
         pass_score=70,
         model="vision-model",
         frames=1,
+        params={"artifact": "video"},
     )
     low = json.dumps({"scores": {"clarity": 2}, "reasons": {"clarity": "плохо"}})
 
@@ -989,7 +1029,7 @@ def test_profile_vision_adapter_rejects_bad_verdict_and_http_errors(
 
     with httpx.Client(transport=httpx.MockTransport(fail_quality)) as http:
         run = profile_checks.run_profile_checks(
-            [check], _check_context(tmp_path), settings=_settings(), vision_client=http
+            [check], _vision_context(tmp_path), settings=_settings(), vision_client=http
         )
 
     assert run.passed is False and run.transient is False and run.permanent is False
@@ -999,11 +1039,41 @@ def test_profile_vision_adapter_rejects_bad_verdict_and_http_errors(
 
     with httpx.Client(transport=httpx.MockTransport(no_vision)) as http:
         run = profile_checks.run_profile_checks(
-            [check], _check_context(tmp_path), settings=_settings(), vision_client=http
+            [check], _vision_context(tmp_path), settings=_settings(), vision_client=http
         )
 
     assert run.passed is False and run.transient is True
     assert all(result.status == "error" for result in run.results)
+
+
+def test_profile_llm_video_check_rejected_for_profile_with_text_step(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from content_factory.schemas.profiles.checks import ProfileCheck
+    from content_factory.services.generator import profile_checks
+
+    (tmp_path / "copy.mp4").write_bytes(b"video")
+
+    def no_probe(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("кадры не должны извлекаться при наличии text-шага")
+
+    monkeypatch.setattr(media, "probe", no_probe)
+    check = ProfileCheck(
+        id="vision_qc",
+        kind="llm",
+        enabled=True,
+        stage="qc",
+        criteria=("clarity",),
+        pass_score=70,
+        params={"artifact": "video"},
+    )
+
+    run = profile_checks.run_profile_checks(
+        [check], _vision_context(tmp_path, with_text=True), settings=_settings()
+    )
+
+    assert run.passed is False and run.transient is False and run.permanent is False
+    assert "text" in (run.reason or "")
 
 
 def test_profile_check_combinations_run_in_declaration_order(tmp_path: Path, monkeypatch) -> None:

@@ -220,6 +220,7 @@ def _check_prompts(profile: _PromptProfile) -> tuple[ProfileCheckPrompt, ...]:
             questions=dict(check.questions),
             rubric=check.rubric,
             criteria=tuple(check.criteria),
+            criteria_link=check.criteria_link,
             criteria_prompts=dict(check.criteria_prompts),
             floors=dict(check.floors),
             pass_score=check.pass_score,

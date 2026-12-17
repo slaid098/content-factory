@@ -900,12 +900,15 @@ def test_uniqueization_detail_and_prompts_expose_profile_checks_without_secrets(
     assert judge["criteria"] == ["clarity", "branding"]
     assert judge["floors"] == {"clarity": 7}
     assert judge["model"] == "judge-x"
+    assert "profile.yaml#checks.judge_profile.criteria" in judge["prompt_links"]
     assert any("clef_profile" in link for link in qc["prompts"])
     prompt_body = prompts.json()
     assert set(prompt_body["roles"]) == {"text", "video", "image", "qa"}
     checks = {check["id"]: check for check in prompt_body["checks"]}
     assert checks["clef_profile"]["questions"] == {"glitch": "видны артефакты кадра"}
     assert checks["judge_profile"]["rubric"] == "ПОЛНЫЙ ТЕКСТ РУБРИКИ"
+    assert checks["judge_profile"]["criteria_link"] == "profile.yaml#checks.judge_profile.criteria"
+    assert "profile.yaml#checks.judge_profile.criteria" in checks["judge_profile"]["prompt_links"]
     assert "sk-super-secret-key" not in json.dumps(body)
     assert "sk-super-secret-key" not in json.dumps(prompt_body)
 
@@ -992,7 +995,7 @@ def test_create_profile_accepts_checks_and_rejects_engine_keys_in_checks(
         {
             "id": "clef_profile",
             "kind": "clef",
-            "stage": "text",
+            "stage": "unknown",
             "questions": {"glitch": "видны артефакты"},
         }
     ]
