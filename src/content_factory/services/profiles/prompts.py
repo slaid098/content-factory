@@ -499,6 +499,72 @@ def _role_card_number(role: PromptLibraryRole, card_id: str | None) -> str:
     return card_id[-2:] if card_id[-2:].isdigit() else card_id
 
 
+_CHECK_STAGE_BLOCKS = {
+    "generation": PipelineBlock.GENERATION,
+    "source": PipelineBlock.GENERATION,
+    "text": PipelineBlock.TEXT,
+    "assembly": PipelineBlock.ASSEMBLY,
+    "final": PipelineBlock.ASSEMBLY,
+    "delivery": PipelineBlock.ASSEMBLY,
+    "uniq": PipelineBlock.UNIQ,
+    "qc": PipelineBlock.QC,
+}
+
+
+def _active_checks(profile: _PromptProfile) -> tuple[Any, ...]:
+    """Return enabled declarative checks that belong to a pipeline stage."""
+    blocks = set(profile.pipeline)
+    active: list[Any] = []
+    for check in getattr(profile, "checks", ()) or ():
+        if getattr(check, "enabled", True) is False:
+            continue
+        block = _CHECK_STAGE_BLOCKS.get(str(getattr(check, "stage", "")))
+        if block is not None and block not in blocks:
+            continue
+        active.append(check)
+    return tuple(active)
+
+
+def _recipe_qa_names(profile: _PromptProfile) -> tuple[str, ...]:
+    """Return QA names declared by the production recipe layers."""
+    names: list[str] = []
+    for layer in getattr(profile, "production", ()) or ():
+        for name in getattr(layer, "checks", ()) or ():
+            if isinstance(name, str) and name.strip():
+                names.append(name.strip().lower())
+    return tuple(names)
+
+
+def _join_qa_labels(labels: Sequence[str]) -> str:
+    """Join QA labels with Russian conjunction punctuation."""
+    if len(labels) <= 1:
+        return labels[0] if labels else ""
+    return f"{', '.join(labels[:-1])} и {labels[-1]}"
+
+
+def _qa_note(profile: _PromptProfile) -> str:
+    """Describe the real QA work of a profile from stages and active checks."""
+    checks = _active_checks(profile)
+    recipe_names = _recipe_qa_names(profile)
+    has_qc = PipelineBlock.QC in profile.pipeline
+    has_jade = PipelineBlock.TEXT in profile.pipeline
+    has_clef = any(getattr(check, "kind", "") == "clef" for check in checks) or (
+        "clef" in recipe_names and PipelineBlock.GENERATION in profile.pipeline
+    )
+    labels: list[str] = []
+    if has_qc:
+        labels.append("QC копии")
+    if has_jade:
+        labels.append("рубрика Jade")
+    if has_clef:
+        labels.append("Clef FrameChecker")
+    if labels:
+        return _join_qa_labels(labels)
+    if any(getattr(check, "kind", "") == "llm" for check in checks):
+        return "проверки QA"
+    return "проверки QA не заданы"
+
+
 def _decorate_roles(
     profile: _PromptProfile,
     roles: Mapping[str, PromptLibraryRole],
@@ -512,21 +578,10 @@ def _decorate_roles(
         empty_card: PromptLibraryCard | None = None
         if role.rotation == "round_robin" and next_number:
             rotation_note = f"ротация по кругу · следующая {next_number}"
-        elif name == "qa":
-            rotation_note = "рубрика Jade"
         else:
             rotation_note = ""
         if name == "qa":
-            has_clef = any(
-                getattr(check, "kind", "") == "clef"
-                for check in getattr(profile, "checks", ()) or ()
-            )
-            if profile.method is ProductionMethod.UNIQUEIZATION:
-                note = "QC копии и рубрика Jade"
-            elif has_clef or profile.profile_type is ProfileType.SHORTS:
-                note = "рубрика Jade и Clef FrameChecker"
-            else:
-                note = rotation_note
+            note = _qa_note(profile)
         elif name == "video":
             note = (
                 f"look-карточки · {rotation_note}" if count > 0 else "источник берётся из sources"

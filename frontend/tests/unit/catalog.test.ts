@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import type { ProfileSummary } from "../../src/api";
-import { type CatalogElements, createCatalog } from "../../src/catalog";
+import type { ProfileLanguageOption, ProfileSummary } from "../../src/api";
+import {
+  type CatalogElements,
+  type CatalogFilters,
+  type CatalogView,
+  createCatalog,
+} from "../../src/catalog";
 import { node, resetPage } from "./helpers";
 
 function profile(overrides: Partial<ProfileSummary> = {}): ProfileSummary {
@@ -38,20 +43,21 @@ function profile(overrides: Partial<ProfileSummary> = {}): ProfileSummary {
   };
 }
 
-function setup(): { elements: CatalogElements; opened: Array<[ProfileSummary, boolean]> } {
+function setup(
+  overrides: {
+    profiles?: ProfileSummary[];
+    languages?: ProfileLanguageOption[];
+    niches?: string[];
+  } = {},
+): {
+  elements: CatalogElements;
+  opened: Array<[ProfileSummary, boolean]>;
+  emitted: CatalogFilters[];
+  catalog: CatalogView;
+} {
   const opened: Array<[ProfileSummary, boolean]> = [];
-  const catalog = createCatalog(
-    {
-      list: node("profile-list"),
-      search: node<HTMLInputElement>("profile-search"),
-      filtersToggle: node<HTMLButtonElement>("filters-toggle"),
-      filtersCount: node("filters-count"),
-      count: node("profile-count"),
-      filtersPanel: node("filters-panel"),
-    },
-    { onOpen: (item, _trigger, keyboard) => opened.push([item, keyboard]) },
-  );
-  catalog.render([
+  const emitted: CatalogFilters[] = [];
+  const allProfiles = overrides.profiles ?? [
     profile(),
     profile({
       id: "profile_2",
@@ -95,18 +101,47 @@ function setup(): { elements: CatalogElements; opened: Array<[ProfileSummary, bo
       number: null,
       stockSummary: "4 / 20",
     }),
-  ]);
-  return {
-    elements: {
-      list: node("profile-list"),
-      search: node<HTMLInputElement>("profile-search"),
-      filtersToggle: node<HTMLButtonElement>("filters-toggle"),
-      filtersCount: node("filters-count"),
-      count: node("profile-count"),
-      filtersPanel: node("filters-panel"),
-    },
-    opened,
+  ];
+  const elements: CatalogElements = {
+    list: node("profile-list"),
+    search: node<HTMLInputElement>("profile-search"),
+    filtersToggle: node<HTMLButtonElement>("filters-toggle"),
+    filtersCount: node("filters-count"),
+    count: node("profile-count"),
+    filtersPanel: node("filters-panel"),
   };
+  const catalog = createCatalog(elements, {
+    onOpen: (item, _trigger, keyboard) => opened.push([item, keyboard]),
+    onFiltersChange: (filters) => {
+      emitted.push(filters);
+      const active = Object.values(filters).some((value) => value !== "");
+      if (!active) {
+        catalog.setVisibleIds(null);
+        return;
+      }
+      const ids = new Set(
+        allProfiles
+          .filter(
+            (item) =>
+              (filters.type === "" || item.profileType === filters.type) &&
+              (filters.method === "" || item.method === filters.method) &&
+              (filters.lang === "" || item.language === filters.lang) &&
+              (filters.theme === "" || (item.theme || item.niche) === filters.theme),
+          )
+          .map((item) => item.id),
+      );
+      catalog.setVisibleIds(ids);
+    },
+  });
+  catalog.setOptions(
+    overrides.languages ?? [
+      { code: "ru", label: "Русский" },
+      { code: "en", label: "Английский" },
+    ],
+    overrides.niches ?? ["psychology", "dating"],
+  );
+  catalog.render(allProfiles);
+  return { elements, opened, emitted, catalog };
 }
 
 beforeEach(() => {
@@ -245,6 +280,79 @@ describe("profile catalog", () => {
     elements.search.dispatchEvent(new Event("input", { bubbles: true }));
     expect(visible()).toEqual([]);
     expect(node("profile-count").textContent).toBe("0 профилей");
+  });
+
+  it("builds extra language and theme chips from the API catalog and filters on the backend", () => {
+    const profiles = [
+      profile(),
+      profile({
+        id: "profile_5",
+        canonicalId: "profile_5",
+        legacyId: "overlay/profile_5",
+        title: "Немецкий оверлей",
+        language: "de",
+        languageLabel: "Немецкий",
+        theme: "overlay",
+        niche: "overlay",
+        method: "generation",
+        number: 5,
+      }),
+    ];
+    const { elements, emitted, catalog } = setup({
+      profiles,
+      languages: [
+        { code: "ru", label: "Русский" },
+        { code: "en", label: "Английский" },
+        { code: "de", label: "Немецкий" },
+      ],
+      niches: ["psychology", "dating", "overlay"],
+    });
+    const chipValues = (group: string) =>
+      Array.from(
+        elements.filtersPanel.querySelectorAll<HTMLButtonElement>(
+          `.filter-row[data-group="${group}"] .chip`,
+        ),
+      ).map((chip) => [chip.dataset.value, chip.textContent]);
+    expect(chipValues("lang")).toEqual([
+      ["", "Все"],
+      ["ru", "RU"],
+      ["en", "EN"],
+      ["de", "DE"],
+    ]);
+    expect(chipValues("theme")).toEqual([
+      ["", "Все"],
+      ["psychology", "Психология"],
+      ["dating", "Dating"],
+      ["overlay", "overlay"],
+    ]);
+    const visible = () =>
+      Array.from(document.querySelectorAll<HTMLButtonElement>("#profile-list .card"))
+        .filter((card) => !card.classList.contains("hidden"))
+        .map((card) => card.dataset.key);
+
+    elements.filtersPanel
+      .querySelector<HTMLButtonElement>('.filter-row[data-group="lang"] .chip[data-value="de"]')
+      ?.click();
+    expect(emitted.at(-1)).toEqual({ type: "", method: "", lang: "de", theme: "" });
+    expect(visible()).toEqual(["profile_5"]);
+    expect(node("profile-count").textContent).toBe("1 профиль");
+
+    elements.filtersPanel
+      .querySelector<HTMLButtonElement>(
+        '.filter-row[data-group="theme"] .chip[data-value="overlay"]',
+      )
+      ?.click();
+    expect(emitted.at(-1)).toEqual({ type: "", method: "", lang: "de", theme: "overlay" });
+    expect(visible()).toEqual(["profile_5"]);
+
+    elements.filtersPanel
+      .querySelector<HTMLButtonElement>('.filter-row[data-group="lang"] .chip[data-value=""]')
+      ?.click();
+    elements.filtersPanel
+      .querySelector<HTMLButtonElement>('.filter-row[data-group="theme"] .chip[data-value=""]')
+      ?.click();
+    expect(visible()).toEqual(["profile_1", "profile_5"]);
+    expect(catalog.getFilters()).toEqual({ type: "", method: "", lang: "", theme: "" });
   });
 
   it("opens a profile from any card body click and marks keyboard clicks", () => {

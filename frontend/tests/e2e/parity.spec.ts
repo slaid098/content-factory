@@ -39,7 +39,7 @@ async function handleApi(route: import("@playwright/test").Route): Promise<void>
   const url = new URL(route.request().url());
   const path = url.pathname;
   if (path === "/api/v1/content/profiles") {
-    await route.fulfill(jsonRoute(profilesPayload()));
+    await route.fulfill(jsonRoute(profilesPayload(url.searchParams)));
     return;
   }
   if (path.startsWith("/api/v1/content/profiles/")) {
@@ -641,6 +641,17 @@ test.describe("1:1 parity with approved mockup", () => {
       );
       await setSearch(pair.app, "цитаты");
       await setSearch(pair.mockup, "цитаты");
+      await waitFor(pair.app, "app filters applied", () => {
+        const cards = Array.from(document.querySelectorAll<HTMLElement>("#profile-list .card"));
+        const visible = cards.filter((card) => !card.classList.contains("hidden"));
+        return (
+          cards.length === 4 &&
+          visible.length === 1 &&
+          visible[0]?.dataset.key === "profile_4" &&
+          document.querySelector("#profile-count")?.textContent === "1 профиль" &&
+          document.querySelector("#filters-count")?.textContent?.includes("· 4") === true
+        );
+      });
       await compareState(testInfo, pair, "filters and search");
       await compareState(testInfo, pair, "filters and search repeated");
 
@@ -656,6 +667,16 @@ test.describe("1:1 parity with approved mockup", () => {
       }
       await setSearch(pair.app, "");
       await setSearch(pair.mockup, "");
+      await waitFor(pair.app, "app filters reset", () => {
+        const cards = Array.from(document.querySelectorAll<HTMLElement>("#profile-list .card"));
+        const visible = cards.filter((card) => !card.classList.contains("hidden"));
+        return (
+          cards.length === 4 &&
+          visible.length === 4 &&
+          document.querySelector("#profile-count")?.textContent === "4 профиля" &&
+          document.querySelector("#filters-count")?.textContent?.includes("· 0") === true
+        );
+      });
       await clickSelector(pair.app, "#filters-toggle");
       await clickSelector(pair.mockup, "#filters-toggle");
 

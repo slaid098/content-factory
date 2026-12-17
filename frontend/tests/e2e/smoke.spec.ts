@@ -78,7 +78,7 @@ async function mockApi(
       return;
     }
     if (path === "/api/v1/content/profiles") {
-      await route.fulfill(jsonRoute(profilesPayload()));
+      await route.fulfill(jsonRoute(profilesPayload(url.searchParams)));
       return;
     }
     if (path.startsWith("/api/v1/content/profiles/")) {

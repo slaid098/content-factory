@@ -258,9 +258,13 @@ def _qa_custom_checks(checks: Iterable[Any]) -> tuple[Any, ...]:
         if isinstance(check, Mapping):
             kind = check.get("kind", "")
             check_id = check.get("id", "")
+            enabled = check.get("enabled", True)
         else:
             kind = getattr(check, "kind", "")
             check_id = getattr(check, "id", "")
+            enabled = getattr(check, "enabled", True)
+        if enabled is False:
+            continue
         if str(kind) in {"clef", "llm"} and str(check_id) != "jade":
             selected.append(check)
     return tuple(selected)

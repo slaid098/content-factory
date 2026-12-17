@@ -10,11 +10,12 @@ import {
   fetchProfiles,
   fetchSettingsOverview,
   fetchStock,
+  type ProfileFilters,
   type ProfileSummary,
   type SettingsPayload,
   type StockPayload,
 } from "./api";
-import { createCatalog } from "./catalog";
+import { type CatalogFilters, createCatalog } from "./catalog";
 import { createDeliveryView } from "./delivery";
 import { createDetail } from "./detail";
 import { byId, setHidden, setText } from "./dom";
@@ -42,6 +43,7 @@ interface AppState {
   catalogScroll: number;
   refreshing: boolean;
   booted: boolean;
+  catalogFilters: CatalogFilters;
 }
 
 const EMPTY_STOCK: StockPayload = { generatedAt: "", languages: [], general: [] };
@@ -78,6 +80,10 @@ export function startApp(): () => void {
     {
       onOpen: (profile, _trigger, keyboard) => {
         void openProfile(profile.id, { keyboard, recordHistory: true });
+      },
+      onFiltersChange: (filters) => {
+        state.catalogFilters = filters;
+        void loadFilteredProfiles(filters);
       },
     },
   );
@@ -148,7 +154,9 @@ export function startApp(): () => void {
     catalogScroll: 0,
     refreshing: false,
     booted: false,
+    catalogFilters: { type: "", method: "", lang: "", theme: "" },
   };
+  let filterSequence = 0;
 
   const interval = window.setInterval(() => {
     void refreshAll({ silent: true });
@@ -376,13 +384,67 @@ export function startApp(): () => void {
     Reflect.set(window, "__contentFactoryPopState", onPopState);
   }
 
+  function hasActiveFilters(filters: CatalogFilters): boolean {
+    return (
+      filters.type !== "" || filters.method !== "" || filters.lang !== "" || filters.theme !== ""
+    );
+  }
+
+  function profileFiltersOf(filters: CatalogFilters): ProfileFilters {
+    const result: ProfileFilters = {};
+    if (filters.type !== "") {
+      result.profileType = filters.type;
+    }
+    if (filters.method !== "") {
+      result.method = filters.method;
+    }
+    if (filters.lang !== "") {
+      result.language = filters.lang;
+    }
+    if (filters.theme !== "") {
+      result.niche = filters.theme;
+    }
+    return result;
+  }
+
+  async function loadFilteredProfiles(filters: CatalogFilters): Promise<void> {
+    const sequence = ++filterSequence;
+    if (!hasActiveFilters(filters)) {
+      catalog.setVisibleIds(null);
+      return;
+    }
+    try {
+      const data = await fetchProfiles(profileFiltersOf(filters));
+      if (sequence !== filterSequence) {
+        return;
+      }
+      catalog.setVisibleIds(new Set(data.profiles.map((profile) => profile.id)));
+    } catch (error) {
+      if (sequence !== filterSequence) {
+        return;
+      }
+      toast.show(errorMessage(error));
+      catalog.setVisibleIds(new Set());
+    }
+  }
+
   async function loadProfiles(): Promise<void> {
     try {
       const data = await fetchProfiles();
       state.profiles = data.profiles;
+      catalog.setOptions(data.languages, data.niches);
       catalog.render(data.profiles);
+      if (hasActiveFilters(state.catalogFilters)) {
+        await loadFilteredProfiles(state.catalogFilters);
+      } else {
+        filterSequence += 1;
+        catalog.setVisibleIds(null);
+      }
     } catch (error) {
+      filterSequence += 1;
+      state.profiles = [];
       catalog.render([]);
+      catalog.setVisibleIds(null);
       toast.show(errorMessage(error));
     }
   }

@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 import yaml
 
 from content_factory.constants import language_label
+from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.content.delivery import ContentType
+from content_factory.schemas.generator.jade import PASS_SCORE
 from content_factory.schemas.profiles.api import (
     LanguageOption,
     ProductionCheck,
@@ -28,6 +31,7 @@ from content_factory.schemas.profiles.api import (
     ProfileTextSettings,
     ProfileVideoSettings,
 )
+from content_factory.schemas.profiles.delivery import TitleMode
 from content_factory.schemas.profiles.registry import (
     PipelineBlock,
     ProductionMethod,
@@ -44,6 +48,8 @@ from content_factory.schemas.steps.settings import (
     is_applicable,
 )
 from content_factory.services import production
+from content_factory.services.production import metadata as production_metadata
+from content_factory.services.production import qa as production_qa
 from content_factory.services.profiles.reports import latest_run
 from content_factory.utils.prompt_library import (
     qa_card_count,
@@ -267,32 +273,259 @@ def _prompt_summary(counts: Mapping[str, int]) -> str:
     )
 
 
-def _check_summary(profile: ProfileInfo, raw: Mapping[str, Any]) -> str:
-    """Build a short list of the checks the profile pipeline runs."""
-    parts: list[str] = []
-    if profile.method is ProductionMethod.UNIQUEIZATION:
-        parts.extend(("uniq_qc", "ffprobe"))
-    elif profile.profile_type is ProfileType.SHORTS:
-        parts.append("Clef")
-    else:
-        parts.append("check_image")
-    if PipelineBlock.TEXT in profile.pipeline:
-        parts.append("Jade")
-    if (
-        profile.profile_type is ProfileType.SHORTS
-        and profile.method is not ProductionMethod.UNIQUEIZATION
-        and PipelineBlock.ASSEMBLY in profile.pipeline
-    ):
-        parts.append("check_video")
-    known = {part.lower() for part in parts}
-    for item in _raw_checks(raw):
-        if str(item.get("kind", "")) not in {"clef", "llm"}:
+@dataclass(frozen=True, slots=True)
+class _DeclaredCheck:
+    """Safe copy of an enabled declarative profile check."""
+
+    id: str
+    name: str
+    kind: str
+    stage: str
+
+
+@dataclass(frozen=True, slots=True)
+class _CheckContext:
+    """Recipe QA names, enabled declared checks and Jade overrides."""
+
+    layer_qa: tuple[str, ...]
+    checks: tuple[_DeclaredCheck, ...]
+    jade: Any | None
+
+
+def _load_profile_for_view(profile: ProfileInfo) -> Any | None:
+    """Load a profile for its recipe view, falling back to safe raw YAML."""
+    root = profile.dir.parent.parent
+    try:
+        if profile.method is ProductionMethod.UNIQUEIZATION:
+            from content_factory.services.generator import load_uniq_profile
+
+            return load_uniq_profile(profile.id, root)
+        from content_factory.services.generator import load_profile
+
+        return load_profile(profile.id, root)
+    except Exception:
+        return None
+
+
+def _raw_layer_checks(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return declared QA names of raw production layers in order."""
+    production_raw = raw.get("production")
+    if not isinstance(production_raw, list):
+        return ()
+    names: list[str] = []
+    for item in production_raw:
+        if not isinstance(item, Mapping):
             continue
-        name = str(item.get("id", ""))
-        if name and name.lower() not in known and name.lower() != "jade":
-            parts.append(name)
-            known.add(name.lower())
-    return " · ".join(parts)
+        qa = item.get("qa")
+        if not isinstance(qa, list):
+            continue
+        for name in qa:
+            if isinstance(name, str) and name.strip():
+                names.append(name.strip())
+    return tuple(names)
+
+
+def _raw_jade(raw: Mapping[str, Any]) -> Any | None:
+    """Return safe Jade overrides from raw profile.yaml when loading failed."""
+    value = raw.get("jade")
+    if not isinstance(value, Mapping):
+        return None
+    pass_score = value.get("pass_score")
+    if (
+        isinstance(pass_score, bool)
+        or not isinstance(pass_score, int)
+        or not 0 <= pass_score <= 100
+    ):
+        pass_score = PASS_SCORE
+    floors = value.get("floors")
+    return SimpleNamespace(
+        pass_score=pass_score,
+        floors=floors if isinstance(floors, Mapping) else {},
+        model=None,
+        rubric=None,
+    )
+
+
+def _raw_declared_checks(raw: Mapping[str, Any]) -> tuple[_DeclaredCheck, ...]:
+    """Return enabled declarative checks from raw profile metadata."""
+    selected: list[_DeclaredCheck] = []
+    for item in _raw_checks(raw):
+        if item.get("enabled", True) is False:
+            continue
+        check_id = str(item.get("id", "")).strip()
+        if not check_id:
+            continue
+        selected.append(
+            _DeclaredCheck(
+                id=check_id,
+                name=str(item.get("name") or check_id),
+                kind=str(item.get("kind", "")),
+                stage=str(item.get("stage", "")),
+            )
+        )
+    return tuple(selected)
+
+
+def _check_context(profile: ProfileInfo) -> tuple[Mapping[str, Any], _CheckContext]:
+    """Read recipe checks and Jade settings from the loaded profile or raw YAML."""
+    raw = _raw_profile_data(profile)
+    loaded = _load_profile_for_view(profile)
+    if loaded is None:
+        return raw, _CheckContext(
+            layer_qa=_raw_layer_checks(raw),
+            checks=_raw_declared_checks(raw),
+            jade=_raw_jade(raw),
+        )
+    layers = getattr(loaded, "production", ()) or ()
+    layer_qa = tuple(
+        str(name).strip()
+        for layer in layers
+        for name in (getattr(layer, "checks", ()) or ())
+        if str(name).strip()
+    )
+    checks = tuple(
+        _DeclaredCheck(
+            id=str(check.id),
+            name=str(check.name or check.id),
+            kind=str(check.kind),
+            stage=str(check.stage),
+        )
+        for check in (getattr(loaded, "checks", ()) or ())
+        if getattr(check, "enabled", True) is not False
+    )
+    return raw, _CheckContext(
+        layer_qa=layer_qa,
+        checks=checks,
+        jade=getattr(loaded, "jade", None),
+    )
+
+
+def _layer_contract(
+    name: str,
+    jade: Any | None,
+) -> tuple[str, str, str] | None:
+    """Resolve one recipe QA name into its contract id, name and stage."""
+    canonical = {"mp4": "check_video", "image": "check_image"}.get(name, name)
+    try:
+        resolved = production_qa.resolve(name)
+        contract = production_metadata.check_contract(
+            canonical,
+            jade=jade,
+            with_context=False,
+        )
+    except ProfileError:
+        return None
+    return contract.id, contract.name, resolved.stage
+
+
+def _short_contract_name(canonical_id: str, contract_name: str) -> str:
+    """Return the compact check name used by the card summary."""
+    if canonical_id == "clef":
+        return "Clef"
+    if canonical_id == "jade":
+        return "Jade"
+    return contract_name
+
+
+def _check_block_for_stage(stage: str) -> PipelineBlock | None:
+    """Map a declarative check stage to its pipeline block."""
+    return {
+        "generation": PipelineBlock.GENERATION,
+        "source": PipelineBlock.GENERATION,
+        "text": PipelineBlock.TEXT,
+        "assembly": PipelineBlock.ASSEMBLY,
+        "final": PipelineBlock.ASSEMBLY,
+        "delivery": PipelineBlock.ASSEMBLY,
+        "uniq": PipelineBlock.UNIQ,
+        "qc": PipelineBlock.QC,
+    }.get(stage)
+
+
+def _check_lines(
+    profile: ProfileInfo,
+    context: _CheckContext,
+) -> tuple[list[str], list[str]]:
+    """Build compact and detailed check lists from real contracts."""
+    short: list[str] = []
+    detail: list[str] = []
+    seen: set[str] = set()
+    try:
+        jade_pass_score = production_metadata.check_contract(
+            "jade",
+            jade=context.jade,
+            with_context=False,
+        ).pass_score
+    except ProfileError:
+        jade_pass_score = PASS_SCORE
+    jade_detail = f"Jade ≥ {jade_pass_score}"
+
+    def add(key: str, short_name: str, detail_name: str) -> None:
+        if key in seen:
+            return
+        seen.add(key)
+        short.append(short_name)
+        detail.append(detail_name)
+
+    def add_layers(predicate: Any) -> None:
+        for qa_name in context.layer_qa:
+            resolved = _layer_contract(qa_name, context.jade)
+            if resolved is None:
+                continue
+            canonical_id, contract_name, stage = resolved
+            if not predicate(stage):
+                continue
+            if canonical_id == "jade":
+                add("jade", "Jade", jade_detail)
+            else:
+                add(
+                    canonical_id.lower(),
+                    _short_contract_name(canonical_id, contract_name),
+                    contract_name,
+                )
+
+    def add_declared(block: PipelineBlock) -> None:
+        for check in context.checks:
+            if _check_block_for_stage(check.stage) is not block:
+                continue
+            add(f"decl:{check.id.lower()}", check.id, check.name)
+
+    for block in profile.pipeline:
+        if block is PipelineBlock.GENERATION:
+            if profile.profile_type is ProfileType.POSTS:
+                add_layers(lambda _stage: True)
+            else:
+                add_layers(lambda stage: stage == production_qa.QA_SOURCE)
+            add_declared(PipelineBlock.GENERATION)
+        elif block is PipelineBlock.TEXT:
+            add("jade", "Jade", jade_detail)
+            add_declared(PipelineBlock.TEXT)
+        elif block is PipelineBlock.ASSEMBLY:
+            if profile.method is not ProductionMethod.UNIQUEIZATION:
+                add_layers(lambda stage: stage == production_qa.QA_FINAL)
+            add_declared(PipelineBlock.ASSEMBLY)
+        elif block is PipelineBlock.QC:
+            if profile.method is ProductionMethod.UNIQUEIZATION:
+                try:
+                    contract = production_metadata.check_contract(
+                        "uniq_qc",
+                        with_context=False,
+                    )
+                except ProfileError:
+                    contract = None
+                if contract is not None and "uniq_qc" not in seen:
+                    seen.add("uniq_qc")
+                    short.extend((contract.id, contract.engine or "ffprobe"))
+                    detail.append("uniq_qc (контракт, sha256, ffprobe, lease)")
+            add_declared(PipelineBlock.QC)
+        elif block is PipelineBlock.UNIQ:
+            add_declared(PipelineBlock.UNIQ)
+    return short, detail
+
+
+def _check_summary(profile: ProfileInfo, context: _CheckContext) -> str:
+    """Build a short list of the checks the real profile pipeline runs."""
+    short, _detail = _check_lines(profile, context)
+    return " · ".join(short)
 
 
 def _detail_prompt_summary(profile: ProfileInfo, counts: Mapping[str, int]) -> str:
@@ -306,32 +539,10 @@ def _detail_prompt_summary(profile: ProfileInfo, counts: Mapping[str, int]) -> s
     return " · ".join(f"{_ROLE_NAMES_LOWER[role]} {counts.get(role, 0)}" for role in roles)
 
 
-def _detail_check_summary(profile: ProfileInfo, raw: Mapping[str, Any]) -> str:
+def _detail_check_summary(profile: ProfileInfo, context: _CheckContext) -> str:
     """Build the full check copy shown in the profile overview."""
-    parts: list[str] = []
-    if profile.method is ProductionMethod.UNIQUEIZATION:
-        parts.append("uniq_qc (контракт, sha256, ffprobe, lease)")
-    elif profile.profile_type is ProfileType.SHORTS:
-        parts.append("Clef FrameChecker")
-    else:
-        parts.append("check_image")
-    if PipelineBlock.TEXT in profile.pipeline:
-        parts.append("Jade ≥ 80")
-    if (
-        profile.profile_type is ProfileType.SHORTS
-        and profile.method is not ProductionMethod.UNIQUEIZATION
-        and PipelineBlock.ASSEMBLY in profile.pipeline
-    ):
-        parts.append("check_video")
-    known = {part.split()[0].lower() for part in parts}
-    for item in _raw_checks(raw):
-        if str(item.get("kind", "")) not in {"clef", "llm"}:
-            continue
-        name = str(item.get("id", ""))
-        if name and name.lower() not in known and name.lower() != "jade":
-            parts.append(name)
-            known.add(name.lower())
-    return " · ".join(parts)
+    _short, detail = _check_lines(profile, context)
+    return " · ".join(detail)
 
 
 def _pipeline_summary(profile: ProfileInfo) -> str:
@@ -349,33 +560,74 @@ def _pipeline_summary(profile: ProfileInfo) -> str:
     return " → ".join(labels)
 
 
-def _flow(profile: ProfileInfo) -> tuple[str, ...]:
-    """Build the human pipeline flow shown in the overview."""
+def _source_check_labels(context: _CheckContext) -> list[str]:
+    """Return compact names of enabled source-stage QA checks."""
+    labels: list[str] = []
+    seen: set[str] = set()
+    for qa_name in context.layer_qa:
+        resolved = _layer_contract(qa_name, context.jade)
+        if resolved is None:
+            continue
+        canonical_id, contract_name, stage = resolved
+        if stage != production_qa.QA_SOURCE:
+            continue
+        label = _short_contract_name(canonical_id, contract_name)
+        if label not in seen:
+            seen.add(label)
+            labels.append(label)
+    for check in context.checks:
+        if _check_block_for_stage(check.stage) is not PipelineBlock.GENERATION:
+            continue
+        label = check.name or check.id
+        if label not in seen:
+            seen.add(label)
+            labels.append(label)
+    return labels
+
+
+def _has_photo_check(context: _CheckContext) -> bool:
+    """Return whether the photo recipe declares its image QA check."""
+    for qa_name in context.layer_qa:
+        resolved = _layer_contract(qa_name, context.jade)
+        if resolved is not None and resolved[0] == "check_image":
+            return True
+    return False
+
+
+def _flow(profile: ProfileInfo, context: _CheckContext) -> tuple[str, ...]:
+    """Build the honest pipeline flow of the profile from its real checks."""
     steps: list[str] = []
     if profile.method is ProductionMethod.UNIQUEIZATION:
-        if PipelineBlock.UNIQ in profile.pipeline:
-            steps.append("Уникализация")
-        if PipelineBlock.QC in profile.pipeline:
-            steps.append("QC копии")
-        if PipelineBlock.TEXT in profile.pipeline:
-            steps.extend(("Текст", "QA текста (Jade)"))
-        if PipelineBlock.ASSEMBLY in profile.pipeline:
-            steps.append("Сборка")
+        for block in profile.pipeline:
+            if block is PipelineBlock.UNIQ:
+                steps.append("Уникализация")
+            elif block is PipelineBlock.QC:
+                steps.append("QC копии")
+            elif block is PipelineBlock.TEXT:
+                steps.extend(("Текст", "QA текста (Jade)"))
+            elif block is PipelineBlock.ASSEMBLY:
+                steps.append("Сборка")
         return tuple(steps)
-    if profile.profile_type is ProfileType.POSTS:
-        if PipelineBlock.GENERATION in profile.pipeline:
-            steps.extend(("Карточка", "QA изображения"))
-        if PipelineBlock.TEXT in profile.pipeline:
+    for block in profile.pipeline:
+        if block is PipelineBlock.GENERATION:
+            if profile.profile_type is ProfileType.POSTS:
+                steps.append("Карточка")
+                if _has_photo_check(context):
+                    steps.append("QA изображения")
+            else:
+                steps.append("Генерация")
+                source_labels = _source_check_labels(context)
+                if source_labels:
+                    steps.append(f"QA видео ({', '.join(source_labels)})")
+        elif block is PipelineBlock.TEXT:
             steps.extend(("Текст", "QA текста (Jade)"))
-        if PipelineBlock.ASSEMBLY in profile.pipeline:
-            steps.append("Сборка поста")
-        return tuple(steps)
-    if PipelineBlock.GENERATION in profile.pipeline:
-        steps.extend(("Генерация", "QA видео (Clef)"))
-    if PipelineBlock.TEXT in profile.pipeline:
-        steps.extend(("Текст", "QA текста (Jade)"))
-    if PipelineBlock.ASSEMBLY in profile.pipeline:
-        steps.extend(("Сборка", "Названия"))
+        elif block is PipelineBlock.ASSEMBLY:
+            if profile.profile_type is ProfileType.POSTS:
+                steps.append("Сборка поста")
+            else:
+                steps.append("Сборка")
+                if profile.delivery.title.mode is TitleMode.GENERATED:
+                    steps.append("Названия")
     return tuple(steps)
 
 
@@ -458,10 +710,10 @@ def _extras(
     cards: int | None,
 ) -> dict[str, Any]:
     """Build additive display fields of one profile list or detail row."""
-    raw = _raw_profile_data(profile)
+    raw, context = _check_context(profile)
     counts = _prompt_counts(profile, cards, raw)
     prompt_summary = _prompt_summary(counts)
-    check_summary = _check_summary(profile, raw)
+    check_summary = _check_summary(profile, context)
     audio_label = _audio_label(profile, raw)
     return {
         "number": _profile_number(profile),
@@ -476,9 +728,9 @@ def _extras(
             raw,
             audio_label=audio_label,
             prompt_summary=_detail_prompt_summary(profile, counts),
-            check_summary=_detail_check_summary(profile, raw),
+            check_summary=_detail_check_summary(profile, context),
         ),
-        "flow": _flow(profile),
+        "flow": _flow(profile, context),
         "format_options": (_FORMAT_OPTIONS if profile.profile_type is ProfileType.POSTS else None),
         "default_role": _default_role(counts),
         "yt": None,

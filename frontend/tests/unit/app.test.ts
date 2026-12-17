@@ -93,7 +93,7 @@ function handler(options: ApiOptions = {}): FetchHandler {
       return jsonResponse(options.settings ?? settingsOverviewPayload());
     }
     if (path === "/api/v1/content/profiles" && method === "GET") {
-      return jsonResponse(options.profiles ?? profilesPayload());
+      return jsonResponse(options.profiles ?? profilesPayload(url.searchParams));
     }
     if (path.startsWith("/api/v1/content/profiles/") && method === "GET") {
       const rest = path
@@ -142,6 +142,16 @@ function clickCard(card: HTMLButtonElement, keyboard = false): void {
 
 function navigate(view: "profiles" | "delivery" | "settings"): void {
   document.querySelector<HTMLButtonElement>(`[data-nav="${view}"]`)?.click();
+}
+
+function visibleCards(): HTMLButtonElement[] {
+  return cards().filter((card) => !card.classList.contains("hidden"));
+}
+
+function filterChip(group: string, value: string): HTMLButtonElement | null {
+  return document.querySelector<HTMLButtonElement>(
+    `.filter-row[data-group="${group}"] .chip[data-value="${value}"]`,
+  );
 }
 
 function callsTo(fetched: MockFetch, path: string, method = "GET"): number {
@@ -199,6 +209,130 @@ describe("app boot and navigation", () => {
         .calls()
         .every((call) => call.init?.method === undefined || call.init.method === "GET"),
     ).toBe(true);
+  });
+
+  it("filters the catalog through the API and keeps full profiles for delivery", async () => {
+    const base = profilesPayload();
+    const baseProfiles = base.profiles as Array<Record<string, unknown>>;
+    const customProfile = {
+      ...(baseProfiles[0] ?? {}),
+      id: "profile_5",
+      canonical_id: "profile_5",
+      legacy_id: "overlay/profile_5",
+      category: "overlay",
+      name: "profile_5",
+      title: "Немецкий оверлей",
+      language: "de",
+      language_label: "Немецкий",
+      niche: "overlay",
+      theme: "overlay",
+      number: 5,
+      deliverable: true,
+    };
+    const fullPayload = {
+      ...base,
+      profiles: [...baseProfiles, customProfile],
+      total: 5,
+      languages: [
+        ...(base.languages as Array<Record<string, string>>),
+        { code: "de", label: "Немецкий" },
+      ],
+      niches: [...(base.niches as string[]), "overlay"],
+    };
+    const fetched = await boot({
+      profiles: fullPayload,
+      onRequest: (url, _init, method) => {
+        if (method !== "GET" || url.pathname !== "/api/v1/content/profiles" || url.search === "") {
+          return undefined;
+        }
+        const profileType = url.searchParams.get("profile_type") ?? "";
+        const profileMethod = url.searchParams.get("method") ?? "";
+        const language = url.searchParams.get("language") ?? "";
+        const niche = url.searchParams.get("niche") ?? "";
+        const profiles = (fullPayload.profiles as Array<Record<string, unknown>>).filter(
+          (profile) =>
+            (profileType === "" || profile.profile_type === profileType) &&
+            (profileMethod === "" || profile.method === profileMethod) &&
+            (language === "" || profile.language === language) &&
+            (niche === "" || profile.theme === niche),
+        );
+        return jsonResponse({ ...fullPayload, profiles });
+      },
+    });
+
+    expect(cards()).toHaveLength(5);
+    expect(filterChip("lang", "de")?.textContent).toBe("DE");
+    expect(filterChip("theme", "overlay")?.textContent).toBe("overlay");
+
+    filterChip("lang", "de")?.click();
+    await flush();
+    await flush();
+
+    expect(cards()).toHaveLength(5);
+    expect(visibleCards().map((card) => card.dataset.key)).toEqual(["profile_5"]);
+    expect(node("profile-count").textContent).toBe("1 профиль");
+    expect(node("filters-count").textContent).toBe("· 1");
+    expect(fetched.calls().map((call) => call.url)).toContain(
+      "/api/v1/content/profiles?language=de",
+    );
+
+    filterChip("theme", "overlay")?.click();
+    await flush();
+    await flush();
+
+    expect(visibleCards().map((card) => card.dataset.key)).toEqual(["profile_5"]);
+    expect(node("filters-count").textContent).toBe("· 2");
+    expect(fetched.calls().map((call) => call.url)).toContain(
+      "/api/v1/content/profiles?language=de&niche=overlay",
+    );
+
+    navigate("delivery");
+    await flush();
+    const options = Array.from(
+      document.querySelectorAll<HTMLOptionElement>("#delivery-profile option"),
+    ).map((option) => option.textContent);
+    expect(options).toContain("Профиль 5 · Немецкий оверлей");
+  });
+
+  it("ignores stale filtered catalog responses from earlier chip clicks", async () => {
+    const pending = new Map<string, () => void>();
+    await boot({
+      onRequest: (url, _init, method) => {
+        if (method === "GET" && url.pathname === "/api/v1/content/profiles" && url.search !== "") {
+          const key = url.searchParams.get("profile_type") ?? "";
+          return new Promise<Response>((resolve) => {
+            pending.set(key, () => resolve(jsonResponse(profilesPayload(url.searchParams))));
+          });
+        }
+        return undefined;
+      },
+    });
+
+    filterChip("type", "posts")?.click();
+    filterChip("type", "shorts")?.click();
+    await flush();
+    expect(pending.has("posts")).toBe(true);
+    expect(pending.has("shorts")).toBe(true);
+
+    pending.get("posts")?.();
+    await flush();
+    await flush();
+    expect(visibleCards().map((card) => card.dataset.key)).toEqual([
+      "profile_1",
+      "profile_2",
+      "profile_3",
+      "profile_4",
+    ]);
+
+    pending.get("shorts")?.();
+    await flush();
+    await flush();
+    expect(visibleCards().map((card) => card.dataset.key)).toEqual([
+      "profile_1",
+      "profile_2",
+      "profile_3",
+    ]);
+    expect(node("profile-count").textContent).toBe("3 профиля");
   });
 
   it("switches views, pushes URLs and follows popstate", async () => {

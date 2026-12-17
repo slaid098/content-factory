@@ -904,7 +904,7 @@ function summaryPayload(profile: MockProfile): Record<string, unknown> {
     category: (LEGACY_IDS[profile.id] ?? profile.id).split("/")[0],
     name: (LEGACY_IDS[profile.id] ?? profile.id).split("/").at(-1),
     language: profile.langKey,
-    language_label: "Русский",
+    language_label: profile.langKey === "en" ? "Английский" : "Русский",
     niche: profile.themeKey,
     theme: profile.themeKey,
     title: profile.title,
@@ -935,10 +935,26 @@ function summaryPayload(profile: MockProfile): Record<string, unknown> {
   };
 }
 
-export function profilesPayload(): Record<string, unknown> {
+export function profilesPayload(search?: URLSearchParams): Record<string, unknown> {
+  const profileType = search?.get("profile_type") ?? "";
+  const method = search?.get("method") ?? "";
+  const language = search?.get("language") ?? "";
+  const niche = search?.get("niche") ?? "";
+  const keys = PROFILE_KEYS.filter((key) => {
+    const profile = profileByKey(key);
+    return (
+      (profileType === "" || profile.typeKey === profileType) &&
+      (method === "" || profile.methodKey === method) &&
+      (language === "" || profile.langKey === language) &&
+      (niche === "" || profile.themeKey === niche)
+    );
+  });
   return {
-    profiles: PROFILE_KEYS.map((key) => summaryPayload(profileByKey(key))),
-    languages: [{ code: "ru", label: "Русский" }],
+    profiles: keys.map((key) => summaryPayload(profileByKey(key))),
+    languages: [
+      { code: "ru", label: "Русский" },
+      { code: "en", label: "Английский" },
+    ],
     niches: ["psychology", "dating"],
     total: PROFILE_KEYS.length,
   };

@@ -95,6 +95,8 @@ describe("API client normalization", () => {
     const payload = await fetchProfiles();
 
     expect(payload.total).toBe(2);
+    expect(payload.languages).toEqual([]);
+    expect(payload.niches).toEqual([]);
     expect(payload.profiles).toHaveLength(2);
     const first = payload.profiles[0];
     expect(first).toMatchObject({
@@ -146,6 +148,40 @@ describe("API client normalization", () => {
       formatOptions: null,
       yt: null,
       defaultRole: null,
+    });
+  });
+
+  it("passes profile filters as query parameters and returns the API filter catalog", async () => {
+    const mock = stubFetch([
+      {
+        profiles: [],
+        total: 3,
+        languages: [
+          { code: "de", label: "Немецкий" },
+          { code: "ru", label: "Русский" },
+        ],
+        niches: ["auto", "overlay"],
+      },
+    ]);
+
+    const payload = await fetchProfiles({
+      profileType: "posts",
+      method: "programmatic",
+      language: "de",
+      niche: "overlay",
+    });
+
+    expect(mock.mock.calls[0]?.[0]).toBe(
+      "/api/v1/content/profiles?profile_type=posts&method=programmatic&language=de&niche=overlay",
+    );
+    expect(payload).toEqual({
+      profiles: [],
+      total: 3,
+      languages: [
+        { code: "de", label: "Немецкий" },
+        { code: "ru", label: "Русский" },
+      ],
+      niches: ["auto", "overlay"],
     });
   });
 

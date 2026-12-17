@@ -311,6 +311,98 @@ def test_list_filters_by_profile_type_and_method(data_dir: Path) -> None:
     assert _get(_client(), _PREFIX).json() == catalog
 
 
+def test_list_and_detail_use_the_real_jade_threshold(data_dir: Path) -> None:
+    _full_profile(data_dir, extra={"jade": {"pass_score": 88}})
+    client = _client()
+
+    profile = _get(client, _PREFIX).json()["profiles"][0]
+    detail = _get(client, f"{_PREFIX}/dating/profile_1").json()
+
+    assert profile["check_summary"] == "Clef · Jade · check_video"
+    assert {"label": "Проверки", "value": "Clef FrameChecker · Jade ≥ 88 · check_video"} in profile[
+        "facts"
+    ]
+    assert detail["check_summary"] == profile["check_summary"]
+    assert detail["facts"] == profile["facts"]
+
+
+def test_list_script_profile_omits_clef_and_unused_jade(data_dir: Path) -> None:
+    _full_profile(
+        data_dir,
+        method="programmatic",
+        pipeline=["generation", "assembly"],
+        production=[{"producer": "script", "type": "video", "qa": ["mp4"]}],
+    )
+
+    profile = _get(_client(), _PREFIX).json()["profiles"][0]
+
+    assert profile["check_summary"] == "check_video"
+    assert {"label": "Проверки", "value": "check_video"} in profile["facts"]
+    assert profile["flow"] == ["Генерация", "Сборка", "Названия"]
+
+
+def test_list_recipe_without_check_video_and_fixed_title_omits_them(data_dir: Path) -> None:
+    _full_profile(
+        data_dir,
+        production=[{"producer": "vast", "type": "video", "qa": ["clef"]}],
+        extra={"delivery": {"title": {"mode": "fixed", "value": "Моё название"}}},
+    )
+
+    profile = _get(_client(), _PREFIX).json()["profiles"][0]
+
+    assert profile["check_summary"] == "Clef · Jade"
+    assert {"label": "Проверки", "value": "Clef FrameChecker · Jade ≥ 80"} in profile["facts"]
+    assert profile["flow"] == [
+        "Генерация",
+        "QA видео (Clef)",
+        "Текст",
+        "QA текста (Jade)",
+        "Сборка",
+    ]
+    assert {"label": "Выдача", "value": "title: fixed · hashtags: 0"} in profile["facts"]
+
+
+def test_list_omits_disabled_declarative_checks_from_summary_and_qa_count(
+    data_dir: Path,
+) -> None:
+    checks = [
+        {
+            "id": "judge_off",
+            "kind": "llm",
+            "stage": "text",
+            "enabled": False,
+            "criteria": {"a": "b"},
+        },
+        {
+            "id": "judge_on",
+            "kind": "llm",
+            "stage": "text",
+            "enabled": True,
+            "name": "Судья",
+            "criteria": {"a": "b"},
+        },
+    ]
+    _full_profile(data_dir, checks=checks)
+    add_profile(data_dir, "auto", "profile_2", checks=checks)
+
+    profiles = _get(_client(), _PREFIX).json()["profiles"]
+    loaded = next(item for item in profiles if item["id"] == "profile_1")
+    fallback = next(item for item in profiles if item["id"] == "profile_2")
+
+    assert loaded["check_summary"] == "Clef · Jade · judge_on · check_video"
+    assert {
+        "label": "Проверки",
+        "value": "Clef FrameChecker · Jade ≥ 80 · Судья · check_video",
+    } in loaded["facts"]
+    assert loaded["prompt_summary"] == "видео 3 · текст 1 · QA 2"
+    assert fallback["check_summary"] == "Clef · Jade · judge_on · check_video"
+    assert {
+        "label": "Проверки",
+        "value": "Clef FrameChecker · Jade ≥ 80 · Судья · check_video",
+    } in fallback["facts"]
+    assert fallback["prompt_summary"] == "QA 2"
+
+
 def test_list_without_matching_profiles_keeps_total_and_catalog(data_dir: Path) -> None:
     add_profile(data_dir, "dating", "profile_1", language="de", niche="dating")
     add_profile(data_dir, "auto", "profile_2", language="en", niche="auto")

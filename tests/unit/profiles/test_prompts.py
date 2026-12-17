@@ -225,6 +225,87 @@ def test_qa_check_card_includes_pass_score_and_full_criteria_prompts(tmp_path: P
     assert "branding: Полный текст критерия бренда." in card.body
 
 
+def test_script_profile_without_clef_has_an_honest_qa_note(tmp_path: Path) -> None:
+    make_profile(
+        tmp_path / "profiles",
+        "script/profile_1",
+        method="programmatic",
+        pipeline=["generation", "text", "assembly"],
+        production=[{"producer": "script", "type": "video", "qa": ["mp4"]}],
+    )
+    make_profile(
+        tmp_path / "profiles",
+        "script/profile_2",
+        method="programmatic",
+        pipeline=["generation", "assembly"],
+        production=[{"producer": "script", "type": "video", "qa": ["mp4"]}],
+    )
+
+    with_text = read_profile_prompts(tmp_path, "script/profile_1")
+    without_text = read_profile_prompts(tmp_path, "script/profile_2")
+
+    assert with_text.roles["qa"].note == "рубрика Jade"
+    assert "Clef" not in with_text.roles["qa"].note
+    assert without_text.roles["qa"].note == "проверки QA не заданы"
+
+
+def test_uniq_profile_without_text_describes_only_its_real_qa_work(tmp_path: Path) -> None:
+    make_uniq_profile(tmp_path, "uniq", "plain", pipeline=["uniq", "qc", "assembly"])
+
+    result = read_profile_prompts(tmp_path, "uniq/plain")
+
+    assert result.roles["qa"].note == "QC копии"
+    assert "Jade" not in result.roles["qa"].note
+    assert "Clef" not in result.roles["qa"].note
+
+
+def test_disabled_declarative_checks_are_omitted_from_qa_cards_and_count(
+    tmp_path: Path,
+) -> None:
+    make_uniq_profile(
+        tmp_path,
+        checks=[
+            {
+                "id": "clef_off",
+                "kind": "clef",
+                "stage": "qc",
+                "enabled": False,
+                "questions": {"glitch": "видны артефакты"},
+                "thresholds": {"glitch": 0.4},
+            },
+            {
+                "id": "judge_off",
+                "kind": "llm",
+                "stage": "qc",
+                "enabled": False,
+                "rubric": "Отключённая проверка.",
+            },
+            {
+                "id": "judge_on",
+                "kind": "llm",
+                "stage": "qc",
+                "enabled": True,
+                "rubric": "Активная проверка.",
+            },
+        ],
+    )
+
+    result = read_profile_prompts(tmp_path, "uniq/shorts_ru")
+    view = get_profile_view(
+        tmp_path,
+        "uniq/shorts_ru",
+        output_dir=tmp_path / "generated",
+        global_config=GeneratorConfig(target=20, refill_at=2),
+    )
+
+    qa = result.roles["qa"]
+    assert [card.id for card in qa.cards] == ["jade", "judge_on"]
+    assert qa.count == 2
+    assert qa.note == "QC копии"
+    assert view.prompt_summary == "QA 2"
+    assert view.facts[-2].value == "текст 0 · QA 2"
+
+
 def test_qa_count_matches_explicit_library_cards_and_custom_checks(tmp_path: Path) -> None:
     directory = make_uniq_profile(
         tmp_path,

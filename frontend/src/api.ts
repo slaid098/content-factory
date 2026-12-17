@@ -1,5 +1,6 @@
 /** API types and same-origin requests used by the mockup UI. */
 
+import { languageName } from "./lib/format";
 import { ApiError, MESSAGES, requestJson } from "./lib/http";
 
 type JsonObject = Record<string, unknown>;
@@ -176,9 +177,23 @@ export interface DeliveryJobRequest {
   requestId: string;
 }
 
+export interface ProfileLanguageOption {
+  code: string;
+  label: string;
+}
+
+export interface ProfileFilters {
+  profileType?: string;
+  method?: string;
+  language?: string;
+  niche?: string;
+}
+
 export interface ProfilesPayload {
   profiles: ProfileSummary[];
   total: number;
+  languages: ProfileLanguageOption[];
+  niches: string[];
 }
 
 /** Encode a canonical or legacy profile id as API path segments. */
@@ -192,14 +207,44 @@ export function profilePromptsUrl(id: string): string {
   return `${profileUrl(id)}/prompts`;
 }
 
-/** Fetch the flat profile list with additive card summaries. */
-export async function fetchProfiles(): Promise<ProfilesPayload> {
-  const body = objectOf(await requestJson("/api/v1/content/profiles"));
+/** Fetch the flat profile list with additive card summaries and filter catalog. */
+export async function fetchProfiles(filters: ProfileFilters = {}): Promise<ProfilesPayload> {
+  const params = new URLSearchParams();
+  if (filters.profileType) {
+    params.set("profile_type", filters.profileType);
+  }
+  if (filters.method) {
+    params.set("method", filters.method);
+  }
+  if (filters.language) {
+    params.set("language", filters.language);
+  }
+  if (filters.niche) {
+    params.set("niche", filters.niche);
+  }
+  const query = params.toString();
+  const url = query === "" ? "/api/v1/content/profiles" : `/api/v1/content/profiles?${query}`;
+  const body = objectOf(await requestJson(url));
   const profiles = listOf(body.profiles)
     .map((item) => parseProfileSummary(objectOf(item)))
     .filter((item) => item.id !== "");
   const total = numberValue(body.total);
-  return { profiles, total: total === null ? profiles.length : total };
+  const languages = listOf(body.languages)
+    .map((item) => {
+      const row = objectOf(item);
+      const code = textValue(row.code).trim();
+      return { code, label: textValue(row.label) || languageName(code) };
+    })
+    .filter((item) => item.code !== "");
+  const niches = listOf(body.niches)
+    .map((item) => textValue(item).trim())
+    .filter((item) => item !== "");
+  return {
+    profiles,
+    total: total === null ? profiles.length : total,
+    languages,
+    niches,
+  };
 }
 
 /** Fetch one profile detail by canonical or legacy id. */

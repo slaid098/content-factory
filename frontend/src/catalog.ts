@@ -1,6 +1,6 @@
 /** Flat profile catalog: search, chip filters and one-render buttons. */
 
-import type { ProfileSummary } from "./api";
+import type { ProfileLanguageOption, ProfileSummary } from "./api";
 import { el } from "./dom";
 import {
   languageName,
@@ -19,59 +19,57 @@ export interface CatalogElements {
   filtersPanel: HTMLElement;
 }
 
+export interface CatalogFilters {
+  type: string;
+  method: string;
+  lang: string;
+  theme: string;
+}
+
 export interface CatalogOptions {
   onOpen: (profile: ProfileSummary, trigger: HTMLButtonElement, keyboard: boolean) => void;
+  onFiltersChange?: (filters: CatalogFilters) => void;
 }
 
 export interface CatalogView {
   render: (profiles: ProfileSummary[]) => void;
+  setOptions: (languages: ProfileLanguageOption[], niches: string[]) => void;
+  setVisibleIds: (ids: ReadonlySet<string> | null) => void;
+  getFilters: () => CatalogFilters;
 }
 
-type FilterKey = "type" | "method" | "lang" | "theme";
+type FilterKey = keyof CatalogFilters;
 
-type FilterState = Record<FilterKey, string>;
-
-const FILTER_OPTIONS: Array<[FilterKey, Array<[string, string]>]> = [
-  [
-    "type",
-    [
-      ["", "Все"],
-      ["shorts", "Шортсы"],
-      ["posts", "Посты"],
-    ],
-  ],
-  [
-    "method",
-    [
-      ["", "Все"],
-      ["generation", "Генерация"],
-      ["programmatic", "Программная"],
-      ["uniqueization", "Уникализация"],
-    ],
-  ],
-  [
-    "lang",
-    [
-      ["", "Все"],
-      ["ru", "RU"],
-      ["en", "EN"],
-    ],
-  ],
-  [
-    "theme",
-    [
-      ["", "Все"],
-      ["psychology", "Психология"],
-      ["dating", "Dating"],
-    ],
-  ],
-];
+const REFERENCE_LANGUAGES = ["ru", "en"] as const;
+const REFERENCE_THEMES = ["psychology", "dating"] as const;
 
 /** Build the catalog view around the existing mockup shell. */
 export function createCatalog(elements: CatalogElements, options: CatalogOptions): CatalogView {
-  const filters: FilterState = { type: "", method: "", lang: "", theme: "" };
-  const cards: HTMLButtonElement[] = [];
+  const filters: CatalogFilters = { type: "", method: "", lang: "", theme: "" };
+  const cards = new Map<string, HTMLButtonElement>();
   let search = "";
+  let visibleIds: ReadonlySet<string> | null = null;
+  let filterOptions = new Map<FilterKey, Array<[string, string]>>([
+    [
+      "type",
+      [
+        ["", "Все"],
+        ["shorts", "Шортсы"],
+        ["posts", "Посты"],
+      ],
+    ],
+    [
+      "method",
+      [
+        ["", "Все"],
+        ["generation", "Генерация"],
+        ["programmatic", "Программная"],
+        ["uniqueization", "Уникализация"],
+      ],
+    ],
+    ["lang", languageChipOptions([])],
+    ["theme", themeChipOptions([])],
+  ]);
 
   buildFilterChips();
   elements.search.addEventListener("input", () => {
@@ -83,7 +81,7 @@ export function createCatalog(elements: CatalogElements, options: CatalogOptions
   });
 
   function buildFilterChips(): void {
-    for (const [group, optionsList] of FILTER_OPTIONS) {
+    for (const [group, optionsList] of filterOptions) {
       const row = elements.filtersPanel.querySelector<HTMLElement>(
         `.filter-row[data-group="${group}"]`,
       );
@@ -93,7 +91,7 @@ export function createCatalog(elements: CatalogElements, options: CatalogOptions
       }
       chips.replaceChildren();
       for (const [value, label] of optionsList) {
-        const button = el("button", value === "" ? "chip active" : "chip", label);
+        const button = el("button", value === filters[group] ? "chip active" : "chip", label);
         button.type = "button";
         button.dataset.value = value;
         button.addEventListener("click", () => {
@@ -101,8 +99,13 @@ export function createCatalog(elements: CatalogElements, options: CatalogOptions
             chip.classList.remove("active");
           }
           button.classList.add("active");
-          filters[group] = button.dataset.value ?? "";
+          const next = button.dataset.value ?? "";
+          if (filters[group] === next) {
+            return;
+          }
+          filters[group] = next;
           applyFilters();
+          options.onFiltersChange?.({ ...filters });
         });
         chips.append(button);
       }
@@ -110,11 +113,30 @@ export function createCatalog(elements: CatalogElements, options: CatalogOptions
     }
   }
 
+  function setOptions(languages: ProfileLanguageOption[], niches: string[]): void {
+    filterOptions = new Map<FilterKey, Array<[string, string]>>([
+      ["type", filterOptions.get("type") ?? []],
+      ["method", filterOptions.get("method") ?? []],
+      ["lang", languageChipOptions(languages)],
+      ["theme", themeChipOptions(niches)],
+    ]);
+    buildFilterChips();
+  }
+
   function render(profiles: ProfileSummary[]): void {
-    cards.length = 0;
+    cards.clear();
     const nodes = profiles.map((profile) => buildCard(profile));
     elements.list.replaceChildren(...nodes);
     applyFilters();
+  }
+
+  function setVisibleIds(ids: ReadonlySet<string> | null): void {
+    visibleIds = ids;
+    applyFilters();
+  }
+
+  function getFilters(): CatalogFilters {
+    return { ...filters };
   }
 
   function buildCard(profile: ProfileSummary): HTMLButtonElement {
@@ -161,19 +183,16 @@ export function createCatalog(elements: CatalogElements, options: CatalogOptions
     card.addEventListener("click", (event) => {
       options.onOpen(profile, card, event.detail === 0);
     });
-    cards.push(card);
+    cards.set(profile.id, card);
     return card;
   }
 
   function applyFilters(): void {
     let visible = 0;
-    for (const card of cards) {
-      const okType = filters.type === "" || card.dataset.type === filters.type;
-      const okMethod = filters.method === "" || card.dataset.method === filters.method;
-      const okLang = filters.lang === "" || card.dataset.lang === filters.lang;
-      const okTheme = filters.theme === "" || card.dataset.theme === filters.theme;
+    for (const [id, card] of cards) {
+      const okBackend = visibleIds === null || visibleIds.has(id);
       const okSearch = search === "" || (card.dataset.search ?? "").includes(search);
-      const show = okType && okMethod && okLang && okTheme && okSearch;
+      const show = okBackend && okSearch;
       card.classList.toggle("hidden", !show);
       if (show) {
         visible += 1;
@@ -184,7 +203,29 @@ export function createCatalog(elements: CatalogElements, options: CatalogOptions
     elements.filtersCount.textContent = `· ${activeCount}`;
   }
 
-  return { render };
+  return { render, setOptions, setVisibleIds, getFilters };
+}
+
+function languageChipOptions(languages: ProfileLanguageOption[]): Array<[string, string]> {
+  const codes: string[] = [...REFERENCE_LANGUAGES];
+  for (const item of languages) {
+    const code = item.code.trim();
+    if (code !== "" && !codes.includes(code)) {
+      codes.push(code);
+    }
+  }
+  return [["", "Все"], ...codes.map((code): [string, string] => [code, languageName(code)])];
+}
+
+function themeChipOptions(niches: string[]): Array<[string, string]> {
+  const themes: string[] = [...REFERENCE_THEMES];
+  for (const niche of niches) {
+    const code = niche.trim();
+    if (code !== "" && !themes.includes(code)) {
+      themes.push(code);
+    }
+  }
+  return [["", "Все"], ...themes.map((code): [string, string] => [code, themeLabel(code)])];
 }
 
 function appendSpec(parent: HTMLElement, label: string, value: string, className = "spec"): void {
