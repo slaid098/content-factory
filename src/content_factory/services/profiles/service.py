@@ -6,13 +6,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import yaml
 from loguru import logger
 
 from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
-from content_factory.db.profile_text import list_checks as read_profile_checks
 from content_factory.db.steps import get_settings as read_step_settings
 from content_factory.db.steps import get_state
 from content_factory.db.stock import count_ready
@@ -40,6 +38,7 @@ from content_factory.schemas.steps.settings import (
 from content_factory.services.generator import load_profile, load_uniq_profile
 from content_factory.services.production import metadata as production_metadata
 from content_factory.services.profiles.preview import profile_preview
+from content_factory.services.profiles.prompt_store import load_profile_checks
 from content_factory.services.profiles.prompts import (
     read_profile_prompts,
     write_card_prompt,
@@ -59,6 +58,8 @@ from content_factory.services.profiles.settings import (
 )
 from content_factory.services.profiles.titles import title_policy
 from content_factory.services.profiles.views import (
+    _card_count,
+    _cards,
     _language_options,
     _production,
     _settings,
@@ -74,8 +75,6 @@ from content_factory.services.stock import sync_stock
 
 if TYPE_CHECKING:
     from content_factory.db.connection import Connection
-
-_LOOKS_FILENAME = "looks.yaml"
 
 
 def list_profile_views(
@@ -242,7 +241,7 @@ def get_profile_detail(
     )
     loaded = _load_profile(info, data_dir)
     step_map = _profile_step_map(info, data_dir, global_config)
-    db_checks = _profile_db_checks(info, data_dir)
+    db_checks = load_profile_checks(data_dir, info.canonical_id or info.id)
     stages = production_metadata.profile_pipeline(
         info,
         loaded,
@@ -357,27 +356,6 @@ def _profile_step_map(
         connection.close()
 
 
-def _profile_db_checks(info: ProfileInfo, data_dir: Path) -> tuple[object, ...]:
-    """Return every stored declarative check of one profile.
-
-    A database failure yields an empty list so the detail endpoint keeps the
-    recipe checks available instead of failing the whole profile.
-    """
-    db_path = data_dir / DB_DIR / DB_FILENAME
-    try:
-        connection = connect(db_path)
-    except (OSError, DatabaseError):
-        return ()
-    try:
-        return tuple(
-            read_profile_checks(connection, info.canonical_id or info.id, enabled_only=False)
-        )
-    except DatabaseError:
-        return ()
-    finally:
-        connection.close()
-
-
 def _load_profile(info: ProfileInfo, data_dir: Path) -> object:
     """Load a profile with the loader of its method."""
     root = data_dir / PROFILES_DIR
@@ -477,36 +455,6 @@ def _ready_counts(
         )
         for profile in profiles
     }
-
-
-def _cards(profiles: tuple[ProfileInfo, ...]) -> dict[str, int | None]:
-    """Return the appearance card count of every profile keyed by id."""
-    return {profile.id: _card_count(profile) for profile in profiles}
-
-
-def _card_count(profile: ProfileInfo) -> int | None:
-    """Return the ``looks.yaml`` list length without validating the cards.
-
-    The catalog only needs the number of cards, so prompts and fonts stay
-    unvalidated. A missing file, broken YAML or a value that is not a list is
-    logged and reported as ``None``: the profile keeps its place in the
-    catalog.
-    """
-    path = profile.dir / _LOOKS_FILENAME
-    try:
-        payload: object = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as ex:
-        logger.bind(path=str(path), error=ex, error_type=type(ex).__name__).warning(
-            "Не удалось прочитать looks.yaml профиля {}", profile.id
-        )
-        return None
-    items = payload.get("looks") if isinstance(payload, dict) else payload
-    if not isinstance(items, list):
-        logger.bind(path=str(path)).warning(
-            "В looks.yaml профиля {} нет списка карточек", profile.id
-        )
-        return None
-    return len(items)
 
 
 __all__ = [

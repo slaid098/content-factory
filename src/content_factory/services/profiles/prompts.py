@@ -16,19 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import yaml
 
-from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR
-from content_factory.db.connection import connect
-from content_factory.db.errors import DatabaseError
-from content_factory.db.profile_text import (
-    get_prompt,
-    get_text_settings,
-    list_checks,
-    list_prompts,
-    list_topics,
-    upsert_prompt,
-)
-from content_factory.db.profile_text_records import CheckRecord, PromptRecord, TopicRecord
-from content_factory.exceptions.errors import ProfileStorageError
+from content_factory.constants import PROFILES_DIR
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.profiles.api import (
     ProfileCheckPrompt,
@@ -53,6 +41,7 @@ from content_factory.services.generator import (
     load_uniq_profile,
     profile_identity,
 )
+from content_factory.services.profiles.prompt_store import load_prompt_rows, store_text_prompt
 from content_factory.services.profiles.registry import get_profile
 from content_factory.utils.prompt_library import (
     read_image_cards,
@@ -129,6 +118,177 @@ class _PromptTarget:
     looks: tuple[_PromptLook, ...] = ()
 
 
+class _PromptRecord(Protocol):
+    """Stored text prompt fields read by the prompt view."""
+
+    @property
+    def card_id(self) -> str:
+        """Stable card identifier."""
+        ...
+
+    @property
+    def title(self) -> str:
+        """Card title."""
+        ...
+
+    @property
+    def description(self) -> str:
+        """Card description."""
+        ...
+
+    @property
+    def body(self) -> str:
+        """Prompt body."""
+        ...
+
+
+class _CheckRecord(Protocol):
+    """Stored declarative check fields read by the prompt view."""
+
+    @property
+    def check_id(self) -> str:
+        """Check identifier."""
+        ...
+
+    @property
+    def kind(self) -> str:
+        """Check kind (llm, clef, deterministic, ...)."""
+        ...
+
+    @property
+    def stage(self) -> str:
+        """Pipeline stage of the check."""
+        ...
+
+    @property
+    def enabled(self) -> bool:
+        """Whether the check is enabled."""
+        ...
+
+    @property
+    def name(self) -> str | None:
+        """Human-readable check name."""
+        ...
+
+    @property
+    def description(self) -> str | None:
+        """Check description."""
+        ...
+
+    @property
+    def model(self) -> str | None:
+        """Judge model, if any."""
+        ...
+
+    @property
+    def reasoning_effort(self) -> str | None:
+        """Stored reasoning effort, if any."""
+        ...
+
+    @property
+    def prompt(self) -> str | None:
+        """Judge prompt or rubric text."""
+        ...
+
+    @property
+    def criteria(self) -> Sequence[str]:
+        """Criterion ids."""
+        ...
+
+    @property
+    def floors(self) -> Mapping[str, int]:
+        """Per-criterion minimum scores."""
+        ...
+
+    @property
+    def pass_score(self) -> int | None:
+        """Passing total score."""
+        ...
+
+    @property
+    def thresholds(self) -> Mapping[str, float]:
+        """Threshold values."""
+        ...
+
+    @property
+    def params(self) -> Mapping[str, object]:
+        """Opaque deterministic check parameters."""
+        ...
+
+    @property
+    def artifact(self) -> str | None:
+        """Checked artifact kind."""
+        ...
+
+    @property
+    def frames(self) -> int | None:
+        """Frame sample count."""
+        ...
+
+    @property
+    def attempts(self) -> int | None:
+        """Attempt limit."""
+        ...
+
+    @property
+    def timeout_seconds(self) -> float | None:
+        """Timeout in seconds."""
+        ...
+
+
+class _TopicRecord(Protocol):
+    """Stored topic fields read by the prompt view."""
+
+    @property
+    def id(self) -> int:
+        """Topic identifier."""
+        ...
+
+    @property
+    def text(self) -> str:
+        """Topic text."""
+        ...
+
+    @property
+    def active(self) -> bool:
+        """Whether the topic can be picked."""
+        ...
+
+    @property
+    def use_count(self) -> int:
+        """How many times the topic was used."""
+        ...
+
+    @property
+    def last_used_at(self) -> str | None:
+        """Timestamp of the last use."""
+        ...
+
+
+class _TextSettings(Protocol):
+    """Stored writer settings read by the prompt view."""
+
+    @property
+    def writer_model(self) -> str | None:
+        """Writer model override."""
+        ...
+
+    @property
+    def writer_reasoning_effort(self) -> str | None:
+        """Writer reasoning effort override."""
+        ...
+
+    @property
+    def topic_window(self) -> int:
+        """Recent topics to avoid."""
+        ...
+
+    @property
+    def title_window(self) -> int:
+        """Recent titles to avoid."""
+        ...
+
+
 class _PromptProfile(Protocol):
     """Profile fields prompt rendering and the prompt view read."""
 
@@ -199,19 +359,35 @@ def read_profile_prompts(
     """
     info = get_profile(data_dir, profile_id)
     profile = _prompt_target(info)
-    canonical_id = info.canonical_id or info.id
-    owned = connection is None
-    db = connection
-    try:
-        if db is None:
-            db = connect(data_dir / DB_DIR / DB_FILENAME)
-        text_records = list_prompts(db, canonical_id, role="text", enabled_only=True)
-        check_records = list_checks(db, canonical_id, enabled_only=False)
-        topic_records = list_topics(db, canonical_id, active_only=False)
-        settings = get_text_settings(db, canonical_id)
-    finally:
-        if owned and db is not None:
-            db.close()
+    text_records, check_records, topic_records, settings = load_prompt_rows(
+        data_dir,
+        info.canonical_id or info.id,
+        connection=connection,
+    )
+    template, video_cards, cards = _legacy_prompt_parts(profile)
+    return ProfilePrompts(
+        template=template,
+        cards=cards,
+        photo=_photo_prompt(profile, text_records),
+        roles=_roles(
+            profile,
+            video_cards,
+            _text_cards(text_records),
+            _qa_cards(check_records),
+            output_dir,
+            uniq_output_dir,
+        ),
+        modifiers=_modifiers(profile),
+        checks=tuple(_check_prompt(record) for record in check_records),
+        topics=tuple(_topic(topic) for topic in topic_records),
+        text_settings=_text_settings(settings),
+    )
+
+
+def _legacy_prompt_parts(
+    profile: _PromptProfile,
+) -> tuple[PromptFile | None, tuple[LibraryCard, ...], tuple[PromptCard, ...]]:
+    """Read the file-based template, video cards and appearance cards."""
     template, template_text = _read_template(profile)
     video_cards = video_cards_from_looks(profile.looks, template_text) if profile.looks else ()
     video_by_id = {card.id: card for card in video_cards}
@@ -226,10 +402,12 @@ def read_profile_prompts(
         )
         for look in profile.looks
     )
-    text_cards = _text_cards(text_records)
-    qa_cards = _qa_cards(check_records)
-    roles = _roles(profile, video_cards, text_cards, qa_cards, output_dir, uniq_output_dir)
-    modifiers = tuple(
+    return template, video_cards, cards
+
+
+def _modifiers(profile: _PromptProfile) -> tuple[PromptModifier, ...]:
+    """Read the file-based modifier prompts of one profile."""
+    return tuple(
         PromptModifier(
             id=item.id,
             title=item.title,
@@ -238,24 +416,19 @@ def read_profile_prompts(
         )
         for item in read_modifiers(profile.dir)
     )
-    return ProfilePrompts(
-        template=template,
-        cards=cards,
-        photo=_photo_prompt(profile, text_records),
-        roles=roles,
-        modifiers=modifiers,
-        checks=tuple(_check_prompt(record) for record in check_records),
-        topics=tuple(_topic(topic) for topic in topic_records),
-        text_settings=PromptTextSettings(
-            writer_model=settings.writer_model,
-            writer_reasoning_effort=settings.writer_reasoning_effort,
-            topic_window=settings.topic_window,
-            title_window=settings.title_window,
-        ),
+
+
+def _text_settings(settings: _TextSettings) -> PromptTextSettings:
+    """Project stored writer settings into the API model."""
+    return PromptTextSettings(
+        writer_model=settings.writer_model,
+        writer_reasoning_effort=settings.writer_reasoning_effort,
+        topic_window=settings.topic_window,
+        title_window=settings.title_window,
     )
 
 
-def _text_cards(records: Sequence[PromptRecord]) -> tuple[LibraryCard, ...]:
+def _text_cards(records: Sequence[_PromptRecord]) -> tuple[LibraryCard, ...]:
     """Convert stored text prompt cards into role cards in database order."""
     return tuple(
         LibraryCard(
@@ -268,7 +441,7 @@ def _text_cards(records: Sequence[PromptRecord]) -> tuple[LibraryCard, ...]:
     )
 
 
-def _check_prompt(record: CheckRecord) -> ProfileCheckPrompt:
+def _check_prompt(record: _CheckRecord) -> ProfileCheckPrompt:
     """Project one database check row into the read-only API prompt model."""
     links: list[str] = []
     prompt_link = _check_link(record.check_id, "prompt") if record.prompt else None
@@ -309,7 +482,7 @@ def _check_link(check_id: str, field: str) -> str:
     return f"profile.yaml#checks.{check_id}.{field}"
 
 
-def _topic(record: TopicRecord) -> PromptTopic:
+def _topic(record: _TopicRecord) -> PromptTopic:
     """Project one database topic row into the API topic model."""
     return PromptTopic(
         id=record.id,
@@ -416,41 +589,13 @@ def write_text_prompt(
     """
     info = get_profile(data_dir, profile_id)
     validate_prompt_text(text)
-    canonical_id = info.canonical_id or info.id
-    owned = connection is None
-    db = connection
-    try:
-        if db is None:
-            db = connect(data_dir / DB_DIR / DB_FILENAME)
-        existing = get_prompt(db, canonical_id, "text", "main")
-        if existing is None:
-            record = upsert_prompt(
-                db,
-                canonical_id,
-                "text",
-                "main",
-                text,
-                position=0,
-                enabled=True,
-            )
-        else:
-            record = upsert_prompt(
-                db,
-                canonical_id,
-                "text",
-                "main",
-                text,
-                title=existing.title,
-                description=existing.description,
-                position=existing.position,
-                enabled=existing.enabled,
-            )
-    except (OSError, DatabaseError) as ex:
-        raise ProfileStorageError(f"не удалось сохранить текст профиля: {ex}") from ex
-    finally:
-        if owned and db is not None:
-            db.close()
-    return PromptFile(filename=f"profile_prompts:{record.card_id}", text=text)
+    card_id = store_text_prompt(
+        data_dir,
+        info.canonical_id or info.id,
+        text,
+        connection=connection,
+    )
+    return PromptFile(filename=f"profile_prompts:{card_id}", text=text)
 
 
 def _roles(
@@ -530,7 +675,7 @@ def _role(
     )
 
 
-def _qa_cards(records: Sequence[CheckRecord]) -> tuple[LibraryCard, ...]:
+def _qa_cards(records: Sequence[_CheckRecord]) -> tuple[LibraryCard, ...]:
     """Return the stored Jade check as the single QA card, if it exists."""
     record = next((item for item in records if item.check_id == "jade"), None)
     if record is None:
@@ -606,7 +751,7 @@ def _read_template(profile: _PromptProfile) -> tuple[PromptFile | None, str | No
 
 def _photo_prompt(
     profile: _PromptProfile,
-    records: Sequence[PromptRecord],
+    records: Sequence[_PromptRecord],
 ) -> PromptFile | None:
     """Keep the legacy photo/text prompt field compatible with old clients."""
     if not _has_text_block(profile.pipeline) or not records:
