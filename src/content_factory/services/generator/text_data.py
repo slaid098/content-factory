@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
 from content_factory.constants import DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
+from content_factory.db.generator_texts import load_text
 from content_factory.db.profile_text import (
     get_text_settings,
     list_checks,
@@ -159,6 +160,11 @@ def record_text_title(
 ) -> None:
     """Record an accepted text title in the profile title history."""
     record_title(connection, profile_id, title, source="text", run_id=run_id, file=file)
+
+
+def has_provenance(connection: Connection, run_id: str, profile: str, file: str) -> bool:
+    """Return whether the accepted item already has a stored provenance row."""
+    return load_text(connection, run_id, profile, file) is not None
 
 
 def prompt_version(connection: Connection, prompt_id: int) -> int | None:

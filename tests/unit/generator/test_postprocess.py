@@ -25,7 +25,7 @@ from content_factory.constants import DB_DIR, DB_FILENAME, SOURCES_DIR
 from content_factory.db import uniq, uniq_qc
 from content_factory.db.connection import connect
 from content_factory.db.generator_runs import DOWNLOADED, GeneratorItemRow
-from content_factory.db.generator_texts import load_text
+from content_factory.db.generator_texts import load_text, save_text
 from content_factory.db.profile_text import (
     get_text_settings,
     list_topics,
@@ -1048,6 +1048,55 @@ def test_write_text_result_reuses_a_saved_card_without_recording(tmp_path: Path)
     assert result.attempts == 0
     assert records == []
     assert not path.with_name(f"{path.stem}.meta.json").exists()
+
+
+@pytest.mark.parametrize("card_state", ["missing", "broken"])
+def test_write_text_result_keeps_sidecar_when_db_row_exists(
+    tmp_path: Path, card_state: str
+) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    _seed_card(tmp_path)
+    run_dir = _run_dir(tmp_path)
+    meta_path = run_dir / "text" / f"{Path(_FILE).stem}.meta.json"
+    records: list[TextProvenance] = []
+
+    postprocess.write_text_result(
+        profile,
+        _item(None),
+        run_dir,
+        _Writer([_card("Первый")]),
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+    )
+    with _db(tmp_path) as connection:
+        save_text(connection, records[0])
+    original_meta = meta_path.read_text(encoding="utf-8")
+
+    card_path = _text_path(run_dir)
+    if card_state == "missing":
+        card_path.unlink()
+    else:
+        card_path.write_text("{broken", encoding="utf-8")
+    records.clear()
+    result = postprocess.write_text_result(
+        profile,
+        _item(None),
+        run_dir,
+        _Writer([_card("Второй")]),
+        None,
+        random.Random(1),
+        settings=_settings(),
+        record=records.append,
+    )
+
+    assert result.overlay.blocks[0].lines == ("Второй",)
+    assert records == []
+    assert meta_path.read_text(encoding="utf-8") == original_meta
+    with _db(tmp_path) as connection:
+        stored = load_text(connection, _RUN_ID, _PROFILE, _FILE)
+    assert stored is not None and stored.title == "Первый"
 
 
 def test_sidecar_error_keeps_the_card_and_records_provenance(tmp_path: Path) -> None:

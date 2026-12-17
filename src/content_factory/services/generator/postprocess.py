@@ -383,6 +383,8 @@ def _record_accepted(
     record: Callable[[TextProvenance], None] | None,
 ) -> None:
     """Build and persist the provenance sidecar of an accepted card."""
+    if text_data.has_provenance(connection, item.run_id, item.profile, item.file):
+        return
     provenance = _provenance(
         profile,
         item,
