@@ -15,6 +15,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from content_factory.exceptions.generator import ProfileError
+
 CHECK_KINDS: tuple[str, ...] = ("deterministic", "clef", "llm")
 """Kinds of a declarative profile check."""
 
@@ -35,6 +37,9 @@ EXECUTABLE_CHECK_STAGES: tuple[str, ...] = ("qc", "uniq")
 
 CHECK_ARTIFACTS: tuple[str, ...] = ("card", "text", "video")
 """Explicit LLM check artifacts; omitted means automatic selection."""
+
+REASONING_EFFORTS: tuple[str, ...] = ("none", "low", "high", "max")
+"""Allowed reasoning effort values of an LLM check."""
 
 MANDATORY_DETERMINISTIC_IDS: frozenset[str] = frozenset(
     {
@@ -77,11 +82,27 @@ class ProfileCheck:
     floors: Mapping[str, int] = field(default_factory=dict)
     pass_score: int | None = None
     model: str | None = None
+    reasoning_effort: str | None = None
     frames: int | None = None
     attempts: int | None = None
     timeout_seconds: float | None = None
     name: str | None = None
     description: str | None = None
+
+    def __post_init__(self) -> None:
+        """Reject an unknown reasoning effort even for a row built outside YAML.
+
+        Raises:
+            ProfileError: ``reasoning_effort`` is neither ``None`` nor one of
+                the allowed reasoning effort values.
+        """
+        if self.reasoning_effort is None:
+            return
+        if self.reasoning_effort not in REASONING_EFFORTS:
+            allowed = ", ".join(REASONING_EFFORTS)
+            raise ProfileError(
+                f"проверка {self.id}: reasoning_effort должен быть одним из {allowed}"
+            )
 
     @property
     def param_frames(self) -> int | None:
@@ -207,6 +228,7 @@ __all__ = [
     "DETERMINISTIC_IDS",
     "EXECUTABLE_CHECK_STAGES",
     "MANDATORY_DETERMINISTIC_IDS",
+    "REASONING_EFFORTS",
     "CheckContext",
     "CheckResult",
     "CheckRun",

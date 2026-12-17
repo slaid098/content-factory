@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import base64
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -33,8 +34,10 @@ from content_factory.schemas.generator.jade import (
     JadeSettings,
     JadeVerdict,
 )
+from content_factory.schemas.generator.text import TextWriter
 from content_factory.schemas.profiles.checks import (
     EXECUTABLE_CHECK_STAGES,
+    REASONING_EFFORTS,
     CheckContext,
     CheckResult,
     CheckRun,
@@ -57,6 +60,7 @@ _CHECK_STAGES = frozenset(EXECUTABLE_CHECK_STAGES)
 _DEFAULT_VISION_TIMEOUT = 120.0
 _DEFAULT_TEXT_TIMEOUT = 120.0
 _DEFAULT_VISION_MODEL = "deepseek-v4.1-flash"
+_DEFAULT_TEXT_JUDGE_MODEL = "deepseek-v4.1-flash"
 _PASSED = "passed"
 _FAILED = "failed"
 _ERROR = "error"
@@ -77,6 +81,183 @@ def selected_checks(
 ) -> tuple[ProfileCheck, ...]:
     """Return enabled checks of the requested stages in declaration order."""
     return tuple(check for check in checks if check.enabled and check.stage in stages)
+
+
+@dataclass(frozen=True, slots=True)
+class TextCheckVerdict:
+    """Verdict of one LLM text check with its criteria, reasons and issues."""
+
+    check_id: str
+    name: str
+    score: int
+    failed: tuple[str, ...]
+    scores: Mapping[str, int]
+    reasons: Mapping[str, str]
+    issues: tuple[str, ...]
+    model: str
+    reasoning_effort: str | None
+    criteria: tuple[str, ...] = ()
+
+    @property
+    def passed(self) -> bool:
+        """Return whether the text passed this check."""
+        return not self.failed
+
+    @property
+    def failed_criteria(self) -> tuple[str, ...]:
+        """Return the failed criteria names, including ``total`` when rejected."""
+        return self.failed
+
+    @property
+    def label(self) -> str:
+        """Return a human-readable check label with both name and id."""
+        return self.name if self.name == self.check_id else f"{self.name} ({self.check_id})"
+
+    def summary(self) -> str:
+        """Return a one-line verdict for logs and error messages."""
+        if self.passed:
+            return f"{self.label} {self.score}/100: принято"
+        return f"{self.label} {self.score}/100: отклонено ({', '.join(self.failed)})"
+
+    def feedback(self) -> str:
+        """Return the rewrite instruction of this failed check for the writer."""
+        lines = [f"Предыдущий текст отклонён гейтом {self.label}: {self.score}/100."]
+        for name in self.criteria:
+            lines.append(f"- {name} {self.scores[name]}/10: {self.reasons.get(name, '')}")
+        if self.issues:
+            lines.append("Замечания судьи:")
+            lines.extend(f"- {issue}" for issue in self.issues)
+        lines.append(
+            "Перепиши карточку целиком по правилам профиля, исправив в первую "
+            "очередь проваленные критерии. Верни ответ в том же формате."
+        )
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True, slots=True)
+class TextChecksResult:
+    """Aggregate verdict of all text checks of one card."""
+
+    verdicts: tuple[TextCheckVerdict, ...] = ()
+
+    @property
+    def passed(self) -> bool:
+        """Return whether every check passed."""
+        return all(verdict.passed for verdict in self.verdicts)
+
+    def feedback(self) -> str:
+        """Return rewrite feedback for every failed check; empty when passed."""
+        failed = [verdict for verdict in self.verdicts if not verdict.passed]
+        return "\n\n".join(verdict.feedback() for verdict in failed)
+
+
+def run_text_checks(
+    checks: Sequence[ProfileCheck],
+    *,
+    text: str,
+    rules: str,
+    judge_for: Callable[[str, str | None], TextWriter],
+    default_effort: str | None = None,
+) -> TextChecksResult:
+    """Run the filtered LLM text checks in order; every check must pass.
+
+    Args:
+        checks: Enabled ``stage: text``, ``kind: llm`` checks in the order of
+            the database ``position``.
+        text: Text or card payload being judged.
+        rules: Profile or text-card rules sent with the text.
+        judge_for: Factory returning a text client for a model and effort.
+        default_effort: Effort passed when a check does not override it.
+
+    Returns:
+        Verdicts of every check and their aggregate decision.
+
+    Raises:
+        ProfileError: A check has empty criteria or an unknown effort.
+        TextError: The judge is unavailable or returned an unusable answer.
+    """
+    verdicts = tuple(
+        _run_text_check(
+            check,
+            text=text,
+            rules=rules,
+            judge_for=judge_for,
+            default_effort=default_effort,
+        )
+        for check in checks
+    )
+    return TextChecksResult(verdicts=verdicts)
+
+
+def _run_text_check(
+    check: ProfileCheck,
+    *,
+    text: str,
+    rules: str,
+    judge_for: Callable[[str, str | None], TextWriter],
+    default_effort: str | None,
+) -> TextCheckVerdict:
+    """Judge one text check and compute its score, floors and issues."""
+    criteria = tuple(check.criteria)
+    if not criteria:
+        raise ProfileError(f"проверка {check.id}: criteria пуст")
+    model = _text_check_model(check)
+    effort = _text_check_effort(check, default_effort)
+    judge = judge_for(model, effort)
+    message = f"ПРАВИЛА ПРОФИЛЯ:\n{rules}\n\nТЕКСТ:\n{text}"
+    raw = judge.write(_default_rubric(check), message)
+    payload = jade_service.parse_judge_json(raw)
+    scores = jade_service.parse_judge_scores(payload, criteria)
+    reasons = jade_service.parse_judge_reasons(payload, criteria)
+    issues = jade_service.parse_judge_issues(payload)
+    total = round(sum(scores.values()) * 100 / (len(criteria) * 10))
+    failed = tuple(name for name in criteria if scores[name] < check.floors.get(name, 0))
+    if total < _text_check_pass_score(check):
+        failed += ("total",)
+    return TextCheckVerdict(
+        check_id=check.id,
+        name=check.name or check.id,
+        score=total,
+        failed=failed,
+        scores=scores,
+        reasons=reasons,
+        issues=issues,
+        model=model,
+        reasoning_effort=effort,
+        criteria=criteria,
+    )
+
+
+def _text_check_model(check: ProfileCheck) -> str:
+    """Resolve the explicit check model or fall back to the judge default."""
+    raw: object = check.model
+    if not isinstance(raw, str) or not raw.strip():
+        raw = check.params.get("model")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return _DEFAULT_TEXT_JUDGE_MODEL
+
+
+def _text_check_effort(check: ProfileCheck, default_effort: str | None) -> str | None:
+    """Resolve the check effort or fall back to *default_effort*."""
+    raw = check.reasoning_effort
+    effort = raw.strip() if isinstance(raw, str) and raw.strip() else None
+    if effort is None and isinstance(default_effort, str) and default_effort.strip():
+        effort = default_effort.strip()
+    if effort is not None and effort not in REASONING_EFFORTS:
+        allowed = ", ".join(REASONING_EFFORTS)
+        raise ProfileError(f"проверка {check.id}: reasoning_effort должен быть одним из {allowed}")
+    return effort
+
+
+def _text_check_pass_score(check: ProfileCheck) -> int:
+    """Resolve the check pass score, keeping the Jade default when unset."""
+    if check.pass_score is not None:
+        return check.pass_score
+    raw = check.params.get("pass_score")
+    if isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw <= 100:
+        return raw
+    return PASS_SCORE
 
 
 def run_profile_checks(
@@ -708,7 +889,10 @@ __all__ = [
     "CheckContext",
     "CheckResult",
     "CheckRun",
+    "TextChecksResult",
+    "TextCheckVerdict",
     "check_context",
     "run_profile_checks",
+    "run_text_checks",
     "selected_checks",
 ]

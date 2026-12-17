@@ -215,3 +215,39 @@ def test_spin_expands_only_option_groups() -> None:
     assert "{a|b}" not in text
     assert "{single}" in text
     assert text.count(" and ") == 2
+
+
+def test_payload_omits_reasoning_effort_when_unset_or_blank() -> None:
+    assert "reasoning_effort" not in _payload("prompt", "model")
+    assert "reasoning_effort" not in _payload("prompt", "model", reasoning_effort="")
+    assert "reasoning_effort" not in _payload("prompt", "model", reasoning_effort="  ")
+
+
+def test_payload_sends_reasoning_effort_when_set() -> None:
+    payload = _payload("prompt", "model", reasoning_effort="high")
+
+    assert payload["reasoning_effort"] == "high"
+
+
+def test_client_sends_reasoning_effort_to_the_model() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return _chat_response()
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        TextClient(
+            _settings(),
+            client=client,
+            model="ergo",
+            temperature=0.0,
+            reasoning_effort="none",
+        ).write("Промпт профиля")
+
+    assert seen["body"]["reasoning_effort"] == "none"
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        TextClient(_settings(), client=client, reasoning_effort=None).write("Промпт профиля")
+
+    assert "reasoning_effort" not in seen["body"]
