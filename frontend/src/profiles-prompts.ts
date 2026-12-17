@@ -3,7 +3,13 @@
 import { el, setText, toggle } from "./dom";
 import { createCopyControl } from "./lib/copy-control";
 import { formatSetting, roleLabel, rotationLabel } from "./lib/format";
-import type { ProfilePrompts, PromptLibraryCard, PromptRole } from "./profiles-model";
+import type {
+  ProfilePrompts,
+  PromptLibraryCard,
+  PromptRole,
+  PromptTextSettings,
+  PromptTopic,
+} from "./profiles-model";
 
 export interface PromptsElements {
   container: HTMLElement;
@@ -23,6 +29,8 @@ export function renderPrompts(elements: PromptsElements, prompts: ProfilePrompts
   if (prompts.roles.length === 0) {
     nodes.push(...legacyBlocks(prompts));
   }
+  nodes.push(buildTextSettings(prompts.textSettings));
+  nodes.push(buildTopics(prompts.topics));
   if (nodes.length === 0) {
     elements.container.replaceChildren(el("p", "empty", "Промтов нет."));
     return;
@@ -144,6 +152,51 @@ function buildModifier(modifier: PromptLibraryCard): HTMLElement {
   const actions = el("div", "prompt-card-actions");
   actions.append(control.button, control.status);
   section.append(head, body, actions);
+  return section;
+}
+
+function buildTextSettings(settings: PromptTextSettings): HTMLElement {
+  const section = el("section", "prompt-role prompt-text-settings");
+  section.dataset.section = "text-settings";
+  const head = el("div", "prompt-role-head");
+  head.append(el("h3", "", "Настройки текста"));
+  section.append(head);
+  const list = el("dl", "settings-list");
+  const rows: Array<[string, string]> = [
+    ["Окно тем (topic_window)", String(settings.topicWindow)],
+    ["Окно названий (title_window)", String(settings.titleWindow)],
+    ["Модель писателя (writer_model)", settings.writerModel || "—"],
+    ["Reasoning effort писателя (writer_reasoning_effort)", settings.writerReasoningEffort || "—"],
+  ];
+  for (const [label, value] of rows) {
+    const row = el("div", "settings-row");
+    row.append(el("dt", "", label), el("dd", "", value));
+    list.append(row);
+  }
+  section.append(list);
+  return section;
+}
+
+function buildTopics(topics: PromptTopic[]): HTMLElement {
+  const section = el("section", "prompt-role prompt-topics");
+  section.dataset.section = "topics";
+  const head = el("div", "prompt-role-head");
+  head.append(el("h3", "", "Темы"), el("span", "muted", `Тем: ${topics.length}`));
+  section.append(head);
+  if (topics.length === 0) {
+    section.append(el("p", "muted", "Тем нет."));
+    return section;
+  }
+  const list = el("div", "prompt-topic-list");
+  for (const topic of topics) {
+    const row = el("p", "prompt-topic");
+    row.dataset.topicId = String(topic.id);
+    row.textContent = `${topic.text} · использовано: ${topic.useCount} · активна: ${
+      topic.active ? "да" : "нет"
+    }`;
+    list.append(row);
+  }
+  section.append(list);
   return section;
 }
 

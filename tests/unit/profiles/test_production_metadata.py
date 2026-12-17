@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.unit.common.profile_text_helpers import profile_db_id, seed_check
 from tests.unit.generator.helpers import make_profile
 
 from content_factory.config.runtime import default_config
@@ -462,25 +463,52 @@ def test_profile_detail_exposes_selected_declarative_checks_with_full_texts(
                     "id": "clef_profile",
                     "kind": "clef",
                     "stage": "qc",
-                    "questions": {"glitch": "видны артефакты"},
-                    "thresholds": {"glitch": 0.4},
-                    "frames": 6,
-                    "model": "clef-x",
-                    "description": "Профильный Clef",
+                    "questions": {"glitch": "YAML вопрос"},
+                    "thresholds": {"glitch": 0.9},
                 },
                 {
                     "id": "judge_profile",
                     "kind": "llm",
                     "stage": "qc",
-                    "rubric": "ПОЛНЫЙ ТЕКСТ РУБРИКИ",
-                    "criteria": ("clarity", "branding"),
-                    "floors": {"clarity": 8},
-                    "pass_score": 85,
-                    "model": "judge-x",
-                    "artifact": "video",
+                    "rubric": "YAML РУБРИКА",
+                    "criteria": ("clarity",),
                 },
             ]
         },
+    )
+    profile_id = profile_db_id(tmp_path, "uniq/shorts_ru")
+    seed_check(
+        tmp_path,
+        profile_id,
+        check_id="clef_profile",
+        kind="clef",
+        stage="qc",
+        position=0,
+        name="Профильный Clef",
+        description="Профильный Clef",
+        model="clef-x",
+        reasoning_effort=None,
+        prompt="Проверь артефакты кадра.",
+        thresholds={"glitch": 0.4},
+        frames=6,
+        pass_score=None,
+    )
+    seed_check(
+        tmp_path,
+        profile_id,
+        check_id="judge_profile",
+        kind="llm",
+        stage="qc",
+        position=1,
+        name="Судья",
+        description="Судья копии",
+        model="judge-x",
+        reasoning_effort="high",
+        prompt="ПОЛНЫЙ ТЕКСТ РУБРИКИ",
+        criteria=("clarity", "branding"),
+        floors={"clarity": 8},
+        pass_score=85,
+        artifact="video",
     )
 
     detail = get_profile_detail(
@@ -494,19 +522,24 @@ def test_profile_detail_exposes_selected_declarative_checks_with_full_texts(
     qc = stages[PipelineBlock.QC.value]
     assert [check.id for check in qc.checks] == ["uniq_qc", "clef_profile", "judge_profile"]
     clef = qc.checks[1]
-    assert clef.questions == {"glitch": "видны артефакты"}
+    assert clef.questions == {}
+    assert clef.prompt == "Проверь артефакты кадра."
     assert clef.thresholds["glitch"] == 0.4
     assert clef.frames == 6 and clef.model == "clef-x"
-    assert clef.prompt_links
+    assert clef.description == "Профильный Clef"
+    assert "profile.yaml#checks.clef_profile.prompt" in clef.prompt_links
     assert clef.vision is True
     judge = qc.checks[2]
-    assert judge.rubric == "ПОЛНЫЙ ТЕКСТ РУБРИКИ"
+    assert judge.prompt == "ПОЛНЫЙ ТЕКСТ РУБРИКИ"
+    assert judge.rubric is None
     assert judge.criteria == ("clarity", "branding")
     assert judge.floors == {"clarity": 8} and judge.pass_score == 85
     assert judge.temperature == 0
     assert judge.model == "judge-x"
+    assert judge.reasoning_effort == "high"
     assert judge.artifact == "video"
     assert judge.vision is True
+    assert "profile.yaml#checks.judge_profile.prompt" in judge.prompt_links
     assert "profile.yaml#checks.judge_profile.criteria" in judge.prompt_links
 
 
@@ -514,48 +547,79 @@ def test_profile_check_vision_follows_resolved_artifact(tmp_path: Path) -> None:
     from tests.unit.generator.helpers import make_uniq_profile
 
     root = tmp_path / PROFILES_DIR
-    make_uniq_profile(
-        root,
-        "uniq/shorts_ru",
-        extra={
-            "checks": [
-                {"id": "clef_profile", "kind": "clef", "stage": "qc"},
-                {"id": "judge_auto", "kind": "llm", "stage": "qc"},
-                {
-                    "id": "judge_video",
-                    "kind": "llm",
-                    "stage": "qc",
-                    "artifact": "video",
-                },
-                {
-                    "id": "check_declared",
-                    "kind": "deterministic",
-                    "stage": "qc",
-                    "params": {"checks": ["mp4"]},
-                },
-            ]
-        },
+    make_uniq_profile(root, "uniq/shorts_ru")
+    uniq_id = profile_db_id(tmp_path, "uniq/shorts_ru")
+    seed_check(
+        tmp_path,
+        uniq_id,
+        check_id="clef_profile",
+        kind="clef",
+        stage="qc",
+        position=0,
+        prompt="Проверь копию.",
+        pass_score=None,
     )
-    make_profile(
-        root,
-        "dating/profile_2",
-        extra={
-            "checks": [
-                {"id": "judge_card", "kind": "llm", "stage": "assembly"},
-                {
-                    "id": "judge_text",
-                    "kind": "llm",
-                    "stage": "assembly",
-                    "artifact": "text",
-                },
-                {
-                    "id": "check_declared",
-                    "kind": "deterministic",
-                    "stage": "assembly",
-                    "params": {"checks": ["mp4"], "expected_seconds": 5.0},
-                },
-            ]
-        },
+    seed_check(
+        tmp_path,
+        uniq_id,
+        check_id="judge_auto",
+        kind="llm",
+        stage="qc",
+        position=1,
+        prompt="Оцени копию.",
+    )
+    seed_check(
+        tmp_path,
+        uniq_id,
+        check_id="judge_video",
+        kind="llm",
+        stage="qc",
+        position=2,
+        prompt="Оцени видео.",
+        artifact="video",
+    )
+    seed_check(
+        tmp_path,
+        uniq_id,
+        check_id="check_declared",
+        kind="deterministic",
+        stage="qc",
+        position=3,
+        prompt=None,
+        params={"checks": ["mp4"]},
+        pass_score=None,
+    )
+    make_profile(root, "dating/profile_2")
+    dating_id = profile_db_id(tmp_path, "dating/profile_2")
+    seed_check(
+        tmp_path,
+        dating_id,
+        check_id="judge_card",
+        kind="llm",
+        stage="assembly",
+        position=0,
+        prompt="Оцени карточку.",
+    )
+    seed_check(
+        tmp_path,
+        dating_id,
+        check_id="judge_text",
+        kind="llm",
+        stage="assembly",
+        position=1,
+        prompt="Оцени текст.",
+        artifact="text",
+    )
+    seed_check(
+        tmp_path,
+        dating_id,
+        check_id="check_declared",
+        kind="deterministic",
+        stage="assembly",
+        position=2,
+        prompt=None,
+        params={"checks": ["mp4"], "expected_seconds": 5.0},
+        pass_score=None,
     )
 
     uniq = get_profile_detail(
@@ -596,21 +660,17 @@ def test_profile_detail_keeps_prompt_only_llm_check_out_of_rubric(tmp_path: Path
     from tests.unit.generator.helpers import make_uniq_profile
 
     root = tmp_path / PROFILES_DIR
-    make_uniq_profile(
-        root,
-        "uniq/shorts_ru",
-        extra={
-            "checks": [
-                {
-                    "id": "judge_prompt",
-                    "kind": "llm",
-                    "stage": "qc",
-                    "prompt": "Оцени только промпт",
-                    "criteria": ("clarity",),
-                    "pass_score": 70,
-                }
-            ]
-        },
+    make_uniq_profile(root, "uniq/shorts_ru")
+    seed_check(
+        tmp_path,
+        profile_db_id(tmp_path, "uniq/shorts_ru"),
+        check_id="judge_prompt",
+        kind="llm",
+        stage="qc",
+        position=0,
+        prompt="Оцени только промпт",
+        criteria=("clarity",),
+        pass_score=70,
     )
 
     detail = get_profile_detail(
@@ -627,6 +687,7 @@ def test_profile_detail_keeps_prompt_only_llm_check_out_of_rubric(tmp_path: Path
     assert judge.rubric_links == ()
     assert judge.prompt == "Оцени только промпт"
     assert "profile.yaml#checks.judge_prompt.prompt" in judge.prompt_links
+    assert "profile.yaml#checks.judge_prompt.criteria" in judge.prompt_links
 
 
 def test_legacy_profile_without_checks_keeps_old_check_sets(tmp_path: Path) -> None:

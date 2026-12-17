@@ -8,9 +8,14 @@ from pathlib import Path
 
 import pytest
 import yaml
-from tests.unit.common.profile_helpers import make_uniq_profile
-from tests.unit.generator.helpers import make_profile
+from tests.unit.common.profile_text_helpers import (
+    profile_db_id,
+    seed_check,
+    set_raw_reasoning_effort,
+)
+from tests.unit.generator.helpers import make_profile, make_uniq_profile
 
+from content_factory.constants import PROFILES_DIR
 from content_factory.exceptions.errors import ProfileStorageError, ProfileValidationError
 from content_factory.exceptions.generator import ProfileError
 from content_factory.services.profiles.prompts import read_profile_prompts
@@ -41,7 +46,7 @@ def test_empty_template_is_rejected(tmp_path: Path) -> None:
 
 
 def test_uniq_profile_has_no_template_or_card_prompts(tmp_path: Path) -> None:
-    make_uniq_profile(tmp_path)
+    make_uniq_profile(tmp_path / PROFILES_DIR, "uniq/shorts_ru")
 
     result = read_profile_prompts(tmp_path, "uniq/shorts_ru")
 
@@ -159,35 +164,111 @@ def test_render_prompt_fills_placeholders_and_spin_options() -> None:
 
 def test_prompt_view_exposes_check_prompts_without_changing_legacy_roles(tmp_path: Path) -> None:
     make_uniq_profile(
-        tmp_path,
+        tmp_path / PROFILES_DIR,
+        "uniq/shorts_ru",
         checks=[
             {
-                "id": "clef_profile",
-                "kind": "clef",
-                "stage": "qc",
-                "questions": {"glitch": "видны артефакты"},
-                "thresholds": {"glitch": 0.4},
-            },
-            {
-                "id": "judge_profile",
+                "id": "yaml_only",
                 "kind": "llm",
                 "stage": "qc",
-                "rubric": "Оцени качество копии.",
-                "criteria": ("clarity",),
-            },
-            {"id": "mp4", "kind": "deterministic", "stage": "qc"},
+                "rubric": "YAML rubric must be ignored.",
+            }
         ],
     )
+    profile_id = profile_db_id(tmp_path, "uniq/shorts_ru")
+    seed_check(
+        tmp_path,
+        profile_id,
+        check_id="clef_profile",
+        kind="clef",
+        stage="qc",
+        position=0,
+        name="Clef Profile",
+        description="Проверка копии",
+        model="clef-x",
+        reasoning_effort=None,
+        prompt=None,
+        thresholds={"glitch": 0.4},
+        frames=4,
+        pass_score=None,
+    )
+    seed_check(
+        tmp_path,
+        profile_id,
+        check_id="judge_profile",
+        kind="llm",
+        stage="qc",
+        position=1,
+        name="Judge Profile",
+        description="Судья копии",
+        model="judge-x",
+        reasoning_effort="high",
+        prompt="Оцени качество копии.",
+        criteria=("clarity",),
+        floors={"clarity": 7},
+        pass_score=80,
+    )
+    seed_check(
+        tmp_path,
+        profile_id,
+        check_id="judge_disabled",
+        kind="llm",
+        stage="qc",
+        enabled=False,
+        position=2,
+        name=None,
+        description=None,
+        model=None,
+        reasoning_effort=None,
+        prompt="Выключенная проверка.",
+        criteria=(),
+        floors={},
+        pass_score=None,
+    )
+    seed_check(
+        tmp_path,
+        profile_id,
+        check_id="judge_broken_effort",
+        kind="llm",
+        stage="qc",
+        position=3,
+        name=None,
+        description=None,
+        model=None,
+        reasoning_effort="high",
+        prompt="Проверка с битым значением в БД.",
+        criteria=(),
+        floors={},
+        pass_score=None,
+    )
+    set_raw_reasoning_effort(tmp_path, profile_id, "judge_broken_effort", "extreme")
 
     result = read_profile_prompts(tmp_path, "uniq/shorts_ru")
 
     assert result.template is None and result.cards == () and result.photo is None
     assert set(result.roles) == {"text", "video", "image", "qa"}
+    assert [check.id for check in result.checks] == [
+        "clef_profile",
+        "judge_profile",
+        "judge_disabled",
+        "judge_broken_effort",
+    ]
     by_id = {check.id: check for check in result.checks}
-    assert set(by_id) == {"clef_profile", "judge_profile"}
-    assert by_id["clef_profile"].questions == {"glitch": "видны артефакты"}
+    assert "yaml_only" not in by_id
+    assert by_id["clef_profile"].reasoning_effort is None
+    assert by_id["clef_profile"].questions == {}
     assert by_id["clef_profile"].thresholds == {"glitch": 0.4}
-    assert by_id["judge_profile"].rubric == "Оцени качество копии."
+    assert by_id["clef_profile"].frames == 4
+    assert by_id["clef_profile"].model == "clef-x"
+    assert by_id["judge_profile"].reasoning_effort == "high"
+    assert by_id["judge_profile"].prompt == "Оцени качество копии."
+    assert by_id["judge_profile"].rubric is None
     assert by_id["judge_profile"].criteria == ("clarity",)
+    assert by_id["judge_profile"].floors == {"clarity": 7}
+    assert by_id["judge_profile"].pass_score == 80
     assert by_id["judge_profile"].criteria_link == "profile.yaml#checks.judge_profile.criteria"
     assert "profile.yaml#checks.judge_profile.criteria" in by_id["judge_profile"].prompt_links
+    assert "profile.yaml#checks.judge_profile.prompt" in by_id["judge_profile"].prompt_links
+    assert by_id["judge_disabled"].enabled is False
+    assert by_id["judge_disabled"].reasoning_effort is None
+    assert by_id["judge_broken_effort"].reasoning_effort == "extreme"

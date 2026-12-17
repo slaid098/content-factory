@@ -35,6 +35,7 @@ const BASE_CHECK_KEYS = new Set([
   "prompts",
   "prompt_links",
   "rubric_links",
+  "reasoning_effort",
 ]);
 
 /** Render the pipeline and checks tab from the API detail contract. */
@@ -173,6 +174,7 @@ function buildCheck(check: StageCheck): HTMLElement {
     ["Активно (active)", check.active],
     ["Статус расписания", check.scheduleStatus],
     ["Deployment", check.prefectDeployment],
+    ["Reasoning effort", check.reasoningEffort],
   ]);
   article.append(fields);
   appendListBlock(article, "Правила", check.rules);

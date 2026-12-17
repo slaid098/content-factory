@@ -933,13 +933,21 @@ def profile_pipeline(
     *,
     global_config: Any,
     path: Path | None = None,
+    profile_checks: Any = (),
 ) -> tuple[Any, ...]:
     """Return the ordered pipeline stages and checks of one profile."""
     from content_factory.services.production.metadata_pipeline import (
         profile_pipeline as _impl,
     )
 
-    return _impl(info, loaded, step_settings, global_config=global_config, path=path)
+    return _impl(
+        info,
+        loaded,
+        step_settings,
+        global_config=global_config,
+        path=path,
+        profile_checks=profile_checks,
+    )
 
 
 def stage_contracts_metadata(

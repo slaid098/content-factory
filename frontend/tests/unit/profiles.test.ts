@@ -210,6 +210,44 @@ function libraryPrompts(overrides: Record<string, unknown> = {}): Record<string,
       },
     },
     modifiers: [{ id: "jade", title: "Jade", description: "Стиль", body: "Негативный промпт" }],
+    checks: [
+      {
+        id: "jade",
+        kind: "llm",
+        stage: "text",
+        enabled: true,
+        name: "Jade",
+        description: "Проверка текста",
+        model: "judge-model",
+        reasoning_effort: "high",
+        prompt: "Оцени текст.",
+        criteria: ["hook"],
+        floors: { hook: 6 },
+        pass_score: 80,
+      },
+    ],
+    topics: [
+      {
+        id: 1,
+        text: "Первая тема",
+        active: true,
+        use_count: 2,
+        last_used_at: "2026-01-01T00:00:00Z",
+      },
+      {
+        id: 2,
+        text: "Старая тема",
+        active: false,
+        use_count: 0,
+        last_used_at: null,
+      },
+    ],
+    text_settings: {
+      writer_model: "writer-model",
+      writer_reasoning_effort: "max",
+      topic_window: 50,
+      title_window: 25,
+    },
     ...overrides,
   };
 }
@@ -978,6 +1016,18 @@ describe("profile prompts", () => {
     expect(container.textContent).toContain("Jade");
     expect(container.textContent).toContain("Негативный промпт");
     expect(container.textContent).not.toContain("Сцена: {age}");
+    expect(container.textContent).toContain("Настройки текста");
+    expect(container.textContent).toContain("writer-model");
+    expect(container.textContent).toContain("Reasoning effort писателя (writer_reasoning_effort)");
+    expect(container.textContent).toContain("max");
+    expect(container.textContent).toContain("title_window");
+    expect(container.textContent).toContain("25");
+    const topics = container.querySelector<HTMLElement>('[data-section="topics"]');
+    expect(topics?.textContent).toContain("Первая тема");
+    expect(topics?.textContent).toContain("использовано: 2");
+    expect(topics?.textContent).toContain("активна: да");
+    expect(topics?.textContent).toContain("Старая тема");
+    expect(topics?.textContent).toContain("активна: нет");
 
     const textRole = container.querySelector<HTMLElement>('[data-role="text"]');
     expect(textRole).not.toBeNull();
@@ -1067,6 +1117,7 @@ describe("profile pipeline", () => {
                 questions: { q1: "Есть ли лицо?" },
                 floors: { main: 80 },
                 pass_score: 85,
+                reasoning_effort: "high",
                 future_extra: { enabled: true },
               }),
             ],
@@ -1111,6 +1162,8 @@ describe("profile pipeline", () => {
     expect(checkNode?.textContent).toContain("pass_score");
     expect(checkNode?.textContent).toContain("85");
     expect(checkNode?.textContent).toContain("future_extra");
+    expect(checkNode?.textContent).toContain("Reasoning effort");
+    expect(checkNode?.textContent).toContain("high");
   });
 });
 

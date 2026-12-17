@@ -332,6 +332,7 @@ class ProfileCheckPrompt(BaseModel):
     name: str | None = None
     description: str | None = None
     model: str | None = None
+    reasoning_effort: str | None = None
     prompt: str | None = None
     questions: dict[str, str] = Field(default_factory=dict)
     rubric: str | None = None
@@ -349,6 +350,29 @@ class ProfileCheckPrompt(BaseModel):
     prompt_links: tuple[str, ...] = ()
 
 
+class PromptTopic(BaseModel):
+    """One topic of the anti-repeat pool of a profile."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: int
+    text: str
+    active: bool = True
+    use_count: int = Field(default=0, ge=0)
+    last_used_at: str | None = None
+
+
+class PromptTextSettings(BaseModel):
+    """Writer model and anti-repeat windows stored for a profile."""
+
+    model_config = ConfigDict(frozen=True)
+
+    writer_model: str | None = None
+    writer_reasoning_effort: str | None = None
+    topic_window: int = Field(default=50, ge=0)
+    title_window: int = Field(default=50, ge=0)
+
+
 class ProfilePrompts(BaseModel):
     """Legacy prompt files and the unified role-card library of one profile."""
 
@@ -360,6 +384,8 @@ class ProfilePrompts(BaseModel):
     roles: dict[str, PromptLibraryRole] = Field(default_factory=dict)
     modifiers: tuple[PromptModifier, ...] = ()
     checks: tuple[ProfileCheckPrompt, ...] = ()
+    topics: tuple[PromptTopic, ...] = ()
+    text_settings: PromptTextSettings = Field(default_factory=PromptTextSettings)
 
 
 class PromptTextRequest(BaseModel):
@@ -529,4 +555,6 @@ __all__ = [
     "PromptLibraryRole",
     "PromptModifier",
     "PromptTextRequest",
+    "PromptTextSettings",
+    "PromptTopic",
 ]

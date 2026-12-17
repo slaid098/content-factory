@@ -12,6 +12,7 @@ from loguru import logger
 from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
+from content_factory.db.profile_text import list_checks as read_profile_checks
 from content_factory.db.steps import get_settings as read_step_settings
 from content_factory.db.steps import get_state
 from content_factory.db.stock import count_ready
@@ -241,8 +242,13 @@ def get_profile_detail(
     )
     loaded = _load_profile(info, data_dir)
     step_map = _profile_step_map(info, data_dir, global_config)
+    db_checks = _profile_db_checks(info, data_dir)
     stages = production_metadata.profile_pipeline(
-        info, loaded, step_map, global_config=global_config
+        info,
+        loaded,
+        step_map,
+        global_config=global_config,
+        profile_checks=db_checks,
     )
     blocks = tuple(info.pipeline)
     base = view.model_dump()
@@ -347,6 +353,27 @@ def _profile_step_map(
         }
     except DatabaseError:
         return defaults
+    finally:
+        connection.close()
+
+
+def _profile_db_checks(info: ProfileInfo, data_dir: Path) -> tuple[object, ...]:
+    """Return every stored declarative check of one profile.
+
+    A database failure yields an empty list so the detail endpoint keeps the
+    recipe checks available instead of failing the whole profile.
+    """
+    db_path = data_dir / DB_DIR / DB_FILENAME
+    try:
+        connection = connect(db_path)
+    except (OSError, DatabaseError):
+        return ()
+    try:
+        return tuple(
+            read_profile_checks(connection, info.canonical_id or info.id, enabled_only=False)
+        )
+    except DatabaseError:
+        return ()
     finally:
         connection.close()
 

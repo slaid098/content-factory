@@ -10,12 +10,26 @@ from __future__ import annotations
 
 import random
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from content_factory.constants import PROFILES_DIR
+import yaml
+
+from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR
+from content_factory.db.connection import connect
+from content_factory.db.errors import DatabaseError
+from content_factory.db.profile_text import (
+    get_prompt,
+    get_text_settings,
+    list_checks,
+    list_prompts,
+    list_topics,
+    upsert_prompt,
+)
+from content_factory.db.profile_text_records import CheckRecord, PromptRecord, TopicRecord
+from content_factory.exceptions.errors import ProfileStorageError
 from content_factory.exceptions.generator import ProfileError
-from content_factory.schemas.generator.jade import JadeSettings
 from content_factory.schemas.profiles.api import (
     ProfileCheckPrompt,
     ProfilePrompts,
@@ -25,6 +39,8 @@ from content_factory.schemas.profiles.api import (
     PromptLibraryCard,
     PromptLibraryRole,
     PromptModifier,
+    PromptTextSettings,
+    PromptTopic,
 )
 from content_factory.schemas.profiles.prompt_library import LibraryCard
 from content_factory.schemas.profiles.registry import (
@@ -39,15 +55,9 @@ from content_factory.services.generator import (
 )
 from content_factory.services.profiles.registry import get_profile
 from content_factory.utils.prompt_library import (
-    LIBRARY_FILENAME,
-    qa_card,
     read_image_cards,
-    read_library_role,
     read_modifiers,
-    read_text_cards,
-    rubric_text,
     video_cards_from_looks,
-    write_text_card,
 )
 from content_factory.utils.prompt_rotation import (
     cursor_path,
@@ -61,13 +71,16 @@ from content_factory.utils.prompts import (
     card_prompt,
     read_look_overrides,
     read_template_file,
-    read_text_prompt_file,
     template_path,
     validate_prompt_text,
     write_look_overrides,
     write_text_file,
 )
 from content_factory.utils.run_id import profile_slug
+
+if TYPE_CHECKING:
+    from content_factory.schemas.database.port import Connection
+    from content_factory.schemas.profiles.registry import ProfileInfo
 
 _PromptRoleName = Literal["text", "video", "image", "qa"]
 _IMAGE_EMPTY_MESSAGE = (
@@ -92,6 +105,28 @@ class _PromptLook(Protocol):
     def prompt(self) -> str | None:
         """Override text, or ``None`` when the card uses the template."""
         ...
+
+
+@dataclass(frozen=True, slots=True)
+class _PromptLookCard:
+    """One appearance card read from ``looks.yaml`` and its override."""
+
+    id: str
+    values: Mapping[str, object]
+    prompt: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PromptTarget:
+    """Profile fields the read-only prompt view needs without loading text assets."""
+
+    name: str
+    dir: Path
+    language: str
+    method: ProductionMethod
+    profile_type: ProfileType
+    pipeline: tuple[PipelineBlock, ...]
+    looks: tuple[_PromptLook, ...] = ()
 
 
 class _PromptProfile(Protocol):
@@ -132,16 +167,6 @@ class _PromptProfile(Protocol):
         """Declared pipeline blocks of the profile."""
         ...
 
-    @property
-    def jade(self) -> JadeSettings | None:
-        """Jade gate settings of the profile, when enabled."""
-        ...
-
-    @property
-    def checks(self) -> tuple[Any, ...]:
-        """Declarative profile checks in declaration order."""
-        ...
-
 
 def read_profile_prompts(
     data_dir: Path,
@@ -149,28 +174,44 @@ def read_profile_prompts(
     *,
     output_dir: Path | None = None,
     uniq_output_dir: Path | None = None,
+    connection: Connection | None = None,
 ) -> ProfilePrompts:
     """Build the prompt view of one profile with all four roles.
 
-    The legacy fields ``template``, ``cards`` and ``photo`` stay intact, while
-    ``roles`` exposes the unified read-only library: text, video, image and
-    QA cards with count, rotation and the next card pointer. A cursor from
-    ``generated/<lang>/<slug>/rotation.json`` or ``text_rotation.json`` is
-    reflected in the role's next pointer without writing anything.
+    Text cards, QA, checks, topics and text settings come from the database;
+    template, appearance cards, modifiers and the video/image roles keep their
+    file sources. A cursor from ``generated/<lang>/<slug>/rotation.json`` or
+    ``text_rotation.json`` is reflected in the role's next pointer without
+    writing anything.
 
     Args:
         data_dir: Root of the runtime data directory, usually ``app_data``.
         profile_id: Profile identifier such as ``dating/profile_2``.
         output_dir: Root of generated runs for the video rotation cursor.
         uniq_output_dir: Root of uniq runs for a uniq profile cursor.
+        connection: Existing database connection; opened and closed when omitted.
 
     Returns:
-        Legacy prompt files/cards, all role cards and preserved modifiers.
+        Legacy prompt files/cards, all role cards, checks, topics and settings.
 
     Raises:
         ProfileError: The profile is missing or malformed.
     """
-    profile = _load_profile(data_dir, profile_id)
+    info = get_profile(data_dir, profile_id)
+    profile = _prompt_target(info)
+    canonical_id = info.canonical_id or info.id
+    owned = connection is None
+    db = connection
+    try:
+        if db is None:
+            db = connect(data_dir / DB_DIR / DB_FILENAME)
+        text_records = list_prompts(db, canonical_id, role="text", enabled_only=True)
+        check_records = list_checks(db, canonical_id, enabled_only=False)
+        topic_records = list_topics(db, canonical_id, active_only=False)
+        settings = get_text_settings(db, canonical_id)
+    finally:
+        if owned and db is not None:
+            db.close()
     template, template_text = _read_template(profile)
     video_cards = video_cards_from_looks(profile.looks, template_text) if profile.looks else ()
     video_by_id = {card.id: card for card in video_cards}
@@ -185,7 +226,9 @@ def read_profile_prompts(
         )
         for look in profile.looks
     )
-    roles = _roles(profile, video_cards, output_dir, uniq_output_dir)
+    text_cards = _text_cards(text_records)
+    qa_cards = _qa_cards(check_records)
+    roles = _roles(profile, video_cards, text_cards, qa_cards, output_dir, uniq_output_dir)
     modifiers = tuple(
         PromptModifier(
             id=item.id,
@@ -198,42 +241,82 @@ def read_profile_prompts(
     return ProfilePrompts(
         template=template,
         cards=cards,
-        photo=_photo_prompt(profile),
+        photo=_photo_prompt(profile, text_records),
         roles=roles,
         modifiers=modifiers,
-        checks=_check_prompts(profile),
+        checks=tuple(_check_prompt(record) for record in check_records),
+        topics=tuple(_topic(topic) for topic in topic_records),
+        text_settings=PromptTextSettings(
+            writer_model=settings.writer_model,
+            writer_reasoning_effort=settings.writer_reasoning_effort,
+            topic_window=settings.topic_window,
+            title_window=settings.title_window,
+        ),
     )
 
 
-def _check_prompts(profile: _PromptProfile) -> tuple[ProfileCheckPrompt, ...]:
-    """Build read-only prompt descriptors of the profile declarative checks."""
+def _text_cards(records: Sequence[PromptRecord]) -> tuple[LibraryCard, ...]:
+    """Convert stored text prompt cards into role cards in database order."""
     return tuple(
-        ProfileCheckPrompt(
-            id=check.id,
-            kind=check.kind,
-            stage=check.stage,
-            enabled=check.enabled,
-            name=check.name,
-            description=check.description,
-            model=check.model,
-            prompt=check.prompt,
-            questions=dict(check.questions),
-            rubric=check.rubric,
-            criteria=tuple(check.criteria),
-            criteria_link=check.criteria_link,
-            criteria_prompts=dict(check.criteria_prompts),
-            floors=dict(check.floors),
-            pass_score=check.pass_score,
-            thresholds=dict(check.thresholds),
-            params=dict(check.params),
-            artifact=check.artifact,
-            frames=check.param_frames,
-            attempts=check.param_attempts,
-            timeout_seconds=check.param_timeout,
-            prompt_links=tuple(check.prompt_links),
+        LibraryCard(
+            id=record.card_id,
+            title=record.title or record.card_id,
+            description=record.description,
+            body=record.body,
         )
-        for check in getattr(profile, "checks", ()) or ()
-        if check.kind in {"clef", "llm"}
+        for record in records
+    )
+
+
+def _check_prompt(record: CheckRecord) -> ProfileCheckPrompt:
+    """Project one database check row into the read-only API prompt model."""
+    links: list[str] = []
+    prompt_link = _check_link(record.check_id, "prompt") if record.prompt else None
+    if prompt_link is not None:
+        links.append(prompt_link)
+    criteria_link = _check_link(record.check_id, "criteria") if record.criteria else None
+    if criteria_link is not None:
+        links.append(criteria_link)
+    return ProfileCheckPrompt(
+        id=record.check_id,
+        kind=record.kind,
+        stage=record.stage,
+        enabled=record.enabled,
+        name=record.name,
+        description=record.description,
+        model=record.model,
+        reasoning_effort=record.reasoning_effort,
+        prompt=record.prompt,
+        questions={},
+        rubric=None,
+        criteria=tuple(record.criteria),
+        criteria_link=criteria_link,
+        criteria_prompts={},
+        floors=dict(record.floors),
+        pass_score=record.pass_score,
+        thresholds=dict(record.thresholds),
+        params=dict(record.params),
+        artifact=record.artifact,
+        frames=record.frames,
+        attempts=record.attempts,
+        timeout_seconds=record.timeout_seconds,
+        prompt_links=tuple(links),
+    )
+
+
+def _check_link(check_id: str, field: str) -> str:
+    """Return the stable contract anchor of one stored check field."""
+    return f"profile.yaml#checks.{check_id}.{field}"
+
+
+def _topic(record: TopicRecord) -> PromptTopic:
+    """Project one database topic row into the API topic model."""
+    return PromptTopic(
+        id=record.id,
+        text=record.text,
+        active=record.active,
+        use_count=record.use_count,
+        last_used_at=record.last_used_at,
     )
 
 
@@ -304,41 +387,82 @@ def write_card_prompt(
     )
 
 
-def write_text_prompt(data_dir: Path, profile_id: str, text: str) -> PromptFile:
-    """Replace the primary text card of a profile with a text block.
+def write_text_prompt(
+    data_dir: Path,
+    profile_id: str,
+    text: str,
+    *,
+    connection: Connection | None = None,
+) -> PromptFile:
+    """Store the primary text card of a profile in the database.
+
+    The card ``main`` is created with ``position=0`` when missing; an existing
+    card keeps its title, description, position and enabled flag. The file
+    assets of the profile stay untouched.
 
     Args:
         data_dir: Root of the runtime data directory, usually ``app_data``.
         profile_id: Profile identifier such as ``dating/profile_2``.
         text: New text prompt.
+        connection: Existing database connection; opened and closed when omitted.
 
     Returns:
-        The written file name and text.
+        The stored card source name and text.
 
     Raises:
-        ProfileError: The profile is missing or malformed, or its pipeline
-            has no text block.
+        ProfileError: The profile is missing or malformed.
         ProfileValidationError: The text is blank or too long.
-        ProfileStorageError: The file cannot be written.
+        ProfileStorageError: The database cannot be written.
     """
-    profile = _load_profile(data_dir, profile_id)
-    if not _has_text_block(profile.pipeline):
-        raise ProfileError(f"у профиля {profile_id} нет блока text")
+    info = get_profile(data_dir, profile_id)
     validate_prompt_text(text)
-    filename = write_text_card(profile.dir, text)
-    return PromptFile(filename=filename, text=text)
+    canonical_id = info.canonical_id or info.id
+    owned = connection is None
+    db = connection
+    try:
+        if db is None:
+            db = connect(data_dir / DB_DIR / DB_FILENAME)
+        existing = get_prompt(db, canonical_id, "text", "main")
+        if existing is None:
+            record = upsert_prompt(
+                db,
+                canonical_id,
+                "text",
+                "main",
+                text,
+                position=0,
+                enabled=True,
+            )
+        else:
+            record = upsert_prompt(
+                db,
+                canonical_id,
+                "text",
+                "main",
+                text,
+                title=existing.title,
+                description=existing.description,
+                position=existing.position,
+                enabled=existing.enabled,
+            )
+    except (OSError, DatabaseError) as ex:
+        raise ProfileStorageError(f"не удалось сохранить текст профиля: {ex}") from ex
+    finally:
+        if owned and db is not None:
+            db.close()
+    return PromptFile(filename=f"profile_prompts:{record.card_id}", text=text)
 
 
 def _roles(
     profile: _PromptProfile,
     video_cards: tuple[LibraryCard, ...],
+    text_cards: tuple[LibraryCard, ...],
+    qa_cards: tuple[LibraryCard, ...],
     output_dir: Path | None,
     uniq_output_dir: Path | None,
 ) -> dict[str, PromptLibraryRole]:
     """Build the four prompt roles with count, rotation and next pointer."""
-    text_cards = read_text_cards(profile.dir) if _has_text_block(profile.pipeline) else ()
-    image_cards = read_image_cards(profile.dir)
-    qa_cards = _qa_cards(profile)
+    image_cards = _image_cards(profile.dir)
     root = _cursor_root(profile, output_dir, uniq_output_dir)
     text_next = _text_next(text_cards, profile, root)
     video_last = _video_last(profile, root)
@@ -366,7 +490,7 @@ def _roles(
             "qa",
             qa_cards,
             qa_cards[0].id if qa_cards else None,
-            "Роль qa пуста: рубрика Jade не задана.",
+            "Роль qa пуста: проверка Jade не задана.",
         ),
     }
 
@@ -406,13 +530,19 @@ def _role(
     )
 
 
-def _qa_cards(profile: _PromptProfile) -> tuple[LibraryCard, ...]:
-    """Return explicit QA cards or the active Jade rubric as one card."""
-    library = read_library_role(profile.dir, "qa")
-    if library:
-        return library
-    custom = bool(profile.jade is not None and profile.jade.rubric)
-    return (qa_card(rubric_text(profile), custom=custom),)
+def _qa_cards(records: Sequence[CheckRecord]) -> tuple[LibraryCard, ...]:
+    """Return the stored Jade check as the single QA card, if it exists."""
+    record = next((item for item in records if item.check_id == "jade"), None)
+    if record is None:
+        return ()
+    return (
+        LibraryCard(
+            id="jade",
+            title=record.name or "Jade",
+            description=record.description or "Проверка текста Jade",
+            body=record.prompt or "",
+        ),
+    )
 
 
 def _cursor_root(
@@ -474,15 +604,77 @@ def _read_template(profile: _PromptProfile) -> tuple[PromptFile | None, str | No
     return PromptFile(filename=filename, text=text), text
 
 
-def _photo_prompt(profile: _PromptProfile) -> PromptFile | None:
+def _photo_prompt(
+    profile: _PromptProfile,
+    records: Sequence[PromptRecord],
+) -> PromptFile | None:
     """Keep the legacy photo/text prompt field compatible with old clients."""
-    if not _has_text_block(profile.pipeline):
+    if not _has_text_block(profile.pipeline) or not records:
         return None
-    library = read_library_role(profile.dir, "text")
-    if library:
-        return PromptFile(filename=LIBRARY_FILENAME, text=library[0].body)
-    name, text = read_text_prompt_file(profile.dir)
-    return PromptFile(filename=name, text=text)
+    first = records[0]
+    return PromptFile(filename=f"profile_prompts:{first.card_id}", text=first.body)
+
+
+def _prompt_target(info: ProfileInfo) -> _PromptTarget:
+    """Build the read-only prompt view target without reading text or checks."""
+    has_video_looks = (
+        info.profile_type is ProfileType.SHORTS
+        and info.method is not ProductionMethod.UNIQUEIZATION
+    )
+    return _PromptTarget(
+        name=info.id,
+        dir=info.dir,
+        language=info.language,
+        method=info.method,
+        profile_type=info.profile_type,
+        pipeline=info.pipeline,
+        looks=_read_prompt_looks(info.dir) if has_video_looks else (),
+    )
+
+
+def _read_prompt_looks(directory: Path) -> tuple[_PromptLookCard, ...]:
+    """Read appearance cards from ``looks.yaml`` without touching text assets."""
+    path = directory / "looks.yaml"
+    if not path.is_file():
+        return ()
+    try:
+        payload: Any = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as ex:
+        raise ProfileError(f"не удалось прочитать {path}: {ex}") from ex
+    items = payload.get("looks") if isinstance(payload, dict) else payload
+    if not isinstance(items, list) or not items:
+        raise ProfileError(f"looks.yaml не содержит карточек: {path}")
+    overrides = read_look_overrides(directory)
+    looks: list[_PromptLookCard] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise ProfileError(f"карточка в {path} должна быть словарём")
+        look_id = str(item.get("id") or "").strip()
+        if not look_id:
+            raise ProfileError(f"у карточки в {path} нет id")
+        if look_id in seen:
+            raise ProfileError(f"повтор id карточки {look_id} в {path}")
+        seen.add(look_id)
+        looks.append(
+            _PromptLookCard(
+                id=look_id,
+                values=dict(item),
+                prompt=overrides.pop(look_id, None),
+            )
+        )
+    if overrides:
+        unknown = ", ".join(sorted(overrides))
+        raise ProfileError(f"override неизвестной карточки в {path}: {unknown}")
+    return tuple(looks)
+
+
+def _image_cards(directory: Path) -> tuple[LibraryCard, ...]:
+    """Read file-based image cards; unused text/qa library errors do not break GET."""
+    try:
+        return read_image_cards(directory)
+    except ProfileError:
+        return ()
 
 
 def _load_profile(data_dir: Path, profile_id: str) -> _PromptProfile:
