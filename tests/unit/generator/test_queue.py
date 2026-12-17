@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import yaml
 from tests.unit.generator.helpers import (
     make_profile,
     make_uniq_profile,
@@ -29,6 +30,7 @@ from content_factory.schemas.generator.journal import (
     JournalPlanItem,
 )
 from content_factory.schemas.generator.text import DEFAULT_USER_MESSAGE
+from content_factory.schemas.profiles.checks import ProfileCheck
 from content_factory.schemas.steps.settings import (
     StepMode,
     StepName,
@@ -73,6 +75,26 @@ def _settings(
 def _profile(tmp_path: Path) -> Path:
     make_profile(tmp_path / PROFILES_DIR)
     return tmp_path / PROFILES_DIR
+
+
+def _profile_without_legacy_text(tmp_path: Path) -> None:
+    """Remove legacy text files and point profile checks and Jade at absent files."""
+    root = _profile(tmp_path)
+    directory = root / "dating" / "profile_2"
+    (directory / "text_prompt.txt").unlink()
+    path = directory / "profile.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["jade"] = {"rubric": "jade_rubric.txt"}
+    data["checks"] = [
+        {
+            "id": "legacy",
+            "kind": "llm",
+            "stage": "text",
+            "rubric": "text_check.md",
+            "criteria": {"hook": "крючок"},
+        }
+    ]
+    path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
 
 
 def _run_dir(tmp_path: Path, file: str = "a.mp4") -> Path:
@@ -909,3 +931,69 @@ def test_text_tick_without_db_cards_fails_the_item(
     row = _rows(tmp_path)[0]
     assert row.status == generator_runs.ITEM_FAILED
     assert row.error is not None and "нет текстовых карточек" in row.error
+
+
+def test_text_tick_uses_db_data_without_legacy_text_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _profile_without_legacy_text(tmp_path)
+    _seed(tmp_path)
+    check = ProfileCheck(
+        id="db_judge",
+        kind="llm",
+        enabled=True,
+        stage="text",
+        prompt="Рубрика из БД.",
+        criteria=("hook",),
+    )
+    profile_id = seed_text_profile(
+        tmp_path,
+        _PROFILE,
+        cards=(("main", "Тема: {{topic}}."),),
+        checks=(check,),
+        topics=("Тема из БД",),
+    )
+    writer_answer = "<result><block>Заголовок из БД</block><block>напиши мне</block></result>"
+    judge_answer = '{"scores": {"hook": 9}, "reasons": {"hook": "ok"}}'
+
+    report = _tick_with_text_handler(tmp_path, [writer_answer, judge_answer], monkeypatch)
+
+    assert (report.claimed, report.advanced, report.failed) == (1, 1, 0)
+    assert _rows(tmp_path)[0].status == generator_runs.TEXT_READY
+    card = _run_dir(tmp_path) / "text" / "a.json"
+    assert card.is_file()
+    connection = _connect(tmp_path)
+    try:
+        stored = generator_texts.load_text(connection, _RUN_ID, _PROFILE, "a.mp4")
+        titles = connection.execute(
+            "SELECT title, source FROM profile_titles WHERE profile_id = ?",
+            (profile_id,),
+        ).fetchall()
+    finally:
+        connection.close()
+    assert stored is not None
+    assert stored.topic_text == "Тема из БД"
+    assert stored.check_results[0]["check_id"] == "db_judge"
+    assert [tuple(title) for title in titles] == [("Заголовок из БД", "text")]
+
+
+def test_text_tick_reuses_saved_card_without_legacy_text_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _profile_without_legacy_text(tmp_path)
+    _seed(tmp_path)
+    card = _run_dir(tmp_path) / "text" / "a.json"
+    card.parent.mkdir(parents=True)
+    saved = '{"blocks": [{"lines": ["Сохранённый текст"]}, {"lines": ["напиши мне"]}]}'
+    card.write_text(saved, encoding="utf-8")
+
+    report = _tick_with_text_handler(
+        tmp_path,
+        ["<result><block>Новый</block><block>новый</block></result>"],
+        monkeypatch,
+    )
+
+    assert (report.claimed, report.advanced, report.failed) == (1, 1, 0)
+    assert _rows(tmp_path)[0].status == generator_runs.TEXT_READY
+    assert card.read_text(encoding="utf-8") == saved
+    assert not card.with_name("a.meta.json").exists()
