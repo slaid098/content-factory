@@ -532,7 +532,7 @@ describe("profile open and history", () => {
     expect(focus).toHaveBeenCalledWith({ preventScroll: true });
   });
 
-  it("restores catalog scroll and pushes catalog URL on back", async () => {
+  it("restores catalog scroll and replaces detail URL with catalog on back", async () => {
     Object.defineProperty(window, "scrollY", { configurable: true, value: 240 });
     await boot();
 
@@ -548,6 +548,36 @@ describe("profile open and history", () => {
     expect(window.location.search).toBe("");
     expect(window.history.state).toEqual({ view: "profiles", profile: null });
     expect(window.scrollTo).toHaveBeenCalledWith(0, 240);
+  });
+
+  it("keeps back and forward on the catalog after closing detail", async () => {
+    const fetched = await boot();
+    clickCard(cards()[0] as HTMLButtonElement);
+    await flush();
+    await flush();
+    expect(window.location.search).toBe("?profile=profile_1");
+
+    node<HTMLButtonElement>("back").click();
+    expect(node("detail").classList.contains("hidden")).toBe(true);
+    expect(window.location.search).toBe("");
+
+    window.history.back();
+    await vi.advanceTimersByTimeAsync(1);
+    await flush();
+    expect(window.location.search).toBe("");
+    expect(window.history.state).toEqual({});
+    expect(node("detail").classList.contains("hidden")).toBe(true);
+    expect(node("catalog").classList.contains("hidden")).toBe(false);
+
+    window.history.forward();
+    await vi.advanceTimersByTimeAsync(1);
+    await flush();
+    expect(window.location.search).toBe("");
+    expect(window.history.state).toEqual({ view: "profiles", profile: null });
+    expect(node("detail").classList.contains("hidden")).toBe(true);
+    expect(node("catalog").classList.contains("hidden")).toBe(false);
+    expect(callsTo(fetched, "/api/v1/content/profiles/profile_1")).toBe(1);
+    expect(callsTo(fetched, "/api/v1/content/profiles/profile_1/prompts")).toBe(1);
   });
 
   it("canonicalizes a legacy deep link and fetches only once", async () => {

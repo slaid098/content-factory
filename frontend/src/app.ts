@@ -323,7 +323,7 @@ export function startApp(): () => void {
       restoreScroll(state.catalogScroll);
     }
     if (options.recordHistory === true) {
-      pushLocation("/", { view: "profiles", profile: null });
+      replaceLocation("/", { view: "profiles", profile: null });
     }
   }
 
