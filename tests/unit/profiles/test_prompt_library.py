@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
 import yaml
 from tests.unit.common.profile_text_helpers import (
     profile_db_id,
@@ -20,6 +21,7 @@ from tests.unit.common.profile_text_helpers import (
 from tests.unit.generator.helpers import make_profile
 
 from content_factory.constants import PROFILES_DIR
+from content_factory.exceptions.generator import ProfileError
 from content_factory.services.generator.profiles import load_profile
 from content_factory.services.profiles.prompts import read_profile_prompts, write_text_prompt
 
@@ -509,15 +511,24 @@ def test_topics_and_text_settings_are_read_from_database(tmp_path: Path) -> None
     assert result.text_settings.title_window == 40
 
 
-def test_malformed_text_assets_are_ignored_when_database_has_data(tmp_path: Path) -> None:
+def test_malformed_image_library_surfaces_even_when_database_has_text(tmp_path: Path) -> None:
     directory = make_profile(tmp_path / PROFILES_DIR, "dating/profile_2")
     profile_id = profile_db_id(tmp_path, "dating/profile_2")
     seed_text_prompt(tmp_path, profile_id, "Текст из БД.")
     (directory / "prompts.yaml").write_text("roles: [\n", encoding="utf-8")
     (directory / "jade_rubric.txt").write_text("", encoding="utf-8")
 
+    with pytest.raises(ProfileError, match="не удалось прочитать"):
+        read_profile_prompts(tmp_path, "dating/profile_2")
+
+
+def test_image_role_reads_image_prompt_fallback_from_file(tmp_path: Path) -> None:
+    directory = make_profile(tmp_path / PROFILES_DIR, "dating/profile_2")
+    (directory / "image_prompt.txt").write_text("Промпт изображения из файла.", encoding="utf-8")
+
     result = read_profile_prompts(tmp_path, "dating/profile_2")
 
-    assert result.roles["text"].count == 1
-    assert result.roles["text"].cards[0].body == "Текст из БД."
-    assert result.roles["qa"].count == 0
+    image = result.roles["image"]
+    assert image.count == 1
+    assert image.cards[0].body == "Промпт изображения из файла."
+    assert image.next == "image_prompt"

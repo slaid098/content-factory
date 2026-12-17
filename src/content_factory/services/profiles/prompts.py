@@ -815,11 +815,8 @@ def _read_prompt_looks(directory: Path) -> tuple[_PromptLookCard, ...]:
 
 
 def _image_cards(directory: Path) -> tuple[LibraryCard, ...]:
-    """Read file-based image cards; unused text/qa library errors do not break GET."""
-    try:
-        return read_image_cards(directory)
-    except ProfileError:
-        return ()
+    """Read file-based image cards and let malformed file assets surface."""
+    return read_image_cards(directory)
 
 
 def _load_profile(data_dir: Path, profile_id: str) -> _PromptProfile:
