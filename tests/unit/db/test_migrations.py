@@ -323,6 +323,74 @@ def test_retention_migration_adds_the_stamp_and_is_idempotent(tmp_path: Path) ->
     } <= indexes
 
 
+def test_generator_prompts_migration_creates_the_table_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "db" / "db.sqlite3"
+    connection = connect(db_path)
+    try:
+        connection.execute("DROP TABLE IF EXISTS generator_prompts")
+        migration = importlib.import_module("content_factory.db.migrations.0032_generator_prompts")
+
+        migration.apply(connection)
+        migration.apply(connection)
+        connection.commit()
+
+        assert connection.has_table("generator_prompts")
+        assert set(connection.columns("generator_prompts")) == {
+            "run_id",
+            "profile",
+            "file",
+            "attempt",
+            "prompt_id",
+            "look_id",
+            "prompt",
+            "negative_prompt",
+            "seed",
+            "created_at",
+        }
+        indexes = {
+            str(row["name"])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            ).fetchall()
+        }
+        assert {
+            "idx_generator_prompts_item_prompt",
+            "idx_generator_prompts_prompt_id",
+        } <= indexes
+        now = "2026-05-01T12:00:00+00:00"
+        connection.execute(
+            """
+            INSERT INTO generator_prompts (
+                run_id, profile, file, attempt, prompt_id, look_id, prompt,
+                negative_prompt, seed, created_at
+            ) VALUES ('run-1', 'dating/profile_1', 'a.mp4', 1, 'p1', 'c01',
+                      'scene', NULL, 11, ?)
+            """,
+            (now,),
+        )
+        connection.execute(
+            """
+            INSERT INTO generator_prompts (
+                run_id, profile, file, attempt, prompt_id, look_id, prompt,
+                negative_prompt, seed, created_at
+            ) VALUES ('run-1', 'dating/profile_1', 'a.mp4', 1, 'p1', 'c01',
+                      'changed', 'negative', 22, ?)
+            ON CONFLICT (run_id, profile, file, attempt) DO NOTHING
+            """,
+            (now,),
+        )
+        connection.commit()
+        row = connection.execute(
+            "SELECT prompt, negative_prompt, seed FROM generator_prompts"
+        ).fetchone()
+        assert row is not None
+        assert (row["prompt"], row["negative_prompt"], int(row["seed"])) == ("scene", None, 11)
+    finally:
+        connection.close()
+
+
 def test_generator_texts_migration_creates_the_table_and_is_idempotent(
     tmp_path: Path,
 ) -> None:
@@ -981,6 +1049,7 @@ def test_profile_registry_migration_upgrades_a_populated_database(
                 "0029_uniq_profile_checks",
                 "0030_profile_text_data",
                 "0031_profile_check_prompts",
+                "0032_generator_prompts",
             )
         )
     )
@@ -1005,8 +1074,8 @@ def test_profile_registry_migration_upgrades_a_populated_database(
         monkeypatch.undo()
         applied = runner.apply_migrations(connection, db_path=db_path)
 
-        assert applied == ("0026", "0027", "0028", "0029", "0030", "0031")
-        assert applied_versions(connection)[-1] == "0031"
+        assert applied == ("0026", "0027", "0028", "0029", "0030", "0031", "0032")
+        assert applied_versions(connection)[-1] == "0032"
         assert connection.has_table("profile_prompts")
         assert connection.has_table("themes")
         assert connection.has_table("languages")

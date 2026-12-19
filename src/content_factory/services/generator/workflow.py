@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import Any
 
 from content_factory.exceptions.generator import ProfileError
+from content_factory.schemas.generator.prompt import ScenePrompt
 from content_factory.services.generator import profiles
 from content_factory.services.generator.plan import _PlannedItem, attempt_seed
 from content_factory.services.generator.profiles import _Profile
@@ -94,6 +95,67 @@ def workflow_builder(
         return build_workflow(profile, item, prompt, seed=attempt_seed(item.seed, attempt))
 
     return build
+
+
+def extract_scene_prompt(graph: object) -> ScenePrompt | None:
+    """Read the exact prompt, negative prompt and seed from an assembled graph.
+
+    The values are taken from the nodes that ComfyUI actually executes: node
+    ``8`` carries the scene prompt, node ``9`` the optional negative prompt and
+    node ``11`` the attempt seed. A graph without a usable prompt or seed
+    yields ``None`` instead of guessed values.
+
+    Args:
+        graph: Assembled ComfyUI graph.
+
+    Returns:
+        Prompt values of the graph, or ``None`` when the graph is incomplete.
+    """
+    if not isinstance(graph, dict):
+        return None
+    prompt = _node_text(graph, _PROMPT_NODE)
+    if prompt is None or not prompt.strip():
+        return None
+    negative = _node_text(graph, _NEGATIVE_NODE)
+    if negative is not None and not negative.strip():
+        negative = None
+    seed = _node_seed(graph, _SAMPLER_NODE)
+    if seed is None:
+        return None
+    return ScenePrompt(prompt=prompt, negative_prompt=negative, seed=seed)
+
+
+def _node_text(graph: dict[str, Any], node_id: str) -> str | None:
+    """Return the raw text input of one graph node when it is a string."""
+    inputs = _node_inputs(graph, node_id)
+    if inputs is None:
+        return None
+    value = inputs.get("text")
+    return value if isinstance(value, str) else None
+
+
+def _node_seed(graph: dict[str, Any], node_id: str) -> int | None:
+    """Return the integer seed input of one graph node when it is valid."""
+    inputs = _node_inputs(graph, node_id)
+    if inputs is None:
+        return None
+    value = inputs.get("seed")
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
+    try:
+        seed = int(value)
+    except ValueError:
+        return None
+    return seed if seed >= 0 else None
+
+
+def _node_inputs(graph: dict[str, Any], node_id: str) -> dict[str, Any] | None:
+    """Return the inputs mapping of one graph node when present."""
+    node = graph.get(node_id)
+    if not isinstance(node, dict):
+        return None
+    inputs = node.get("inputs")
+    return inputs if isinstance(inputs, dict) else None
 
 
 def _update(graph: dict[str, Any], node_id: str, values: dict[str, Any]) -> None:

@@ -26,6 +26,7 @@ from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, LANGUAGE_CODE
 from content_factory.exceptions.errors import DeliveryBusyError, DeliveryError
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.content.archives import ArchiveInfo
+from content_factory.schemas.content.assets import ContentAsset
 from content_factory.schemas.content.delivery import (
     ContentType,
     DeliveryJobInfo,
@@ -37,6 +38,7 @@ from content_factory.services.catalog import language_titles
 from content_factory.services.delivery import (
     collect_topics,
     deliver,
+    get_content_asset,
     get_delivery_job,
     list_archives,
     resolve_archive,
@@ -316,6 +318,32 @@ def get_delivery(
             detail="delivery not found",
         )
     return job
+
+
+@content_router.get(
+    "/content/assets/{asset_id}",
+    response_model=ContentAsset,
+    response_model_exclude_unset=True,
+    responses={
+        status.HTTP_200_OK: {"description": "Production manifest of one asset"},
+        status.HTTP_401_UNAUTHORIZED: {"description": "Missing or invalid token"},
+        status.HTTP_404_NOT_FOUND: {"description": "Asset is missing or expired"},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"description": "Invalid asset id"},
+        status.HTTP_503_SERVICE_UNAVAILABLE: {"description": "Delivery is disabled"},
+    },
+)
+def get_asset(
+    asset_id: Annotated[UUID, Path()],
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> ContentAsset:
+    """Return one stock asset manifest by its logical identity."""
+    asset = get_content_asset(settings.data_dir, str(asset_id))
+    if asset is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="asset not found",
+        )
+    return asset
 
 
 @content_router.get(

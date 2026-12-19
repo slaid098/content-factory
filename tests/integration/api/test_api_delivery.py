@@ -7,7 +7,7 @@ import time
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -30,6 +30,12 @@ from tests.unit.common.profile_helpers import (
 from content_factory.api.app import create_app
 from content_factory.constants import ARCHIVE_DIR, CONFIG_DIR, CONTENT_DIR
 from content_factory.db.connection import connect
+from content_factory.db.manifest import (
+    ORIGIN_GENERATION,
+    ORIGIN_UNIQUEIZATION,
+    ContentManifest,
+    ensure_asset,
+)
 from content_factory.exceptions import DeliveryError
 from content_factory.schemas.content.delivery import DeliveryJobInfo
 from content_factory.services.delivery.scheduler import (
@@ -108,6 +114,37 @@ def _touch_archive(
     path.write_bytes(data)
     os.utime(path, (created_at.timestamp(), created_at.timestamp()))
     return path
+
+
+def _seed_asset(
+    data_dir: Path,
+    path: str,
+    *,
+    origin: str = ORIGIN_GENERATION,
+    data: dict[str, object] | None = None,
+    created_at: str | None = None,
+    asset_sha256: str = "a" * 64,
+) -> ContentManifest:
+    connection = connect(data_dir / "db" / "db.sqlite3")
+    try:
+        manifest = ensure_asset(
+            connection,
+            path,
+            asset_sha256=asset_sha256,
+            profile_id="dating/profile_2",
+            profile_type="shorts",
+            method="generation",
+            theme="dating",
+            language="ru",
+            content_type="video",
+            origin=origin,
+            data=data,
+            created_at=created_at,
+        )
+        connection.commit()
+        return manifest
+    finally:
+        connection.close()
 
 
 def _body(*, language: str | None = "ru", **overrides: object) -> dict[str, object]:
@@ -520,6 +557,7 @@ _CONTENT_READ_ROUTES = [
     "/api/v1/content/archives",
     f"/api/v1/content/archives/ru/{REQUEST_ID}.zip",
     f"/api/v1/content/deliveries/ru/{REQUEST_ID}",
+    "/api/v1/content/assets/11111111-1111-4111-8111-111111111111",
 ]
 
 
@@ -542,6 +580,116 @@ def test_content_read_routes_without_configured_token_return_503(
     response = _get(_client(), path)
 
     assert response.status_code == 503
+
+
+def test_content_asset_returns_the_manifest_and_generation_data(data_dir: Path) -> None:
+    manifest = _seed_asset(
+        data_dir,
+        "content/dating/ru/scene.mp4",
+        data={
+            "file": "scene.mp4",
+            "run_id": "run-1",
+            "scene_prompt": "expanded scene",
+            "attempt": 2,
+            "attempt_seed": 4242,
+            "negative_prompt": "blurry",
+        },
+    )
+
+    response = _get(_client(), f"/api/v1/content/assets/{manifest.asset_id}")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "asset_id": manifest.asset_id,
+        "path": manifest.path,
+        "asset_sha256": manifest.asset_sha256,
+        "profile_id": manifest.profile_id,
+        "profile_type": manifest.profile_type,
+        "method": manifest.method,
+        "theme": manifest.theme,
+        "language": manifest.language,
+        "content_type": manifest.content_type,
+        "origin": manifest.origin,
+        "created_at": manifest.created_at,
+        "expires_at": manifest.expires_at,
+        "data": dict(manifest.data),
+    }
+
+
+def test_content_asset_uniq_returns_the_source_generation_data(data_dir: Path) -> None:
+    source = _seed_asset(
+        data_dir,
+        "content/dating/ru/source.mp4",
+        data={"file": "source.mp4", "scene_prompt": "source scene", "attempt_seed": 7},
+    )
+    uniq = _seed_asset(
+        data_dir,
+        "content/dating/ru/uniq.mp4",
+        origin=ORIGIN_UNIQUEIZATION,
+        data={"copy_id": "c" * 64, "source_asset_id": source.asset_id},
+    )
+
+    response = _get(_client(), f"/api/v1/content/assets/{uniq.asset_id}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["data"] == {"copy_id": "c" * 64, "source_asset_id": source.asset_id}
+    assert body["generation"] == dict(source.data)
+
+
+@pytest.mark.parametrize("source_kind", ["missing", "expired"])
+def test_content_asset_uniq_omits_generation_when_the_source_is_unavailable(
+    data_dir: Path,
+    source_kind: str,
+) -> None:
+    if source_kind == "missing":
+        source_id = str(uuid4())
+    else:
+        expired = _seed_asset(
+            data_dir,
+            "content/dating/ru/old-source.mp4",
+            created_at=(datetime.now(UTC) - timedelta(days=181)).isoformat(),
+        )
+        source_id = expired.asset_id
+    uniq = _seed_asset(
+        data_dir,
+        "content/dating/ru/uniq.mp4",
+        origin=ORIGIN_UNIQUEIZATION,
+        data={"copy_id": "c" * 64, "source_asset_id": source_id},
+    )
+
+    response = _get(_client(), f"/api/v1/content/assets/{uniq.asset_id}")
+
+    assert response.status_code == 200
+    assert "generation" not in response.json()
+
+
+def test_content_asset_missing_or_expired_returns_404(data_dir: Path) -> None:
+    expired = _seed_asset(
+        data_dir,
+        "content/dating/ru/expired.mp4",
+        created_at=(datetime.now(UTC) - timedelta(days=181)).isoformat(),
+    )
+
+    assert _get(_client(), f"/api/v1/content/assets/{uuid4()}").status_code == 404
+    assert _get(_client(), f"/api/v1/content/assets/{expired.asset_id}").status_code == 404
+
+
+@pytest.mark.parametrize("asset_id", ["not-a-uuid", "123", "urn:uuid:bad"])
+def test_content_asset_rejects_invalid_uuid(data_dir: Path, asset_id: str) -> None:
+    response = _get(_client(), f"/api/v1/content/assets/{asset_id}")
+
+    assert response.status_code == 422
+
+
+def test_content_asset_with_wrong_token_returns_401(data_dir: Path) -> None:
+    response = _get(
+        _client(),
+        f"/api/v1/content/assets/{uuid4()}",
+        token="wrong",
+    )
+
+    assert response.status_code == 401
 
 
 def test_topics_returns_stock_breakdown(data_dir: Path) -> None:

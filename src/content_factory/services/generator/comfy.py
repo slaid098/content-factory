@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import sys
 import threading
 import time
@@ -16,6 +17,7 @@ from loguru import logger
 
 from content_factory.config.settings import GeneratorSettings
 from content_factory.exceptions.generator import ComfyError, GeneratorError
+from content_factory.schemas.generator.prompt import ScenePrompt
 from content_factory.schemas.generator.server import ServerConnection, ServerInfo
 from content_factory.services.generator import media
 from content_factory.services.generator.comfy_client import ComfyClient as ComfyClient
@@ -23,6 +25,7 @@ from content_factory.services.generator.comfy_client import _ComfyTransport as _
 from content_factory.services.generator.comfy_client import _OutputFile as _OutputFile
 from content_factory.services.generator.plan import _PlannedItem
 from content_factory.services.generator.profiles import _Profile
+from content_factory.services.generator.workflow import extract_scene_prompt
 
 _MAX_IN_FLIGHT = 2
 _MAX_ATTEMPTS = 3
@@ -55,8 +58,40 @@ class _ServerSession(Protocol):
 _SessionFactory = Callable[[_Profile, GeneratorSettings], _ServerSession]
 _ClientFactory = Callable[[ServerConnection], _ComfyTransport]
 _Store = Callable[[Path, bytes], None]
-_SubmitHook = Callable[[_PlannedItem, int, str, str], None]
+_SubmitHook = Callable[[_PlannedItem, int, str, str, ScenePrompt | None], None]
 _DownloadHook = Callable[[_PlannedItem, Path], None]
+
+
+def _invoke_submit_hook(
+    callback: Callable[..., None] | None,
+    *args: object,
+    scene: ScenePrompt | None,
+) -> None:
+    """Call a submit hook with *scene*, keeping older short hooks working."""
+    if callback is None:
+        return
+    if _accepts_positional(callback, len(args) + 1):
+        callback(*args, scene)
+    else:
+        callback(*args)
+
+
+def _accepts_positional(callback: Callable[..., None], count: int) -> bool:
+    """Return whether *callback* can accept *count* positional arguments."""
+    try:
+        signature = inspect.signature(callback)
+    except (TypeError, ValueError):
+        return True
+    positional = 0
+    for parameter in signature.parameters.values():
+        if parameter.kind is inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if parameter.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            positional += 1
+    return positional >= count
 
 
 def extract_output(history: dict[str, Any]) -> _OutputFile:
@@ -110,18 +145,76 @@ def find_prompt(
     Returns:
         The prompt id found in ``/history`` or ``/queue``, or ``None``.
     """
+    found = find_prompt_scene(client, item, prompt_id)
+    return None if found is None else found[0]
+
+
+def find_prompt_scene(
+    client: _ComfyTransport,
+    item: _PlannedItem,
+    prompt_id: str | None = None,
+) -> tuple[str, ScenePrompt | None] | None:
+    """Find the ComfyUI prompt of *item* and its graph scene values.
+
+    The graph is read from the same history or queue entry that identifies the
+    prompt. When the server keeps no graph, the prompt id is still returned
+    with ``None`` instead of failing or inventing prompt values.
+
+    Args:
+        client: ComfyUI transport of the server.
+        item: Planned video whose output name is searched.
+        prompt_id: Prompt id stored in the journal, when present.
+
+    Returns:
+        The found prompt id and the scene values from its graph, or ``None``
+        when the workflow is gone.
+    """
     prefix = item.filename.removesuffix(".mp4")
     if prompt_id:
-        if client.history(prompt_id) is not None:
-            return prompt_id
-        if _queue_has_prompt(client.queue(), prompt_id):
-            return prompt_id
+        history = client.history(prompt_id)
+        if history is not None:
+            return prompt_id, _scene_from_history(history)
+        entry = _queue_entry(client.queue(), prompt_id)
+        if entry is not None:
+            return prompt_id, _scene_from_graph_candidate(entry[2] if len(entry) > 2 else None)
     for candidate, history in client.history_all().items():
         if _history_matches(history, prefix):
-            return str(candidate)
+            return str(candidate), _scene_from_history(history)
     for entry in _queue_entries(client.queue()):
         if _entry_matches(entry, prefix):
-            return str(entry[1])
+            graph = entry[2] if len(entry) > 2 else None
+            return str(entry[1]), _scene_from_graph_candidate(graph)
+    return None
+
+
+def _queue_entry(payload: dict[str, Any], prompt_id: str) -> list[Any] | None:
+    """Return the running or pending queue entry of *prompt_id* when present."""
+    for entry in _queue_entries(payload):
+        if str(entry[1]) == prompt_id:
+            return entry
+    return None
+
+
+def _scene_from_history(history: object) -> ScenePrompt | None:
+    """Read scene values from a ComfyUI history item's stored prompt graph."""
+    if not isinstance(history, dict):
+        return None
+    return _scene_from_graph_candidate(history.get("prompt"))
+
+
+def _scene_from_graph_candidate(value: object) -> ScenePrompt | None:
+    """Extract scene values from a graph or a ComfyUI prompt wrapper."""
+    scene = extract_scene_prompt(value)
+    if scene is not None:
+        return scene
+    if isinstance(value, list) and len(value) > 2:
+        scene = extract_scene_prompt(value[2])
+        if scene is not None:
+            return scene
+    if isinstance(value, dict):
+        nested = value.get("prompt")
+        if nested is not None and nested is not value:
+            return _scene_from_graph_candidate(nested)
     return None
 
 
@@ -134,11 +227,6 @@ def _queue_entries(payload: dict[str, Any]) -> list[list[Any]]:
             continue
         entries.extend(entry for entry in raw if isinstance(entry, list) and len(entry) > 1)
     return entries
-
-
-def _queue_has_prompt(payload: dict[str, Any], prompt_id: str) -> bool:
-    """Return whether a queued entry names *prompt_id*."""
-    return any(str(entry[1]) == prompt_id for entry in _queue_entries(payload))
 
 
 def _entry_matches(entry: list[Any], prefix: str) -> bool:
@@ -196,7 +284,7 @@ def run_jobs(
     health_fail_limit: int = 3,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
-    on_submit: Callable[[_PlannedItem, int, str], None] | None = None,
+    on_submit: Callable[..., None] | None = None,
     on_download: Callable[[_PlannedItem, Path], None] | None = None,
     initial: Sequence[tuple[_PlannedItem, int, str]] = (),
     start_attempts: Mapping[int, int] | None = None,
@@ -230,8 +318,8 @@ def run_jobs(
         health_fail_limit: Consecutive health errors that declare the server dead.
         sleep: Pause function; tests replace it to stay fast.
         clock: Monotonic clock; tests replace it to simulate timeouts.
-        on_submit: Called with the item, attempt and prompt id right after
-            the workflow is queued.
+        on_submit: Called with the item, attempt, prompt id and exact scene
+            values right after the workflow is queued.
         on_download: Called with the item and source path right after a
             verified download.
         initial: Prompts already queued on the server, with their item and
@@ -375,7 +463,8 @@ def run_server(
         settings: Generator settings with timeouts and safety attempts.
         store: Saver of downloaded bytes; defaults to the ffmpeg cut.
         verify: Safety check of a saved source; returns a defect reason.
-        on_submit: Called with the item, attempt, prompt id and contract id.
+        on_submit: Called with the item, attempt, prompt id, contract id and
+            exact scene values.
         on_download: Called with the item and its source path.
         initial: Prompts already queued on the adopted server.
         start_attempts: Attempt number of the first submission per item
@@ -443,7 +532,8 @@ def run_servers(
         directory: Directory that receives downloaded silent sources.
         store: Saver of downloaded bytes; defaults to the ffmpeg cut.
         verify: Safety check of a saved source; returns a defect reason.
-        on_submit: Called with the item, attempt, prompt id and contract id.
+        on_submit: Called with the item, attempt, prompt id, contract id and
+            exact scene values.
         on_download: Called with the item and its source path.
 
     Returns:
@@ -541,9 +631,20 @@ def _generate(
     client = client_factory(info.connection)
     contract_id = info.connection.contract_id
 
-    def submit_hook(item: _PlannedItem, attempt: int, prompt_id: str) -> None:
-        if on_submit is not None:
-            on_submit(item, attempt, prompt_id, contract_id)
+    def submit_hook(
+        item: _PlannedItem,
+        attempt: int,
+        prompt_id: str,
+        scene: ScenePrompt | None = None,
+    ) -> None:
+        _invoke_submit_hook(
+            on_submit,
+            item,
+            attempt,
+            prompt_id,
+            contract_id,
+            scene=scene,
+        )
 
     try:
         return run_jobs(
@@ -701,18 +802,26 @@ def _fill(
     state: _BatchState,
     attempts: int,
     clock: Callable[[], float],
-    on_submit: Callable[[_PlannedItem, int, str], None] | None = None,
+    on_submit: Callable[..., None] | None = None,
 ) -> None:
     """Submit prompts until two are in flight or the queue is empty."""
     while state.queue and len(state.running) < _MAX_IN_FLIGHT:
         item, attempt = state.queue.popleft()
         try:
-            prompt_id = client.submit(build(item, attempt))
+            graph = build(item, attempt)
+            scene = extract_scene_prompt(graph)
+            prompt_id = client.submit(graph)
         except GeneratorError as ex:
             _retry(item, attempt, ex, state, attempts, "постановка")
             continue
         if on_submit is not None:
-            on_submit(item, attempt, prompt_id)
+            _invoke_submit_hook(
+                on_submit,
+                item,
+                attempt,
+                prompt_id,
+                scene=scene,
+            )
         state.running[prompt_id] = _Running(item=item, attempt=attempt, started=clock())
 
 

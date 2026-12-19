@@ -255,6 +255,13 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/delivery/selection.py"
 reason = "выбор стока читает titles/video_meta/stock metadata через db-порт, ORM-моделей нет"
 
+# assets.py — адаптер чтения манифеста стока по asset_id через db.manifest;
+# ORM-моделей и обхода слоя в капсуле нет.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/delivery/assets.py"
+reason = "адаптер чтения content_manifest по asset_id через db.manifest, ORM-моделей нет"
+
 # publish.py — адаптер публикации: под DELIVERY_LOCK связывает появление
 # файла стока с записью его metadata уникализации через db-порт. ORM-моделей
 # и обхода слоя здесь нет; ядро капсулы (postprocess) базы не импортирует.
@@ -406,6 +413,11 @@ reason = "миграция подключается по строке из MIGRA
 [[tool.audit.ignore]]
 check_id = "dead_module"
 path = "src/content_factory/db/migrations/0031_profile_check_prompts.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
+[[tool.audit.ignore]]
+check_id = "dead_module"
+path = "src/content_factory/db/migrations/0032_generator_prompts.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
 
 # Producer теневого прогона — адаптер внешнего движка, как и UniqProducer:

@@ -25,6 +25,7 @@ from content_factory.constants import (
 )
 from content_factory.db.connection import connect, connect_readonly
 from content_factory.db.errors import DatabaseError
+from content_factory.db.generator_prompts import find_prompt as find_scene_prompt
 from content_factory.db.generator_texts import load_text
 from content_factory.db.lock import DELIVERY_LOCK, lock_path, locked
 from content_factory.db.manifest import (
@@ -38,6 +39,7 @@ from content_factory.db.uniq_qc import PASSED as QC_PASSED
 from content_factory.db.uniq_qc import invalidate_passed, read_qc
 from content_factory.exceptions.errors import LockError
 from content_factory.exceptions.generator import GeneratorError
+from content_factory.schemas.generator.prompt import PromptProvenance
 from content_factory.schemas.generator.queue import QueueItem
 from content_factory.schemas.generator.uniq import UniqResult, supports_schema_version
 from content_factory.schemas.profiles.registry import content_type_of
@@ -211,6 +213,35 @@ def _publish_with_metadata(
     relative = _relative_stock_path(destination, data_root)
     created_at = datetime.now(UTC).isoformat()
     copy_sha256 = _sha256_file(final)
+    try:
+        with locked(lock_path(data_root / DB_DIR, DELIVERY_LOCK)):
+            placed = _place(final, destination)
+            try:
+                _write_uniqueization_manifest(
+                    data_root,
+                    relative,
+                    profile,
+                    uniqueization,
+                    copy_sha256,
+                    created_at,
+                )
+            except (DatabaseError, OSError) as ex:
+                if placed.created:
+                    _remove_if_same(destination, placed.stat)
+                raise GeneratorError(_manifest_error(destination)) from ex
+    except LockError as ex:
+        raise GeneratorError(_manifest_error(destination)) from ex
+
+
+def _write_uniqueization_manifest(
+    data_root: Path,
+    relative: str,
+    profile: _Profile,
+    uniqueization: Uniqueization,
+    copy_sha256: str,
+    created_at: str,
+) -> None:
+    """Write the uniq metadata row and content manifest in one transaction."""
     record = StockUniqueization(
         path=relative,
         copy_id=uniqueization.copy_id,
@@ -224,36 +255,36 @@ def _publish_with_metadata(
         qc=uniqueization.qc,
         created_at=created_at,
     )
+    connection = connect(data_root / DB_DIR / DB_FILENAME)
     try:
-        with locked(lock_path(data_root / DB_DIR, DELIVERY_LOCK)):
-            placed = _place(final, destination)
-            try:
-                connection = connect(data_root / DB_DIR / DB_FILENAME)
-                try:
-                    upsert_uniqueization(connection, record)
-                    ensure_asset(
-                        connection,
-                        relative,
-                        asset_sha256=copy_sha256,
-                        profile_id=profile.name,
-                        profile_type=profile.profile_type.value,
-                        method=profile.method.value,
-                        theme=profile_niche(profile),
-                        language=profile.language,
-                        content_type=content_type_of(profile.profile_type).value,
-                        origin=ORIGIN_UNIQUEIZATION,
-                        data=_uniqueization_data(profile, uniqueization, copy_sha256),
-                        created_at=created_at,
-                    )
-                    connection.commit()
-                finally:
-                    connection.close()
-            except (DatabaseError, OSError) as ex:
-                if placed.created:
-                    _remove_if_same(destination, placed.stat)
-                raise GeneratorError(_manifest_error(destination)) from ex
-    except LockError as ex:
-        raise GeneratorError(_manifest_error(destination)) from ex
+        upsert_uniqueization(connection, record)
+        source_asset_id = _source_asset_id(
+            connection,
+            uniqueization.source_path,
+            uniqueization.source_sha256,
+        )
+        ensure_asset(
+            connection,
+            relative,
+            asset_sha256=copy_sha256,
+            profile_id=profile.name,
+            profile_type=profile.profile_type.value,
+            method=profile.method.value,
+            theme=profile_niche(profile),
+            language=profile.language,
+            content_type=content_type_of(profile.profile_type).value,
+            origin=ORIGIN_UNIQUEIZATION,
+            data=_uniqueization_data(
+                profile,
+                uniqueization,
+                copy_sha256,
+                source_asset_id=source_asset_id,
+            ),
+            created_at=created_at,
+        )
+        connection.commit()
+    finally:
+        connection.close()
 
 
 def _record_generation(
@@ -330,13 +361,47 @@ def _record_photo(
         raise GeneratorError(_manifest_error(destination)) from ex
 
 
+def _source_asset_id(
+    connection: Connection,
+    source_path: str,
+    source_sha256: str,
+) -> str | None:
+    """Return the manifest identity of the source asset when it exists."""
+    if not source_path or not source_sha256:
+        return None
+    row = connection.execute(
+        """
+        SELECT asset_id, expires_at FROM content_manifest
+        WHERE path = ? AND asset_sha256 = ?
+        """,
+        (source_path, source_sha256),
+    ).fetchone()
+    if row is None or not _manifest_is_live(row["expires_at"]):
+        return None
+    asset_id = str(row["asset_id"] or "").strip()
+    return asset_id or None
+
+
+def _manifest_is_live(expires_at: object) -> bool:
+    """Return whether the stored manifest deadline is still in the future."""
+    try:
+        moment = datetime.fromisoformat(str(expires_at))
+    except ValueError:
+        return False
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment > datetime.now(UTC)
+
+
 def _uniqueization_data(
     profile: _Profile,
     uniqueization: Uniqueization,
     copy_sha256: str,
+    *,
+    source_asset_id: str | None = None,
 ) -> dict[str, object]:
     """Build the provenance document of a published uniq copy."""
-    return {
+    data: dict[str, object] = {
         "copy_id": uniqueization.copy_id,
         "copy_index": uniqueization.copy_index,
         "source_sha256": uniqueization.source_sha256,
@@ -348,6 +413,9 @@ def _uniqueization_data(
         "effects": uniqueization.effects,
         "qc": uniqueization.qc,
     }
+    if source_asset_id:
+        data["source_asset_id"] = source_asset_id
+    return data
 
 
 @dataclass(frozen=True, slots=True)
@@ -384,6 +452,13 @@ def _generation_data(
             data["seed"] = int(row["seed"])
         if row["prompt_id"] is not None:
             data["prompt_id"] = str(row["prompt_id"])
+        prompt = _scene_prompt(connection, ref, row)
+        if prompt is not None:
+            data["scene_prompt"] = prompt.prompt
+            data["attempt"] = prompt.attempt
+            data["attempt_seed"] = prompt.seed
+            if prompt.negative_prompt:
+                data["negative_prompt"] = prompt.negative_prompt
     provenance = _text_provenance(connection, ref)
     if provenance is None and meta is not None:
         provenance = meta
@@ -398,11 +473,34 @@ def _journal_row(connection: Connection, ref: _RunRef) -> Row | None:
         return None
     return connection.execute(
         """
-        SELECT look_id, seed, prompt_id FROM generator_items
+        SELECT look_id, seed, prompt_id, attempt FROM generator_items
         WHERE run_id = ? AND profile = ? AND file = ?
         """,
         (ref.run_id, ref.profile, ref.file),
     ).fetchone()
+
+
+def _scene_prompt(
+    connection: Connection,
+    ref: _RunRef,
+    row: Row,
+) -> PromptProvenance | None:
+    """Read the prompt provenance of the accepted journal attempt."""
+    prompt_id = row["prompt_id"]
+    if ref.run_id is None or ref.profile is None or prompt_id is None:
+        return None
+    prompt_key = str(prompt_id).strip()
+    if not prompt_key:
+        return None
+    attempt = None if row["attempt"] is None else int(row["attempt"])
+    return find_scene_prompt(
+        connection,
+        ref.run_id,
+        ref.profile,
+        ref.file,
+        prompt_key,
+        attempt=attempt,
+    )
 
 
 def _text_provenance(connection: Connection, ref: _RunRef) -> dict[str, object] | None:
@@ -562,6 +660,7 @@ def _uniqueization(claim: UniqClaim, item: str, result_json: str) -> Uniqueizati
         seed=result.seed,
         effects=result.effects,
         qc=result.qc,
+        source_path=claim.source_path,
     )
 
 

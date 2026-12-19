@@ -24,6 +24,7 @@ class Uniqueization:
     seed: int
     effects: Any
     qc: Any
+    source_path: str = ""
 
 
 @dataclass(frozen=True, slots=True)

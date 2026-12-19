@@ -15,9 +15,11 @@ from content_factory.config.settings import GeneratorSettings
 from content_factory.constants import DB_DIR, DB_FILENAME
 from content_factory.db import generator_runs, generator_servers
 from content_factory.db.connection import connect
+from content_factory.db.generator_prompts import load_prompt
 from content_factory.db.run_journal import RunJournalWriter
 from content_factory.exceptions.generator import RentError
 from content_factory.schemas.generator.journal import JournalPlanItem
+from content_factory.schemas.generator.prompt import ScenePrompt
 from content_factory.schemas.generator.run import RunReport
 from content_factory.schemas.generator.server import ServerConnection, ServerInfo
 from content_factory.services.generator import comfy, load_profile, postprocess, resume
@@ -360,6 +362,98 @@ def test_prompt_found_in_history_is_downloaded_without_resubmission(
     assert rows[0].prompt_id == "p1"
     assert rows[0].status == "downloaded"
     assert Path(rows[0].source_path or "").is_file()
+    connection = _connection(tmp_path)
+    try:
+        assert load_prompt(connection, _RUN_ID, _PROFILE, _FILE, 1) is None
+    finally:
+        connection.close()
+
+
+def test_adopted_prompt_saves_the_graph_scene_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_profile(tmp_path / "profiles")
+    _start_run(tmp_path, (_item(_FILE),))
+    _ready_server(tmp_path)
+    transport = _Transport()
+    graph = {
+        "8": {"inputs": {"text": "adopted scene"}},
+        "9": {"inputs": {"text": "low quality"}},
+        "11": {"inputs": {"seed": 9001}},
+    }
+    history = _history(_FILE)
+    history["prompt"] = [1, "p1", graph, {}, {}]
+    transport.history_map["p1"] = history
+    _patch_store(monkeypatch)
+
+    outcomes = _resume(
+        tmp_path,
+        provider=_Provider(["c1"]),
+        client_factory=lambda connection: transport,
+    )
+
+    assert outcomes[0].status == "done"
+    connection = _connection(tmp_path)
+    try:
+        prompt = load_prompt(connection, _RUN_ID, _PROFILE, _FILE, 1)
+    finally:
+        connection.close()
+    assert prompt is not None
+    assert prompt.prompt_id == "p1"
+    assert prompt.look_id == "c01"
+    assert prompt.prompt == "adopted scene"
+    assert prompt.negative_prompt == "low quality"
+    assert prompt.seed == 9001
+
+
+def test_prompt_attempts_are_kept_and_the_first_save_wins(tmp_path: Path) -> None:
+    make_profile(tmp_path / "profiles")
+    _start_run(tmp_path, (_item(_FILE),))
+    journal = _journal(tmp_path)
+    journal.submitted(
+        _RUN_ID,
+        _PROFILE,
+        _FILE,
+        "p1",
+        1,
+        "c1",
+        scene=ScenePrompt("first", None, 11),
+        look_id="c01",
+    )
+    journal.submitted(
+        _RUN_ID,
+        _PROFILE,
+        _FILE,
+        "p1",
+        1,
+        "c1",
+        scene=ScenePrompt("overwritten", "negative", 99),
+        look_id="c01",
+    )
+    journal.submitted(
+        _RUN_ID,
+        _PROFILE,
+        _FILE,
+        "p2",
+        2,
+        "c1",
+        scene=ScenePrompt("second", "blurry", 22),
+        look_id="c01",
+    )
+
+    connection = _connection(tmp_path)
+    try:
+        first = load_prompt(connection, _RUN_ID, _PROFILE, _FILE, 1)
+        second = load_prompt(connection, _RUN_ID, _PROFILE, _FILE, 2)
+    finally:
+        connection.close()
+
+    assert first is not None and first.prompt == "first"
+    assert first.negative_prompt is None
+    assert first.seed == 11
+    assert second is not None and second.prompt == "second"
+    assert second.negative_prompt == "blurry"
+    assert second.seed == 22
 
 
 def test_resume_download_moves_the_rotation_cursor(
