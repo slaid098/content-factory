@@ -229,11 +229,6 @@ def _queue_entries(payload: dict[str, Any]) -> list[list[Any]]:
     return entries
 
 
-def _queue_has_prompt(payload: dict[str, Any], prompt_id: str) -> bool:
-    """Return whether a queued entry names *prompt_id*."""
-    return any(str(entry[1]) == prompt_id for entry in _queue_entries(payload))
-
-
 def _entry_matches(entry: list[Any], prefix: str) -> bool:
     """Return whether the workflow of a queue entry writes *prefix*."""
     prompt = entry[2] if len(entry) > 2 else None

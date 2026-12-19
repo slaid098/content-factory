@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import hmac
-from pathlib import Path as FilePath
-from typing import Annotated, Any
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import (
@@ -23,18 +22,7 @@ from loguru import logger
 
 from content_factory.config.runtime import load_runtime_config
 from content_factory.config.settings import Settings, get_settings
-from content_factory.constants import (
-    CONFIG_DIR,
-    CONFIG_FILENAME,
-    DB_DIR,
-    DB_FILENAME,
-    LANGUAGE_CODE_RE,
-)
-from content_factory.db.manifest import (
-    ORIGIN_UNIQUEIZATION,
-    ContentManifest,
-    load_manifest_by_asset_id,
-)
+from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, LANGUAGE_CODE_RE
 from content_factory.exceptions.errors import DeliveryBusyError, DeliveryError
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.content.archives import ArchiveInfo
@@ -50,6 +38,7 @@ from content_factory.services.catalog import language_titles
 from content_factory.services.delivery import (
     collect_topics,
     deliver,
+    get_content_asset,
     get_delivery_job,
     list_archives,
     resolve_archive,
@@ -343,51 +332,18 @@ def get_delivery(
         status.HTTP_503_SERVICE_UNAVAILABLE: {"description": "Delivery is disabled"},
     },
 )
-def get_content_asset(
+def get_asset(
     asset_id: Annotated[UUID, Path()],
     settings: Annotated[Settings, Depends(require_delivery_token)],
 ) -> ContentAsset:
     """Return one stock asset manifest by its logical identity."""
-    db_path = settings.data_dir / DB_DIR / DB_FILENAME
-    manifest = load_manifest_by_asset_id(db_path, str(asset_id))
-    if manifest is None:
+    asset = get_content_asset(settings.data_dir, str(asset_id))
+    if asset is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="asset not found",
         )
-    generation = _source_generation(db_path, manifest)
-    fields: dict[str, Any] = {
-        "asset_id": manifest.asset_id,
-        "path": manifest.path,
-        "asset_sha256": manifest.asset_sha256,
-        "profile_id": manifest.profile_id,
-        "profile_type": manifest.profile_type,
-        "method": manifest.method,
-        "theme": manifest.theme,
-        "language": manifest.language,
-        "content_type": manifest.content_type,
-        "origin": manifest.origin,
-        "created_at": manifest.created_at,
-        "expires_at": manifest.expires_at,
-        "data": dict(manifest.data),
-    }
-    if generation is not None:
-        fields["generation"] = generation
-    return ContentAsset(**fields)
-
-
-def _source_generation(
-    db_path: FilePath,
-    manifest: ContentManifest,
-) -> dict[str, object] | None:
-    """Return the source generation manifest data of a uniq asset when alive."""
-    if manifest.origin != ORIGIN_UNIQUEIZATION:
-        return None
-    source_id = manifest.data.get("source_asset_id")
-    if not isinstance(source_id, str) or not source_id.strip():
-        return None
-    source = load_manifest_by_asset_id(db_path, source_id)
-    return None if source is None else dict(source.data)
+    return asset
 
 
 @content_router.get(

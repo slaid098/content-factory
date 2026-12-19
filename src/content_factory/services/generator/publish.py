@@ -213,6 +213,35 @@ def _publish_with_metadata(
     relative = _relative_stock_path(destination, data_root)
     created_at = datetime.now(UTC).isoformat()
     copy_sha256 = _sha256_file(final)
+    try:
+        with locked(lock_path(data_root / DB_DIR, DELIVERY_LOCK)):
+            placed = _place(final, destination)
+            try:
+                _write_uniqueization_manifest(
+                    data_root,
+                    relative,
+                    profile,
+                    uniqueization,
+                    copy_sha256,
+                    created_at,
+                )
+            except (DatabaseError, OSError) as ex:
+                if placed.created:
+                    _remove_if_same(destination, placed.stat)
+                raise GeneratorError(_manifest_error(destination)) from ex
+    except LockError as ex:
+        raise GeneratorError(_manifest_error(destination)) from ex
+
+
+def _write_uniqueization_manifest(
+    data_root: Path,
+    relative: str,
+    profile: _Profile,
+    uniqueization: Uniqueization,
+    copy_sha256: str,
+    created_at: str,
+) -> None:
+    """Write the uniq metadata row and content manifest in one transaction."""
     record = StockUniqueization(
         path=relative,
         copy_id=uniqueization.copy_id,
@@ -226,46 +255,36 @@ def _publish_with_metadata(
         qc=uniqueization.qc,
         created_at=created_at,
     )
+    connection = connect(data_root / DB_DIR / DB_FILENAME)
     try:
-        with locked(lock_path(data_root / DB_DIR, DELIVERY_LOCK)):
-            placed = _place(final, destination)
-            try:
-                connection = connect(data_root / DB_DIR / DB_FILENAME)
-                try:
-                    upsert_uniqueization(connection, record)
-                    source_asset_id = _source_asset_id(
-                        connection,
-                        uniqueization.source_path,
-                        uniqueization.source_sha256,
-                    )
-                    ensure_asset(
-                        connection,
-                        relative,
-                        asset_sha256=copy_sha256,
-                        profile_id=profile.name,
-                        profile_type=profile.profile_type.value,
-                        method=profile.method.value,
-                        theme=profile_niche(profile),
-                        language=profile.language,
-                        content_type=content_type_of(profile.profile_type).value,
-                        origin=ORIGIN_UNIQUEIZATION,
-                        data=_uniqueization_data(
-                            profile,
-                            uniqueization,
-                            copy_sha256,
-                            source_asset_id=source_asset_id,
-                        ),
-                        created_at=created_at,
-                    )
-                    connection.commit()
-                finally:
-                    connection.close()
-            except (DatabaseError, OSError) as ex:
-                if placed.created:
-                    _remove_if_same(destination, placed.stat)
-                raise GeneratorError(_manifest_error(destination)) from ex
-    except LockError as ex:
-        raise GeneratorError(_manifest_error(destination)) from ex
+        upsert_uniqueization(connection, record)
+        source_asset_id = _source_asset_id(
+            connection,
+            uniqueization.source_path,
+            uniqueization.source_sha256,
+        )
+        ensure_asset(
+            connection,
+            relative,
+            asset_sha256=copy_sha256,
+            profile_id=profile.name,
+            profile_type=profile.profile_type.value,
+            method=profile.method.value,
+            theme=profile_niche(profile),
+            language=profile.language,
+            content_type=content_type_of(profile.profile_type).value,
+            origin=ORIGIN_UNIQUEIZATION,
+            data=_uniqueization_data(
+                profile,
+                uniqueization,
+                copy_sha256,
+                source_asset_id=source_asset_id,
+            ),
+            created_at=created_at,
+        )
+        connection.commit()
+    finally:
+        connection.close()
 
 
 def _record_generation(
