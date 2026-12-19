@@ -168,6 +168,7 @@ def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path)
         "width": 544,
         "height": 960,
         "audio": True,
+        "multi_channel": False,
         "profile_type": "shorts",
         "method": "generation",
         "content_id": {
@@ -693,6 +694,35 @@ def test_patch_switches_mode_and_keeps_the_other_values(data_dir: Path) -> None:
 
     rejected = _patch(client, path, {"target": None})
     assert rejected.status_code == 422
+
+
+def test_list_and_detail_return_multi_channel_flag(data_dir: Path) -> None:
+    _full_profile(data_dir)
+    index_profile(data_dir, "dating/profile_1", multi_channel=True)
+    client = _client()
+
+    listing = _get(client, _PREFIX)
+    detail = _get(client, f"{_PREFIX}/dating/profile_1")
+
+    assert listing.status_code == 200
+    assert listing.json()["profiles"][0]["multi_channel"] is True
+    assert detail.status_code == 200
+    assert detail.json()["multi_channel"] is True
+
+
+def test_patch_rejects_multi_channel_and_keeps_settings(data_dir: Path) -> None:
+    _full_profile(data_dir)
+    index_profile(data_dir, "dating/profile_1", multi_channel=True)
+    client = _client()
+    path = f"{_PREFIX}/dating/profile_1"
+
+    rejected = _patch(client, path, {"multi_channel": False})
+    detail = _get(client, path)
+
+    assert rejected.status_code == 422
+    assert detail.status_code == 200
+    assert detail.json()["multi_channel"] is True
+    assert detail.json()["target"] == 20
 
 
 def test_patch_returns_the_appearance_card_count(data_dir: Path) -> None:

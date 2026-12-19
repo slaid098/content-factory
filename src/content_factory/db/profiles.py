@@ -51,7 +51,8 @@ _UPDATE_LANGUAGE = "UPDATE languages SET stock_target = ?, updated_at = ? WHERE 
 _DELETE_LANGUAGE = "DELETE FROM languages WHERE code = ?"
 
 _PROFILE_COLUMNS = (
-    "profile_id, name, language, theme, profile_type, method, pipeline, deliverable, canonical_id"
+    "profile_id, name, language, theme, profile_type, method, pipeline, deliverable, "
+    "canonical_id, multi_channel"
 )
 _SELECT_PROFILES = f"""
 SELECT {_PROFILE_COLUMNS}
@@ -70,7 +71,7 @@ WHERE canonical_id = ?
 """
 _SELECT_PROFILE_BY_ALIAS = """
 SELECT p.profile_id, p.name, p.language, p.theme, p.profile_type, p.method,
-       p.pipeline, p.deliverable, p.canonical_id
+       p.pipeline, p.deliverable, p.canonical_id, p.multi_channel
 FROM profiles p
 JOIN profile_aliases a ON a.profile_id = p.profile_id
 WHERE a.alias = ?
@@ -93,8 +94,8 @@ _DELETE_ALIASES = "DELETE FROM profile_aliases WHERE profile_id = ?"
 _UPSERT_PROFILE = """
 INSERT INTO profiles (
     profile_id, name, language, theme, profile_type, method, pipeline,
-    deliverable, canonical_id, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    deliverable, canonical_id, multi_channel, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(profile_id) DO UPDATE SET
     name = excluded.name,
     language = excluded.language,
@@ -104,6 +105,7 @@ ON CONFLICT(profile_id) DO UPDATE SET
     pipeline = excluded.pipeline,
     deliverable = excluded.deliverable,
     canonical_id = excluded.canonical_id,
+    multi_channel = excluded.multi_channel,
     updated_at = excluded.updated_at
 """
 _DELETE_PROFILE = "DELETE FROM profiles WHERE profile_id = ?"
@@ -272,6 +274,7 @@ def upsert_registry_profile(connection: Connection, profile: RegistryProfile) ->
             _pipeline_text(profile.pipeline),
             int(deliverable_of(profile.method)),
             canonical,
+            int(profile.multi_channel),
             now,
             now,
         ),
@@ -323,6 +326,7 @@ def _registry_profile(row: Row) -> RegistryProfile:
         pipeline=_parse_pipeline(str(row["pipeline"])),
         deliverable=bool(row["deliverable"]),
         canonical_id=str(row["canonical_id"] or ""),
+        multi_channel=bool(row["multi_channel"]),
     )
 
 

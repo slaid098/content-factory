@@ -689,3 +689,52 @@ def test_created_profile_is_registered_with_theme_as_niche(tmp_path: Path) -> No
     finally:
         connection.close()
     assert rows[0].deliverable is False
+
+
+def test_multi_channel_defaults_to_false_and_ignores_yaml_key(tmp_path: Path) -> None:
+    _make_profile(tmp_path, "dating", "profile_2", multi_channel=True)
+
+    profile = get_profile(tmp_path, "dating/profile_2")
+
+    assert profile.multi_channel is False
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        rows = list_registry_profiles(connection)
+    finally:
+        connection.close()
+    assert rows[0].multi_channel is False
+
+
+def test_multi_channel_true_survives_reindex_and_lookups(tmp_path: Path) -> None:
+    _make_profile(tmp_path, "dating", "profile_2")
+    index_profile(tmp_path, "dating/profile_2", multi_channel=True)
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        connection.execute(
+            "INSERT INTO profile_aliases (alias, profile_id) VALUES (?, ?)",
+            ("legacy/profile_old", "dating/profile_2"),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    index_profile(tmp_path, "dating/profile_2")
+
+    assert get_profile(tmp_path, "dating/profile_2").multi_channel is True
+    assert get_profile(tmp_path, "profile_2").multi_channel is True
+    assert get_profile(tmp_path, "legacy/profile_old").multi_channel is True
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        rows = list_registry_profiles(connection)
+    finally:
+        connection.close()
+    assert rows[0].multi_channel is True
+
+
+def test_multi_channel_explicit_false_overwrites_a_stored_true(tmp_path: Path) -> None:
+    _make_profile(tmp_path, "dating", "profile_2")
+    index_profile(tmp_path, "dating/profile_2", multi_channel=True)
+
+    index_profile(tmp_path, "dating/profile_2", multi_channel=False)
+
+    assert get_profile(tmp_path, "dating/profile_2").multi_channel is False

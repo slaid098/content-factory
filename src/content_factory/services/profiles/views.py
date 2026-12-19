@@ -785,6 +785,7 @@ def _view(
         width=profile.width,
         height=profile.height,
         audio=profile.audio,
+        multi_channel=profile.multi_channel,
         content_id=ProfileContentIdSettings(
             max_similarity=profile.content_id.max_similarity,
             max_copy_similarity=profile.content_id.max_copy_similarity,

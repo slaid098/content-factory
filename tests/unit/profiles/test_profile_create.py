@@ -292,6 +292,29 @@ def test_rejects_unknown_and_recipe_fields(tmp_path: Path, field: str) -> None:
         _request(payload)
 
 
+@pytest.mark.parametrize("flag", [None, False, True])
+def test_creates_profile_with_multi_channel_flag_only_in_registry(
+    tmp_path: Path,
+    flag: bool | None,
+) -> None:
+    _shared_assets(tmp_path)
+    overrides = {} if flag is None else {"multi_channel": flag}
+
+    info = create_profile(tmp_path, _request(_generation_payload(**overrides)))
+
+    expected = False if flag is None else flag
+    assert info.multi_channel is expected
+    assert "multi_channel" not in _profile_data(tmp_path, _GENERATION_ID)
+
+
+@pytest.mark.parametrize("value", [None, [], {}])
+def test_rejects_multi_channel_of_wrong_type(tmp_path: Path, value: Any) -> None:
+    payload = _generation_payload(multi_channel=value)
+
+    with pytest.raises(ValidationError, match="multi_channel"):
+        _request(payload)
+
+
 def test_rejects_an_occupied_profile_id(tmp_path: Path) -> None:
     directory = tmp_path / _PROFILES / "psychology" / "profile_new"
     directory.mkdir(parents=True)
@@ -330,7 +353,7 @@ def test_registry_failure_removes_the_created_profile(
     _shared_assets(tmp_path)
     calls = 0
 
-    def _fail_registry(_data_dir: Path, _profile_id: str) -> None:
+    def _fail_registry(_data_dir: Path, _profile_id: str, **_kwargs: Any) -> None:
         nonlocal calls
         calls += 1
         raise DatabaseError("registry unavailable")

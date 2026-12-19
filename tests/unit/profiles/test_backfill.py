@@ -12,6 +12,7 @@ from content_factory.db.connection import connect
 from content_factory.db.profiles import list_registry_profiles
 from content_factory.schemas.profiles.registry import RegistryProfile
 from content_factory.services.profiles.backfill import backfill_registry
+from content_factory.services.profiles.registry import index_profile
 
 
 def _clear_database(data_dir: Path) -> None:
@@ -128,3 +129,17 @@ languages:
         connection.close()
     assert target == 7
     assert changed_config.is_file()
+
+
+def test_backfill_keeps_stored_multi_channel(tmp_path: Path) -> None:
+    make_profile(
+        tmp_path / PROFILES_DIR,
+        "psychology/profile_1",
+        extra={"language": "ru", "theme": "psychology"},
+    )
+    index_profile(tmp_path, "psychology/profile_1", multi_channel=True)
+
+    backfill_registry(tmp_path)
+
+    rows = _rows(tmp_path)
+    assert rows["psychology/profile_1"].multi_channel is True

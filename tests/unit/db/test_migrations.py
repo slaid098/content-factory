@@ -1050,6 +1050,7 @@ def test_profile_registry_migration_upgrades_a_populated_database(
                 "0030_profile_text_data",
                 "0031_profile_check_prompts",
                 "0032_generator_prompts",
+                "0033_profile_multi_channel",
             )
         )
     )
@@ -1074,8 +1075,8 @@ def test_profile_registry_migration_upgrades_a_populated_database(
         monkeypatch.undo()
         applied = runner.apply_migrations(connection, db_path=db_path)
 
-        assert applied == ("0026", "0027", "0028", "0029", "0030", "0031", "0032")
-        assert applied_versions(connection)[-1] == "0032"
+        assert applied == ("0026", "0027", "0028", "0029", "0030", "0031", "0032", "0033")
+        assert applied_versions(connection)[-1] == "0033"
         assert connection.has_table("profile_prompts")
         assert connection.has_table("themes")
         assert connection.has_table("languages")
@@ -1264,5 +1265,87 @@ def test_profile_text_data_migration_creates_tables_columns_and_is_idempotent(
                 ") VALUES ('profile_9', 'text', 'main', 'other', ?, ?)",
                 (now, now),
             )
+    finally:
+        connection.close()
+
+
+def test_profile_multi_channel_migration_adds_column_and_keeps_existing_false(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "db" / "db.sqlite3"
+    connection = connect(db_path)
+    try:
+        connection.execute("ALTER TABLE profiles DROP COLUMN multi_channel")
+        connection.commit()
+        assert "multi_channel" not in connection.columns("profiles")
+        now = "2026-12-01T10:00:00+00:00"
+        connection.execute(
+            "INSERT INTO languages (code, title, stock_target, created_at, updated_at)"
+            " VALUES ('ru', 'Русский', 10, ?, ?)",
+            (now, now),
+        )
+        connection.execute(
+            "INSERT INTO themes (code, title, created_at, updated_at)"
+            " VALUES ('dating', 'dating', ?, ?)",
+            (now, now),
+        )
+        connection.execute(
+            "INSERT INTO profiles ("
+            " profile_id, name, language, theme, profile_type, method, pipeline,"
+            " deliverable, canonical_id, created_at, updated_at"
+            ") VALUES ('dating/profile_1', 'profile_1', 'ru', 'dating',"
+            " 'shorts', 'generation', '[\"generation\",\"assembly\"]',"
+            " 1, 'profile_1', ?, ?)",
+            (now, now),
+        )
+        connection.commit()
+        migration = importlib.import_module(
+            "content_factory.db.migrations.0033_profile_multi_channel"
+        )
+
+        migration.apply(connection)
+        migration.apply(connection)
+        connection.commit()
+
+        assert "multi_channel" in connection.columns("profiles")
+        row = connection.execute(
+            "SELECT multi_channel FROM profiles WHERE profile_id = ?",
+            ("dating/profile_1",),
+        ).fetchone()
+        assert row is not None
+        assert int(row["multi_channel"]) == 0
+
+        connection.execute(
+            "UPDATE profiles SET multi_channel = 1 WHERE profile_id = ?",
+            ("dating/profile_1",),
+        )
+        connection.commit()
+        migration.apply(connection)
+        connection.commit()
+        row = connection.execute(
+            "SELECT multi_channel FROM profiles WHERE profile_id = ?",
+            ("dating/profile_1",),
+        ).fetchone()
+        assert row is not None
+        assert int(row["multi_channel"]) == 1
+    finally:
+        connection.close()
+
+
+def test_profile_multi_channel_migration_skips_a_missing_profiles_table(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "db" / "db.sqlite3"
+    connection = connect(db_path)
+    try:
+        connection.execute("DROP TABLE IF EXISTS profile_aliases")
+        connection.execute("DROP TABLE IF EXISTS profiles")
+        connection.commit()
+        migration = importlib.import_module(
+            "content_factory.db.migrations.0033_profile_multi_channel"
+        )
+
+        migration.apply(connection)
+        migration.apply(connection)
     finally:
         connection.close()

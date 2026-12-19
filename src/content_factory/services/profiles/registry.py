@@ -150,7 +150,12 @@ def get_profile(data_dir: Path, profile_id: str) -> ProfileInfo:
         raise ProfileError(f"профиль не найден: {profile_id}") from ex
 
 
-def index_profile(data_dir: Path, profile_id: str) -> ProfileInfo:
+def index_profile(
+    data_dir: Path,
+    profile_id: str,
+    *,
+    multi_channel: bool | None = None,
+) -> ProfileInfo:
     """Index one ``profile.yaml`` into the database registry.
 
     This is the shared writer path: the API creation, the profile split and
@@ -161,6 +166,9 @@ def index_profile(data_dir: Path, profile_id: str) -> ProfileInfo:
     Args:
         data_dir: Root of the runtime data directory, usually ``app_data``.
         profile_id: Profile identifier such as ``dating/profile_2``.
+        multi_channel: Explicit flag stored at creation; ``None`` keeps the
+            value already stored for the profile and defaults a new row to
+            ``False``.
 
     Returns:
         Registry fields of the indexed profile.
@@ -177,6 +185,7 @@ def index_profile(data_dir: Path, profile_id: str) -> ProfileInfo:
     theme = read_profile_theme(data, profile_id)
     if identity.method is ProductionMethod.UNIQUEIZATION:
         reject_uniq_generator_keys(data, profile_id)
+    stored_flag = _stored_multi_channel(data_dir, profile_id)
     row = RegistryProfile(
         profile_id=profile_id,
         name=name,
@@ -186,6 +195,7 @@ def index_profile(data_dir: Path, profile_id: str) -> ProfileInfo:
         method=identity.method,
         pipeline=identity.pipeline,
         deliverable=deliverable_of(identity.method),
+        multi_channel=stored_flag if multi_channel is None else multi_channel,
     )
     canonical = _write_registry(data_dir, row)
     return _read_info(data_dir, replace(row, canonical_id=canonical), language_label(language))
@@ -273,6 +283,16 @@ def _read_one(data_dir: Path, profile_id: str) -> tuple[RegistryProfile, str]:
             fallback = profile_id if is_canonical_profile_id(profile_id) else ""
             row = replace(row, canonical_id=fallback)
         return row, _language_title(connection, row.language)
+    finally:
+        connection.close()
+
+
+def _stored_multi_channel(data_dir: Path, profile_id: str) -> bool:
+    """Return the stored multi-channel flag, or ``False`` for a new profile."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        row = get_registry_profile(connection, profile_id)
+        return False if row is None else row.multi_channel
     finally:
         connection.close()
 
@@ -381,6 +401,7 @@ def _read_info(data_dir: Path, row: RegistryProfile, language_title: str) -> Pro
         engine_profile=read_profile_engine_profile(data, row.profile_id) if uniq else None,
         content_id=(read_profile_content_id(data, row.profile_id) if uniq else ContentIdConfig()),
         deliverable=row.deliverable,
+        multi_channel=row.multi_channel,
         language_title=language_title,
     )
 

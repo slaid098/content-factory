@@ -122,6 +122,7 @@ class RegistryProfile:
     pipeline: tuple[PipelineBlock, ...]
     deliverable: bool
     canonical_id: str = ""
+    multi_channel: bool = False
 
     @property
     def category(self) -> str:
@@ -159,6 +160,7 @@ class ProfileInfo:
     engine_profile: str | None = None
     content_id: ContentIdConfig = field(default_factory=ContentIdConfig)
     deliverable: bool = True
+    multi_channel: bool = False
     language_title: str = ""
     canonical_id: str = ""
 

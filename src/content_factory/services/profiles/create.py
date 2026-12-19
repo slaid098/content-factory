@@ -177,7 +177,7 @@ def create_profile(data_dir: Path, request: ProfileCreateRequest) -> ProfileInfo
 
     logger.bind(profile_id=profile_id).info("Создан профиль {}", profile_id)
     try:
-        index_profile(data_dir, profile_id)
+        index_profile(data_dir, profile_id, multi_channel=request.multi_channel)
     except (OSError, DatabaseError, ProfileError) as ex:
         shutil.rmtree(final_dir, ignore_errors=True)
         raise ProfileStorageError(
