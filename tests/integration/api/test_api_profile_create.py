@@ -232,6 +232,37 @@ def test_created_profile_appears_in_filters_without_stock(data_dir: Path) -> Non
     assert [item["id"] for item in filtered.json()["profiles"]] == ["profile_1"]
 
 
+@pytest.mark.parametrize(("payload_flag", "expected"), [(None, False), (True, True)])
+def test_create_stores_and_returns_multi_channel(
+    data_dir: Path,
+    payload_flag: bool | None,
+    expected: bool,
+) -> None:
+    _shared_assets(data_dir)
+    overrides = {} if payload_flag is None else {"multi_channel": payload_flag}
+    client = _client()
+
+    created = _post(client, _generation_payload(**overrides))
+    listing = client.get(_PREFIX, headers=_headers())
+    detail = client.get(f"{_PREFIX}/{_GENERATION_ID}", headers=_headers())
+
+    assert created.status_code == 201
+    assert created.json()["multi_channel"] is expected
+    assert listing.status_code == 200
+    assert listing.json()["profiles"][0]["multi_channel"] is expected
+    assert detail.status_code == 200
+    assert detail.json()["multi_channel"] is expected
+
+
+def test_create_rejects_explicit_null_multi_channel(data_dir: Path) -> None:
+    _shared_assets(data_dir)
+
+    response = _post(_client(), _generation_payload(multi_channel=None))
+
+    assert response.status_code == 422
+    assert not _profile_dir(data_dir, _GENERATION_ID).exists()
+
+
 def test_create_defaults_to_none_title_policy(data_dir: Path) -> None:
     _shared_assets(data_dir)
 

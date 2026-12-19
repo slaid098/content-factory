@@ -16,6 +16,7 @@ import yaml
 
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
+from content_factory.db.profiles import list_registry_profiles
 from content_factory.db.steps import get_settings
 from content_factory.exceptions import ProfileSplitError
 from content_factory.schemas.config.runtime import GeneratorConfig
@@ -24,7 +25,7 @@ from content_factory.schemas.profiles.split import DEFAULT_PRODUCTION, POSTS_PRO
 from content_factory.schemas.steps.settings import StepMode, StepName
 from content_factory.services.profile_split import apply as apply_module
 from content_factory.services.profile_split import apply_plan, build_plan, load_mapping
-from content_factory.services.profiles import list_profiles
+from content_factory.services.profiles import index_profile, list_profiles
 from content_factory.services.stock import photo_text, stock_files
 from content_factory.services.stock.service import count_general_stock
 
@@ -539,6 +540,37 @@ def test_combined_split_moves_photo_stock_and_goal(tmp_path: Path) -> None:
         assert again.blockers == []
         assert again.has_changes is False
         assert apply_plan(again, connection, _NOW).changed is False
+    finally:
+        connection.close()
+
+
+def test_split_keeps_source_multi_channel_and_new_profile_defaults_false(
+    tmp_path: Path,
+) -> None:
+    data_dir = _fixture(tmp_path)
+    mapping = load_mapping(_mapping(tmp_path, split_target="dating/profile_1_posts"))
+    source = data_dir / "profiles" / "dating" / "profile_1" / "profile.yaml"
+    data = yaml.safe_load(source.read_text(encoding="utf-8"))
+    data.update(
+        {
+            "profile_type": "shorts",
+            "method": "generation",
+            "pipeline": ["generation", "assembly"],
+            "production": [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}],
+        }
+    )
+    source.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    index_profile(data_dir, "dating/profile_1", multi_channel=True)
+    connection = connect(data_dir / "db" / "db.sqlite3")
+    try:
+        plan = build_plan(mapping, data_dir, connection, force=False, now=_NOW)
+
+        assert plan.blockers == []
+        apply_plan(plan, connection, _NOW)
+
+        rows = {row.profile_id: row for row in list_registry_profiles(connection)}
+        assert rows["dating/profile_1"].multi_channel is True
+        assert rows["dating/profile_1_posts"].multi_channel is False
     finally:
         connection.close()
 

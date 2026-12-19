@@ -136,6 +136,7 @@ class ProfileBaseResponse(BaseModel):
     width: int | None = Field(default=None, ge=0)
     height: int | None = Field(default=None, ge=0)
     audio: bool
+    multi_channel: bool = False
     content_id: ProfileContentIdSettings = Field(default_factory=ProfileContentIdSettings)
     outputs: tuple[Literal["video", "photo"], ...]
     stock: int = Field(ge=0)
@@ -516,6 +517,7 @@ class ProfileCreateRequest(BaseModel):
     gpu: _NON_EMPTY | None = None
     max_cost: float | None = Field(default=None, gt=0)
     audio: bool | None = None
+    multi_channel: bool = False
     font: _NON_EMPTY | None = None
     footer_font: _NON_EMPTY | None = None
     prompt_template: str | None = None
