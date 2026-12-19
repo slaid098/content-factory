@@ -294,8 +294,15 @@ def _result_of(
     return None
 
 
-def _log_submit(item: _PlannedItem, attempt: int, prompt_id: str, contract_id: str) -> None:
+def _log_submit(
+    item: _PlannedItem,
+    attempt: int,
+    prompt_id: str,
+    contract_id: str,
+    scene: object = None,
+) -> None:
     """Log a queued overlay prompt without its text."""
+    del scene
     logger.bind(
         file=item.filename,
         attempt=attempt,

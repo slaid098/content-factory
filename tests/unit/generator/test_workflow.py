@@ -12,7 +12,7 @@ from tests.unit.generator.helpers import fixture_profile
 from content_factory.exceptions.generator import ProfileError
 from content_factory.services.generator.plan import plan_batch
 from content_factory.services.generator.profiles import load_profile
-from content_factory.services.generator.workflow import build_workflow
+from content_factory.services.generator.workflow import build_workflow, extract_scene_prompt
 
 
 def _item(tmp_path: Path):
@@ -76,3 +76,40 @@ def test_attempt_seed_overrides_the_planned_seed(tmp_path: Path) -> None:
 
     assert graph["11"]["inputs"]["seed"] == 4242
     assert item.seed != 4242
+
+
+def test_extract_scene_prompt_reads_exact_nodes_8_9_and_11(tmp_path: Path) -> None:
+    profile, item = _item(tmp_path)
+
+    graph = build_workflow(profile, item, "a woman at home", seed=4242)
+    scene = extract_scene_prompt(graph)
+
+    assert scene is not None
+    assert scene.prompt == "a woman at home"
+    assert scene.negative_prompt == profile.negative_prompt
+    assert scene.seed == 4242
+
+
+def test_extract_scene_prompt_returns_none_for_blank_prompt_or_broken_seed(
+    tmp_path: Path,
+) -> None:
+    profile, item = _item(tmp_path)
+    graph = build_workflow(profile, item, "prompt", seed=4242)
+    graph["8"]["inputs"]["text"] = "  "
+    assert extract_scene_prompt(graph) is None
+
+    graph = build_workflow(profile, item, "prompt", seed=4242)
+    graph["11"]["inputs"]["seed"] = "not-a-seed"
+    assert extract_scene_prompt(graph) is None
+    assert extract_scene_prompt(None) is None
+
+
+def test_extract_scene_prompt_normalizes_empty_negative_prompt(tmp_path: Path) -> None:
+    profile, item = _item(tmp_path)
+    graph = build_workflow(profile, item, "prompt", seed=4242)
+    graph["9"]["inputs"]["text"] = "   "
+
+    scene = extract_scene_prompt(graph)
+
+    assert scene is not None
+    assert scene.negative_prompt is None

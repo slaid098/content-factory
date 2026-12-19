@@ -10,7 +10,9 @@ from fastapi.testclient import TestClient
 
 from content_factory.api.app import create_app
 from content_factory.constants import DB_DIR, DB_FILENAME
+from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
+from content_factory.db.manifest import ORIGIN_GENERATION, ensure_asset
 from content_factory.services.device_trust import issue_link, revoke_device
 
 _DEVICE_TTL_DAYS = 180
@@ -232,6 +234,37 @@ def test_content_api_with_trusted_cookie_needs_no_bearer(
 
     assert response.status_code == 200
     assert response.json() == []
+
+
+def test_content_asset_with_trusted_cookie_needs_no_bearer(
+    client: TestClient,
+    db_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CONTENT_FACTORY_DELIVERY_TOKEN", "secret")
+    token = _device_cookie(client, db_path)
+    connection = connect(db_path)
+    try:
+        manifest = ensure_asset(
+            connection,
+            "content/dating/ru/a.mp4",
+            theme="dating",
+            language="ru",
+            content_type="video",
+            origin=ORIGIN_GENERATION,
+            data={"file": "a.mp4"},
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    response = client.get(
+        f"/api/v1/content/assets/{manifest.asset_id}",
+        cookies={"device_token": token},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["asset_id"] == manifest.asset_id
 
 
 def test_content_api_with_garbage_cookie_is_403(

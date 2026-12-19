@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
+from content_factory.schemas.generator.prompt import ScenePrompt
 from content_factory.schemas.generator.server import ServerConnection
 
 RUN_KIND_GENERATION = "generation"
@@ -69,6 +70,9 @@ class RunJournal(Protocol):
         prompt_id: str,
         attempt: int,
         contract_id: str | None,
+        *,
+        scene: ScenePrompt | None = None,
+        look_id: str | None = None,
     ) -> None:
         """Record the prompt id and attempt immediately after the submit."""
         ...

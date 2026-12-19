@@ -56,6 +56,12 @@ FROM content_manifest
 WHERE path = ?
 """
 
+_SELECT_BY_ASSET_ID = f"""
+SELECT {_MANIFEST_COLUMNS}
+FROM content_manifest
+WHERE asset_id = ?
+"""
+
 _INSERT_DELIVERY = """
 INSERT INTO delivery_manifest (
     request_id, asset_id, entry, path, asset_sha256, language, content_type,
@@ -232,6 +238,62 @@ def _load_manifests_batch(
     return {str(row["path"]): _row(row) for row in rows if str(row["asset_id"] or "").strip()}
 
 
+def load_manifest_by_asset_id(
+    db_path: Path,
+    asset_id: str,
+    *,
+    now: datetime | None = None,
+) -> ContentManifest | None:
+    """Read one production manifest by its logical asset id.
+
+    A missing or unreadable database, an unknown identity, malformed stored
+    provenance and a manifest whose retention deadline has passed all look
+    like an absent asset to the caller.
+
+    Args:
+        db_path: Path to the operational SQLite database.
+        asset_id: Logical identity of the asset.
+        now: Moment used to reject an expired manifest; defaults to UTC now.
+
+    Returns:
+        Stored manifest, or ``None`` when it is absent or expired.
+    """
+    key = str(asset_id).strip()
+    if not key or not db_exists(db_path):
+        return None
+    try:
+        connection = connect_readonly(db_path)
+        try:
+            row = connection.execute(_SELECT_BY_ASSET_ID, (key,)).fetchone()
+        finally:
+            connection.close()
+        if row is None:
+            return None
+        manifest = _row(row)
+    except (OSError, DatabaseError, ValueError) as ex:
+        logger.bind(error=ex, error_type=type(ex).__name__).warning(
+            "Не удалось прочитать манифест контента по asset_id"
+        )
+        return None
+    if _manifest_expired(manifest.expires_at, now):
+        return None
+    return manifest
+
+
+def _manifest_expired(deadline: str, now: datetime | None) -> bool:
+    """Return whether *deadline* is already past the comparison moment."""
+    try:
+        moment = datetime.fromisoformat(deadline)
+    except ValueError:
+        return True
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    current = now or datetime.now(UTC)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=UTC)
+    return moment <= current
+
+
 def save_delivery(
     connection: Connection,
     request_id: str,
@@ -383,6 +445,7 @@ __all__ = [
     "ensure_asset",
     "existing_paths",
     "expires_at",
+    "load_manifest_by_asset_id",
     "load_manifests",
     "purge_expired",
     "save_delivery",

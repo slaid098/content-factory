@@ -13,6 +13,7 @@ import pytest
 from tests.unit.generator.helpers import fixture_profile
 
 from content_factory.exceptions.generator import ComfyError, SafetyError
+from content_factory.schemas.generator.prompt import ScenePrompt
 from content_factory.schemas.generator.server import ServerConnection
 from content_factory.services.generator import comfy, media
 from content_factory.services.generator.comfy import (
@@ -20,6 +21,7 @@ from content_factory.services.generator.comfy import (
     _OutputFile,
     extract_output,
     find_prompt,
+    find_prompt_scene,
     run_jobs,
 )
 from content_factory.services.generator.plan import _PlannedItem, plan_batch
@@ -903,3 +905,69 @@ def test_find_prompt_returns_none_when_the_workflow_is_gone(tmp_path: Path) -> N
     item = _items(tmp_path, count=1)[0]
 
     assert find_prompt(transport, item) is None
+
+
+def _graph(
+    *,
+    prompt: str = "a woman at home",
+    negative: str = "blurry",
+    seed: int = 4242,
+) -> dict[str, Any]:
+    return {
+        "8": {"inputs": {"text": prompt}},
+        "9": {"inputs": {"text": negative}},
+        "11": {"inputs": {"seed": seed}},
+    }
+
+
+def test_find_prompt_scene_reads_the_history_graph(tmp_path: Path) -> None:
+    transport = _ResumeTransport()
+    item = _items(tmp_path, count=1)[0]
+    history = _history(item)
+    history["prompt"] = [1, "p2", _graph(), {}, {}]
+    transport.history_map["p2"] = history
+
+    assert find_prompt_scene(transport, item) == (
+        "p2",
+        ScenePrompt(prompt="a woman at home", negative_prompt="blurry", seed=4242),
+    )
+
+
+def test_find_prompt_scene_tolerates_history_without_a_graph(tmp_path: Path) -> None:
+    transport = _ResumeTransport()
+    item = _items(tmp_path, count=1)[0]
+    transport.history_map["p2"] = _history(item)
+
+    assert find_prompt_scene(transport, item) == ("p2", None)
+
+
+def test_run_jobs_passes_exact_scene_values_from_the_submitted_graph(
+    tmp_path: Path,
+) -> None:
+    transport = _Transport()
+    item = _items(tmp_path, count=1)[0]
+    seen: list[tuple[int, str, ScenePrompt | None]] = []
+
+    def build(item: _PlannedItem, attempt: int) -> dict[str, Any]:
+        del item, attempt
+        return _graph(prompt="expanded text", negative="", seed=77)
+
+    def on_submit(
+        item: _PlannedItem,
+        attempt: int,
+        prompt_id: str,
+        scene: ScenePrompt | None,
+    ) -> None:
+        del item
+        seen.append((attempt, prompt_id, scene))
+
+    run_jobs(
+        transport,
+        (item,),
+        build,
+        tmp_path / "source",
+        store=lambda path, content: path.write_bytes(content),
+        on_submit=on_submit,
+    )
+
+    assert seen == [(1, "p1", ScenePrompt(prompt="expanded text", negative_prompt=None, seed=77))]

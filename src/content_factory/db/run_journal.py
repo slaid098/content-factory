@@ -14,9 +14,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-from content_factory.db import generator_runs, generator_servers
+from content_factory.db import generator_prompts, generator_runs, generator_servers
 from content_factory.db.journal import JournalWriter
 from content_factory.schemas.generator.journal import RUN_KIND_GENERATION, JournalPlanItem
+from content_factory.schemas.generator.prompt import PromptProvenance, ScenePrompt
 
 if TYPE_CHECKING:
     from content_factory.db.connection import Connection
@@ -61,9 +62,19 @@ class RunJournalWriter(JournalWriter):
         prompt_id: str,
         attempt: int,
         contract_id: str | None,
+        *,
+        scene: ScenePrompt | None = None,
+        look_id: str | None = None,
     ) -> None:
-        """Record the prompt id and attempt immediately after the submit."""
+        """Record the prompt id and attempt immediately after the submit.
+
+        When *scene* carries the exact values of the graph sent to ComfyUI,
+        the prompt provenance row is inserted in the same transaction as the
+        journal update. A repeated save of the same attempt keeps the first
+        saved values.
+        """
         with self._write() as connection:
+            now = self._now()
             server_id = _server_id(connection, contract_id)
             generator_runs.mark_submitted(
                 connection,
@@ -73,8 +84,24 @@ class RunJournalWriter(JournalWriter):
                 prompt_id=prompt_id,
                 attempt=attempt,
                 server_id=server_id,
-                now=self._now(),
+                now=now,
             )
+            if scene is not None:
+                generator_prompts.insert_prompt(
+                    connection,
+                    PromptProvenance(
+                        run_id=run_id,
+                        profile=profile,
+                        file=file,
+                        attempt=attempt,
+                        prompt_id=prompt_id,
+                        look_id=look_id,
+                        prompt=scene.prompt,
+                        negative_prompt=scene.negative_prompt,
+                        seed=scene.seed,
+                        created_at=now,
+                    ),
+                )
 
     def downloaded(
         self,

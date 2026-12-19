@@ -19,6 +19,7 @@ from content_factory.db.manifest import (
     ensure_asset,
     existing_paths,
     expires_at,
+    load_manifest_by_asset_id,
     purge_expired,
     save_delivery,
 )
@@ -110,6 +111,39 @@ def test_ensure_asset_stores_the_retention_deadline_and_data(
     assert manifest.method == "generation"
     assert manifest.path == _PATH
     assert manifest.data == {"video_id": "1", "is_aigc": False}
+
+
+def test_load_manifest_by_asset_id_returns_the_live_manifest_once(
+    connection: Connection,
+    tmp_path: Path,
+) -> None:
+    manifest = _ensure(connection, created_at=datetime.now(UTC).isoformat())
+    connection.commit()
+    db_path = tmp_path / "db" / "db.sqlite3"
+
+    assert load_manifest_by_asset_id(db_path, manifest.asset_id) == manifest
+    assert load_manifest_by_asset_id(db_path, manifest.asset_sha256) is None
+    assert load_manifest_by_asset_id(tmp_path / "missing" / "db.sqlite3", manifest.asset_id) is None
+
+
+def test_load_manifest_by_asset_id_treats_an_expired_manifest_as_missing(
+    connection: Connection,
+    tmp_path: Path,
+) -> None:
+    old = (datetime.now(UTC) - timedelta(days=MANIFEST_TTL_DAYS + 1)).isoformat()
+    manifest = _ensure(connection, created_at=old)
+    connection.commit()
+    db_path = tmp_path / "db" / "db.sqlite3"
+
+    assert load_manifest_by_asset_id(db_path, manifest.asset_id) is None
+    assert (
+        load_manifest_by_asset_id(
+            db_path,
+            manifest.asset_id,
+            now=datetime.fromisoformat(old) + timedelta(days=1),
+        )
+        is not None
+    )
 
 
 def test_existing_paths_reports_only_stored_paths(connection: Connection) -> None:

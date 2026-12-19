@@ -30,6 +30,7 @@ from content_factory.exceptions.generator import (
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.generator.journal import JournalPlanItem
 from content_factory.schemas.generator.pipeline import Layer, PipelineContext
+from content_factory.schemas.generator.prompt import ScenePrompt
 from content_factory.schemas.generator.run import RunOutcome, final_status
 from content_factory.schemas.generator.server import ServerConnection, ServerInfo
 from content_factory.schemas.profiles.registry import PipelineBlock
@@ -592,11 +593,26 @@ def _verifier(
 def _submit_hook(
     journal: RunJournalWriter,
     run_id: str,
-) -> Callable[[_PlannedItem, int, str, str], None]:
+) -> Callable[[_PlannedItem, int, str, str, ScenePrompt | None], None]:
     """Journal a resubmitted prompt immediately after ComfyUI accepts it."""
 
-    def submitted(item: _PlannedItem, attempt: int, prompt_id: str, contract_id: str) -> None:
-        journal.submitted(run_id, item.profile, item.filename, prompt_id, attempt, contract_id)
+    def submitted(
+        item: _PlannedItem,
+        attempt: int,
+        prompt_id: str,
+        contract_id: str,
+        scene: ScenePrompt | None = None,
+    ) -> None:
+        journal.submitted(
+            run_id,
+            item.profile,
+            item.filename,
+            prompt_id,
+            attempt,
+            contract_id,
+            scene=scene,
+            look_id=item.look.id,
+        )
 
     return submitted
 
@@ -635,14 +651,22 @@ def _adopted(
     try:
         for row in rows:
             item = plans[row.file]
-            prompt_id = comfy.find_prompt(client, item, row.prompt_id)
-            if prompt_id is None:
+            found = comfy.find_prompt_scene(client, item, row.prompt_id)
+            if found is None:
                 continue
+            prompt_id, scene = found
             attempt = row.attempt or 1
             adopted.append((item, attempt, prompt_id))
-            if row.prompt_id != prompt_id or row.attempt != attempt:
+            if row.prompt_id != prompt_id or row.attempt != attempt or scene is not None:
                 journal.submitted(
-                    run_id, row.profile, row.file, prompt_id, attempt, info.connection.contract_id
+                    run_id,
+                    row.profile,
+                    row.file,
+                    prompt_id,
+                    attempt,
+                    info.connection.contract_id,
+                    scene=scene,
+                    look_id=row.look_id,
                 )
             logger.bind(
                 file=row.file,

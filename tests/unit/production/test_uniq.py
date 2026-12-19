@@ -559,6 +559,7 @@ def test_v2_result_is_revalidated_for_stock_publication(
     assert uniqueization.recipe_version == "recipe-1"
     assert uniqueization.seed == 101
     assert uniqueization.qc == {"passed": True, "checks": {"frames": 12}}
+    assert uniqueization.source_path == produced[0].meta["source"]
 
 
 def test_replaced_mp4_withdraws_a_passed_qc_row(

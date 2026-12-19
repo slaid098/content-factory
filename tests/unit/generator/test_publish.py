@@ -3,17 +3,27 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timedelta
+import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
 from tests.unit.generator.helpers import fixture_profile
 
+from content_factory.db import generator_runs
 from content_factory.db.connection import connect
-from content_factory.db.manifest import ORIGIN_GENERATION, ORIGIN_UNIQUEIZATION
+from content_factory.db.generator_prompts import save_prompt
+from content_factory.db.manifest import (
+    ORIGIN_GENERATION,
+    ORIGIN_UNIQUEIZATION,
+    ensure_asset,
+)
 from content_factory.db.stock import get_uniqueization, load_uniqueization
 from content_factory.exceptions.generator import GeneratorError
+from content_factory.schemas.generator.journal import JournalPlanItem
+from content_factory.schemas.generator.prompt import PromptProvenance
 from content_factory.schemas.stock.uniqueization import Uniqueization, copy_id_for
 from content_factory.services.generator import publish
 
@@ -124,6 +134,7 @@ def _uniqueization(
     copy_id: str = _COPY_ID,
     source_sha256: str = "b" * 64,
     copy_index: int = 1,
+    source_path: str = "",
 ) -> Uniqueization:
     return Uniqueization(
         copy_id=copy_id,
@@ -134,6 +145,7 @@ def _uniqueization(
         seed=17,
         effects=[{"name": "grain", "opacity": 0.1}],
         qc={"passed": True, "checks": {"frames": 12}},
+        source_path=source_path,
     )
 
 
@@ -325,6 +337,261 @@ def test_generation_publication_writes_no_uniqueization_metadata(tmp_path: Path)
 
     assert count is not None and count[0] == 0
     assert _manifest(tmp_path, f"content/dating/ru/{_NAME}.mp4")["origin"] == ORIGIN_GENERATION
+
+
+def test_generation_manifest_uses_the_accepted_attempt_prompt(tmp_path: Path) -> None:
+    profile, final = _video(tmp_path)
+    item = SimpleNamespace(run_id="run-1", profile="dating/profile_2", file=f"{_NAME}.mp4")
+    connection = connect(_stock_db(tmp_path))
+    try:
+        generator_runs.insert_run(
+            connection,
+            run_id="run-1",
+            profiles=("dating/profile_2",),
+            count=1,
+            content_type="video",
+            now="2026-01-01T00:00:00+00:00",
+        )
+        generator_runs.insert_plan(
+            connection,
+            "run-1",
+            [
+                JournalPlanItem(
+                    profile="dating/profile_2",
+                    file=f"{_NAME}.mp4",
+                    producer="vast",
+                    type="video",
+                    look_id="c01",
+                    seed=7,
+                    frames=119,
+                )
+            ],
+            "2026-01-01T00:00:00+00:00",
+        )
+        generator_runs.mark_submitted(
+            connection,
+            run_id="run-1",
+            profile="dating/profile_2",
+            file=f"{_NAME}.mp4",
+            prompt_id="prompt-2",
+            attempt=2,
+            server_id=None,
+            now="2026-01-01T00:00:00+00:00",
+        )
+        save_prompt(
+            connection,
+            PromptProvenance(
+                run_id="run-1",
+                profile="dating/profile_2",
+                file=f"{_NAME}.mp4",
+                attempt=1,
+                prompt_id="prompt-1",
+                look_id="c01",
+                prompt="rejected first scene",
+                negative_prompt="old negative",
+                seed=11,
+                created_at="2026-01-01T00:00:00+00:00",
+            ),
+        )
+        save_prompt(
+            connection,
+            PromptProvenance(
+                run_id="run-1",
+                profile="dating/profile_2",
+                file=f"{_NAME}.mp4",
+                attempt=2,
+                prompt_id="prompt-2",
+                look_id="c01",
+                prompt="accepted expanded scene",
+                negative_prompt="blurry, low quality",
+                seed=4242,
+                created_at="2026-01-01T00:00:01+00:00",
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    publish.publish_stock(profile, final, tmp_path, item=item)  # type: ignore[arg-type]
+
+    data = json.loads(str(_manifest(tmp_path, f"content/dating/ru/{_NAME}.mp4")["data"]))
+    assert data == {
+        "file": f"{_NAME}.mp4",
+        "run_id": "run-1",
+        "look_id": "c01",
+        "seed": 7,
+        "prompt_id": "prompt-2",
+        "scene_prompt": "accepted expanded scene",
+        "attempt": 2,
+        "attempt_seed": 4242,
+        "negative_prompt": "blurry, low quality",
+    }
+
+
+def test_generation_manifest_omits_an_empty_negative_prompt(tmp_path: Path) -> None:
+    profile, final = _video(tmp_path)
+    item = SimpleNamespace(run_id="run-1", profile="dating/profile_2", file=f"{_NAME}.mp4")
+    connection = connect(_stock_db(tmp_path))
+    try:
+        generator_runs.insert_run(
+            connection,
+            run_id="run-1",
+            profiles=("dating/profile_2",),
+            count=1,
+            content_type="video",
+            now="2026-01-01T00:00:00+00:00",
+        )
+        generator_runs.insert_plan(
+            connection,
+            "run-1",
+            [
+                JournalPlanItem(
+                    profile="dating/profile_2",
+                    file=f"{_NAME}.mp4",
+                    producer="vast",
+                    type="video",
+                    look_id="c01",
+                    seed=7,
+                    frames=119,
+                )
+            ],
+            "2026-01-01T00:00:00+00:00",
+        )
+        generator_runs.mark_submitted(
+            connection,
+            run_id="run-1",
+            profile="dating/profile_2",
+            file=f"{_NAME}.mp4",
+            prompt_id="prompt-1",
+            attempt=1,
+            server_id=None,
+            now="2026-01-01T00:00:00+00:00",
+        )
+        save_prompt(
+            connection,
+            PromptProvenance(
+                run_id="run-1",
+                profile="dating/profile_2",
+                file=f"{_NAME}.mp4",
+                attempt=1,
+                prompt_id="prompt-1",
+                look_id="c01",
+                prompt="scene without negative",
+                negative_prompt=None,
+                seed=77,
+                created_at="2026-01-01T00:00:00+00:00",
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    publish.publish_stock(profile, final, tmp_path, item=item)  # type: ignore[arg-type]
+
+    data = json.loads(str(_manifest(tmp_path, f"content/dating/ru/{_NAME}.mp4")["data"]))
+    assert data["scene_prompt"] == "scene without negative"
+    assert data["attempt"] == 1
+    assert data["attempt_seed"] == 77
+    assert "negative_prompt" not in data
+
+
+def test_generation_manifest_without_a_prompt_row_keeps_the_old_fields(
+    tmp_path: Path,
+) -> None:
+    profile, final = _video(tmp_path)
+    item = SimpleNamespace(run_id="run-1", profile="dating/profile_2", file=f"{_NAME}.mp4")
+
+    publish.publish_stock(profile, final, tmp_path, item=item)  # type: ignore[arg-type]
+
+    data = json.loads(str(_manifest(tmp_path, f"content/dating/ru/{_NAME}.mp4")["data"]))
+    assert data == {"file": f"{_NAME}.mp4", "run_id": "run-1"}
+
+
+def test_uniq_manifest_records_source_asset_id_only_when_source_exists(
+    tmp_path: Path,
+) -> None:
+    profile, final = _video(tmp_path)
+    path = f"content/dating/ru/{_NAME}.mp4"
+    source_path = "sources/ru/uniq_shorts_ru/clip_01.mp4"
+    source_sha = "b" * 64
+    connection = connect(_stock_db(tmp_path))
+    try:
+        source = ensure_asset(
+            connection,
+            source_path,
+            asset_sha256=source_sha,
+            theme="uniq",
+            language="ru",
+            content_type="video",
+            origin=ORIGIN_GENERATION,
+            data={"file": "clip_01.mp4", "scene_prompt": "source scene"},
+        )
+        connection.commit()
+        source_asset_id = source.asset_id
+    finally:
+        connection.close()
+
+    uniqueization = _uniqueization(source_sha256=source_sha, source_path=source_path)
+    publish.publish_stock(profile, final, tmp_path, uniqueization=uniqueization)
+    publish.publish_stock(profile, final, tmp_path, uniqueization=uniqueization)
+
+    data = json.loads(str(_manifest(tmp_path, path)["data"]))
+    assert data["source_asset_id"] == source_asset_id
+
+
+def test_uniq_manifest_omits_source_asset_id_without_a_source_manifest(
+    tmp_path: Path,
+) -> None:
+    profile, final = _video(tmp_path)
+    path = f"content/dating/ru/{_NAME}.mp4"
+
+    publish.publish_stock(
+        profile,
+        final,
+        tmp_path,
+        uniqueization=_uniqueization(
+            source_sha256="b" * 64,
+            source_path="sources/ru/uniq_shorts_ru/missing.mp4",
+        ),
+    )
+
+    data = json.loads(str(_manifest(tmp_path, path)["data"]))
+    assert "source_asset_id" not in data
+
+
+def test_uniq_manifest_omits_source_asset_id_for_an_expired_source_manifest(
+    tmp_path: Path,
+) -> None:
+    profile, final = _video(tmp_path)
+    path = f"content/dating/ru/{_NAME}.mp4"
+    source_path = "sources/ru/uniq_shorts_ru/clip_01.mp4"
+    source_sha = "b" * 64
+    connection = connect(_stock_db(tmp_path))
+    try:
+        ensure_asset(
+            connection,
+            source_path,
+            asset_sha256=source_sha,
+            theme="uniq",
+            language="ru",
+            content_type="video",
+            origin=ORIGIN_GENERATION,
+            data={"file": "clip_01.mp4"},
+            created_at=(datetime.now(UTC) - timedelta(days=181)).isoformat(),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    publish.publish_stock(
+        profile,
+        final,
+        tmp_path,
+        uniqueization=_uniqueization(source_sha256=source_sha, source_path=source_path),
+    )
+
+    data = json.loads(str(_manifest(tmp_path, path)["data"]))
+    assert "source_asset_id" not in data
 
 
 def test_copy_id_is_stable_and_distinguishes_profile_source_and_copy() -> None:

@@ -17,6 +17,7 @@ from typing import Any
 from content_factory.config.settings import GeneratorSettings
 from content_factory.schemas.generator.journal import RunJournal
 from content_factory.schemas.generator.pipeline import Layer, content_type
+from content_factory.schemas.generator.prompt import ScenePrompt
 from content_factory.schemas.generator.run import (
     RunReport,
     RunServer,
@@ -261,12 +262,27 @@ def _submit_hook(
     journal: RunJournal | None,
     run_id: str,
     profile_name: str,
-) -> Callable[[_PlannedItem, int, str, str], None]:
+) -> Callable[[_PlannedItem, int, str, str, ScenePrompt | None], None]:
     """Build the journal callback for one submitted ComfyUI job."""
 
-    def on_submit(item: _PlannedItem, attempt: int, prompt_id: str, contract_id: str) -> None:
+    def on_submit(
+        item: _PlannedItem,
+        attempt: int,
+        prompt_id: str,
+        contract_id: str,
+        scene: ScenePrompt | None = None,
+    ) -> None:
         if journal is not None:
-            journal.submitted(run_id, profile_name, item.filename, prompt_id, attempt, contract_id)
+            journal.submitted(
+                run_id,
+                profile_name,
+                item.filename,
+                prompt_id,
+                attempt,
+                contract_id,
+                scene=scene,
+                look_id=item.look.id,
+            )
 
     return on_submit
 
@@ -307,7 +323,7 @@ def _remote_many(
     store: _Store | None,
     build: Callable[[_PlannedItem, int], dict[str, Any]],
     verify: Callable[[_PlannedItem, Path, int], str | None],
-    on_submit: Callable[[_PlannedItem, int, str, str], None],
+    on_submit: Callable[[_PlannedItem, int, str, str, ScenePrompt | None], None],
     on_download: Callable[[_PlannedItem, Path], None],
 ) -> tuple[tuple[comfy._JobResult, ...], RunServer | None]:
     """Generate the sources on several servers."""
@@ -338,7 +354,7 @@ def _remote_one(
     store: _Store | None,
     build: Callable[[_PlannedItem, int], dict[str, Any]],
     verify: Callable[[_PlannedItem, Path, int], str | None],
-    on_submit: Callable[[_PlannedItem, int, str, str], None],
+    on_submit: Callable[[_PlannedItem, int, str, str, ScenePrompt | None], None],
     on_download: Callable[[_PlannedItem, Path], None],
 ) -> tuple[tuple[comfy._JobResult, ...], RunServer | None]:
     """Generate the sources on one server."""
