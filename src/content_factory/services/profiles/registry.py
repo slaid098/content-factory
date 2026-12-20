@@ -47,15 +47,20 @@ from content_factory.db.profiles import (
     upsert_registry_profile,
 )
 from content_factory.exceptions.generator import ProfileError
+from content_factory.schemas.content.delivery import ContentType
+from content_factory.schemas.cubes.recipe import RecipeVariant
+from content_factory.schemas.profiles.recipe import ProfileRecipe
 from content_factory.schemas.profiles.registry import (
     ContentIdConfig,
     LanguageEntry,
     ProductionMethod,
     ProfileInfo,
     RegistryProfile,
+    content_type_of,
     is_canonical_profile_id,
 )
 from content_factory.services import production
+from content_factory.services.cubes.recipe import read_variants
 from content_factory.utils.profiles import (
     read_profile_content_id,
     read_profile_delivery,
@@ -371,7 +376,16 @@ def _read_info(data_dir: Path, row: RegistryProfile, language_title: str) -> Pro
     uniq = row.method is ProductionMethod.UNIQUEIZATION
     if uniq:
         reject_uniq_generator_keys(data, row.profile_id)
-    production.read_recipe(data, row.profile_id, directory=directory)
+    variants = read_variants(data, directory)
+    recipe_only = bool(variants)
+    if recipe_only:
+        read_profile_identity(data, row.profile_id)
+        outputs = _outputs_of_variants(variants)
+    else:
+        recipe = production.read_recipe(data, row.profile_id, directory=directory)
+        outputs = _outputs_of_recipe(recipe)
+    width = _optional_size(data, row.profile_id, uniq or recipe_only, "width")
+    height = _optional_size(data, row.profile_id, uniq or recipe_only, "height")
     return ProfileInfo(
         id=row.profile_id,
         canonical_id=row.canonical_id,
@@ -386,8 +400,8 @@ def _read_info(data_dir: Path, row: RegistryProfile, language_title: str) -> Pro
         delivery=read_profile_delivery(data, row.profile_id),
         title=read_profile_title(data, row.profile_id),
         summary=read_profile_summary(data, row.profile_id),
-        width=None if uniq else read_profile_positive_int(data, "width", row.profile_id),
-        height=None if uniq else read_profile_positive_int(data, "height", row.profile_id),
+        width=width,
+        height=height,
         audio=(
             False
             if uniq
@@ -403,7 +417,54 @@ def _read_info(data_dir: Path, row: RegistryProfile, language_title: str) -> Pro
         deliverable=row.deliverable,
         multi_channel=row.multi_channel,
         language_title=language_title,
+        recipe_outputs=outputs,
     )
+
+
+def _read_outputs(
+    data: Mapping[str, Any],
+    label: str,
+    directory: Path | None = None,
+) -> tuple[ContentType, ...]:
+    """Return the deterministic content types of a validated profile recipe."""
+    if directory is None:
+        raise ProfileError(f"для проверки рецепта профиля {label} нужен каталог профиля")
+    variants = read_variants(data, directory)
+    if variants:
+        return _outputs_of_variants(variants)
+    recipe = production.read_recipe(data, label, directory=directory)
+    return _outputs_of_recipe(recipe)
+
+
+def _outputs_of_variants(
+    variants: Sequence[RecipeVariant],
+) -> tuple[ContentType, ...]:
+    """Return the union of variant types in canonical order."""
+    present = {variant.type for variant in variants}
+    return tuple(item for item in (ContentType.VIDEO, ContentType.PHOTO) if item in present)
+
+
+def _outputs_of_recipe(recipe: ProfileRecipe) -> tuple[ContentType, ...]:
+    """Return the content types of a legacy validated production recipe."""
+    if not recipe.layers:
+        present = {content_type_of(recipe.profile_type)}
+    else:
+        present = {ContentType(layer.output.value) for layer in recipe.layers}
+    return tuple(item for item in (ContentType.VIDEO, ContentType.PHOTO) if item in present)
+
+
+def _optional_size(
+    data: Mapping[str, Any],
+    profile_id: str,
+    optional: bool,
+    key: str,
+) -> int | None:
+    """Read an optional size for recipe-only profiles and keep legacy required."""
+    if optional:
+        if key not in data or data[key] is None:
+            return None
+        return read_profile_positive_int(data, key, profile_id)
+    return read_profile_positive_int(data, key, profile_id)
 
 
 def _read_yaml(path: Path) -> Mapping[str, Any]:

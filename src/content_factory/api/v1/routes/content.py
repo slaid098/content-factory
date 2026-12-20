@@ -171,12 +171,17 @@ def _check_delivery_profile(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="profile language does not match language",
         )
-    content_type = content_type_of(profile.profile_type)
-    if request.type is not None and request.type is not content_type:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="type does not match profile type",
-        )
+    if request.type is not None:
+        if request.type not in profile.outputs:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="type does not match profile type",
+            )
+        content_type = request.type
+    else:
+        content_type = content_type_of(profile.profile_type)
+        if content_type not in profile.outputs:
+            content_type = profile.ordered_outputs[0]
     return profile.language, content_type
 
 

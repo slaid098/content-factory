@@ -738,3 +738,131 @@ def test_multi_channel_explicit_false_overwrites_a_stored_true(tmp_path: Path) -
     index_profile(tmp_path, "dating/profile_2", multi_channel=False)
 
     assert get_profile(tmp_path, "dating/profile_2").multi_channel is False
+
+
+def _make_recipe_profile(
+    root: Path,
+    name: str = "profile_2",
+    *,
+    recipe: object = None,
+    category: str = "dating",
+    **extra: Any,
+) -> Path:
+    """Create and index a recipe-only profile without any legacy assets."""
+    directory = root / "profiles" / category / name
+    directory.mkdir(parents=True)
+    data: dict[str, Any] = {
+        "profile_type": "shorts",
+        "method": "generation",
+        "pipeline": ["generation", "assembly"],
+        "language": "ru",
+        "niche": "dating",
+        "recipe": recipe
+        if recipe is not None
+        else {
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [{"id": "gen", "cube": "prompts"}],
+                }
+            }
+        },
+    }
+    data.update(extra)
+    (directory / "profile.yaml").write_text(
+        yaml.safe_dump(data, allow_unicode=True),
+        encoding="utf-8",
+    )
+    with suppress(ProfileError):
+        index_profile(root, f"{category}/{name}")
+    return directory
+
+
+def test_recipe_only_profile_is_listed_and_fetched_without_width_height(tmp_path: Path) -> None:
+    _make_recipe_profile(tmp_path)
+
+    listed = list_profiles(tmp_path)
+    profile = get_profile(tmp_path, "dating/profile_2")
+
+    assert [item.id for item in listed] == ["dating/profile_2"]
+    assert profile.width is None
+    assert profile.height is None
+    assert profile.outputs == frozenset({ContentType.VIDEO})
+
+
+def test_recipe_variants_of_both_types_union_outputs_in_order(tmp_path: Path) -> None:
+    _make_recipe_profile(
+        tmp_path,
+        recipe={
+            "variants": {
+                "clips": {
+                    "type": "video",
+                    "steps": [{"id": "gen", "cube": "prompts"}],
+                },
+                "cards": {
+                    "type": "photo",
+                    "steps": [{"id": "draw", "cube": "patch"}],
+                },
+            }
+        },
+    )
+
+    profile = get_profile(tmp_path, "dating/profile_2")
+
+    assert profile.recipe_outputs == (ContentType.VIDEO, ContentType.PHOTO)
+    assert profile.outputs == frozenset({ContentType.VIDEO, ContentType.PHOTO})
+
+
+def test_recipe_only_profile_resolves_file_markers_from_its_directory(tmp_path: Path) -> None:
+    directory = _make_recipe_profile(
+        tmp_path,
+        recipe={
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [
+                        {
+                            "id": "gen",
+                            "cube": "prompts",
+                            "config": {"settings": {"$file": "settings.json"}},
+                        }
+                    ],
+                }
+            }
+        },
+    )
+    (directory / "settings.json").write_text('{"count": 3}', encoding="utf-8")
+
+    assert get_profile(tmp_path, "dating/profile_2").outputs == frozenset({ContentType.VIDEO})
+
+
+def test_broken_recipe_variants_skip_only_that_profile(tmp_path: Path) -> None:
+    _make_recipe_profile(tmp_path, "profile_1")
+    _make_recipe_profile(
+        tmp_path,
+        "profile_2",
+        recipe={
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [{"id": "gen", "cube": "missing"}],
+                }
+            }
+        },
+    )
+
+    assert [profile.id for profile in list_profiles(tmp_path)] == ["dating/profile_1"]
+    with pytest.raises(ProfileError, match="профиль не найден"):
+        get_profile(tmp_path, "dating/profile_2")
+
+
+def test_profile_with_production_and_variants_is_skipped(tmp_path: Path) -> None:
+    _make_recipe_profile(tmp_path, "profile_1")
+    directory = _make_recipe_profile(tmp_path, "profile_2")
+    data = yaml.safe_load((directory / "profile.yaml").read_text(encoding="utf-8"))
+    data["production"] = [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}]
+    (directory / "profile.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    assert [profile.id for profile in list_profiles(tmp_path)] == ["dating/profile_1"]
+    with pytest.raises(ProfileError, match="профиль не найден"):
+        get_profile(tmp_path, "dating/profile_2")

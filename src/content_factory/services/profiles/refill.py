@@ -84,7 +84,7 @@ def _decision(
         count=target - count,
         target=target,
         refill_at=refill_at,
-        content_type=next(iter(profile.outputs)),
+        content_type=profile.ordered_outputs[0],
     )
 
 

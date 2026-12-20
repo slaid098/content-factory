@@ -20,6 +20,7 @@ from typing import Any
 import yaml
 
 from content_factory.exceptions.generator import GeneratorError, ProfileError
+from content_factory.schemas.cubes.recipe import RecipeVariant
 from content_factory.schemas.generator.jade import CRITERIA, FLOORS, PASS_SCORE, JadeSettings
 from content_factory.schemas.generator.pipeline import Layer, RecipeProfile
 from content_factory.schemas.generator.server import RentOptions as _RentOptions
@@ -32,6 +33,7 @@ from content_factory.schemas.profiles.registry import (
     ProfileType,
 )
 from content_factory.services import production
+from content_factory.services.cubes.recipe import read_variants
 from content_factory.utils.profiles import (
     read_profile_checks,
     read_profile_content_id,
@@ -140,6 +142,7 @@ class _Profile:
     audio_tracks: tuple[Path, ...] = ()
     workflow: Mapping[str, Any] = field(default_factory=dict)
     production: tuple[Layer, ...] = ()
+    variants: tuple[RecipeVariant, ...] = ()
     engine_profile: str | None = None
     content_id: ContentIdConfig = field(default_factory=ContentIdConfig)
     checks: tuple[ProfileCheck, ...] = ()
@@ -149,6 +152,11 @@ class _Profile:
     cfg: float | None = None
     rent: _RentOptions = _RentOptions()
     style: _OverlayStyle = _OverlayStyle()
+
+    @property
+    def recipe_variants(self) -> tuple[RecipeVariant, ...]:
+        """Alias of :attr:`variants` for cube recipe consumers."""
+        return self.variants
 
 
 def profile_dir(name: str, root: Path) -> Path:
@@ -243,6 +251,9 @@ def load_profile(name: str, root: Path, *, text_from_db: bool = False) -> _Profi
         raise ProfileError(
             f"профиль {name} — uniqueization: его загружает load_uniq_profile, не load_profile"
         )
+    variants = read_variants(data, directory)
+    if variants:
+        return _load_recipe_profile(name, directory, root, data, identity, variants)
     recipe = production.read_recipe(data, name, directory=None if text_from_db else directory)
     generation = identity.method is ProductionMethod.GENERATION
     producers = {layer.producer for layer in recipe.layers}
@@ -294,6 +305,31 @@ def load_profile(name: str, root: Path, *, text_from_db: bool = False) -> _Profi
     if wants_text and not text_from_db:
         text_prompt(profile)
     return profile
+
+
+def _load_recipe_profile(
+    name: str,
+    directory: Path,
+    root: Path,
+    data: Mapping[str, Any],
+    identity: ProfileIdentity,
+    variants: tuple[RecipeVariant, ...],
+) -> _Profile:
+    """Build a recipe-only profile without legacy generator assets."""
+    profile_name = _profile_name(directory, root)
+    return _Profile(
+        name=profile_name,
+        language=read_profile_language(data, name),
+        niche=read_profile_niche(data, name, profile_name.split("/", 1)[0]),
+        dir=directory,
+        profile_type=identity.profile_type,
+        method=identity.method,
+        pipeline=identity.pipeline,
+        renderer=_read_renderer(data, name),
+        production=(),
+        variants=variants,
+        style=_overlay_style(data),
+    )
 
 
 def load_uniq_profile(name: str, root: Path, *, text_from_db: bool = False) -> _Profile:
