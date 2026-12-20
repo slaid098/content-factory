@@ -1,5 +1,7 @@
 """Cube batch contract, registry and pure local cubes."""
 
+from content_factory.services.cubes.clef import ClefCube
+from content_factory.services.cubes.llm import LlmCube
 from content_factory.services.cubes.recipe import (
     plan_variants,
     read_variants,
@@ -19,7 +21,8 @@ from content_factory.services.cubes.service import (
 )
 
 __all__ = (
-    "CubeError", "CubePermanentError", "CubeRegistry", "CubeTransientError",
-    "available", "default_registry", "plan_variants", "read_variants",
-    "register", "reset", "resolve", "run_batch", "run_cube",
+    "ClefCube", "CubeError", "CubePermanentError", "CubeRegistry",
+    "CubeTransientError", "LlmCube", "available", "default_registry",
+    "plan_variants", "read_variants", "register", "reset", "resolve",
+    "run_batch", "run_cube",
 )  # fmt: skip
