@@ -60,7 +60,7 @@ from content_factory.schemas.profiles.registry import (
     is_canonical_profile_id,
 )
 from content_factory.services import production
-from content_factory.services.cubes.recipe import read_variants
+from content_factory.services.cubes import read_variants
 from content_factory.utils.profiles import (
     read_profile_content_id,
     read_profile_delivery,
@@ -382,8 +382,7 @@ def _read_info(data_dir: Path, row: RegistryProfile, language_title: str) -> Pro
         read_profile_identity(data, row.profile_id)
         outputs = _outputs_of_variants(variants)
     else:
-        recipe = production.read_recipe(data, row.profile_id, directory=directory)
-        outputs = _outputs_of_recipe(recipe)
+        outputs = _read_outputs(data, row.profile_id, directory)
     width = _optional_size(data, row.profile_id, uniq or recipe_only, "width")
     height = _optional_size(data, row.profile_id, uniq or recipe_only, "height")
     return ProfileInfo(

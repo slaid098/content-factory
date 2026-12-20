@@ -44,6 +44,19 @@ class _RawVariant:
     step_ids: frozenset[str]
 
 
+@dataclass(frozen=True, slots=True)
+class _ResolveScope:
+    """Lookup state shared while resolving markers of one step."""
+
+    label: str
+    profile_dir: Path
+    root: Path
+    prior_ids: set[str]
+    step_id: str
+    variant_id: str
+    all_ids: Mapping[str, frozenset[str]]
+
+
 def read_variants(
     data: Mapping[str, Any],
     profile_dir: Path,
@@ -70,77 +83,99 @@ def read_variants(
         ProfileError: The recipe block, a variant, a step, a cube reference,
             a ``$file`` marker or a ``$step`` marker violates the contract.
     """
-    if "recipe" not in data:
+    raw_variants = _read_variants_block(data)
+    if raw_variants is None:
         return ()
-    raw_recipe = data["recipe"]
-    if not isinstance(raw_recipe, Mapping):
-        raise ProfileError("recipe в профиле должен быть словарём")
-    if "variants" not in raw_recipe:
-        return ()
-    raw_variants = raw_recipe["variants"]
-    if not isinstance(raw_variants, Mapping) or not raw_variants:
-        raise ProfileError("recipe.variants должен быть непустым словарём")
-    if "production" in data:
-        raise ProfileError("в профиле нельзя одновременно задавать production и recipe.variants")
-
     raw = _read_raw_variants(raw_variants)
     root = profile_dir.resolve()
     registry = cubes if cubes is not None else default_registry()
     all_ids = {variant.id: variant.step_ids for variant in raw}
     passports: dict[str, CubePassport] = {}
     step_work_types: dict[str, WorkType] = {}
-    variants: list[RecipeVariant] = []
-    for variant in raw:
-        prior: set[str] = set()
-        steps: list[RecipeStep] = []
-        for step in variant.steps:
-            label = f"шаг {step.index} ({step.id!r}) варианта {variant.id!r}"
-            passport = _passport(registry, step.cube, label, passports)
-            previous = step_work_types.get(step.id)
-            if previous is not None and previous != passport.work_type:
-                raise ProfileError(
-                    f"{label}: work_type кубика {passport.work_type.value!r} "
-                    f"не совпадает с work_type {previous.value!r} шага с тем же id "
-                    "в другом варианте"
-                )
-            step_work_types[step.id] = passport.work_type
-            inputs = _resolve_node(
-                step.inputs,
-                label=label,
-                profile_dir=profile_dir,
-                root=root,
-                allow_step=True,
-                prior_ids=prior,
-                step_id=step.id,
-                variant_id=variant.id,
-                all_ids=all_ids,
-                stack=(),
-            )
-            config = _resolve_node(
-                step.config,
-                label=label,
-                profile_dir=profile_dir,
-                root=root,
-                allow_step=False,
-                prior_ids=prior,
-                step_id=step.id,
-                variant_id=variant.id,
-                all_ids=all_ids,
-                stack=(),
-            )
-            if not isinstance(inputs, Mapping) or not isinstance(config, Mapping):
-                raise ProfileError(f"{label}: inputs и config должны остаться словарями")
-            steps.append(
-                RecipeStep(
-                    id=step.id,
-                    cube=step.cube,
-                    inputs=dict(inputs),
-                    config=dict(config),
-                )
-            )
-            prior.add(step.id)
-        variants.append(RecipeVariant(id=variant.id, type=variant.type, steps=tuple(steps)))
+    variants = [
+        _resolve_variant(
+            variant,
+            registry=registry,
+            profile_dir=profile_dir,
+            root=root,
+            all_ids=all_ids,
+            passports=passports,
+            step_work_types=step_work_types,
+        )
+        for variant in raw
+    ]
     return tuple(variants)
+
+
+def _read_variants_block(data: Mapping[str, Any]) -> Mapping[Any, Any] | None:
+    """Validate the recipe wrapper and return ``recipe.variants`` or ``None``."""
+    if "recipe" not in data:
+        return None
+    raw_recipe = data["recipe"]
+    if not isinstance(raw_recipe, Mapping):
+        raise ProfileError("recipe в профиле должен быть словарём")
+    if "variants" not in raw_recipe:
+        return None
+    raw_variants = raw_recipe["variants"]
+    if not isinstance(raw_variants, Mapping) or not raw_variants:
+        raise ProfileError("recipe.variants должен быть непустым словарём")
+    if "production" in data:
+        raise ProfileError("в профиле нельзя одновременно задавать production и recipe.variants")
+    return raw_variants
+
+
+def _resolve_variant(
+    variant: _RawVariant,
+    *,
+    registry: CubeRegistry,
+    profile_dir: Path,
+    root: Path,
+    all_ids: Mapping[str, frozenset[str]],
+    passports: dict[str, CubePassport],
+    step_work_types: dict[str, WorkType],
+) -> RecipeVariant:
+    """Resolve markers and produce one validated variant."""
+    prior: set[str] = set()
+    steps: list[RecipeStep] = []
+    for step in variant.steps:
+        label = f"шаг {step.index} ({step.id!r}) варианта {variant.id!r}"
+        passport = _passport(registry, step.cube, label, passports)
+        _check_step_work_type(step.id, passport, step_work_types, label)
+        scope = _ResolveScope(
+            label=label,
+            profile_dir=profile_dir,
+            root=root,
+            prior_ids=prior,
+            step_id=step.id,
+            variant_id=variant.id,
+            all_ids=all_ids,
+        )
+        inputs = _resolve_node(step.inputs, scope=scope, allow_step=True, stack=())
+        config = _resolve_node(step.config, scope=scope, allow_step=False, stack=())
+        if not isinstance(inputs, Mapping) or not isinstance(config, Mapping):
+            raise ProfileError(f"{label}: inputs и config должны остаться словарями")
+        steps.append(
+            RecipeStep(id=step.id, cube=step.cube, inputs=dict(inputs), config=dict(config))
+        )
+        prior.add(step.id)
+    return RecipeVariant(id=variant.id, type=variant.type, steps=tuple(steps))
+
+
+def _check_step_work_type(
+    step_id: str,
+    passport: CubePassport,
+    cache: dict[str, WorkType],
+    label: str,
+) -> None:
+    """Reject a step id reused across variants with a different work type."""
+    previous = cache.get(step_id)
+    if previous is not None and previous != passport.work_type:
+        raise ProfileError(
+            f"{label}: work_type кубика {passport.work_type.value!r} "
+            f"не совпадает с work_type {previous.value!r} шага с тем же id "
+            "в другом варианте"
+        )
+    cache[step_id] = passport.work_type
 
 
 def plan_variants(
@@ -169,13 +204,7 @@ def plan_variants(
         for step in variant.steps:
             label = f"шаг {step.id!r} варианта {variant.id!r}"
             passport = _passport(registry, step.cube, label, passports)
-            previous = work_types.get(step.id)
-            if previous is not None and previous != passport.work_type:
-                raise ProfileError(
-                    f"{label}: work_type {passport.work_type.value!r} не совпадает с "
-                    f"work_type {previous.value!r} шага с тем же id в другом варианте"
-                )
-            work_types[step.id] = passport.work_type
+            _check_step_work_type(step.id, passport, work_types, label)
             planned.append(
                 PlannedStep(
                     id=step.id,
@@ -294,108 +323,52 @@ def _passport(
 def _resolve_node(
     value: object,
     *,
-    label: str,
-    profile_dir: Path,
-    root: Path,
+    scope: _ResolveScope,
     allow_step: bool,
-    prior_ids: set[str],
-    step_id: str,
-    variant_id: str,
-    all_ids: Mapping[str, frozenset[str]],
     stack: tuple[Path, ...],
 ) -> object:
     """Recursively resolve ``$file`` and validate ``$step`` markers."""
     if isinstance(value, Mapping):
-        if "$file" in value:
-            if set(value.keys()) != {"$file"}:
-                raise ProfileError(f"{label}: маркер $file должен содержать ровно один ключ")
-            return _resolve_file(
-                value["$file"],
-                label=label,
-                profile_dir=profile_dir,
-                root=root,
-                allow_step=allow_step,
-                prior_ids=prior_ids,
-                step_id=step_id,
-                variant_id=variant_id,
-                all_ids=all_ids,
-                stack=stack,
-            )
-        if "$step" in value:
-            if not allow_step:
-                raise ProfileError(f"{label}: $step допустим только в inputs, не в config")
-            return _resolve_step(
-                value,
-                label=label,
-                prior_ids=prior_ids,
-                step_id=step_id,
-                variant_id=variant_id,
-                all_ids=all_ids,
-            )
-        return {
-            key: _resolve_node(
-                item,
-                label=label,
-                profile_dir=profile_dir,
-                root=root,
-                allow_step=allow_step,
-                prior_ids=prior_ids,
-                step_id=step_id,
-                variant_id=variant_id,
-                all_ids=all_ids,
-                stack=stack,
-            )
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [
-            _resolve_node(
-                item,
-                label=label,
-                profile_dir=profile_dir,
-                root=root,
-                allow_step=allow_step,
-                prior_ids=prior_ids,
-                step_id=step_id,
-                variant_id=variant_id,
-                all_ids=all_ids,
-                stack=stack,
-            )
-            for item in value
+        return _resolve_mapping(value, scope=scope, allow_step=allow_step, stack=stack)
+    if isinstance(value, (list, tuple)):
+        resolved = [
+            _resolve_node(item, scope=scope, allow_step=allow_step, stack=stack) for item in value
         ]
-    if isinstance(value, tuple):
-        return tuple(
-            _resolve_node(
-                item,
-                label=label,
-                profile_dir=profile_dir,
-                root=root,
-                allow_step=allow_step,
-                prior_ids=prior_ids,
-                step_id=step_id,
-                variant_id=variant_id,
-                all_ids=all_ids,
-                stack=stack,
-            )
-            for item in value
-        )
+        return tuple(resolved) if isinstance(value, tuple) else resolved
     return value
+
+
+def _resolve_mapping(
+    value: Mapping[Any, Any],
+    *,
+    scope: _ResolveScope,
+    allow_step: bool,
+    stack: tuple[Path, ...],
+) -> object:
+    """Resolve ``$file`` and ``$step`` markers at the top of one mapping."""
+    if "$file" in value:
+        if set(value.keys()) != {"$file"}:
+            raise ProfileError(f"{scope.label}: маркер $file должен содержать ровно один ключ")
+        return _resolve_file(value["$file"], scope=scope, allow_step=allow_step, stack=stack)
+    if "$step" in value:
+        if not allow_step:
+            raise ProfileError(f"{scope.label}: $step допустим только в inputs, не в config")
+        return _resolve_step(value, scope=scope)
+    return {
+        key: _resolve_node(item, scope=scope, allow_step=allow_step, stack=stack)
+        for key, item in value.items()
+    }
 
 
 def _resolve_file(
     raw_path: object,
     *,
-    label: str,
-    profile_dir: Path,
-    root: Path,
+    scope: _ResolveScope,
     allow_step: bool,
-    prior_ids: set[str],
-    step_id: str,
-    variant_id: str,
-    all_ids: Mapping[str, frozenset[str]],
     stack: tuple[Path, ...],
 ) -> object:
     """Read a JSON ``$file`` inside the profile directory and resolve its markers."""
+    label = scope.label
     if not isinstance(raw_path, str):
         raise ProfileError(f"{label}: $file должен быть строкой с относительным путём")
     if not raw_path.strip():
@@ -407,12 +380,12 @@ def _resolve_file(
         raise ProfileError(
             f"{label}: $file не может выходить из каталога профиля через '..': {raw_path!r}"
         )
-    candidate = profile_dir / relative
+    candidate = scope.profile_dir / relative
     try:
         resolved = candidate.resolve()
     except (OSError, RuntimeError, ValueError) as ex:
         raise ProfileError(f"{label}: не удалось разрешить $file {raw_path!r}: {ex}") from ex
-    if not resolved.is_relative_to(root):
+    if not resolved.is_relative_to(scope.root):
         raise ProfileError(f"{label}: $file выходит за каталог профиля: {raw_path!r}")
     if not resolved.exists():
         raise ProfileError(f"{label}: файл $file не найден: {raw_path!r}")
@@ -432,28 +405,15 @@ def _resolve_file(
         raise ProfileError(f"{label}: битый JSON в $file {raw_path!r}: {ex}") from ex
     return _resolve_node(
         payload,
-        label=label,
-        profile_dir=profile_dir,
-        root=root,
+        scope=scope,
         allow_step=allow_step,
-        prior_ids=prior_ids,
-        step_id=step_id,
-        variant_id=variant_id,
-        all_ids=all_ids,
         stack=(*stack, resolved),
     )
 
 
-def _resolve_step(
-    marker: Mapping[Any, Any],
-    *,
-    label: str,
-    prior_ids: set[str],
-    step_id: str,
-    variant_id: str,
-    all_ids: Mapping[str, frozenset[str]],
-) -> dict[str, object]:
+def _resolve_step(marker: Mapping[Any, Any], *, scope: _ResolveScope) -> dict[str, object]:
     """Validate a ``$step`` marker and keep it as a marker for runtime."""
+    label = scope.label
     extra = sorted(str(key) for key in marker if key not in _STEP_MARKER_KEYS)
     if extra:
         raise ProfileError(f"{label}: лишние ключи в маркере $step: {', '.join(extra)}")
@@ -464,14 +424,17 @@ def _resolve_step(
         output = marker["output"]
         if not isinstance(output, str) or not output.strip():
             raise ProfileError(f"{label}: $step.output должен быть непустой строкой")
-    if reference == step_id:
+    if reference == scope.step_id:
         raise ProfileError(f"{label}: $step ссылается на сам шаг {reference!r}")
-    if reference not in prior_ids:
-        if reference in all_ids[variant_id]:
+    if reference not in scope.prior_ids:
+        if reference in scope.all_ids[scope.variant_id]:
             raise ProfileError(
-                f"{label}: $step {reference!r} ссылается на будущий шаг варианта {variant_id!r}"
+                f"{label}: $step {reference!r} ссылается на будущий шаг "
+                f"варианта {scope.variant_id!r}"
             )
-        if any(reference in ids for other, ids in all_ids.items() if other != variant_id):
+        if any(
+            reference in ids for other, ids in scope.all_ids.items() if other != scope.variant_id
+        ):
             raise ProfileError(f"{label}: $step {reference!r} ссылается на шаг другого варианта")
         raise ProfileError(f"{label}: $step {reference!r} ссылается на неизвестный шаг")
     result: dict[str, object] = {"$step": reference}
