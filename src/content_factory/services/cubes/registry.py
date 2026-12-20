@@ -1,0 +1,104 @@
+"""Registry of the named cubes available to a cube pipeline."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+
+from content_factory.exceptions.cubes import CubeError
+from content_factory.schemas.cubes.contract import Cube
+from content_factory.services.cubes.patch import PatchCube
+from content_factory.services.cubes.prompts import PromptsCube
+
+_PROMPTS_CUBE = "prompts"
+_PATCH_CUBE = "patch"
+
+_CubeFactory = Callable[[], Cube]
+
+
+def _prompts() -> Cube:
+    """Build the pure local prompts cube."""
+    return PromptsCube()
+
+
+def _patch() -> Cube:
+    """Build the pure local patch cube."""
+    return PatchCube()
+
+
+_BUILTINS: Mapping[str, _CubeFactory] = {
+    _PROMPTS_CUBE: _prompts,
+    _PATCH_CUBE: _patch,
+}
+
+
+class CubeRegistry:
+    """Named cube factories with a resettable store for tests."""
+
+    def __init__(self, factories: Mapping[str, _CubeFactory] | None = None) -> None:
+        """Start with *factories*, or an empty registry when none are given."""
+        self._factories: dict[str, _CubeFactory] = dict(factories or {})
+
+    def register(self, name: str, factory: _CubeFactory) -> None:
+        """Register or replace the factory of *name*.
+
+        Args:
+            name: Cube name; surrounding whitespace is trimmed.
+            factory: Zero-argument factory of a cube instance.
+
+        Raises:
+            CubeError: The name is empty.
+        """
+        clean = name.strip()
+        if not clean:
+            raise CubeError("пустое имя кубика")
+        self._factories[clean] = factory
+
+    def resolve(self, name: str) -> Cube:
+        """Build the cube registered under *name*.
+
+        Raises:
+            CubeError: No registration has that name.
+        """
+        try:
+            factory = self._factories[name]
+        except KeyError as ex:
+            allowed = ", ".join(sorted(self._factories)) or "нет"
+            raise CubeError(f"неизвестный кубик {name!r}: допустимы {allowed}") from ex
+        return factory()
+
+    def available(self) -> tuple[str, ...]:
+        """Return the registered names in a stable order."""
+        return tuple(sorted(self._factories))
+
+    def reset(self) -> None:
+        """Drop every registration, including test injections."""
+        self._factories.clear()
+
+
+_DEFAULT = CubeRegistry(_BUILTINS)
+
+
+def default_registry() -> CubeRegistry:
+    """Return the process registry with the built-in cubes."""
+    return _DEFAULT
+
+
+def register(name: str, factory: _CubeFactory) -> None:
+    """Register or replace the factory of *name* in the process registry."""
+    _DEFAULT.register(name, factory)
+
+
+def resolve(name: str) -> Cube:
+    """Build the cube registered under *name* in the process registry."""
+    return _DEFAULT.resolve(name)
+
+
+def available() -> tuple[str, ...]:
+    """Return the process cube names in a stable order."""
+    return _DEFAULT.available()
+
+
+def reset() -> None:
+    """Restore the process registry to the built-in cubes."""
+    _DEFAULT.reset()
+    _DEFAULT._factories.update(_BUILTINS)

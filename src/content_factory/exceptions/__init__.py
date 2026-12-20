@@ -1,5 +1,10 @@
 """Service-level exceptions."""
 
+from content_factory.exceptions.cubes import (
+    CubeError,
+    CubePermanentError,
+    CubeTransientError,
+)
 from content_factory.exceptions.errors import (
     ArchiveTooLargeError,
     CatalogConflictError,
@@ -49,6 +54,9 @@ __all__ = [
     "ComfyError",
     "ConfigError",
     "ContentFactoryError",
+    "CubeError",
+    "CubePermanentError",
+    "CubeTransientError",
     "DeliveryBusyError",
     "DeliveryError",
     "GeneratorBusyError",
