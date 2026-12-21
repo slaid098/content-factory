@@ -17,7 +17,7 @@ from content_factory.db.lock import GENERATOR_LOCK, lock_path, try_acquire
 from content_factory.flows.schedule.flow import scheduled_run
 from content_factory.schemas.cubes.contract import WorkType
 from content_factory.services.cubes import default_registry
-from content_factory.services.steps.generate_tick import run_generate_tick
+from content_factory.services.steps import run_generate_tick
 
 _FLOW = "generate_tick"
 _WORK_TYPE = WorkType.GENERATE

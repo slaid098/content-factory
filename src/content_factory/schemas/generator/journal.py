@@ -12,6 +12,8 @@ from content_factory.schemas.generator.server import ServerConnection
 RUN_KIND_GENERATION = "generation"
 """Journal rows owned by ``generate_batch`` and its recovery."""
 RUN_KIND_UNIQ = "uniq"
+WORKER_RUN_ID = "generate-worker"
+"""Journal ``run_id`` marker of rentals created by the generic generate worker."""
 """Journal rows owned by the independent ``uniq_batch`` step."""
 
 GENERATION_PRODUCERS = ("vast", "script", "card")

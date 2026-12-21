@@ -71,6 +71,20 @@ def vast_healthy(connection: Any) -> bool:
     return check_vast_health(connection)
 
 
+def destroy_verified(
+    provider: Any,
+    contract_id: str,
+    *,
+    sleep: Callable[[float], None],
+) -> None:
+    """Destroy one own server through the generator capsule entry."""
+    from content_factory.services.generator.service import (
+        destroy_verified as destroy,
+    )
+
+    destroy(provider, contract_id, sleep=sleep)
+
+
 def connection_from_instance(contract_id: str, instance: Any) -> Any:
     """Build a server connection from one Vast.ai instance payload."""
     from content_factory.services.generator.service import parse_vast_connection
@@ -93,6 +107,7 @@ __all__ = [
     "default_server_journal",
     "default_vast_provider",
     "default_vast_session",
+    "destroy_verified",
     "is_permanent_vast_rent_error",
     "output_file",
     "vast_healthy",

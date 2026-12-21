@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from loguru import logger
+
 from content_factory.config.settings import GeneratorSettings
 from content_factory.exceptions.cubes import CubePermanentError
 from content_factory.schemas.cubes.contract import (
@@ -36,7 +38,7 @@ from content_factory.services.cubes._shared import (
     resolve_destination,
     validate_destination,
 )
-from content_factory.services.cubes.adoption import adopt_server, parse_link
+from content_factory.services.cubes.adoption import adopt_server, parse_link, probe_ref_health
 from content_factory.services.cubes.cube_support import _outcome
 from content_factory.services.cubes.generator_ports import (
     default_comfy_client,
@@ -266,23 +268,39 @@ class DownloadCube:
         if not items:
             return CubeResult(outcomes=())
         plans = [_plan_item(item, targets) for item in items]
+        self._validate_contracts(plans)
+        first = next((output for plan in plans for output in plan.outputs), None)
+        if first is None:
+            return self._no_outputs(plans)
+        return self._run_plans(plans, first.server, context)
+
+    def _validate_contracts(self, plans: Sequence[_DownloadPlan]) -> None:
+        """Reject a batch that mixes outputs of several server contracts."""
         contracts = {output.server.contract_id for plan in plans for output in plan.outputs}
         if len(contracts) > 1:
             listed = ", ".join(sorted(contracts))
             raise CubePermanentError(f"в батче смешаны разные server.contract_id: {listed}")
-        first = next((output for plan in plans for output in plan.outputs), None)
-        if first is None:
-            return CubeResult(
-                outcomes=tuple(
-                    _outcome(
-                        plan.item,
-                        CubeOutcomeStatus.FAILED,
-                        reason=plan.error or "нет файлов для скачивания",
-                    )
-                    for plan in plans
+
+    def _no_outputs(self, plans: Sequence[_DownloadPlan]) -> CubeResult:
+        """Return a failed outcome for every item that declared no outputs."""
+        return CubeResult(
+            outcomes=tuple(
+                _outcome(
+                    plan.item,
+                    CubeOutcomeStatus.FAILED,
+                    reason=plan.error or "нет файлов для скачивания",
                 )
+                for plan in plans
             )
-        chosen = first.server
+        )
+
+    def _run_plans(
+        self,
+        plans: Sequence[_DownloadPlan],
+        chosen: _ServerRef,
+        context: CubeContext,
+    ) -> CubeResult:
+        """Adopt the persisted server when needed and execute the plans."""
         if context.state is not None and all(_plan_satisfied(plan) for plan in plans):
             if context.servers is not None:
                 adopt_server(
@@ -300,67 +318,53 @@ class DownloadCube:
                 chosen,
                 provider=self._provider,
                 journal=self._journal,
-                health=self._probe_ref_health,
+                health=self._health_probe(),
                 settings=self._settings,
             )
             if not adopted.ok:
-                if adopted.status == "lost":
-                    self._drop_lost_state(context, plans, adopted.reason)
-                status = (
-                    CubeOutcomeStatus.FAILED
-                    if adopted.status == "failed"
-                    else CubeOutcomeStatus.RETRY
-                )
-                reason = adopted.reason or "сервер недоступен"
-                return CubeResult(
-                    outcomes=tuple(
-                        _outcome(
-                            plan.item,
-                            CubeOutcomeStatus.FAILED if plan.error is not None else status,
-                            reason=plan.error if plan.error is not None else reason,
-                        )
-                        for plan in plans
-                    )
-                )
+                return self._adoption_failure(context, plans, adopted)
             if adopted.link is not None:
                 with contextlib.suppress(_ArtifactError):
                     chosen = parse_link(adopted.link)
+        return self._execute(plans, self._connection(chosen), context)
+
+    def _health_probe(self) -> Callable[[_ServerRef], bool]:
+        """Build the persisted-link health probe using this cube's transport."""
+        return lambda ref: probe_ref_health(
+            ref,
+            transport=self._transport,
+            client=self._client,
+            client_factory=self._client_factory,
+        )
+
+    def _adoption_failure(
+        self,
+        context: CubeContext,
+        plans: Sequence[_DownloadPlan],
+        adopted: Any,
+    ) -> CubeResult:
+        """Map a failed server adoption to failed or retry item outcomes."""
+        if adopted.status == "lost":
+            self._drop_lost_state(context, plans, adopted.reason)
+        status = CubeOutcomeStatus.FAILED if adopted.status == "failed" else CubeOutcomeStatus.RETRY
+        reason = adopted.reason or "сервер недоступен"
+        return CubeResult(
+            outcomes=tuple(
+                _outcome(
+                    plan.item,
+                    CubeOutcomeStatus.FAILED if plan.error is not None else status,
+                    reason=plan.error if plan.error is not None else reason,
+                )
+                for plan in plans
+            )
+        )
+
+    def _connection(self, chosen: _ServerRef) -> ServerConnection:
+        """Build a full server connection or raise a permanent cube error."""
         try:
-            connection = chosen.connection()
+            return chosen.connection()
         except _ArtifactError as ex:
             raise CubePermanentError(str(ex)) from ex
-        return self._execute(plans, connection, context)
-
-    def _probe_ref_health(self, ref: _ServerRef) -> bool:
-        """Check ``/system_stats`` of a persisted server link once."""
-        try:
-            connection = ref.connection()
-        except _ArtifactError:
-            return False
-        client: Any = None
-        owned = False
-        try:
-            client, owned = resolve_client(
-                self._transport,
-                self._client,
-                self._client_factory,
-                connection,
-                marker="system_stats",
-                default_factory=default_comfy_client,
-            )
-            stats = getattr(client, "system_stats", None)
-            if not callable(stats):
-                return True
-            result = stats()
-        except Exception:  # noqa: BLE001 — any health error fails the probe
-            return False
-        finally:
-            if owned and client is not None:
-                close = getattr(client, "close", None)
-                if callable(close):
-                    with contextlib.suppress(Exception):
-                        close()
-        return result is not None and result is not False
 
     def _drop_lost_state(
         self,
@@ -381,7 +385,12 @@ class DownloadCube:
                     reason="сервер потерян",
                     data={"server_lost": True, "reason": reason},
                 )
-            except Exception:  # noqa: BLE001 — loss outcome stays retry
+            except Exception as ex:  # noqa: BLE001 — loss outcome stays retry
+                logger.bind(
+                    item=plan.item.key,
+                    error=str(ex),
+                    error_type=type(ex).__name__,
+                ).warning("Не удалось сохранить отметку потерянного сервера: {}", ex)
                 continue
 
     def _execute(

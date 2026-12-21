@@ -11,13 +11,14 @@ from __future__ import annotations
 import contextlib
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 from typing import Any
 
 from loguru import logger
 
-WORKER_RUN_ID = "generate-worker"
-"""Journal ``run_id`` marker of rentals created by the generic generate worker."""
+from content_factory.schemas.cubes.durable import TrackedServer
+from content_factory.schemas.generator.journal import WORKER_RUN_ID
+from content_factory.services.cubes import generator_ports
+from content_factory.services.cubes._shared import nonblank_text
 
 _GONE_MARKERS = (
     "not found",
@@ -30,19 +31,6 @@ _GONE_MARKERS = (
     "no longer exists",
     "не найден",
 )
-
-
-@dataclass(slots=True)
-class TrackedServer:
-    """One server owned by the current pass and its teardown handles."""
-
-    link: dict[str, Any]
-    provider: Any = None
-    journal: Any = None
-    session: Any = None
-    adopted: bool = True
-    server_id: str | None = None
-    validated: bool = False
 
 
 class PassServerTracker:
@@ -74,7 +62,7 @@ class PassServerTracker:
         """Return the journal run id marker used by this worker."""
         return self._run_id
 
-    def configure(self, *, provider: Any = None, journal: Any = None) -> None:
+    def _configure(self, *, provider: Any = None, journal: Any = None) -> None:
         """Set pass-level external ports used for adoption and teardown."""
         if provider is not None:
             self._provider = provider
@@ -105,7 +93,7 @@ class PassServerTracker:
                 return tracked.journal
         return None
 
-    def tracked(self, contract_id: str) -> TrackedServer | None:
+    def _tracked(self, contract_id: str) -> TrackedServer | None:
         """Return the tracked entry of *contract_id* when present."""
         return self._servers.get(contract_id)
 
@@ -129,12 +117,6 @@ class PassServerTracker:
         entry = self._servers.get(self._current)
         return None if entry is None else dict(entry.link)
 
-    def current_entry(self) -> TrackedServer | None:
-        """Return the tracked primary server entry for direct inspection."""
-        if self._current is None:
-            return None
-        return self._servers.get(self._current)
-
     def set_candidate(
         self,
         link: Mapping[str, Any],
@@ -153,13 +135,14 @@ class PassServerTracker:
             provider=provider,
             journal=journal,
             adopted=True,
-            server_id=server_id or _text(payload.get("server_id")),
+            server_id=server_id or nonblank_text(payload.get("server_id")),
             validated=False,
         )
         self._candidates = [
             (existing, existing_profile)
             for existing, existing_profile in self._candidates
-            if _text(existing.link.get("contract_id")) != _text(payload.get("contract_id"))
+            if nonblank_text(existing.link.get("contract_id"))
+            != nonblank_text(payload.get("contract_id"))
         ]
         self._candidates.append((entry, profile))
 
@@ -181,7 +164,7 @@ class PassServerTracker:
         server_id: str | None = None,
     ) -> None:
         """Track an unfinished own server only for verified teardown."""
-        contract_id = _text(link.get("contract_id"))
+        contract_id = nonblank_text(link.get("contract_id"))
         if contract_id is None:
             return
         payload = dict(link)
@@ -194,7 +177,7 @@ class PassServerTracker:
                 provider=provider or self._provider,
                 journal=journal or self._journal,
                 adopted=True,
-                server_id=server_id or _text(payload.get("server_id")),
+                server_id=server_id or nonblank_text(payload.get("server_id")),
                 validated=False,
             ),
         )
@@ -228,7 +211,7 @@ class PassServerTracker:
         it down after a failed ownership or health check; such an entry is
         never reused by later cubes as the pass server.
         """
-        contract_id = _text(link.get("contract_id"))
+        contract_id = nonblank_text(link.get("contract_id"))
         if contract_id is None:
             return
         if session is not None:
@@ -242,7 +225,7 @@ class PassServerTracker:
                 journal=journal,
                 session=session,
                 adopted=adopted,
-                server_id=server_id or _text(link.get("server_id")),
+                server_id=server_id or nonblank_text(link.get("server_id")),
                 validated=validated,
             )
             self._servers[contract_id] = entry
@@ -407,13 +390,6 @@ class PassServerTracker:
         logger.bind(contract_id=contract_id).info("Сервер {} уничтожен и проверен", contract_id)
 
 
-def _text(value: object) -> str | None:
-    """Return a stripped non-empty string or ``None``."""
-    if isinstance(value, str) and value.strip():
-        return value.strip()
-    return None
-
-
 def _session_row_id(session: Any, contract_id: str) -> str | None:
     """Return the journal row id tracked by a rental session, when present."""
     lookup = getattr(session, "server_id_for", None)
@@ -423,7 +399,7 @@ def _session_row_id(session: Any, contract_id: str) -> str | None:
         value = lookup(contract_id)
     except Exception:  # noqa: BLE001 — missing session metadata is harmless
         return None
-    return _text(value)
+    return nonblank_text(value)
 
 
 def _journal_row_id(journal: Any, contract_id: str) -> str | None:
@@ -436,8 +412,8 @@ def _journal_row_id(journal: Any, contract_id: str) -> str | None:
     except Exception:  # noqa: BLE001 — missing journal must not stop teardown
         return None
     if isinstance(row, Mapping):
-        return _text(row.get("id"))
-    return _text(getattr(row, "id", None))
+        return nonblank_text(row.get("id"))
+    return nonblank_text(getattr(row, "id", None))
 
 
 def _journal_lost(journal: Any, contract_id: str, reason: str) -> bool:
@@ -501,12 +477,7 @@ def _adopted_owner(provider: Any, contract_id: str) -> tuple[str, str] | None:
 
 def _destroy_verified(provider: Any, contract_id: str, sleep: Callable[[float], None]) -> None:
     """Run verified destroy with the tracker's sleep function."""
-    from content_factory.services.generator.vast import destroy_verified
-
-    try:
-        destroy_verified(provider, contract_id, sleep=sleep)
-    except TypeError:
-        destroy_verified(provider, contract_id)
+    generator_ports.destroy_verified(provider, contract_id, sleep=sleep)
 
 
 __all__ = [

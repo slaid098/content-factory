@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 from typing import Any
 
 from loguru import logger
@@ -20,12 +19,15 @@ from loguru import logger
 from content_factory.config.settings import GeneratorSettings, load_generator_settings
 from content_factory.exceptions.errors import ConfigError
 from content_factory.schemas.cubes.contract import CubeContext
+from content_factory.schemas.cubes.durable import AdoptResult
 from content_factory.services.cubes import generator_ports
 from content_factory.services.cubes import server as server_module
 from content_factory.services.cubes._shared import (
     _ArtifactError,
     _ServerRef,
+    nonblank_text,
     parse_server_ref,
+    resolve_client,
 )
 from content_factory.services.cubes.ownership import (
     check_owner,
@@ -42,21 +44,42 @@ _ORIGINAL_PROVIDER = server_module.default_vast_provider
 _ORIGINAL_JOURNAL = server_module.default_server_journal
 
 
-@dataclass(slots=True)
-class AdoptResult:
-    """Outcome of checking and registering a persisted server link."""
-
-    status: str
-    reason: str = ""
-    link: dict[str, Any] | None = None
-    provider: Any = None
-    journal: Any = None
-    server_id: str | None = None
-
-    @property
-    def ok(self) -> bool:
-        """Return whether the server may be used by the current batch."""
-        return self.status == "ok"
+def probe_ref_health(
+    ref: _ServerRef,
+    *,
+    transport: Any,
+    client: Any,
+    client_factory: Callable[[Any], Any] | None,
+) -> bool:
+    """Check ``/system_stats`` of a persisted server link once."""
+    try:
+        connection = ref.connection()
+    except _ArtifactError:
+        return False
+    active: Any = None
+    owned = False
+    try:
+        active, owned = resolve_client(
+            transport,
+            client,
+            client_factory,
+            connection,
+            marker="system_stats",
+            default_factory=generator_ports.default_comfy_client,
+        )
+        stats = getattr(active, "system_stats", None)
+        if not callable(stats):
+            return True
+        result = stats()
+    except Exception:  # noqa: BLE001 — any health error fails the probe
+        return False
+    finally:
+        if owned and active is not None:
+            close = getattr(active, "close", None)
+            if callable(close):
+                with contextlib.suppress(Exception):
+                    close()
+    return result is not None and result is not False
 
 
 def adopt_server(
@@ -72,37 +95,18 @@ def adopt_server(
     """Verify an existing own server link and register it for teardown."""
     if context.servers is None:
         return AdoptResult("ok", link=_link_payload(ref))
-    existing = _tracked(context, ref.contract_id)
-    if existing is not None and getattr(existing, "validated", False):
-        link = dict(getattr(existing, "link", {}) or {})
-        return AdoptResult(
-            "ok",
-            link=link or _link_payload(ref),
-            provider=getattr(existing, "provider", None),
-            journal=getattr(existing, "journal", None),
-            server_id=getattr(existing, "server_id", None),
-        )
+    existing = _existing_adopt(context, ref)
+    if existing is not None:
+        return existing
     resolved_provider = provider or _provider_for(context, ref.contract_id, settings)
     resolved_journal = journal or _journal_for(context, ref.contract_id, resolved_provider)
-    filled = ref
     if resolved_provider is None:
         reason = f"нет провайдера Vast.ai для проверки владения сервером {ref.contract_id}"
         _log_fail(context, ref, "retry", reason, block_on_fail)
-        return AdoptResult(
-            "retry",
-            reason=reason,
-            journal=resolved_journal,
-        )
+        return AdoptResult("retry", reason=reason, journal=resolved_journal)
     status, instance, reason = _check_owner(resolved_provider, ref)
     if status == "lost":
-        return _lost(
-            context,
-            ref,
-            resolved_journal,
-            reason,
-            resolved_provider,
-            block_on_fail,
-        )
+        return _lost(context, ref, resolved_journal, reason, resolved_provider, block_on_fail)
     if status != "ok":
         mapped = "failed" if status in {"foreign", "permanent"} else "retry"
         _log_fail(context, ref, mapped, reason, block_on_fail)
@@ -112,64 +116,121 @@ def adopt_server(
             provider=resolved_provider,
             journal=resolved_journal,
         )
-    if instance is not None:
-        filled = _fill_link(ref, instance)
+    filled, server_id, link = _prepared_link(ref, instance, resolved_journal)
+    if health is not None and not _healthy(health, filled):
+        return _unhealthy(
+            context,
+            filled,
+            resolved_provider,
+            resolved_journal,
+            server_id,
+            link,
+            block_on_fail,
+        )
+    return _accepted(context, filled, resolved_provider, resolved_journal, server_id, link)
+
+
+def _existing_adopt(context: CubeContext, ref: _ServerRef) -> AdoptResult | None:
+    """Return the already validated tracked result of *ref*, when present."""
+    existing = _tracked(context, ref.contract_id)
+    if existing is None or not getattr(existing, "validated", False):
+        return None
+    link = dict(getattr(existing, "link", {}) or {})
+    return AdoptResult(
+        "ok",
+        link=link or _link_payload(ref),
+        provider=getattr(existing, "provider", None),
+        journal=getattr(existing, "journal", None),
+        server_id=getattr(existing, "server_id", None),
+    )
+
+
+def _prepared_link(
+    ref: _ServerRef,
+    instance: Mapping[str, Any] | None,
+    journal: Any,
+) -> tuple[_ServerRef, str | None, dict[str, Any]]:
+    """Build the confirmed server link and its journal row id."""
+    filled = ref if instance is None else _fill_link(ref, instance)
     link = _link_payload(filled)
     server_id = (
         filled.server_id
-        or _text(link.get("server_id"))
-        or _journal_row_id(resolved_journal, filled.contract_id)
+        or nonblank_text(link.get("server_id"))
+        or _journal_row_id(journal, filled.contract_id)
     )
     if server_id:
         link["server_id"] = server_id
-    if health is not None and not _healthy(health, filled):
-        reason = f"сервер {filled.contract_id} не отвечает на system_stats"
-        if resolved_provider is not None and _lookup_gone(resolved_provider, filled.contract_id):
-            return _lost(
-                context,
-                filled,
-                resolved_journal,
-                reason,
-                resolved_provider,
-                block_on_fail,
-                server_id=server_id,
-            )
-        if block_on_fail:
-            block_rent(context)
-        record_server(
+    return filled, server_id, link
+
+
+def _unhealthy(
+    context: CubeContext,
+    filled: _ServerRef,
+    provider: Any,
+    journal: Any,
+    server_id: str | None,
+    link: dict[str, Any],
+    block_on_fail: bool,
+) -> AdoptResult:
+    """Handle a server that exists but failed its health probe."""
+    reason = f"сервер {filled.contract_id} не отвечает на system_stats"
+    if provider is not None and _lookup_gone(provider, filled.contract_id):
+        return _lost(
             context,
             filled,
-            provider=resolved_provider,
-            journal=resolved_journal,
-            adopted=True,
+            journal,
+            reason,
+            provider,
+            block_on_fail,
             server_id=server_id,
-            link=link,
-            primary=False,
-            validated=False,
         )
-        return AdoptResult(
-            "retry",
-            reason=reason,
-            provider=resolved_provider,
-            journal=resolved_journal,
-            server_id=server_id,
-            link=link,
-        )
+    if block_on_fail:
+        block_rent(context)
     record_server(
         context,
         filled,
-        provider=resolved_provider,
-        journal=resolved_journal,
+        provider=provider,
+        journal=journal,
+        adopted=True,
+        server_id=server_id,
+        link=link,
+        primary=False,
+        validated=False,
+    )
+    return AdoptResult(
+        "retry",
+        reason=reason,
+        provider=provider,
+        journal=journal,
+        server_id=server_id,
+        link=link,
+    )
+
+
+def _accepted(
+    context: CubeContext,
+    filled: _ServerRef,
+    provider: Any,
+    journal: Any,
+    server_id: str | None,
+    link: dict[str, Any],
+) -> AdoptResult:
+    """Register a healthy own server in the pass tracker."""
+    record_server(
+        context,
+        filled,
+        provider=provider,
+        journal=journal,
         adopted=True,
         server_id=server_id,
         link=link,
     )
-    _journal_ready(resolved_journal, server_id, filled)
+    _journal_ready(journal, server_id, filled)
     return AdoptResult(
         "ok",
         link=link,
-        provider=resolved_provider,
-        journal=resolved_journal,
+        provider=provider,
+        journal=journal,
         server_id=server_id,
     )
 
@@ -222,7 +283,7 @@ def _healthy(health: Callable[[_ServerRef], bool], ref: _ServerRef) -> bool:
 
 def _tracked(context: CubeContext, contract_id: str) -> Any:
     """Return the tracked entry of *contract_id* when the tracker exposes it."""
-    method = getattr(context.servers, "tracked", None)
+    method = getattr(context.servers, "_tracked", None)
     if not callable(method):
         return None
     try:
@@ -399,13 +460,6 @@ def _link_payload(ref: _ServerRef) -> dict[str, Any]:
     return payload
 
 
-def _text(value: object) -> str | None:
-    """Return a stripped non-empty string or ``None``."""
-    if isinstance(value, str) and value.strip():
-        return value.strip()
-    return None
-
-
 def parse_link(raw: object) -> _ServerRef:
     """Parse a persisted link or raise an artifact error."""
     parsed = parse_server_ref(raw)
@@ -418,6 +472,7 @@ __all__ = [
     "AdoptResult",
     "adopt_server",
     "parse_link",
+    "probe_ref_health",
     "resolve_default_journal",
     "resolve_default_provider",
 ]

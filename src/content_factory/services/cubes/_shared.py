@@ -341,6 +341,13 @@ def is_finite_number(value: object) -> TypeGuard[int | float]:
     return math.isfinite(float(value))
 
 
+def nonblank_text(value: object) -> str | None:
+    """Return a stripped non-empty string or ``None``."""
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
 def require_mapping(value: object, label: str) -> Mapping[str, Any]:
     """Require a mapping config section or raise a permanent cube error."""
     if not isinstance(value, Mapping):
@@ -378,6 +385,7 @@ __all__ = [
     "is_finite_number",
     "is_permanent_comfy_error",
     "is_retryable_comfy_error",
+    "nonblank_text",
     "parse_artifact",
     "parse_server_ref",
     "require_mapping",

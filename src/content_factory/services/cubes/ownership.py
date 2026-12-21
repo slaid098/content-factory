@@ -13,7 +13,7 @@ from typing import Any
 
 from content_factory.exceptions.generator import RentError
 from content_factory.services.cubes import generator_ports
-from content_factory.services.cubes._shared import _OWN_LABEL, _ServerRef
+from content_factory.services.cubes._shared import _OWN_LABEL, _ServerRef, nonblank_text
 
 GONE_MARKERS = (
     "not found",
@@ -26,7 +26,7 @@ GONE_MARKERS = (
     "no longer exists",
     "не найден",
 )
-OwnershipResult = tuple[str, Mapping[str, Any] | None, str]
+_OwnershipResult = tuple[str, Mapping[str, Any] | None, str]
 
 
 def is_gone_error(error: BaseException) -> bool:
@@ -35,7 +35,7 @@ def is_gone_error(error: BaseException) -> bool:
     return any(marker in message for marker in GONE_MARKERS)
 
 
-def owner_error(ref: _ServerRef, error: RentError) -> OwnershipResult:
+def owner_error(ref: _ServerRef, error: RentError) -> _OwnershipResult:
     """Classify a provider lookup error as gone, permanent or transient."""
     if is_gone_error(error):
         return "lost", None, f"сервер {ref.contract_id} потерян: {error}"
@@ -51,7 +51,7 @@ def owner_error(ref: _ServerRef, error: RentError) -> OwnershipResult:
 def check_instance_label(
     ref: _ServerRef,
     instance: Mapping[str, Any],
-) -> OwnershipResult:
+) -> _OwnershipResult:
     """Accept only an instance whose label exactly matches our own."""
     label = instance.get("label")
     if str(label or "") != _OWN_LABEL:
@@ -61,7 +61,7 @@ def check_instance_label(
     return "ok", instance, ""
 
 
-def check_owner(provider: Any, ref: _ServerRef) -> OwnershipResult:
+def check_owner(provider: Any, ref: _ServerRef) -> _OwnershipResult:
     """Verify the contract still exists and carries our own label."""
     show = getattr(provider, "show_instance", None)
     if callable(show):
@@ -130,7 +130,11 @@ def fill_from_instance(
     image = source.get("image_uuid") or source.get("image")
     if isinstance(image, str) and image.strip():
         values["image"] = image
-    server_id = ref.server_id or _text(source.get("server_id")) or _text(source.get("journal_id"))
+    server_id = (
+        ref.server_id
+        or nonblank_text(source.get("server_id"))
+        or nonblank_text(source.get("journal_id"))
+    )
     return replace(ref, **values, server_id=server_id)
 
 
@@ -145,13 +149,6 @@ def lookup_gone(provider: Any, contract_id: str) -> bool:
         return is_gone_error(ex)
     except Exception:  # noqa: BLE001 — provider error is not proof of loss
         return False
-
-
-def _text(value: object) -> str | None:
-    """Return a stripped non-empty string or ``None``."""
-    if isinstance(value, str) and value.strip():
-        return value.strip()
-    return None
 
 
 __all__ = [

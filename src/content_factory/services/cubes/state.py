@@ -12,7 +12,6 @@ from __future__ import annotations
 import contextlib
 import copy
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -31,14 +30,24 @@ STATE_SAVE_EVENT = EVENT_STATE
 DEFAULT_REASON = "сохранение состояния элемента"
 
 
-@dataclass(slots=True)
 class ItemStatePort:
     """Checkpoint durable state of the currently claimed batch of one pass."""
 
-    _connection: Connection | None = None
-    _rows: dict[str, queue.ProductionItem] = field(default_factory=dict)
-    _owner: str = ""
-    _now: datetime | None = None
+    __slots__ = ("_connection", "_now", "_owner", "_rows")
+
+    def __init__(
+        self,
+        *,
+        _connection: Connection | None = None,
+        _rows: Mapping[str, queue.ProductionItem] | None = None,
+        _owner: str = "",
+        _now: datetime | None = None,
+    ) -> None:
+        """Create an unbound state port; bind binds it to one claimed batch."""
+        self._connection = _connection
+        self._rows = {} if _rows is None else dict(_rows)
+        self._owner = _owner
+        self._now = _now
 
     def bind(
         self,
@@ -193,7 +202,7 @@ def record_server(
     tracker = context.servers
     if tracker is None:
         return
-    configure = getattr(tracker, "configure", None)
+    configure = getattr(tracker, "_configure", None)
     if callable(configure):
         with contextlib.suppress(Exception):
             configure(provider=provider, journal=journal)

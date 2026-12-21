@@ -11,8 +11,8 @@ from loguru import logger
 from content_factory.db import generator_runs, generator_servers
 from content_factory.db import production_items as generic_queue
 from content_factory.exceptions.generator import RentError
+from content_factory.schemas.generator.journal import WORKER_RUN_ID
 from content_factory.schemas.generator.recovery import RecoveryOutcome
-from content_factory.services.cubes.server_tracker import WORKER_RUN_ID
 from content_factory.services.generator import GENERATOR_LABEL, VastProvider, destroy_verified
 
 if TYPE_CHECKING:

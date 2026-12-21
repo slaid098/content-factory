@@ -18,6 +18,10 @@ from content_factory.schemas.cubes.contract import (
     CubeOutcomeStatus,
     CubeResult,
 )
+from content_factory.services.cubes.adoption import (
+    resolve_default_journal,
+    resolve_default_provider,
+)
 from content_factory.services.cubes.registry import (
     CubeRegistry,
     available,
@@ -26,6 +30,8 @@ from content_factory.services.cubes.registry import (
     reset,
     resolve,
 )
+from content_factory.services.cubes.server_tracker import PassServerTracker
+from content_factory.services.cubes.state import ItemStatePort
 from content_factory.services.cubes.validation import validate_unique_items
 
 
@@ -94,11 +100,15 @@ __all__ = [
     "CubePermanentError",
     "CubeRegistry",
     "CubeTransientError",
+    "ItemStatePort",
+    "PassServerTracker",
     "available",
     "default_registry",
     "register",
     "reset",
     "resolve",
+    "resolve_default_journal",
+    "resolve_default_provider",
     "run_batch",
     "run_cube",
 ]

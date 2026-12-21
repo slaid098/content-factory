@@ -21,12 +21,12 @@ from content_factory.schemas.database.port import Connection
 from content_factory.schemas.profiles.registry import ProfileInfo
 from content_factory.schemas.steps.tick import RecipeTickReport
 from content_factory.services.cubes import CubeRegistry
-from content_factory.services.cubes.adoption import (
+from content_factory.services.cubes.service import (
+    ItemStatePort,
+    PassServerTracker,
     resolve_default_journal,
     resolve_default_provider,
 )
-from content_factory.services.cubes.server_tracker import PassServerTracker
-from content_factory.services.cubes.state import ItemStatePort
 from content_factory.services.generator import GENERATOR_LABEL
 from content_factory.services.steps.recipe_tick import run_recipe_tick
 
@@ -91,11 +91,11 @@ def _configure_defaults(data_dir: Path, tracker: PassServerTracker) -> None:
     if tracker.journal_for("") is None:
         journal = resolve_default_journal(data_dir)
         if journal is not None:
-            tracker.configure(journal=journal)
+            tracker._configure(journal=journal)
     if tracker.provider_for("") is None:
         provider = resolve_default_provider()
         if provider is not None:
-            tracker.configure(provider=provider)
+            tracker._configure(provider=provider)
 
 
 def _context_factory(
