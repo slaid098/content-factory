@@ -25,7 +25,7 @@ recipe:
             stages:
               - graph: {"$file": "h3_sample_graph.json"}
                 outputs:
-                  photo: "8"
+                  photo: "9"
         - id: download
           cube: download
           inputs:

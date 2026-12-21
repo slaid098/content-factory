@@ -64,7 +64,13 @@
       "foreground_height": 1080,
       "x": 236,
       "y": 0,
-      "image": ["6", 0],
+      "image": ["6", 0]
+    }
+  },
+  "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": ["8", 0],
       "filename_prefix": "h3split_01_sq"
     }
   }

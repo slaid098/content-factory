@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import json
+import os
 import shutil
 import zipfile
 from collections.abc import Iterator, Mapping
@@ -56,6 +58,7 @@ from content_factory.services.steps.generate_tick import run_generate_tick
 from content_factory.services.stock import stock_files
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "h3_square"
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 _ENCODE_GRAPH = _FIXTURES / "h3_encode_graph.json"
 _SAMPLE_GRAPH = _FIXTURES / "h3_sample_graph.json"
 _NOW = datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
@@ -75,21 +78,45 @@ _TICK = _load_module("_h3_tick_flows", "test_tick_flows.py")
 _GEN = _load_module("_h3_generate_tick", "test_generate_tick.py")
 
 
+def _app_data_snapshot(path: Path) -> tuple[Any, ...] | None:
+    """Return a metadata/content snapshot of app_data, or ``None`` if absent."""
+    if not path.exists():
+        return None
+    entries: list[Any] = [("", "root", path.stat().st_mode)]
+    for item in sorted(path.rglob("*")):
+        rel = str(item.relative_to(path))
+        mode = item.stat().st_mode
+        if item.is_dir():
+            entries.append((rel, "dir", mode))
+        elif item.is_file():
+            digest = hashlib.sha256(item.read_bytes()).hexdigest()
+            entries.append((rel, "file", mode, item.stat().st_size, digest))
+        else:
+            entries.append((rel, "other", mode))
+    return tuple(entries)
+
+
 @pytest.fixture(autouse=True)
 def _flow_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
+    for key in list(os.environ):
+        if key.startswith(("OPENAI_", "VAST_")):
+            monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("CONTENT_FACTORY_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("CONTENT_FACTORY_OUTPUT_DIR", str(tmp_path / "out"))
     monkeypatch.setenv("CONTENT_FACTORY_DELIVERY_TOKEN", "delivery-secret")
+    monkeypatch.setenv("GENERATOR_OUTPUT_DIR", str(tmp_path / "generated"))
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://llm.test/v1")
-    monkeypatch.setenv("VAST_API_KEY", "test-vast-key")
+    monkeypatch.setenv("VAST_API_TOKEN", "test-vast-key")
     monkeypatch.setenv("TITLES_MODEL", "writer-model")
     monkeypatch.setenv("GENERATOR_JUDGE_MODEL", "judge-model")
     get_settings.cache_clear()
     monkeypatch.setattr(step_service, "_send_trip_alert", lambda _connection, _text, now: now)
     monkeypatch.setattr(step_service, "save_alert_time", lambda *_args, **_kwargs: None)
+    app_data_before = _app_data_snapshot(_REPO_ROOT / "app_data")
     yield
     get_settings.cache_clear()
+    assert _app_data_snapshot(_REPO_ROOT / "app_data") == app_data_before
 
 
 @pytest.fixture
@@ -440,6 +467,10 @@ def _recipe_generate_registry(
 def test_h3_square_fixtures_are_small_clean_data(
     tmp_path: Path,
 ) -> None:
+    app_data = _REPO_ROOT / "app_data"
+    app_data_before = _app_data_snapshot(app_data)
+    if app_data_before is None:
+        assert not app_data.exists()
     files = sorted(path for path in _FIXTURES.rglob("*") if path.is_file())
     assert files
     for path in files:
@@ -469,11 +500,14 @@ def test_h3_square_fixtures_are_small_clean_data(
     assert sample["4"]["inputs"]["seed"] == 60001
     assert sample["4"]["inputs"]["steps"] == 6
     assert sample["4"]["inputs"]["cfg"] == 1.0
+    assert sample["8"]["class_type"] == "ImageComposite"
     assert sample["8"]["inputs"]["width"] == 1080
     assert sample["8"]["inputs"]["height"] == 1080
     assert sample["8"]["inputs"]["foreground_width"] == 608
     assert sample["8"]["inputs"]["x"] == 236
+    assert sample["8"]["inputs"]["y"] == 0
     assert sample["8"]["inputs"]["darken"] == "#D9D9D9"
+    assert "filename_prefix" not in sample["8"]["inputs"]
     classes = {node["class_type"] for node in sample.values()}
     assert {
         "UNETLoader",
@@ -504,8 +538,14 @@ def test_h3_square_fixtures_are_small_clean_data(
         visit(node_id, set())
     assert sample["4"]["inputs"]["latent_image"] == ["5", 0]
     assert sample["6"]["inputs"]["samples"] == ["4", 0]
+    assert sample["7"]["class_type"] == "SaveImage"
+    assert sample["7"]["inputs"]["images"] == ["6", 0]
     assert sample["8"]["inputs"]["image"] == ["6", 0]
-    assert sample["8"]["inputs"]["filename_prefix"] == "h3split_01_sq"
+    assert sample["9"]["class_type"] == "SaveImage"
+    assert sample["9"]["inputs"] == {
+        "images": ["8", 0],
+        "filename_prefix": "h3split_01_sq",
+    }
 
     variants = read_variants(profile, _FIXTURES)
     plans = plan_variants(variants)
@@ -526,9 +566,11 @@ def test_h3_square_fixtures_are_small_clean_data(
     assert steps_by_id["clef"].inputs["kind"] == "image"
     sample = json.loads((_FIXTURES / "h3_sample_graph.json").read_text(encoding="utf-8"))
     declared = steps_by_id["comfy"].config["stages"][0]["outputs"]["photo"]
-    assert declared == "8"
-    assert sample[declared]["class_type"] in {"ImageComposite", "SaveImage"}
+    assert declared == "9"
+    assert sample[declared]["class_type"] == "SaveImage"
     assert sample[declared]["inputs"]["filename_prefix"] == "h3split_01_sq"
+    assert sample[declared]["inputs"]["images"] == ["8", 0]
+    assert sample["8"]["class_type"] == "ImageComposite"
     assert sample["7"]["class_type"] == "SaveImage"
     assert sample["7"]["inputs"]["images"] == ["6", 0]
 
@@ -589,6 +631,9 @@ def test_h3_square_fixtures_are_small_clean_data(
             "dating_profile_1_post_h3sq",
         ):
             assert constant not in text, (source, constant)
+    assert _app_data_snapshot(app_data) == app_data_before
+    if app_data_before is None:
+        assert not app_data.exists()
 
 
 def test_manual_skip_vs_manual_pass_for_generation_step(
@@ -843,7 +888,7 @@ def test_server_crash_resume_adopts_prompt_and_verified_destroy(
         histories={
             "p1": {
                 "outputs": {
-                    "8": {
+                    "9": {
                         "images": [
                             {
                                 "filename": "h3split_01_sq_00001_.png",
@@ -860,9 +905,9 @@ def test_server_crash_resume_adopts_prompt_and_verified_destroy(
         payload=b"png-bytes",
         history_all_payload={
             "p1": {
-                "prompt": [0, "p1", sample_graph, {}, ["8"]],
+                "prompt": [0, "p1", sample_graph, {}, ["9"]],
                 "outputs": {
-                    "8": {
+                    "9": {
                         "images": [
                             {
                                 "filename": "h3split_01_sq_00001_.png",
@@ -968,7 +1013,7 @@ def _seed_adopted_comfy(
     *,
     queue_running: bool,
     stats_fail_after: int | None = None,
-    outputs_node: str = "8",
+    outputs_node: str = "9",
 ) -> tuple[str, Any, Any, list[str], Any, Any]:
     profile_id = _setup_recipe(data_dir)
     sample_graph = json.loads(_SAMPLE_GRAPH.read_text(encoding="utf-8"))
@@ -1008,7 +1053,7 @@ def _seed_adopted_comfy(
         }
     }
     queue_payload = {
-        "queue_running": [["1", "p1", sample_graph, {}, ["8"]]] if queue_running else [],
+        "queue_running": [["1", "p1", sample_graph, {}, ["9"]]] if queue_running else [],
         "queue_pending": [],
     }
     comfy = _GEN._FakeComfy(
@@ -1017,7 +1062,7 @@ def _seed_adopted_comfy(
         queue_payload=queue_payload,
         history_all_payload={}
         if queue_running
-        else {"p1": {"prompt": [0, "p1", sample_graph, {}, ["8"]], "outputs": history["outputs"]}},
+        else {"p1": {"prompt": [0, "p1", sample_graph, {}, ["9"]], "outputs": history["outputs"]}},
         payload=b"\x89PNG\r\n\x1a\ncomplete",
         stats_fail_after=stats_fail_after,
     )
@@ -1104,7 +1149,7 @@ def test_adoption_health_failure_retries_without_rental_or_submit(
         )
     finally:
         connection.close()
-    assert report.code() in {"partial", "retry", "failed"}, [
+    assert report.code() == "retry", [
         (item.step_id, item.status, item.reason) for item in _items(data_dir)
     ]
     assert comfy.stats_calls >= 1, [
@@ -1142,7 +1187,7 @@ def test_adoption_failure_still_verified_destroys_in_finally(
         )
     finally:
         connection.close()
-    assert report.code() in {"partial", "retry", "failed"}, [
+    assert report.code() == "retry", [
         (item.step_id, item.status, item.reason) for item in _items(data_dir)
     ]
     assert comfy.submitted == []
@@ -1266,7 +1311,7 @@ def test_transient_retry_at_comfy_boundary(
         )
     finally:
         connection.close()
-    assert first.code() in {"partial", "retry", "failed"}
+    assert first.code() == "retry"
     assert comfy.submitted == []
     queued = [item for item in _items(data_dir, "queued") if item.step_id == "comfy"]
     assert len(queued) == 1 and queued[0].reason
@@ -1310,7 +1355,7 @@ def test_transient_retry_at_comfy_boundary(
 
     comfy.histories["p1"] = {
         "outputs": {
-            "8": {
+            "9": {
                 "images": [
                     {
                         "filename": "h3split_01_sq_00001_.png",
