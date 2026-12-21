@@ -14,6 +14,7 @@ from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.cubes.contract import CubePassport, WorkType
 from content_factory.schemas.cubes.recipe import PlannedStep, RecipePlan, RecipeStep, RecipeVariant
+from content_factory.schemas.steps.settings import MAX_STEP_ID_LENGTH
 from content_factory.services.cubes.registry import CubeRegistry, default_registry
 
 _SAFE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
@@ -281,8 +282,15 @@ def _read_raw_step(raw_step: object, index: int, variant_id: str) -> _RawStep:
     if extra:
         raise ProfileError(f"шаг {index} варианта {variant_id!r}: лишние ключи {', '.join(extra)}")
     step_id = raw_step.get("id")
-    if not isinstance(step_id, str) or _SAFE_NAME_RE.fullmatch(step_id) is None:
-        raise ProfileError(f"шаг {index} варианта {variant_id!r}: недопустимый id {step_id!r}")
+    if (
+        not isinstance(step_id, str)
+        or _SAFE_NAME_RE.fullmatch(step_id) is None
+        or len(step_id) > MAX_STEP_ID_LENGTH
+    ):
+        raise ProfileError(
+            f"шаг {index} варианта {variant_id!r}: недопустимый id {step_id!r} "
+            f"(не длиннее {MAX_STEP_ID_LENGTH})"
+        )
     cube = raw_step.get("cube")
     if not isinstance(cube, str) or _SAFE_NAME_RE.fullmatch(cube) is None:
         raise ProfileError(

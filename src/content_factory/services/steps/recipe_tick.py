@@ -27,7 +27,6 @@ from content_factory.schemas.steps.settings import (
     StepMode,
     StepSettings,
     TickOutcome,
-    normalize_step,
     require_step_id,
 )
 from content_factory.services.cubes.registry import CubeRegistry, default_registry
@@ -179,7 +178,7 @@ def _filter_step(step: str | None) -> str | None:
     if step is None:
         return None
     try:
-        return require_step_id(normalize_step(step))
+        return require_step_id(step)
     except ValueError as ex:
         logger.bind(step=step, error=ex, error_type=type(ex).__name__).warning(
             "Недопустимый id шага для тика: {}; тик пропущен", ex

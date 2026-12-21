@@ -19,6 +19,7 @@ from content_factory.db.steps import (
     upsert_settings,
     upsert_state,
 )
+from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.cubes.contract import WorkType
 from content_factory.schemas.database.port import Connection
@@ -369,3 +370,131 @@ def test_list_step_views_logs_and_skips_a_broken_recipe_profile(
         ("profile_1", "llm_step"),
         ("profile_1", "local_step"),
     ]
+
+
+def test_long_recipe_step_id_is_rejected_as_a_broken_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_recipe_profile(tmp_path, name="profile_1")
+    add_recipe_profile(tmp_path, name="profile_2")
+    long_id = "a" * 65
+    (tmp_path / "profiles" / "dating" / "profile_2" / "profile.yaml").write_text(
+        "profile_type: shorts\n"
+        "method: generation\n"
+        "pipeline: [generation, assembly]\n"
+        "language: ru\n"
+        "niche: dating\n"
+        "recipe:\n"
+        "  variants:\n"
+        "    main:\n"
+        "      type: video\n"
+        "      steps:\n"
+        f"        - id: {long_id}\n"
+        "          cube: llm\n",
+        encoding="utf-8",
+    )
+    from content_factory.services.profiles import get_profile
+
+    with pytest.raises(ProfileError):
+        get_profile(tmp_path, "dating/profile_2")
+    views = list_step_views(tmp_path, _CONFIG)
+
+    assert [(view.profile_id, view.step) for view in views] == [
+        ("profile_1", "llm_step"),
+        ("profile_1", "local_step"),
+    ]
+
+
+def test_bindings_for_variants_rejects_an_overlong_step_id() -> None:
+    from content_factory.schemas.cubes.recipe import RecipeStep, RecipeVariant
+    from content_factory.services.steps.catalog import bindings_for_variants
+
+    variants = (
+        RecipeVariant(
+            id="main",
+            type="video",
+            steps=(RecipeStep(id="a" * 65, cube="llm"),),
+        ),
+    )
+
+    with pytest.raises(ProfileError, match="id шага"):
+        bindings_for_variants(variants)
+
+
+def test_recipe_step_ids_matching_legacy_names_keep_recipe_controls(tmp_path: Path) -> None:
+    add_recipe_profile(
+        tmp_path,
+        variants={
+            "main": {
+                "type": "video",
+                "steps": [
+                    {"id": "generation", "cube": "prompts"},
+                    {"id": "text", "cube": "llm"},
+                    {"id": "uniq", "cube": "prompts"},
+                    {"id": "uniq_qc", "cube": "llm"},
+                ],
+            }
+        },
+    )
+
+    views = list_step_views(tmp_path, _CONFIG)
+
+    assert [view.step for view in views] == ["generation", "text", "uniq", "uniq_qc"]
+    assert all(not isinstance(view.step, StepName) for view in views)
+    assert [(view.mode, view.limit, view.target) for view in views] == [
+        (StepMode.AUTO, 5, 0),
+        (StepMode.AUTO, 5, 0),
+        (StepMode.AUTO, 5, 0),
+        (StepMode.AUTO, 5, 0),
+    ]
+
+    updated = update_step_mode(
+        tmp_path,
+        "dating/profile_1",
+        "uniq",
+        StepMode.AUTO,
+        config=_CONFIG,
+        now=_NOW,
+    )
+    assert updated.step == "uniq"
+    assert not isinstance(updated.step, StepName)
+    assert updated.mode is StepMode.AUTO
+    assert updated.target == 0
+
+    paused = update_profile_mode(
+        tmp_path,
+        "dating/profile_1",
+        StepMode.MANUAL,
+        config=_CONFIG,
+        now=_NOW,
+    )
+    assert all(view.mode is StepMode.MANUAL for view in paused)
+    resumed = update_profile_mode(
+        tmp_path,
+        "dating/profile_1",
+        StepMode.AUTO,
+        config=_CONFIG,
+        now=_NOW,
+    )
+    assert all(view.mode is StepMode.AUTO for view in resumed)
+    assert all(view.target == 0 for view in resumed)
+
+    reset_uniq = reset_step(
+        tmp_path,
+        "dating/profile_1",
+        "uniq",
+        config=_CONFIG,
+        now=_NOW,
+    )
+    reset_qc = reset_step(
+        tmp_path,
+        "dating/profile_1",
+        "uniq_qc",
+        config=_CONFIG,
+        now=_NOW,
+    )
+    assert reset_uniq.mode is StepMode.AUTO
+    assert reset_qc.mode is StepMode.AUTO
+    reset_all = reset_profile(tmp_path, "dating/profile_1", config=_CONFIG, now=_NOW)
+    assert all(view.mode is StepMode.AUTO for view in reset_all)

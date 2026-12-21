@@ -11,6 +11,7 @@ from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.cubes.contract import WorkType
 from content_factory.schemas.cubes.recipe import RecipeStep, RecipeVariant
 from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.steps.settings import require_step_id
 from content_factory.services.cubes.recipe import plan_variants, read_variants
 
 _PROFILE_FILENAME = "profile.yaml"
@@ -78,11 +79,15 @@ def bindings_for_variants(
     entries: dict[str, list[RecipeStepEntry]] = {}
     for variant, plan in zip(variants, plans, strict=True):
         for step, planned in zip(variant.steps, plan.steps, strict=True):
-            if step.id not in entries:
-                order.append(step.id)
-                work_types[step.id] = planned.work_type
-                entries[step.id] = []
-            entries[step.id].append(RecipeStepEntry(variant=variant, step=step))
+            try:
+                step_id = require_step_id(step.id)
+            except ValueError as ex:
+                raise ProfileError(f"недопустимый id шага рецепта: {ex}") from ex
+            if step_id not in entries:
+                order.append(step_id)
+                work_types[step_id] = planned.work_type
+                entries[step_id] = []
+            entries[step_id].append(RecipeStepEntry(variant=variant, step=step))
     return tuple(
         RecipeStepBinding(
             id=step_id,

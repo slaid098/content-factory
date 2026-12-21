@@ -133,7 +133,7 @@ def get_settings(
         ValueError: The step id is empty, unsafe or too long.
     """
     step_id = require_step_id(step)
-    normalized = normalize_step(step)
+    normalized: str | StepName = step_id if work_type is not None else normalize_step(step)
     row = connection.execute(_SELECT_SETTINGS, (profile_id, step_id)).fetchone()
     if row is None:
         return default_settings(profile_id, normalized, config, work_type)
@@ -172,7 +172,7 @@ def list_settings(
         ValueError: The step id is empty, unsafe or too long.
     """
     step_id = require_step_id(step)
-    normalized = normalize_step(step)
+    normalized: str | StepName = step_id if work_type is not None else normalize_step(step)
     rows = connection.execute(_SELECT_STEP_SETTINGS, (step_id,)).fetchall()
     stored = {
         str(row[0]): StepSettings(

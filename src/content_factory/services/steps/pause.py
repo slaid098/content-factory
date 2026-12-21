@@ -36,7 +36,6 @@ from content_factory.schemas.steps.settings import (
     is_applicable,
     normalize_step,
     require_step_id,
-    step_value,
 )
 from content_factory.services.cubes.registry import CubeRegistry
 from content_factory.services.profiles import get_profile
@@ -57,6 +56,13 @@ class StepTarget:
     step: StepId
     work_type: WorkType | None
     recipe: bool = False
+
+
+def _step_for_context(step: StepId, work_type: WorkType | None) -> StepId:
+    """Keep recipe step ids as plain strings and normalize legacy names."""
+    if work_type is not None:
+        return require_step_id(step)
+    return normalize_step(step)
 
 
 def pause(
@@ -85,7 +91,7 @@ def pause(
     """
     from content_factory.services.steps.service import _notify_trip
 
-    step = normalize_step(step)
+    step = _step_for_context(step, work_type)
     step_id = require_step_id(step)
     current = read_settings(connection, profile_id, step, config, work_type)
     updated = replace(current, mode=StepMode.MANUAL)
@@ -198,7 +204,7 @@ def set_mode(
         ProfileValidationError: The uniq step would enter ``auto`` with a zero
             target.
     """
-    step = normalize_step(step)
+    step = _step_for_context(step, work_type)
     require_step_id(step)
     current = read_settings(connection, profile_id, step, config, work_type)
     updated = replace(
@@ -215,7 +221,8 @@ def set_mode(
 def require_auto_target(step: StepId, settings: StepSettings) -> None:
     """Reject the automatic mode of a uniq step without a positive target."""
     if (
-        step_value(step) == StepName.UNIQ.value
+        isinstance(step, StepName)
+        and step is StepName.UNIQ
         and settings.mode is StepMode.AUTO
         and settings.target <= 0
     ):
@@ -248,7 +255,7 @@ def reset(
     Returns:
         The effective settings after the reset; the state is empty.
     """
-    step = normalize_step(step)
+    step = _step_for_context(step, work_type)
     require_step_id(step)
     current = read_settings(connection, profile_id, step, config, work_type)
     updated = replace(current, mode=reset_mode(step))
@@ -264,7 +271,7 @@ def reset_mode(step: StepId) -> StepMode:
     The paid uniq render and its independent QC gate stay ``manual``: a reset
     is a rollback after a trip and must not restart external work by itself.
     """
-    if step_value(step) in (StepName.UNIQ.value, StepName.UNIQ_QC.value):
+    if isinstance(step, StepName) and step in (StepName.UNIQ, StepName.UNIQ_QC):
         return StepMode.MANUAL
     return StepMode.AUTO
 
@@ -393,7 +400,9 @@ def update_profile_mode(
                 mode=mode,
                 target=(
                     target
-                    if target is not None and step_value(item.step) == StepName.UNIQ.value
+                    if target is not None
+                    and isinstance(item.step, StepName)
+                    and item.step is StepName.UNIQ
                     else current_settings[item.step].target
                 ),
             )

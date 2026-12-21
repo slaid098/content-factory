@@ -462,8 +462,6 @@ def run_step(
         StepRunError: The deployment starter failed.
     """
     step_id = require_step_id(step)
-    if step_id in {name.value for name in StepName}:
-        raise ProfileError(f"шаг {step_id!r} не является шагом рецепта")
     profile = get_profile(data_dir, profile_id)
     bindings = profile_step_bindings(profile)
     binding = find_binding(bindings, step_id)

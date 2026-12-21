@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 from tests.unit.common.profile_helpers import add_profile, add_recipe_profile
 
@@ -468,3 +469,127 @@ def test_run_endpoint_maps_storage_and_config_errors_to_500(
 
     assert response.status_code == 500
     assert response.json() == {"detail": "step run failed"}
+
+
+def test_long_recipe_step_id_does_not_break_list_or_profile_controls(data_dir: Path) -> None:
+    add_recipe_profile(data_dir, name="profile_1")
+    add_recipe_profile(data_dir, name="profile_2")
+    long_id = "a" * 65
+    bad_profile = {
+        "profile_type": "shorts",
+        "method": "generation",
+        "pipeline": ["generation", "assembly"],
+        "language": "ru",
+        "niche": "dating",
+        "recipe": {
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [{"id": long_id, "cube": "llm"}],
+                }
+            }
+        },
+    }
+    (data_dir / "profiles" / "dating" / "profile_2" / "profile.yaml").write_text(
+        yaml.safe_dump(bad_profile, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    client = _client()
+
+    list_response = _get(client)
+
+    assert list_response.status_code == 200
+    assert [(item["profile_id"], item["step"]) for item in list_response.json()["steps"]] == [
+        ("profile_1", "llm_step"),
+        ("profile_1", "local_step"),
+    ]
+    mode_response = _put(
+        client,
+        "/api/v1/production/profiles/dating/profile_2/mode",
+        {"mode": "auto"},
+    )
+    reset_response = _post(
+        client,
+        "/api/v1/production/profiles/dating/profile_2/reset",
+    )
+    step_put = _put(client, f"{_PREFIX}/dating/profile_2/{long_id}", {"mode": "auto"})
+    step_reset = _post(client, f"{_PREFIX}/dating/profile_2/{long_id}/reset")
+
+    assert mode_response.status_code == 422
+    assert reset_response.status_code == 422
+    assert step_put.status_code == 422
+    assert step_reset.status_code == 422
+
+
+def test_recipe_step_with_legacy_name_is_listed_controlled_and_run(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_recipe_profile(
+        data_dir,
+        variants={
+            "main": {
+                "type": "video",
+                "steps": [
+                    {"id": "generation", "cube": "prompts"},
+                    {"id": "text", "cube": "llm"},
+                    {"id": "uniq", "cube": "prompts"},
+                    {"id": "uniq_qc", "cube": "llm"},
+                ],
+            }
+        },
+    )
+    calls: list[tuple[str, dict[str, Any], int]] = []
+
+    def fake_run(
+        deployment: str,
+        *,
+        parameters: dict[str, Any],
+        timeout: int,
+    ) -> SimpleNamespace:
+        calls.append((deployment, parameters, timeout))
+        return SimpleNamespace(id=f"run-{len(calls)}")
+
+    monkeypatch.setattr(step_service, "run_deployment", fake_run)
+    client = _client()
+
+    list_response = _get(client)
+    assert list_response.status_code == 200
+    steps = list_response.json()["steps"]
+    assert [item["step"] for item in steps] == ["generation", "text", "uniq", "uniq_qc"]
+    assert [(item["mode"], item["limit"], item["target"]) for item in steps] == [
+        ("auto", 5, 0),
+        ("auto", 5, 0),
+        ("auto", 5, 0),
+        ("auto", 5, 0),
+    ]
+
+    put_response = _put(client, f"{_PREFIX}/dating/profile_1/uniq", {"mode": "auto"})
+    assert put_response.status_code == 200
+    assert put_response.json()["step"] == "uniq"
+    assert put_response.json()["mode"] == "auto"
+
+    run_generation = _post(client, f"{_PREFIX}/dating/profile_1/generation/run")
+    run_uniq = _post(client, f"{_PREFIX}/dating/profile_1/uniq/run")
+
+    assert run_generation.status_code == 202
+    assert run_generation.json()["step"] == "generation"
+    assert run_uniq.status_code == 202
+    assert run_uniq.json()["step"] == "uniq"
+    assert calls == [
+        (
+            "local_tick/local_tick",
+            {"scheduled_tick": False, "profile": "dating/profile_1", "step": "generation"},
+            0,
+        ),
+        (
+            "local_tick/local_tick",
+            {"scheduled_tick": False, "profile": "dating/profile_1", "step": "uniq"},
+            0,
+        ),
+    ]
+
+    reset_response = _post(client, f"{_PREFIX}/dating/profile_1/uniq_qc/reset")
+    assert reset_response.status_code == 200
+    assert reset_response.json()["step"] == "uniq_qc"
+    assert reset_response.json()["mode"] == "auto"

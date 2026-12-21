@@ -214,14 +214,13 @@ def default_settings(
     Returns:
         Effective default settings of the pair.
     """
-    step = normalize_step(step)
-    value = step_value(step)
     if work_type is not None:
+        step_id = require_step_id(step)
         kind = WorkType(work_type)
         generated = kind is WorkType.GENERATE
         return StepSettings(
             profile_id=profile_id,
-            step=step,
+            step=step_id,
             mode=StepMode.MANUAL if generated else StepMode.AUTO,
             target=0,
             refill_at=0,
@@ -229,6 +228,8 @@ def default_settings(
             max_errors=DEFAULT_MAX_ERRORS,
             max_idle_ticks=DEFAULT_MAX_IDLE_TICKS,
         )
+    step = normalize_step(step)
+    value = step_value(step)
     if value not in _LEGACY_VALUES:
         # A dynamic id without a work type can only be a conservative
         # read-only-style default: paused with a single-item budget.

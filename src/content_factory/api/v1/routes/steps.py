@@ -31,11 +31,7 @@ from content_factory.schemas.steps.api import (
     StepsResponse,
     StepView,
 )
-from content_factory.schemas.steps.settings import (
-    StepName,
-    normalize_step,
-    require_step_id,
-)
+from content_factory.schemas.steps.settings import require_step_id
 from content_factory.services.steps import (
     list_step_views,
     reset_profile,
@@ -442,16 +438,15 @@ def post_step_run(
         ) from ex
 
 
-def _step(step: str) -> str | StepName:
-    """Validate a dynamic step path segment and normalize legacy names."""
+def _step(step: str) -> str:
+    """Validate a dynamic step path segment and return its stored id."""
     try:
-        require_step_id(step)
+        return require_step_id(step)
     except ValueError as ex:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(ex),
         ) from ex
-    return normalize_step(step)
 
 
 def _profile_id(category: str, name: str) -> str:
