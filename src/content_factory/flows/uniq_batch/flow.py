@@ -34,7 +34,7 @@ from content_factory.flows.uniq_batch.prepare import (
 )
 from content_factory.flows.uniq_batch.retry_sweep import supersede_retry_runs
 from content_factory.schemas.generator.uniq_batch import BatchKind, UniqBatchOutcome
-from content_factory.schemas.steps.settings import StepSettings, TickOutcome
+from content_factory.schemas.steps.settings import StepSettings, TickOutcome, step_value
 from content_factory.services.generator import validate_count
 from content_factory.services.steps import record_tick
 from content_factory.services.stock import sync_stock
@@ -176,7 +176,7 @@ def _record_scheduled(
     except (OSError, DatabaseError) as ex:
         logger.bind(
             profile_id=settings.profile_id,
-            step=settings.step.value,
+            step=step_value(settings.step),
             error=ex,
             error_type=type(ex).__name__,
         ).error("Не удалось записать исход тика uniq профиля {}", settings.profile_id)

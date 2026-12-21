@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -159,3 +160,27 @@ def test_text_and_assembly_deployments_pass_an_explicit_lane() -> None:
                 "active": active,
             }
         ]
+
+
+@pytest.mark.parametrize(
+    ("name", "flow_name"),
+    [("llm_tick", "llm_tick"), ("local_tick", "local_tick")],
+)
+def test_recipe_tick_deployments_are_scheduled(name: str, flow_name: str) -> None:
+    deployment = _deployment(name)
+    path = f"src/content_factory/flows/{name}/flow.py"
+
+    assert deployment["entrypoint"] == f"{path}:{flow_name}"
+    assert deployment["work_pool"]["name"] == "content-factory"
+    assert deployment["concurrency_limit"] == 1
+    assert deployment["schedules"] == [
+        {
+            "slug": "every-10-minutes",
+            "cron": "*/10 * * * *",
+            "timezone": "UTC",
+            "active": True,
+        }
+    ]
+    assert (_ROOT / path).is_file()
+    source = (_ROOT / path).read_text(encoding="utf-8")
+    assert f"def {flow_name}(" in source

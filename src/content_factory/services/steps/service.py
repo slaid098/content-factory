@@ -9,11 +9,14 @@ the production flow.
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from loguru import logger
+from prefect.deployments import run_deployment
 
 from content_factory.config.runtime import load_runtime_config
 from content_factory.config.settings import get_settings
@@ -23,11 +26,17 @@ from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
 from content_factory.db.runtime_state import load_alert_times, save_alert_time
 from content_factory.db.steps import get_photo_goal, get_state, move_photo_goal, upsert_settings
-from content_factory.exceptions.errors import ConfigError, ProfileStorageError
+from content_factory.exceptions.errors import (
+    ConfigError,
+    ProfileStorageError,
+    StepRunError,
+)
+from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
+from content_factory.schemas.cubes.contract import WorkType
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.notify.alert import AlertKind
-from content_factory.schemas.steps.api import StepView
+from content_factory.schemas.steps.api import StepRunResponse, StepView
 from content_factory.schemas.steps.settings import (
     StepMode,
     StepName,
@@ -36,9 +45,15 @@ from content_factory.schemas.steps.settings import (
     TickOutcome,
     TripVerdict,
     is_applicable,
+    require_step_id,
+    step_value,
 )
 from content_factory.services.notify.service import send_critical
 from content_factory.services.profiles import get_profile, list_profiles
+from content_factory.services.steps.catalog import (
+    find_binding,
+    profile_step_bindings,
+)
 from content_factory.services.steps.guard import evaluate
 from content_factory.services.steps.pause import (
     _pipeline_steps,
@@ -53,6 +68,12 @@ from content_factory.services.steps.pause import (
     update_step_mode,
 )
 from content_factory.utils.storage import log_storage_failure
+
+_TICK_DEPLOYMENTS: Mapping[WorkType, str] = {
+    WorkType.LLM: "llm_tick/llm_tick",
+    WorkType.LOCAL: "local_tick/local_tick",
+    WorkType.GENERATE: "generate_tick/generate_tick",
+}
 
 
 def record_tick(
@@ -83,14 +104,15 @@ def record_tick(
     try:
         return _record_tick(connection, settings, outcome, now=now, error=error)
     except DatabaseError as ex:
+        step_id = step_value(settings.step)
         logger.bind(
             profile_id=settings.profile_id,
-            step=settings.step.value,
+            step=step_id,
             error=ex,
             error_type=type(ex).__name__,
         ).error(
             "Не удалось записать исход тика шага {} профиля {}",
-            settings.step.value,
+            step_id,
             settings.profile_id,
         )
         return TripVerdict()
@@ -120,6 +142,29 @@ def list_step_views(
     try:
         views: list[StepView] = []
         for profile in profiles:
+            try:
+                bindings = profile_step_bindings(profile)
+            except ProfileError as ex:
+                logger.bind(profile_id=profile.id, error=ex).warning(
+                    "Профиль {} пропущен: {}", profile.id, ex
+                )
+                continue
+            if bindings:
+                for binding in bindings:
+                    views.append(
+                        _view(
+                            step_store.get_settings(
+                                connection,
+                                profile.id,
+                                binding.id,
+                                config,
+                                binding.work_type,
+                            ),
+                            get_state(connection, profile.id, binding.id),
+                            profile.public_id,
+                        )
+                    )
+                continue
             for step in StepName:
                 if not is_applicable(step, profile.pipeline):
                     continue
@@ -141,7 +186,7 @@ def list_step_views(
 def reset_step(
     data_dir: Path,
     profile_id: str,
-    step: StepName,
+    step: str | StepName,
     *,
     config: GeneratorConfig,
     now: datetime | None = None,
@@ -163,21 +208,28 @@ def reset_step(
         ProfileError: The profile is missing or malformed.
     """
     moment = now or datetime.now(UTC)
-    profile = _require_applicable(data_dir, profile_id, step)
+    target = _require_applicable(data_dir, profile_id, step)
     try:
         connection = connect(data_dir / DB_DIR / DB_FILENAME)
     except (OSError, DatabaseError) as ex:
         log_storage_failure(ex, "сбросить", subject="настройки шагов")
         raise ProfileStorageError("не удалось сбросить настройки шага") from ex
     try:
-        updated = reset(connection, profile.id, step, config=config, now=moment)
-        state = get_state(connection, profile.id, step)
+        updated = reset(
+            connection,
+            target.profile.id,
+            target.step,
+            config=config,
+            now=moment,
+            work_type=target.work_type,
+        )
+        state = get_state(connection, target.profile.id, target.step)
     except DatabaseError as ex:
         log_storage_failure(ex, "сбросить", subject="настройки шагов")
         raise ProfileStorageError("не удалось сбросить настройки шага") from ex
     finally:
         connection.close()
-    return _view(updated, state, profile.public_id)
+    return _view(updated, state, target.profile.public_id)
 
 
 def reset_profile(
@@ -208,7 +260,7 @@ def reset_profile(
     """
     moment = now or datetime.now(UTC)
     profile = get_profile(data_dir, profile_id)
-    steps = _pipeline_steps(profile.pipeline)
+    targets = _pipeline_steps(profile)
     try:
         connection = connect(data_dir / DB_DIR / DB_FILENAME)
     except (OSError, DatabaseError) as ex:
@@ -216,12 +268,24 @@ def reset_profile(
         raise ProfileStorageError("не удалось сбросить настройки профиля") from ex
     try:
         views: list[StepView] = []
-        for step in steps:
-            current = step_store.get_settings(connection, profile.id, step, config)
-            updated = replace(current, mode=reset_mode(step))
+        for target in targets:
+            current = step_store.get_settings(
+                connection,
+                profile.id,
+                target.step,
+                config,
+                target.work_type,
+            )
+            updated = replace(current, mode=reset_mode(target.step))
             upsert_settings(connection, updated, moment.isoformat())
-            step_store.reset_state(connection, profile.id, step)
-            views.append(_view(updated, get_state(connection, profile.id, step), profile.public_id))
+            step_store.reset_state(connection, profile.id, target.step)
+            views.append(
+                _view(
+                    updated,
+                    get_state(connection, profile.id, target.step),
+                    profile.public_id,
+                )
+            )
         connection.commit()
     except DatabaseError as ex:
         with contextlib.suppress(DatabaseError):
@@ -259,14 +323,15 @@ def _record_tick(
     if verdict.reason is not None:
         upsert_settings(connection, replace(settings, mode=StepMode.MANUAL), moment)
     connection.commit()
+    step_id = step_value(settings.step)
     if outcome is TickOutcome.FAILED and error:
         logger.bind(
             profile_id=settings.profile_id,
-            step=settings.step.value,
+            step=step_id,
             error=error,
         ).warning(
             "Тик шага {} профиля {} завершился ошибкой: {}",
-            settings.step.value,
+            step_id,
             settings.profile_id,
             error,
         )
@@ -274,11 +339,11 @@ def _record_tick(
         return verdict
     logger.bind(
         profile_id=settings.profile_id,
-        step=settings.step.value,
+        step=step_id,
         reason=verdict.reason,
     ).warning(
         "Шаг {} профиля {} остановлен: {}",
-        settings.step.value,
+        step_id,
         settings.profile_id,
         verdict.reason,
     )
@@ -320,8 +385,9 @@ def _notify_trip(
     now: datetime,
 ) -> None:
     """Send one critical alert about a stopped step, best effort."""
+    step_id = step_value(settings.step)
     text = (
-        f"шаг {settings.step.value} профиля {settings.profile_id} остановлен: {reason}; "
+        f"шаг {step_id} профиля {settings.profile_id} остановлен: {reason}; "
         "режим переведён в manual"
     )
     try:
@@ -329,10 +395,10 @@ def _notify_trip(
     except (OSError, ConfigError, DatabaseError) as ex:
         logger.bind(
             profile_id=settings.profile_id,
-            step=settings.step.value,
+            step=step_id,
             error=ex,
             error_type=type(ex).__name__,
-        ).warning("Не удалось отправить алерт остановки шага {}", settings.step.value)
+        ).warning("Не удалось отправить алерт остановки шага {}", step_id)
         return
     if sent is None:
         return
@@ -341,10 +407,10 @@ def _notify_trip(
     except DatabaseError as ex:
         logger.bind(
             profile_id=settings.profile_id,
-            step=settings.step.value,
+            step=step_id,
             error=ex,
             error_type=type(ex).__name__,
-        ).warning("Не удалось сохранить время алерта остановки шага {}", settings.step.value)
+        ).warning("Не удалось сохранить время алерта остановки шага {}", step_id)
 
 
 def _send_trip_alert(connection: Connection, text: str, now: datetime) -> datetime | None:
@@ -364,6 +430,82 @@ def _send_trip_alert(connection: Connection, text: str, now: datetime) -> dateti
     )
 
 
+def run_step(
+    data_dir: Path,
+    profile_id: str,
+    step: str | StepName,
+    *,
+    starter: Callable[..., Any] | None = None,
+) -> StepRunResponse:
+    """Start one recipe step manually through its tick deployment.
+
+    The deployment is chosen by the cube work type of the step: ``llm``,
+    ``local`` or ``generate``. The run is started with ``scheduled_tick=False``
+    and filters for one profile and step, so it executes even when the step is
+    in ``manual`` mode and does not touch the guard. Existing flow runs are
+    never cancelled or deleted.
+
+    Args:
+        data_dir: Root of the runtime data directory, usually ``app_data``.
+        profile_id: Profile identifier such as ``dating/profile_1``.
+        step: Recipe step id.
+        starter: Deployment starter with the signature of
+            ``prefect.deployments.run_deployment``; the default is Prefect.
+
+    Returns:
+        Accepted run descriptor with the created flow run id when available.
+
+    Raises:
+        ValueError: The step id is empty, unsafe or too long.
+        ProfileError: The profile is missing, has no recipe, or the step is
+            not a recipe step of the profile.
+        StepRunError: The deployment starter failed.
+    """
+    step_id = require_step_id(step)
+    if step_id in {name.value for name in StepName}:
+        raise ProfileError(f"шаг {step_id!r} не является шагом рецепта")
+    profile = get_profile(data_dir, profile_id)
+    bindings = profile_step_bindings(profile)
+    binding = find_binding(bindings, step_id)
+    if binding is None:
+        raise ProfileError(f"шаг {step_id!r} не входит в рецепт профиля {profile_id}")
+    deployment = _TICK_DEPLOYMENTS.get(binding.work_type)
+    if deployment is None:
+        raise ProfileError(f"для шага {step_id!r} нет deployment тика")
+    parameters = {
+        "scheduled_tick": False,
+        "profile": profile.id,
+        "step": binding.id,
+    }
+    start = starter if starter is not None else run_deployment
+    try:
+        result = start(deployment, parameters=parameters, timeout=0)
+    except Exception as ex:
+        logger.bind(
+            profile_id=profile.id,
+            step=binding.id,
+            deployment=deployment,
+            error=ex,
+            error_type=type(ex).__name__,
+        ).error("Не удалось запустить ручной тик шага {} профиля {}", binding.id, profile.id)
+        raise StepRunError(str(ex)) from ex
+    return StepRunResponse(
+        profile_id=profile.public_id,
+        step=binding.id,
+        flow_run_id=_flow_run_id(result),
+    )
+
+
+def _flow_run_id(result: object) -> str | None:
+    """Extract a flow run id from a Prefect response or a test double."""
+    if result is None:
+        return None
+    if isinstance(result, str):
+        return result or None
+    value = result.get("id") if isinstance(result, Mapping) else getattr(result, "id", None)
+    return None if value is None else str(value)
+
+
 __all__ = [
     "get_photo_goal",
     "list_step_views",
@@ -374,6 +516,7 @@ __all__ = [
     "reset",
     "reset_profile",
     "reset_step",
+    "run_step",
     "set_mode",
     "update_profile_mode",
     "update_step_mode",

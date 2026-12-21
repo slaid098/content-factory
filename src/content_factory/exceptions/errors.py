@@ -79,6 +79,10 @@ class ProfileStorageError(ContentFactoryError):
     """Raised when per-profile settings cannot be read or written."""
 
 
+class StepRunError(ContentFactoryError):
+    """Raised when a manual step run cannot be started in Prefect."""
+
+
 class CatalogError(ContentFactoryError):
     """A theme or language catalog operation cannot be performed."""
 

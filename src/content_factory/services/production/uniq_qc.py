@@ -47,6 +47,7 @@ from content_factory.schemas.steps.settings import (
     StepName,
     StepSettings,
     TickOutcome,
+    step_value,
 )
 from content_factory.services.generator import (
     load_uniq_profile,
@@ -354,7 +355,7 @@ def _record_failed(
     except Exception as record_error:
         logger.bind(
             profile_id=settings.profile_id,
-            step=settings.step.value,
+            step=step_value(settings.step),
             error=record_error,
             error_type=type(record_error).__name__,
         ).error("Не удалось записать ошибку тика QC uniq профиля {}", settings.profile_id)

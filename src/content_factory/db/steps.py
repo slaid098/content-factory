@@ -12,6 +12,7 @@ from collections.abc import Iterable
 
 from content_factory.db.connection import Connection
 from content_factory.schemas.config.runtime import GeneratorConfig
+from content_factory.schemas.cubes.contract import WorkType
 from content_factory.schemas.steps.settings import (
     DEFAULT_LIMIT,
     DEFAULT_MAX_ERRORS,
@@ -23,6 +24,8 @@ from content_factory.schemas.steps.settings import (
     StepSettings,
     StepState,
     default_settings,
+    normalize_step,
+    require_step_id,
 )
 
 _SELECT_SETTINGS = """
@@ -110,26 +113,33 @@ WHERE profile_id = ? AND step = 'generation'
 def get_settings(
     connection: Connection,
     profile_id: str,
-    step: StepName,
+    step: str | StepName,
     config: GeneratorConfig,
+    work_type: WorkType | str | None = None,
 ) -> StepSettings:
     """Read the settings of one profile and step.
 
     Args:
         connection: Open connection to the operational database.
         profile_id: Profile identifier such as ``dating/profile_2``.
-        step: Production step the settings belong to.
+        step: Legacy production step or dynamic recipe step id.
         config: Global generator goal and threshold used without a row.
+        work_type: Cube work type used for the default of a recipe step.
 
     Returns:
         Stored settings or :func:`default_settings` when the row is missing.
+
+    Raises:
+        ValueError: The step id is empty, unsafe or too long.
     """
-    row = connection.execute(_SELECT_SETTINGS, (profile_id, step.value)).fetchone()
+    step_id = require_step_id(step)
+    normalized = normalize_step(step)
+    row = connection.execute(_SELECT_SETTINGS, (profile_id, step_id)).fetchone()
     if row is None:
-        return default_settings(profile_id, step, config)
+        return default_settings(profile_id, normalized, config, work_type)
     return StepSettings(
         profile_id=profile_id,
-        step=step,
+        step=normalized,
         mode=StepMode(row[0]),
         target=int(row[1]),
         refill_at=int(row[2]),
@@ -142,25 +152,32 @@ def get_settings(
 def list_settings(
     connection: Connection,
     profile_ids: Iterable[str],
-    step: StepName,
+    step: str | StepName,
     config: GeneratorConfig,
+    work_type: WorkType | str | None = None,
 ) -> dict[str, StepSettings]:
     """Read the settings of many profiles at once.
 
     Args:
         connection: Open connection to the operational database.
         profile_ids: Profiles to return; defaults fill the missing rows.
-        step: Production step the settings belong to.
+        step: Legacy production step or dynamic recipe step id.
         config: Global generator goal and threshold used without a row.
+        work_type: Cube work type used for the default of a recipe step.
 
     Returns:
         Settings keyed by profile id in the order of ``profile_ids``.
+
+    Raises:
+        ValueError: The step id is empty, unsafe or too long.
     """
-    rows = connection.execute(_SELECT_STEP_SETTINGS, (step.value,)).fetchall()
+    step_id = require_step_id(step)
+    normalized = normalize_step(step)
+    rows = connection.execute(_SELECT_STEP_SETTINGS, (step_id,)).fetchall()
     stored = {
         str(row[0]): StepSettings(
             profile_id=str(row[0]),
-            step=step,
+            step=normalized,
             mode=StepMode(row[1]),
             target=int(row[2]),
             refill_at=int(row[3]),
@@ -171,7 +188,8 @@ def list_settings(
         for row in rows
     }
     return {
-        profile_id: stored.get(profile_id) or default_settings(profile_id, step, config)
+        profile_id: stored.get(profile_id)
+        or default_settings(profile_id, normalized, config, work_type)
         for profile_id in profile_ids
     }
 
@@ -184,11 +202,12 @@ def upsert_settings(connection: Connection, settings: StepSettings, now: str) ->
         settings: New settings of the pair.
         now: ISO 8601 moment of the change.
     """
+    step_id = require_step_id(settings.step)
     connection.execute(
         _UPSERT_SETTINGS,
         (
             settings.profile_id,
-            settings.step.value,
+            step_id,
             settings.mode.value,
             settings.target,
             settings.refill_at,
@@ -266,18 +285,22 @@ def move_photo_goal(
     return True
 
 
-def get_state(connection: Connection, profile_id: str, step: StepName) -> StepState:
+def get_state(connection: Connection, profile_id: str, step: str | StepName) -> StepState:
     """Read the guard counters of one profile and step.
 
     Args:
         connection: Open connection to the operational database.
         profile_id: Profile identifier such as ``dating/profile_2``.
-        step: Production step the state belongs to.
+        step: Legacy step or dynamic recipe step id.
 
     Returns:
         Stored counters or zero counters when the row is missing.
+
+    Raises:
+        ValueError: The step id is empty, unsafe or too long.
     """
-    row = connection.execute(_SELECT_STATE, (profile_id, step.value)).fetchone()
+    step_id = require_step_id(step)
+    row = connection.execute(_SELECT_STATE, (profile_id, step_id)).fetchone()
     if row is None:
         return EMPTY_STATE
     return StepState(
@@ -294,7 +317,7 @@ def get_state(connection: Connection, profile_id: str, step: StepName) -> StepSt
 def upsert_state(
     connection: Connection,
     profile_id: str,
-    step: StepName,
+    step: str | StepName,
     state: StepState,
     now: str,
 ) -> None:
@@ -303,15 +326,19 @@ def upsert_state(
     Args:
         connection: Open connection to the operational database.
         profile_id: Profile identifier such as ``dating/profile_2``.
-        step: Production step the state belongs to.
+        step: Legacy step or dynamic recipe step id.
         state: New counters and trip fields.
         now: ISO 8601 moment of the change.
+
+    Raises:
+        ValueError: The step id is empty, unsafe or too long.
     """
+    step_id = require_step_id(step)
     connection.execute(
         _UPSERT_STATE,
         (
             profile_id,
-            step.value,
+            step_id,
             state.error_streak,
             state.idle_ticks,
             state.last_tick_at,
@@ -324,15 +351,19 @@ def upsert_state(
     )
 
 
-def reset_state(connection: Connection, profile_id: str, step: StepName) -> None:
+def reset_state(connection: Connection, profile_id: str, step: str | StepName) -> None:
     """Drop the counters of one profile and step.
 
     Args:
         connection: Open connection to the operational database.
         profile_id: Profile identifier such as ``dating/profile_2``.
-        step: Production step whose counters are cleared.
+        step: Legacy step or dynamic recipe step id whose counters are cleared.
+
+    Raises:
+        ValueError: The step id is empty, unsafe or too long.
     """
-    connection.execute(_DELETE_STATE, (profile_id, step.value))
+    step_id = require_step_id(step)
+    connection.execute(_DELETE_STATE, (profile_id, step_id))
 
 
 __all__ = [
