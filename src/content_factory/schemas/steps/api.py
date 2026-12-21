@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from content_factory.schemas.steps.settings import StepMode, StepName, is_safe_step_id
+
+ITEMS_DEFAULT_LIMIT = 50
+ITEMS_MAX_LIMIT = 200
+JOURNAL_DEFAULT_LIMIT = 100
+JOURNAL_MAX_LIMIT = 500
 
 
 class StepView(BaseModel):
@@ -63,4 +68,67 @@ class StepRunResponse(BaseModel):
     flow_run_id: str | None = None
 
 
-__all__ = ["StepModeRequest", "StepRunResponse", "StepView", "StepsResponse"]
+class ProductionItemView(BaseModel):
+    """Read-only row of the generic production item queue."""
+
+    model_config = ConfigDict(frozen=True)
+
+    profile_id: str
+    variant_id: str
+    item_key: str
+    step_id: str
+    status: str
+    outputs: dict[str, Any] = Field(default_factory=dict)
+    reason: str | None = None
+    error: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class ProductionItemsResponse(BaseModel):
+    """Newest rows of the production item queue of one profile."""
+
+    model_config = ConfigDict(frozen=True)
+
+    profile_id: str
+    items: tuple[ProductionItemView, ...]
+
+
+class ProductionJournalEntryView(BaseModel):
+    """Read-only event of the production item journal."""
+
+    model_config = ConfigDict(frozen=True)
+
+    event_id: str
+    profile_id: str
+    variant_id: str
+    item_key: str
+    step_id: str
+    event: str
+    reason: str | None = None
+    created_at: str
+
+
+class ProductionJournalResponse(BaseModel):
+    """Newest journal events of one profile."""
+
+    model_config = ConfigDict(frozen=True)
+
+    profile_id: str
+    entries: tuple[ProductionJournalEntryView, ...]
+
+
+__all__ = [
+    "ITEMS_DEFAULT_LIMIT",
+    "ITEMS_MAX_LIMIT",
+    "JOURNAL_DEFAULT_LIMIT",
+    "JOURNAL_MAX_LIMIT",
+    "ProductionItemView",
+    "ProductionItemsResponse",
+    "ProductionJournalEntryView",
+    "ProductionJournalResponse",
+    "StepModeRequest",
+    "StepRunResponse",
+    "StepView",
+    "StepsResponse",
+]

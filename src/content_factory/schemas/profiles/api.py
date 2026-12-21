@@ -15,6 +15,8 @@ from pydantic import (
 )
 
 from content_factory.constants import LANGUAGE_CODE_RE, NICHE_CODE_RE
+from content_factory.schemas.content.delivery import ContentType
+from content_factory.schemas.cubes.contract import WorkType
 from content_factory.schemas.generator.run import RunStatus
 from content_factory.schemas.profiles.delivery import TitleMode
 from content_factory.schemas.profiles.pipeline import (
@@ -290,13 +292,73 @@ class ProfileSettings(BaseModel):
     delivery: ProfileDeliverySettings
 
 
+class ProfileRecipeStep(BaseModel):
+    """One cube step of a recipe variant in declaration order."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    cube: str
+    work_type: WorkType
+
+
+class ProfileRecipeVariant(BaseModel):
+    """One named content variant of a recipe profile with its ordered steps."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    type: ContentType
+    steps: tuple[ProfileRecipeStep, ...]
+
+
+class ProfileRecipeCheck(BaseModel):
+    """Read-only metadata of one declarative recipe check.
+
+    Prompt texts, rubrics, questions and criteria prompts stay out of this
+    view: ``rules`` carries the safe human explanation of why a check rejects
+    an item and ``params``/``thresholds``/``floors`` carry its numbers.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    name: str
+    kind: str
+    stage: str
+    enabled: bool = True
+    description: str | None = None
+    params: dict[str, Any] = Field(default_factory=dict)
+    thresholds: dict[str, float] = Field(default_factory=dict)
+    floors: dict[str, int] = Field(default_factory=dict)
+    pass_score: int | None = None
+    artifact: str | None = None
+    model: str | None = None
+    reasoning_effort: str | None = None
+    frames: int | None = None
+    attempts: int | None = None
+    timeout_seconds: float | None = None
+    criteria: tuple[str, ...] = ()
+    rules: tuple[str, ...] = ()
+
+
+class ProfileRecipe(BaseModel):
+    """Read-only variant plan and checks of a recipe profile."""
+
+    model_config = ConfigDict(frozen=True)
+
+    variants: tuple[ProfileRecipeVariant, ...]
+    checks: tuple[ProfileRecipeCheck, ...] = ()
+
+
 class ProfileDetailResponse(ProfileBaseResponse):
     """One profile with its pipeline blocks, stage metadata and safe settings.
 
     ``pipeline`` keeps the string block list expected by the existing frontend;
     ``pipeline_blocks`` mirrors it for clients that name the blocks explicitly.
     Ordered stage contracts with checks stay available in ``stages`` and the
-    ``pipeline_stages`` alias.
+    ``pipeline_stages`` alias. ``recipe`` is filled only for recipe profiles;
+    legacy profiles keep their ``production`` layers and ``recipe`` stays null.
     """
 
     pipeline: tuple[PipelineBlock, ...]
@@ -304,6 +366,7 @@ class ProfileDetailResponse(ProfileBaseResponse):
     stages: tuple[PipelineStageContract, ...]
     pipeline_stages: tuple[PipelineStageContract, ...] = ()
     production: tuple[ProductionStep, ...]
+    recipe: ProfileRecipe | None = None
     settings: ProfileSettings
 
 
@@ -581,6 +644,10 @@ __all__ = [
     "ProductionStep",
     "ProfileCheckPrompt",
     "ProfileContentIdSettings",
+    "ProfileRecipe",
+    "ProfileRecipeCheck",
+    "ProfileRecipeStep",
+    "ProfileRecipeVariant",
     "ProfileCreateContentId",
     "ProfileCreateDelivery",
     "ProfileCreateRequest",

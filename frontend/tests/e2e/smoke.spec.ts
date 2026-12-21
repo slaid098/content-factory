@@ -2,9 +2,12 @@ import { expect, type Locator, type Route, test } from "@playwright/test";
 
 import {
   archivesPayload,
+  productionItemsPayload,
+  productionJournalPayload,
   profileDetailPayload,
   profilesPayload,
   promptsPayload,
+  recipeDetailPayload,
   settingsOverviewPayload,
   stockPayload,
 } from "./parity-fixtures";
@@ -379,6 +382,104 @@ test("supports keyboard open, browser history, legacy and unknown deep links", a
   await expect(page.locator("#catalog")).not.toHaveClass(/hidden/);
   await expect(page.locator("#profile-list .card")).toHaveCount(4);
   expect(api.calls.some((call) => call.path.includes("profile_999"))).toBe(false);
+});
+
+test("renders read-only recipe, checks and journal and runs a recipe step manually", async ({
+  page,
+}) => {
+  let runCalls = 0;
+  const api = await mockApi(page, {
+    before: async ({ route, method, path }) => {
+      if (method === "GET" && path === "/api/v1/content/profiles/profile_1") {
+        await route.fulfill(jsonRoute(recipeDetailPayload("profile_1")));
+        return true;
+      }
+      if (method === "GET" && path === "/api/v1/production/profiles/psychology/profile_1/items") {
+        await route.fulfill(jsonRoute(productionItemsPayload()));
+        return true;
+      }
+      if (method === "GET" && path === "/api/v1/production/profiles/psychology/profile_1/journal") {
+        await route.fulfill(jsonRoute(productionJournalPayload()));
+        return true;
+      }
+      if (
+        method === "POST" &&
+        path === "/api/v1/production/steps/psychology/profile_1/llm_step/run"
+      ) {
+        runCalls += 1;
+        await route.fulfill(
+          runCalls === 1
+            ? jsonRoute({
+                profile_id: "profile_1",
+                step: "llm_step",
+                status: "started",
+                flow_run_id: "flow-run-1",
+              })
+            : jsonRoute({ detail: "tick start failed" }, 503),
+        );
+        return true;
+      }
+      return false;
+    },
+  });
+  await page.clock.setFixedTime(FROZEN_MS);
+  await page.goto("/");
+  await expect(page.locator("#profile-list .card")).toHaveCount(4);
+
+  await page.locator("#profile-list .card").first().locator(".card-title").click();
+  await expect(page.locator("#detail")).not.toHaveClass(/hidden/);
+  await expect(page.locator("#d-title")).toHaveText("Красные флаги");
+  await expect(page.locator("#pane-overview")).toContainText("Рецепт");
+  await expect(page.locator('#pane-overview [data-section="recipe"] .flow .step')).toHaveText([
+    "llm_step · llm · llm",
+    "local_step · prompts · local",
+    "gen_step · comfy · generate",
+  ]);
+  await expect(page.locator("#pane-overview")).toContainText("Журнал");
+  await expect(page.locator("#pane-overview")).toContainText("Плохой кадр: проверка не прошла");
+  await expect(
+    page.locator(
+      "#detail textarea, #detail input, #detail select, #detail [contenteditable='true']",
+    ),
+  ).toHaveCount(0);
+  await expect(page.locator("#pane-overview [data-run-step]")).toHaveCount(3);
+
+  await page.locator('#pane-overview [data-run-step="llm_step"]').click();
+  await expect(page.locator('#pane-overview [data-run-result="llm_step"]')).toHaveText(
+    "Запущено · flow-run-1",
+  );
+  await page.locator('#pane-overview [data-run-step="llm_step"]').click();
+  await expect(page.locator('#pane-overview [data-run-result="llm_step"]')).toHaveText(
+    "Ошибка старта: tick start failed",
+  );
+
+  await page.locator('#d-tabs button[data-tab="pipeline"]').click();
+  await expect(page.locator("#pane-pipeline")).toContainText("Проверки");
+  await expect(page.locator('#pane-pipeline [data-check-id="judge"]')).toContainText(
+    "Судья текста",
+  );
+  await expect(page.locator('#pane-pipeline [data-check-id="judge"]')).toContainText(
+    "параметры: attempts=2",
+  );
+  await expect(page.locator('#pane-pipeline [data-check-id="judge"]')).toContainText(
+    "проходной балл ≥ 80",
+  );
+  await expect(page.locator('#pane-pipeline [data-check-id="judge"]')).toContainText(
+    "критерии: hook, punch",
+  );
+  await expect(
+    page.locator("#pane-pipeline textarea, #pane-pipeline input, #pane-pipeline select"),
+  ).toHaveCount(0);
+
+  expect(countCalls(api.calls, "/api/v1/production/profiles/psychology/profile_1/items")).toBe(1);
+  expect(countCalls(api.calls, "/api/v1/production/profiles/psychology/profile_1/journal")).toBe(1);
+  expect(
+    api.calls.filter(
+      (call) =>
+        call.method === "POST" &&
+        call.path === "/api/v1/production/steps/psychology/profile_1/llm_step/run",
+    ),
+  ).toHaveLength(2);
 });
 
 test("shows delivery archives and job flow without delete, settings stay read-only", async ({

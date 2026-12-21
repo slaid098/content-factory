@@ -1,9 +1,23 @@
 /** Profile detail: 3 tabs of overview, read-only prompts and pipeline stages. */
 
-import type { ProfileDetail, ProfilePromptsPayload, PromptLibraryCard, PromptRole } from "./api";
+import type {
+  ProductionItemsPayload,
+  ProductionJournalPayload,
+  ProfileDetail,
+  ProfilePromptsPayload,
+  ProfileRecipe,
+  PromptLibraryCard,
+  PromptRole,
+  RecipeCheck,
+  RecipeVariant,
+  StepRunResult,
+} from "./api";
 import { el, pad2, setHidden, setText } from "./dom";
 import { copyText } from "./lib/clipboard";
+import { formatDateTime } from "./lib/datetime";
+import { errorMessage } from "./lib/errors";
 import { profileTypeLabel, roleLabel } from "./lib/format";
+import { ApiError } from "./lib/http";
 import type { ToastView } from "./toast";
 
 export interface DetailElements {
@@ -24,11 +38,20 @@ export interface DetailOptions {
   toast: ToastView;
 }
 
+export interface DetailOpenOptions {
+  focusBack?: boolean;
+  items?: ProductionItemsPayload | null;
+  journal?: ProductionJournalPayload | null;
+  itemsError?: string | null;
+  journalError?: string | null;
+  onRunStep?: ((stepId: string) => Promise<StepRunResult>) | null;
+}
+
 export interface DetailView {
   open: (
     detail: ProfileDetail,
     prompts: ProfilePromptsPayload,
-    options?: { focusBack?: boolean },
+    options?: DetailOpenOptions,
   ) => void;
   close: () => void;
   isOpen: () => boolean;
@@ -63,7 +86,7 @@ export function createDetail(elements: DetailElements, options: DetailOptions): 
   function open(
     detail: ProfileDetail,
     prompts: ProfilePromptsPayload,
-    openOptions: { focusBack?: boolean } = {},
+    openOptions: DetailOpenOptions = {},
   ): void {
     promptsPayload = prompts;
     activeRole = chooseRole(detail, prompts);
@@ -72,7 +95,7 @@ export function createDetail(elements: DetailElements, options: DetailOptions): 
     setText(elements.dTitle, detail.title);
     setText(elements.dType, profileTypeLabel(detail.profileType));
     setText(elements.dStock, detail.stockSummary);
-    renderOverview(detail);
+    renderOverview(detail, openOptions);
     renderPrompts();
     renderPipeline(detail);
     showTab("overview");
@@ -105,7 +128,7 @@ export function createDetail(elements: DetailElements, options: DetailOptions): 
     }
   }
 
-  function renderOverview(detail: ProfileDetail): void {
+  function renderOverview(detail: ProfileDetail, openOptions: DetailOpenOptions): void {
     const pane = elements.panes.overview;
     if (!pane) {
       return;
@@ -141,6 +164,10 @@ export function createDetail(elements: DetailElements, options: DetailOptions): 
       nodes.push(renderFormatPanel(detail));
     }
     nodes.push(renderYoutubePanel(detail));
+    if (detail.recipe !== null) {
+      nodes.push(renderRecipePanel(detail.recipe, openOptions.onRunStep ?? null));
+      nodes.push(renderJournalPanel(openOptions));
+    }
     pane.replaceChildren(...nodes);
   }
 
@@ -343,9 +370,255 @@ export function createDetail(elements: DetailElements, options: DetailOptions): 
       return node;
     });
     pane.replaceChildren(...stages);
+    if (detail.recipe !== null) {
+      pane.append(renderChecksPanel(detail.recipe));
+    }
   }
 
   return { open, close, isOpen };
+}
+
+function renderRecipePanel(
+  recipe: ProfileRecipe,
+  onRunStep: ((stepId: string) => Promise<StepRunResult>) | null,
+): HTMLElement {
+  const panel = el("div", "panel");
+  panel.dataset.section = "recipe";
+  panel.setAttribute("style", "margin-top:10px");
+  panel.append(el("h3", "", "Рецепт"));
+  if (recipe.variants.length === 0) {
+    panel.append(el("p", "sub", "Вариантов нет"));
+    return panel;
+  }
+  recipe.variants.forEach((variant, index) => {
+    panel.append(renderRecipeVariant(variant, index, onRunStep));
+  });
+  return panel;
+}
+
+function renderRecipeVariant(
+  variant: RecipeVariant,
+  index: number,
+  onRunStep: ((stepId: string) => Promise<StepRunResult>) | null,
+): HTMLElement {
+  const wrap = el("div");
+  if (index > 0) {
+    wrap.setAttribute("style", "margin-top:10px");
+  }
+  const label = el("div", "mini-label", `${variant.id} · ${variant.type}`);
+  const flow = el("div", "flow");
+  variant.steps.forEach((step, stepIndex) => {
+    if (stepIndex > 0) {
+      flow.append(el("span", "arrow", "→"));
+    }
+    flow.append(el("span", "step", `${step.id} · ${step.cube} · ${step.workType}`));
+  });
+  wrap.append(label, flow);
+  if (onRunStep !== null && variant.steps.length > 0) {
+    const list = el("div", "check-list");
+    for (const step of variant.steps) {
+      const line = el("div", "check-line");
+      line.dataset.recipeStep = step.id;
+      line.append(el("b", "", step.id));
+      const cell = el("span", "", `${step.cube} · ${step.workType} `);
+      const button = el("button", "btn tiny", "Выполнить");
+      button.type = "button";
+      button.dataset.runStep = step.id;
+      const result = el("span", "sub", "");
+      result.dataset.runResult = step.id;
+      result.setAttribute("style", "margin-left:8px");
+      button.addEventListener("click", () => {
+        void runRecipeStep(step.id, result, onRunStep);
+      });
+      cell.append(button, result);
+      line.append(cell);
+      list.append(line);
+    }
+    wrap.append(list);
+  }
+  return wrap;
+}
+
+async function runRecipeStep(
+  stepId: string,
+  resultNode: HTMLElement,
+  onRunStep: (stepId: string) => Promise<StepRunResult>,
+): Promise<void> {
+  resultNode.textContent = "Запуск…";
+  try {
+    const result = await onRunStep(stepId);
+    resultNode.textContent =
+      result.flowRunId === null ? "Запущено" : `Запущено · ${result.flowRunId}`;
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 503) {
+      resultNode.textContent = `Ошибка старта: ${error.detail || error.message}`;
+      return;
+    }
+    resultNode.textContent = errorMessage(error);
+  }
+}
+
+function renderJournalPanel(options: DetailOpenOptions): HTMLElement {
+  const panel = el("div", "panel");
+  panel.dataset.section = "journal";
+  panel.setAttribute("style", "margin-top:10px");
+  panel.append(el("h3", "", "Журнал"));
+  const items = options.items?.items ?? [];
+  const entries = options.journal?.entries ?? [];
+  const errors = [options.itemsError, options.journalError].filter(
+    (value): value is string => typeof value === "string" && value !== "",
+  );
+  if (errors.length > 0) {
+    panel.append(el("p", "sub", `Журнал недоступен: ${errors[0] ?? ""}`));
+  }
+  if (items.length === 0 && entries.length === 0) {
+    if (errors.length === 0) {
+      panel.append(el("p", "sub", "Журнал пуст"));
+    }
+    return panel;
+  }
+  if (items.length > 0) {
+    panel.append(el("div", "mini-label", "Элементы"));
+    const list = el("div", "check-list");
+    for (const item of items) {
+      const line = el("div", "check-line");
+      line.dataset.itemKey = item.itemKey;
+      line.dataset.status = item.status;
+      line.append(el("b", "", `${item.stepId} · ${item.status}`));
+      const reason = item.reason || item.error || item.itemKey || "—";
+      const when = item.updatedAt || item.createdAt;
+      line.append(el("span", "", `${reason} · ${formatDateTime(when)}`));
+      list.append(line);
+    }
+    panel.append(list);
+  }
+  if (entries.length > 0) {
+    const label = el("div", "mini-label", "События");
+    if (items.length > 0) {
+      label.setAttribute("style", "margin-top:8px");
+    }
+    panel.append(label);
+    const list = el("div", "check-list");
+    for (const entry of entries) {
+      const line = el("div", "check-line");
+      line.dataset.event = entry.event;
+      line.append(el("b", "", `${entry.stepId} · ${entry.event}`));
+      const reason = entry.reason || entry.itemKey || "—";
+      line.append(el("span", "", `${reason} · ${formatDateTime(entry.createdAt)}`));
+      list.append(line);
+    }
+    panel.append(list);
+  }
+  return panel;
+}
+
+function renderChecksPanel(recipe: ProfileRecipe): HTMLElement {
+  const panel = el("div", "panel");
+  panel.dataset.section = "checks";
+  panel.setAttribute("style", "margin-top:10px");
+  panel.append(el("h3", "", "Проверки"));
+  if (recipe.checks.length === 0) {
+    panel.append(el("p", "sub", "Проверок нет"));
+    return panel;
+  }
+  for (const check of recipe.checks) {
+    panel.append(renderCheck(check));
+  }
+  return panel;
+}
+
+function renderCheck(check: RecipeCheck): HTMLElement {
+  const node = el("div", "stage");
+  node.dataset.checkId = check.id;
+  const head = el("div", "stage-head");
+  head.append(
+    el("h3", "", check.name),
+    el("span", "badge", check.stage),
+    el("span", "badge", check.kind),
+  );
+  if (!check.enabled) {
+    head.append(el("span", "badge", "выключена"));
+  }
+  node.append(head);
+  if (check.description !== null && check.description !== "") {
+    node.append(el("div", "stage-sub", check.description));
+  }
+  for (const text of checkMetaLines(check)) {
+    node.append(el("div", "sub", text));
+  }
+  if (check.rules.length > 0) {
+    const list = el("div", "check-list");
+    for (const rule of check.rules) {
+      const line = el("div", "check-line");
+      line.append(el("b", "", "отказ"), el("span", "", rule));
+      list.append(line);
+    }
+    node.append(list);
+  }
+  return node;
+}
+
+function checkMetaLines(check: RecipeCheck): string[] {
+  const lines: string[] = [];
+  const params = Object.entries(check.params);
+  if (params.length > 0) {
+    lines.push(
+      `параметры: ${params.map(([key, value]) => `${key}=${formatUnknown(value)}`).join(", ")}`,
+    );
+  }
+  const thresholds = Object.entries(check.thresholds);
+  if (thresholds.length > 0) {
+    lines.push(`пороги: ${thresholds.map(([key, value]) => `${key} ≥ ${value}`).join(", ")}`);
+  }
+  const floors = Object.entries(check.floors);
+  if (floors.length > 0) {
+    lines.push(`минимумы: ${floors.map(([key, value]) => `${key} ≥ ${value}`).join(", ")}`);
+  }
+  if (check.passScore !== null) {
+    lines.push(`проходной балл ≥ ${check.passScore}`);
+  }
+  if (check.criteria.length > 0) {
+    lines.push(`критерии: ${check.criteria.join(", ")}`);
+  }
+  if (check.artifact !== null) {
+    lines.push(`артефакт: ${check.artifact}`);
+  }
+  if (check.model !== null) {
+    lines.push(`модель: ${check.model}`);
+  }
+  if (check.reasoningEffort !== null) {
+    lines.push(`reasoning: ${check.reasoningEffort}`);
+  }
+  if (check.frames !== null) {
+    lines.push(`кадры: ${check.frames}`);
+  }
+  if (check.attempts !== null) {
+    lines.push(`попытки: ${check.attempts}`);
+  }
+  if (check.timeoutSeconds !== null) {
+    lines.push(`таймаут: ${check.timeoutSeconds}`);
+  }
+  return lines;
+}
+
+function formatUnknown(value: unknown): string {
+  if (typeof value === "string") {
+    return value;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  if (value === null || value === undefined) {
+    return "—";
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => formatUnknown(item)).join(", ");
+  }
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
 }
 
 function roleLabelText(key: string, role: PromptRole): string {

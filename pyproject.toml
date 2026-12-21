@@ -490,6 +490,15 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/steps/recipe_tick.py"
 reason = "адаптер тика шагов: settings и очередь через db-порт, ORM-моделей нет"
 
+# items.py — read-only адаптер очереди и журнала шагов: открывает соединение
+# через единую фабрику db.connection и читает строки через db.item_queries и
+# db.item_store. ORM-моделей и обхода слоя здесь нет; вынос в db-репозиторий
+# разорвал бы границу капсулы шагов и её публичную дверь.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/steps/items.py"
+reason = "read-only адаптер очереди и журнала через db.connection и db.item_queries, ORM-моделей нет"
+
 # registry.py — адаптер реестра профилей: YAML и контракт читает капсула, а
 # строки реестра и каталогов пишет через db.profiles и единую фабрику
 # db.connection. ORM-моделей и обхода слоя здесь нет; оркестратор капсулы —

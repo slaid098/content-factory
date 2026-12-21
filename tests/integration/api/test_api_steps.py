@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from pathlib import Path
 from typing import Any
@@ -9,12 +11,19 @@ from typing import Any
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from tests.unit.common.profile_helpers import add_profile, make_uniq_profile, set_profile_step
+from tests.unit.common.profile_helpers import (
+    add_profile,
+    add_recipe_profile,
+    make_uniq_profile,
+    set_profile_step,
+)
 
 from content_factory.api.app import create_app
+from content_factory.config.settings import get_settings as config_settings
 from content_factory.constants import DB_DIR, DB_FILENAME
+from content_factory.db import production_items as item_queue
 from content_factory.db.connection import connect
-from content_factory.db.errors import OperationalError
+from content_factory.db.errors import DatabaseError, OperationalError
 from content_factory.db.steps import get_settings, get_state, upsert_settings, upsert_state
 from content_factory.flows.profile_refill.flow import profile_refill
 from content_factory.schemas.config.runtime import GeneratorConfig
@@ -25,6 +34,7 @@ from content_factory.schemas.steps.settings import (
     StepSettings,
     StepState,
 )
+from content_factory.services.device_trust import issue_link
 
 steps_pause = import_module("content_factory.services.steps.pause")
 
@@ -592,3 +602,407 @@ def test_step_routes_without_a_configured_token_return_503(
     add_profile(data_dir, "dating", "profile_1")
 
     assert _get(_client()).status_code == 503
+
+
+_QUEUE_PREFIX = "/api/v1/production/profiles"
+_T0 = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+
+
+def _queue_url(category: str, name: str, suffix: str) -> str:
+    return f"{_QUEUE_PREFIX}/{category}/{name}/{suffix}"
+
+
+def _seed_queue_items(data_dir: Path) -> None:
+    """Seed two queue rows and their journal transitions."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        assert item_queue.enqueue(
+            connection,
+            profile_id="dating/profile_1",
+            variant_id="main",
+            item_key="first",
+            step_id="llm_step",
+            inputs={"source": "first"},
+            now=_T0,
+        )
+        assert item_queue.enqueue(
+            connection,
+            profile_id="dating/profile_1",
+            variant_id="main",
+            item_key="second",
+            step_id="llm_step",
+            inputs={"source": "second"},
+            now=_T0 + timedelta(seconds=5),
+        )
+        connection.commit()
+        claimed = item_queue.claim(
+            connection,
+            profile_id="dating/profile_1",
+            owner="worker-1",
+            now=_T0 + timedelta(seconds=10),
+            limit=2,
+        )
+        assert len(claimed) == 2
+        connection.commit()
+        assert item_queue.mark_ok(
+            connection,
+            profile_id="dating/profile_1",
+            variant_id="main",
+            item_key="first",
+            step_id="llm_step",
+            owner="worker-1",
+            now=_T0 + timedelta(seconds=15),
+            outputs={"clip": {"path": "001.mp4", "meta": {"tags": ["готово"]}}, "score": 0.9},
+        )
+        assert item_queue.mark_rejected(
+            connection,
+            profile_id="dating/profile_1",
+            variant_id="main",
+            item_key="second",
+            step_id="llm_step",
+            owner="worker-1",
+            now=_T0 + timedelta(seconds=20),
+            reason="Плохой кадр: проверка не прошла",
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _queue_counts(data_dir: Path) -> tuple[int, int, int]:
+    """Count queue, journal and step-settings rows to prove read-only GETs."""
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        items = connection.execute("SELECT COUNT(*) FROM production_items").fetchone()[0]
+        journal = connection.execute("SELECT COUNT(*) FROM production_item_journal").fetchone()[0]
+        settings = connection.execute("SELECT COUNT(*) FROM step_settings").fetchone()[0]
+        return int(items), int(journal), int(settings)
+    finally:
+        connection.close()
+
+
+def test_items_return_newest_rows_with_statuses_reasons_outputs_and_limit(
+    data_dir: Path,
+) -> None:
+    add_recipe_profile(data_dir)
+    _seed_queue_items(data_dir)
+    client = _client()
+    before = _queue_counts(data_dir)
+
+    response = client.get(_queue_url("dating", "profile_1", "items"), headers=_headers())
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/json")
+    body = response.json()
+    assert body["profile_id"] == "profile_1"
+    rejected, done = body["items"]
+    assert [item["item_key"] for item in body["items"]] == ["second", "first"]
+    assert rejected["status"] == "rejected"
+    assert rejected["reason"] == "Плохой кадр: проверка не прошла"
+    assert rejected["step_id"] == "llm_step"
+    assert rejected["variant_id"] == "main"
+    assert rejected["created_at"] == "2026-12-01T10:00:05+00:00"
+    assert rejected["updated_at"] >= rejected["created_at"]
+    assert done["status"] == "done"
+    assert done["outputs"] == {
+        "clip": {"path": "001.mp4", "meta": {"tags": ["готово"]}},
+        "score": 0.9,
+    }
+    assert done["reason"] is None
+    limited = client.get(
+        f"{_queue_url('dating', 'profile_1', 'items')}?limit=1",
+        headers=_headers(),
+    )
+    assert limited.status_code == 200
+    assert [item["item_key"] for item in limited.json()["items"]] == ["second"]
+    assert _queue_counts(data_dir) == before
+
+
+def test_items_and_journal_strip_prompt_and_media_outputs(data_dir: Path) -> None:
+    add_recipe_profile(data_dir)
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        assert item_queue.enqueue(
+            connection,
+            profile_id="dating/profile_1",
+            variant_id="main",
+            item_key="secret",
+            step_id="llm_step",
+            inputs={"prompt": "ВХОДНОЙ ПРОМПТ"},
+            now=_T0,
+        )
+        connection.commit()
+        assert item_queue.claim(
+            connection,
+            profile_id="dating/profile_1",
+            owner="worker-1",
+            now=_T0 + timedelta(seconds=1),
+            limit=1,
+        )
+        connection.commit()
+        assert item_queue.mark_ok(
+            connection,
+            profile_id="dating/profile_1",
+            variant_id="main",
+            item_key="secret",
+            step_id="llm_step",
+            owner="worker-1",
+            now=_T0 + timedelta(seconds=2),
+            outputs={
+                "prompt": "СГЕНЕРИРОВАННЫЙ ПРОМПТ",
+                "text": "ТЕКСТ ОТВЕТА МОДЕЛИ",
+                "media": "/tmp/image.png",
+                "base64": "AAAA",
+                "model": "judge-model",
+                "score": 0.9,
+                "clip": {
+                    "path": "001.mp4",
+                    "meta": {"tags": ["готово"], "prompt": "ВЛОЖЕННЫЙ ПРОМПТ"},
+                },
+                "nested": {"prompt": "ЕЩЁ ПРОМПТ", "count": 2},
+            },
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    client = _client()
+
+    items = client.get(_queue_url("dating", "profile_1", "items"), headers=_headers())
+    journal = client.get(_queue_url("dating", "profile_1", "journal"), headers=_headers())
+
+    assert items.status_code == 200
+    item = items.json()["items"][0]
+    assert "inputs" not in item
+    assert "state" not in item
+    assert item["outputs"] == {
+        "model": "judge-model",
+        "score": 0.9,
+        "clip": {"path": "001.mp4", "meta": {"tags": ["готово"]}},
+        "nested": {"count": 2},
+    }
+    assert journal.status_code == 200
+    entries = journal.json()["entries"]
+    assert entries
+    assert all("data" not in entry for entry in entries)
+    dumped = json.dumps({"items": items.json(), "journal": journal.json()}, ensure_ascii=False)
+    for secret in (
+        "ВХОДНОЙ ПРОМПТ",
+        "СГЕНЕРИРОВАННЫЙ ПРОМПТ",
+        "ТЕКСТ ОТВЕТА МОДЕЛИ",
+        "/tmp/image.png",
+        "AAAA",
+        "ВЛОЖЕННЫЙ ПРОМПТ",
+        "ЕЩЁ ПРОМПТ",
+    ):
+        assert secret not in dumped
+
+
+def test_journal_returns_newest_events_with_limit_and_unicode_reasons(data_dir: Path) -> None:
+    add_recipe_profile(data_dir)
+    _seed_queue_items(data_dir)
+    client = _client()
+    before = _queue_counts(data_dir)
+
+    response = client.get(_queue_url("dating", "profile_1", "journal"), headers=_headers())
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["profile_id"] == "profile_1"
+    entries = body["entries"]
+    created = [entry["created_at"] for entry in entries]
+    assert created == sorted(created, reverse=True)
+    assert entries[0]["event"] == "rejected"
+    assert entries[0]["reason"] == "Плохой кадр: проверка не прошла"
+    assert entries[0]["step_id"] == "llm_step"
+    assert entries[0]["variant_id"] == "main"
+    assert entries[0]["item_key"] == "second"
+    assert entries[0]["event_id"]
+    assert {"rejected", "ok", "started", "enqueued"} <= {entry["event"] for entry in entries}
+    limited = client.get(
+        f"{_queue_url('dating', 'profile_1', 'journal')}?limit=2",
+        headers=_headers(),
+    )
+    assert limited.status_code == 200
+    assert len(limited.json()["entries"]) == 2
+    assert [entry["created_at"] for entry in limited.json()["entries"]] == created[:2]
+    assert _queue_counts(data_dir) == before
+
+
+def test_items_and_journal_are_empty_without_rows(data_dir: Path) -> None:
+    add_recipe_profile(data_dir)
+    client = _client()
+
+    items = client.get(_queue_url("dating", "profile_1", "items"), headers=_headers())
+    journal = client.get(_queue_url("dating", "profile_1", "journal"), headers=_headers())
+
+    assert items.status_code == 200
+    assert items.json() == {"profile_id": "profile_1", "items": []}
+    assert journal.status_code == 200
+    assert journal.json() == {"profile_id": "profile_1", "entries": []}
+
+
+@pytest.mark.parametrize(
+    ("suffix", "limit"),
+    [("items", 0), ("items", 201), ("journal", 0), ("journal", 501)],
+)
+def test_items_and_journal_reject_out_of_range_limits(
+    data_dir: Path,
+    suffix: str,
+    limit: int,
+) -> None:
+    add_recipe_profile(data_dir)
+
+    response = _client().get(
+        f"{_queue_url('dating', 'profile_1', suffix)}?limit={limit}",
+        headers=_headers(),
+    )
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("suffix", ["items", "journal"])
+def test_items_and_journal_reject_unsafe_missing_and_broken_profiles(
+    data_dir: Path,
+    suffix: str,
+) -> None:
+    add_recipe_profile(data_dir)
+    broken = add_recipe_profile(data_dir, name="profile_2")
+    (broken / "profile.yaml").write_text(
+        "profile_type: shorts\nmethod: generation\npipeline: [generation]\n"
+        "language: ru\nniche: dating\nrecipe:\n  variants: broken\n",
+        encoding="utf-8",
+    )
+    client = _client()
+
+    unsafe = client.get(
+        f"{_QUEUE_PREFIX}/dating%5Cescape/profile_1/{suffix}",
+        headers=_headers(),
+    )
+    assert unsafe.status_code == 422
+    assert unsafe.json() == {"detail": "unsafe profile id"}
+
+    missing = client.get(_queue_url("dating", "missing", suffix), headers=_headers())
+    assert missing.status_code == 422
+    assert missing.json() == {"detail": "profile not found"}
+
+    broken_response = client.get(_queue_url("dating", "profile_2", suffix), headers=_headers())
+    assert broken_response.status_code == 422
+    assert broken_response.json() == {"detail": "profile not found"}
+    assert str(data_dir) not in broken_response.text
+
+
+@pytest.mark.parametrize("suffix", ["items", "journal"])
+def test_items_and_journal_require_token(data_dir: Path, suffix: str) -> None:
+    add_recipe_profile(data_dir)
+    client = _client()
+    path = _queue_url("dating", "profile_1", suffix)
+
+    missing = client.get(path)
+    assert missing.status_code == 401
+    assert missing.headers["www-authenticate"] == "Bearer"
+    wrong = client.get(path, headers=_headers("wrong"))
+    assert wrong.status_code == 401
+
+
+@pytest.mark.parametrize("suffix", ["items", "journal"])
+def test_items_and_journal_return_503_without_configured_token(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    suffix: str,
+) -> None:
+    add_recipe_profile(data_dir)
+    monkeypatch.delenv("CONTENT_FACTORY_DELIVERY_TOKEN")
+    config_settings.cache_clear()
+
+    response = _client().get(
+        _queue_url("dating", "profile_1", suffix),
+        headers=_headers("any"),
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "delivery is disabled"}
+
+
+@pytest.mark.parametrize("suffix", ["items", "journal"])
+def test_items_and_journal_are_denied_by_device_gate_without_cookie(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    suffix: str,
+) -> None:
+    add_recipe_profile(data_dir)
+    monkeypatch.setenv("CONTENT_FACTORY_DEVICE_GATE_ENABLED", "true")
+    config_settings.cache_clear()
+
+    response = _client().get(_queue_url("dating", "profile_1", suffix))
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "device not trusted"}
+
+
+def test_items_and_journal_accept_trusted_device_cookie(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_recipe_profile(data_dir)
+    monkeypatch.setenv("CONTENT_FACTORY_DEVICE_GATE_ENABLED", "true")
+    monkeypatch.setenv("CONTENT_FACTORY_DEVICE_COOKIE_SECURE", "false")
+    config_settings.cache_clear()
+    client = _client()
+    issued = issue_link(data_dir / DB_DIR / DB_FILENAME, "phone", 24, 180)
+    joined = client.get(f"/join/{issued.token}", follow_redirects=False)
+    assert joined.status_code == 303
+    cookie = joined.cookies["device_token"]
+
+    for suffix in ("items", "journal"):
+        response = client.get(
+            _queue_url("dating", "profile_1", suffix),
+            cookies={"device_token": cookie},
+        )
+        assert response.status_code == 200
+
+
+def test_items_and_journal_return_503_when_device_check_fails(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_recipe_profile(data_dir)
+    monkeypatch.setenv("CONTENT_FACTORY_DEVICE_GATE_ENABLED", "true")
+    config_settings.cache_clear()
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise DatabaseError("database is down")
+
+    monkeypatch.setattr("content_factory.api.device_gate.authenticate", fail)
+    client = _client()
+
+    for suffix in ("items", "journal"):
+        response = client.get(
+            _queue_url("dating", "profile_1", suffix),
+            cookies={"device_token": "some-token"},
+        )
+        assert response.status_code == 503
+        assert response.json() == {"detail": "device check unavailable"}
+
+
+@pytest.mark.parametrize(
+    ("suffix", "detail"),
+    [("items", "items unavailable"), ("journal", "journal unavailable")],
+)
+def test_items_and_journal_map_database_failure_to_500(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    suffix: str,
+    detail: str,
+) -> None:
+    add_recipe_profile(data_dir)
+    items_service = import_module("content_factory.services.steps.items")
+
+    def fail(_path: Path) -> None:
+        raise OperationalError("disk I/O error")
+
+    monkeypatch.setattr(items_service, "connect_readonly", fail)
+
+    response = _client().get(_queue_url("dating", "profile_1", suffix), headers=_headers())
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": detail}

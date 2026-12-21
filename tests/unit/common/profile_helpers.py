@@ -84,6 +84,8 @@ def add_recipe_profile(
     name: str = "profile_1",
     *,
     variants: dict[str, Any] | None = None,
+    checks: list[dict[str, Any]] | None = None,
+    values: dict[str, Any] | None = None,
 ) -> Path:
     """Create a recipe-only profile with ``recipe.variants`` and no production."""
     directory = data_dir / PROFILES_DIR / category / name
@@ -108,6 +110,10 @@ def add_recipe_profile(
             }
         },
     }
+    if checks is not None:
+        data["checks"] = checks
+    if values is not None:
+        data.update(values)
     (directory / "profile.yaml").write_text(
         yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
         encoding="utf-8",

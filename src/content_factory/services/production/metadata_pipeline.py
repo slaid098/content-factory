@@ -43,6 +43,8 @@ from content_factory.services.production.metadata import (
 
 def _generation_stage_prompts(producer: str, loaded: Any) -> list[str]:
     """Return the prompt links actually used by a generation producer."""
+    if not producer:
+        return []
     if producer == "card":
         return []
     if producer == "uniq":

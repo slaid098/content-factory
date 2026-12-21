@@ -4,13 +4,20 @@ import {
   fetchArchives,
   fetchDeliveryJob,
   fetchProfileDetail,
+  fetchProfileItems,
+  fetchProfileJournal,
   fetchProfilePrompts,
   fetchProfiles,
   fetchSettingsOverview,
   fetchStock,
+  profileItemsUrl,
+  profileJournalUrl,
   profilePromptsUrl,
+  profileRouteId,
   profileUrl,
+  runProfileStep,
   startDeliveryJob,
+  stepRunUrl,
 } from "../../src/api";
 
 function json(body: unknown, status = 200): Response {
@@ -43,6 +50,34 @@ describe("API client normalization", () => {
     expect(profilePromptsUrl("dating/profile_2")).toBe(
       "/api/v1/content/profiles/dating/profile_2/prompts",
     );
+  });
+
+  it("builds production item, journal and step-run URLs and route ids", () => {
+    expect(profileItemsUrl("dating/profile_1")).toBe(
+      "/api/v1/production/profiles/dating/profile_1/items",
+    );
+    expect(profileJournalUrl("dating/profile 1")).toBe(
+      "/api/v1/production/profiles/dating/profile%201/journal",
+    );
+    expect(stepRunUrl("dating/profile_1", "llm step")).toBe(
+      "/api/v1/production/steps/dating/profile_1/llm%20step/run",
+    );
+    expect(
+      profileRouteId({
+        id: "profile_1",
+        legacyId: "psychology/profile_1",
+        category: "",
+        name: "",
+      }),
+    ).toBe("psychology/profile_1");
+    expect(
+      profileRouteId({
+        id: "profile_1",
+        legacyId: "psychology/profile_1",
+        category: "dating",
+        name: "profile_1",
+      }),
+    ).toBe("dating/profile_1");
   });
 
   it("normalizes the flat profile list with defaults", async () => {
@@ -259,6 +294,198 @@ describe("API client normalization", () => {
       block: "",
       name: "",
       producerFlow: "producer",
+    });
+  });
+
+  it("normalizes read-only recipe variants and checks without dropping fields", async () => {
+    stubFetch([
+      {
+        id: "profile_1",
+        title: "Рецепт",
+        stages: [],
+        recipe: {
+          variants: [
+            {
+              id: "main",
+              type: "video",
+              steps: [
+                { id: "llm_step", cube: "llm", work_type: "llm", extra: "ignored" },
+                { id: "local_step", cube: "prompts", work_type: "local" },
+              ],
+            },
+            { id: "photo", type: "photo", steps: [{ id: "gen_step", cube: "comfy" }] },
+          ],
+          checks: [
+            {
+              id: "judge",
+              name: "Судья текста",
+              kind: "llm",
+              stage: "text",
+              enabled: false,
+              description: "Оценивает хук",
+              params: { attempts: 2, nested: { tags: ["a"] } },
+              thresholds: { hook: 0.7, bad: "x" },
+              floors: { hook: 6 },
+              pass_score: 80,
+              artifact: "video/mp4",
+              model: "judge-model",
+              reasoning_effort: "low",
+              frames: 12,
+              attempts: 2,
+              timeout_seconds: 30,
+              criteria: ["hook", "punch"],
+              rules: ["критерии: hook, punch", ""],
+            },
+            { id: "minimal" },
+          ],
+        },
+      },
+      { id: "profile_2", title: "Legacy", stages: [], recipe: null },
+      { id: "profile_3", title: "Old response", stages: [] },
+    ]);
+
+    const detail = await fetchProfileDetail("profile_1");
+    expect(detail.recipe?.variants).toEqual([
+      {
+        id: "main",
+        type: "video",
+        steps: [
+          { id: "llm_step", cube: "llm", workType: "llm" },
+          { id: "local_step", cube: "prompts", workType: "local" },
+        ],
+      },
+      {
+        id: "photo",
+        type: "photo",
+        steps: [{ id: "gen_step", cube: "comfy", workType: "" }],
+      },
+    ]);
+    expect(detail.recipe?.checks[0]).toEqual({
+      id: "judge",
+      name: "Судья текста",
+      kind: "llm",
+      stage: "text",
+      enabled: false,
+      description: "Оценивает хук",
+      params: { attempts: 2, nested: { tags: ["a"] } },
+      thresholds: { hook: 0.7 },
+      floors: { hook: 6 },
+      passScore: 80,
+      artifact: "video/mp4",
+      model: "judge-model",
+      reasoningEffort: "low",
+      frames: 12,
+      attempts: 2,
+      timeoutSeconds: 30,
+      criteria: ["hook", "punch"],
+      rules: ["критерии: hook, punch"],
+    });
+    expect(detail.recipe?.checks[1]).toMatchObject({
+      id: "minimal",
+      name: "minimal",
+      enabled: true,
+      params: {},
+      rules: [],
+      criteria: [],
+    });
+
+    const legacy = await fetchProfileDetail("profile_2");
+    expect(legacy.recipe).toBeNull();
+    const oldResponse = await fetchProfileDetail("profile_3");
+    expect(oldResponse.recipe).toBeNull();
+  });
+
+  it("normalizes production items, journal entries and step runs", async () => {
+    const mock = stubFetch([
+      {
+        profile_id: "profile_1",
+        items: [
+          {
+            profile_id: "profile_1",
+            variant_id: "main",
+            item_key: "second",
+            step_id: "llm_step",
+            status: "rejected",
+            outputs: { nested: { tags: ["готово"] } },
+            reason: "Плохой кадр",
+            error: null,
+            created_at: "2026-12-15T19:30:05Z",
+            updated_at: "2026-12-15T19:32:00Z",
+            extra: "kept out",
+          },
+        ],
+      },
+      {
+        profile_id: "profile_1",
+        entries: [
+          {
+            event_id: "evt-1",
+            profile_id: "profile_1",
+            variant_id: "main",
+            item_key: "second",
+            step_id: "llm_step",
+            event: "rejected",
+            reason: "Плохой кадр",
+            created_at: "2026-12-15T19:32:00Z",
+          },
+        ],
+      },
+      {
+        profile_id: "profile_1",
+        step: "llm_step",
+        status: "started",
+        flow_run_id: "flow-run-1",
+      },
+      { profile_id: "profile_1", step: "local_step", status: "started" },
+    ]);
+
+    const items = await fetchProfileItems("dating/profile_1", 25);
+    expect(mock.mock.calls[0]?.[0]).toBe(
+      "/api/v1/production/profiles/dating/profile_1/items?limit=25",
+    );
+    expect(items).toEqual({
+      profileId: "profile_1",
+      items: [
+        {
+          profileId: "profile_1",
+          variantId: "main",
+          itemKey: "second",
+          stepId: "llm_step",
+          status: "rejected",
+          outputs: { nested: { tags: ["готово"] } },
+          reason: "Плохой кадр",
+          error: null,
+          createdAt: "2026-12-15T19:30:05Z",
+          updatedAt: "2026-12-15T19:32:00Z",
+        },
+      ],
+    });
+
+    const journal = await fetchProfileJournal("dating/profile_1");
+    expect(mock.mock.calls[1]?.[0]).toBe("/api/v1/production/profiles/dating/profile_1/journal");
+    expect(journal.entries[0]).toMatchObject({
+      eventId: "evt-1",
+      stepId: "llm_step",
+      event: "rejected",
+      reason: "Плохой кадр",
+    });
+
+    const started = await runProfileStep("dating/profile_1", "llm_step");
+    expect(mock.mock.calls[2]?.[0]).toBe("/api/v1/production/steps/dating/profile_1/llm_step/run");
+    expect(mock.mock.calls[2]?.[1]).toMatchObject({ method: "POST" });
+    expect(started).toEqual({
+      profileId: "profile_1",
+      step: "llm_step",
+      status: "started",
+      flowRunId: "flow-run-1",
+    });
+
+    const withoutFlow = await runProfileStep("dating/profile_1", "local_step");
+    expect(withoutFlow).toEqual({
+      profileId: "profile_1",
+      step: "local_step",
+      status: "started",
+      flowRunId: null,
     });
   });
 

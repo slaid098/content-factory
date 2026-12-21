@@ -1,8 +1,145 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { ProfileDetail, ProfilePromptsPayload } from "../../src/api";
+import type {
+  ProductionItemsPayload,
+  ProductionJournalPayload,
+  ProfileDetail,
+  ProfilePromptsPayload,
+  ProfileRecipe,
+  RecipeCheck,
+  StepRunResult,
+} from "../../src/api";
 import { createDetail, type DetailElements } from "../../src/detail";
+import { ApiError, MESSAGES } from "../../src/lib/http";
 import { flush, node, resetPage } from "./helpers";
+
+function recipeCheck(overrides: Partial<RecipeCheck> = {}): RecipeCheck {
+  return {
+    id: "check_video",
+    name: "Видео",
+    kind: "deterministic",
+    stage: "final",
+    enabled: true,
+    description: "Проверка финального файла",
+    params: { width: 1080, height: 1920, expect_audio: true },
+    thresholds: {},
+    floors: {},
+    passScore: null,
+    artifact: null,
+    model: null,
+    reasoningEffort: null,
+    frames: null,
+    attempts: null,
+    timeoutSeconds: null,
+    criteria: [],
+    rules: ["размер ≥ 10 KiB", "видео/аудио"],
+    ...overrides,
+  };
+}
+
+function recipePayload(overrides: Partial<ProfileRecipe> = {}): ProfileRecipe {
+  return {
+    variants: [
+      {
+        id: "main",
+        type: "video",
+        steps: [
+          { id: "llm_step", cube: "llm", workType: "llm" },
+          { id: "local_step", cube: "prompts", workType: "local" },
+        ],
+      },
+      {
+        id: "photo",
+        type: "photo",
+        steps: [{ id: "gen_step", cube: "comfy", workType: "generate" }],
+      },
+    ],
+    checks: [
+      recipeCheck(),
+      recipeCheck({
+        id: "judge",
+        name: "Судья текста",
+        kind: "llm",
+        stage: "text",
+        enabled: false,
+        description: "Оценивает хук и панч",
+        params: { attempts: 2 },
+        thresholds: { hook: 0.7 },
+        floors: { hook: 6 },
+        passScore: 80,
+        artifact: "video/mp4",
+        model: "judge-model",
+        reasoningEffort: "low",
+        frames: 12,
+        attempts: 2,
+        timeoutSeconds: 30,
+        criteria: ["hook", "punch"],
+        rules: ["критерии: hook, punch", "проходной балл ≥ 80"],
+      }),
+    ],
+    ...overrides,
+  };
+}
+
+function itemsPayload(): ProductionItemsPayload {
+  return {
+    profileId: "profile_1",
+    items: [
+      {
+        profileId: "profile_1",
+        variantId: "main",
+        itemKey: "second",
+        stepId: "llm_step",
+        status: "rejected",
+        outputs: {},
+        reason: "Плохой кадр: проверка не прошла",
+        error: null,
+        createdAt: "2026-12-15T19:30:05Z",
+        updatedAt: "2026-12-15T19:32:00Z",
+      },
+      {
+        profileId: "profile_1",
+        variantId: "main",
+        itemKey: "first",
+        stepId: "local_step",
+        status: "done",
+        outputs: { nested: { tags: ["готово"] } },
+        reason: null,
+        error: null,
+        createdAt: "2026-12-15T19:30:00Z",
+        updatedAt: "2026-12-15T19:31:00Z",
+      },
+    ],
+  };
+}
+
+function journalPayload(): ProductionJournalPayload {
+  return {
+    profileId: "profile_1",
+    entries: [
+      {
+        eventId: "evt-2",
+        profileId: "profile_1",
+        variantId: "main",
+        itemKey: "second",
+        stepId: "llm_step",
+        event: "rejected",
+        reason: "Плохой кадр: проверка не прошла",
+        createdAt: "2026-12-15T19:32:00Z",
+      },
+      {
+        eventId: "evt-1",
+        profileId: "profile_1",
+        variantId: "main",
+        itemKey: "first",
+        stepId: "local_step",
+        event: "ok",
+        reason: null,
+        createdAt: "2026-12-15T19:31:00Z",
+      },
+    ],
+  };
+}
 
 function detail(overrides: Partial<ProfileDetail> = {}): ProfileDetail {
   return {
@@ -38,6 +175,7 @@ function detail(overrides: Partial<ProfileDetail> = {}): ProfileDetail {
     defaultRole: "text",
     yt: null,
     stages: [],
+    recipe: null,
     ...overrides,
   };
 }
@@ -451,6 +589,312 @@ describe("profile detail", () => {
       Array.from(stages[1]?.querySelectorAll(".check-line") ?? []).map((n) => n.textContent),
     ).toEqual(["Промпты3 карточки"]);
     expect(stages[2]?.querySelector(".stage-sub")?.textContent).toBe("");
+  });
+
+  it("renders read-only recipe variants, checks and journal for a recipe profile", () => {
+    const { view, elements } = setup();
+    view.open(detail({ recipe: recipePayload() }), prompts(), {
+      items: itemsPayload(),
+      journal: journalPayload(),
+      onRunStep: vi.fn(),
+    });
+
+    const overview = elements.panes.overview;
+    expect(overview?.textContent).toContain("Рецепт");
+    expect(
+      Array.from(overview?.querySelectorAll(".panel .mini-label") ?? [])
+        .map((n) => n.textContent)
+        .filter((text) => text?.includes(" · ")),
+    ).toEqual(["main · video", "photo · photo"]);
+    expect(
+      Array.from(overview?.querySelectorAll('[data-section="recipe"] .flow .step') ?? []).map(
+        (n) => n.textContent,
+      ),
+    ).toEqual([
+      "llm_step · llm · llm",
+      "local_step · prompts · local",
+      "gen_step · comfy · generate",
+    ]);
+    expect(
+      overview?.querySelector<HTMLButtonElement>('[data-run-step="local_step"]')?.textContent,
+    ).toBe("Выполнить");
+    expect(overview?.querySelectorAll("[data-run-step]")).toHaveLength(3);
+
+    const journalPanel = Array.from(overview?.querySelectorAll(".panel") ?? []).find(
+      (panel) => panel.querySelector("h3")?.textContent === "Журнал",
+    );
+    expect(journalPanel?.textContent).toContain("Журнал");
+    expect(journalPanel?.textContent).toContain("llm_step · rejected");
+    expect(journalPanel?.textContent).toContain("Плохой кадр: проверка не прошла");
+    expect(journalPanel?.textContent).toContain("local_step · done");
+    expect(journalPanel?.textContent).toContain("local_step · ok");
+    expect(journalPanel?.querySelectorAll("input, select, textarea")).toHaveLength(0);
+
+    elements.tabButtons[2]?.click();
+    const pipeline = elements.panes.pipeline;
+    expect(pipeline?.textContent).toContain("Проверки");
+    const checks = Array.from(pipeline?.querySelectorAll(".stage") ?? []);
+    expect(checks).toHaveLength(2);
+    expect(checks[0]?.querySelector("h3")?.textContent).toBe("Видео");
+    expect(
+      Array.from(checks[0]?.querySelectorAll(".stage-head .badge") ?? []).map((n) => n.textContent),
+    ).toEqual(["final", "deterministic"]);
+    expect(checks[0]?.textContent).toContain(
+      "параметры: width=1080, height=1920, expect_audio=true",
+    );
+    expect(checks[0]?.textContent).toContain("размер ≥ 10 KiB");
+    expect(checks[1]?.querySelector("h3")?.textContent).toBe("Судья текста");
+    expect(
+      Array.from(checks[1]?.querySelectorAll(".stage-head .badge") ?? []).map((n) => n.textContent),
+    ).toEqual(["text", "llm", "выключена"]);
+    for (const expected of [
+      "Оценивает хук и панч",
+      "параметры: attempts=2",
+      "пороги: hook ≥ 0.7",
+      "минимумы: hook ≥ 6",
+      "проходной балл ≥ 80",
+      "критерии: hook, punch",
+      "артефакт: video/mp4",
+      "модель: judge-model",
+      "reasoning: low",
+      "кадры: 12",
+      "попытки: 2",
+      "таймаут: 30",
+      "критерии: hook, punch",
+    ]) {
+      expect(checks[1]?.textContent).toContain(expected);
+    }
+    expect(pipeline?.querySelectorAll("input, select, textarea")).toHaveLength(0);
+  });
+
+  it("renders step-declared check parameters and refusal reasons without top-level checks", () => {
+    const { view, elements } = setup();
+    view.open(
+      detail({
+        recipe: recipePayload({
+          checks: [
+            recipeCheck({
+              id: "image_check",
+              name: "image_check",
+              params: { width: 1080, height: 1080, formats: ["png", "jpeg"], min_bytes: 1000 },
+              rules: [
+                "формат изображения не входит в png, jpeg",
+                "файл меньше 1000 байт",
+                "ширина изображения не совпадает с 1080",
+                "высота изображения не совпадает с 1080",
+              ],
+            }),
+          ],
+        }),
+      }),
+      prompts(),
+    );
+    elements.tabButtons[2]?.click();
+    const pipeline = elements.panes.pipeline;
+    expect(pipeline?.textContent).toContain("Проверки");
+    expect(pipeline?.textContent).toContain("image_check");
+    expect(pipeline?.textContent).toContain(
+      "параметры: width=1080, height=1080, formats=png, jpeg, min_bytes=1000",
+    );
+    expect(pipeline?.textContent).toContain("ширина изображения не совпадает с 1080");
+    expect(pipeline?.textContent).toContain("высота изображения не совпадает с 1080");
+    expect(pipeline?.textContent).toContain("формат изображения не входит в png, jpeg");
+    expect(pipeline?.textContent).not.toContain("Проверок нет");
+  });
+
+  it("keeps legacy detail free of recipe sections and shows recipe empty states", () => {
+    const { view, elements, toast } = setup();
+    view.open(detail(), prompts());
+    expect(elements.panes.overview?.textContent).not.toContain("Рецепт");
+    expect(elements.panes.overview?.textContent).not.toContain("Журнал");
+    expect(elements.panes.overview?.querySelector("[data-run-step]")).toBeNull();
+    elements.tabButtons[2]?.click();
+    expect(elements.panes.pipeline?.textContent).not.toContain("Проверки");
+    expect(elements.panes.pipeline?.querySelectorAll(".panel")).toHaveLength(0);
+
+    view.open(detail({ recipe: recipePayload({ variants: [], checks: [] }) }), prompts(), {
+      items: { profileId: "profile_1", items: [] },
+      journal: { profileId: "profile_1", entries: [] },
+    });
+    expect(elements.panes.overview?.textContent).toContain("Вариантов нет");
+    expect(elements.panes.overview?.textContent).toContain("Журнал пуст");
+    expect(elements.panes.overview?.querySelector("[data-run-step]")).toBeNull();
+    elements.tabButtons[2]?.click();
+    expect(elements.panes.pipeline?.textContent).toContain("Проверок нет");
+
+    view.open(detail({ recipe: recipePayload() }), prompts(), {
+      items: null,
+      journal: null,
+      itemsError: "нет сети",
+      journalError: "нет сети",
+    });
+    expect(elements.panes.overview?.textContent).toContain("Журнал недоступен: нет сети");
+    expect(toast.show).not.toHaveBeenCalled();
+  });
+
+  it("shows manual run results for 202, 503, 422 and network failures without local mutations", async () => {
+    const { view, elements } = setup();
+    const profile = detail({
+      recipe: recipePayload({
+        variants: [
+          {
+            id: "main",
+            type: "video",
+            steps: [{ id: "llm_step", cube: "llm", workType: "llm" }],
+          },
+        ],
+        checks: [],
+      }),
+    });
+    const snapshot = JSON.stringify(profile);
+    const onRunStep = vi.fn<(stepId: string) => Promise<StepRunResult>>();
+    view.open(profile, prompts(), { onRunStep });
+    const panel = elements.panes.overview;
+    const button = panel?.querySelector<HTMLButtonElement>('[data-run-step="llm_step"]');
+    const result = panel?.querySelector<HTMLElement>('[data-run-result="llm_step"]');
+    expect(button).not.toBeNull();
+    expect(result).not.toBeNull();
+
+    onRunStep.mockResolvedValueOnce({
+      profileId: "profile_1",
+      step: "llm_step",
+      status: "started",
+      flowRunId: "flow-run-1",
+    });
+    button?.click();
+    expect(result?.textContent).toBe("Запуск…");
+    await flush();
+    expect(result?.textContent).toBe("Запущено · flow-run-1");
+
+    onRunStep.mockResolvedValueOnce({
+      profileId: "profile_1",
+      step: "llm_step",
+      status: "started",
+      flowRunId: null,
+    });
+    button?.click();
+    await flush();
+    expect(result?.textContent).toBe("Запущено");
+
+    onRunStep.mockRejectedValueOnce(
+      new ApiError("step run unavailable", 503, "step run unavailable"),
+    );
+    button?.click();
+    await flush();
+    expect(result?.textContent).toBe("Ошибка старта: step run unavailable");
+
+    onRunStep.mockRejectedValueOnce(new ApiError(MESSAGES.disabled, 503, ""));
+    button?.click();
+    await flush();
+    expect(result?.textContent).toBe(`Ошибка старта: ${MESSAGES.disabled}`);
+
+    onRunStep.mockRejectedValueOnce(
+      new ApiError("legacy step is not runnable", 422, "legacy step is not runnable"),
+    );
+    button?.click();
+    await flush();
+    expect(result?.textContent).toBe("legacy step is not runnable");
+
+    onRunStep.mockRejectedValueOnce(new ApiError(MESSAGES.offline, 0));
+    button?.click();
+    await flush();
+    expect(result?.textContent).toBe(MESSAGES.offline);
+
+    expect(onRunStep).toHaveBeenCalledTimes(6);
+    expect(onRunStep.mock.calls.every(([stepId]) => stepId === "llm_step")).toBe(true);
+    expect(JSON.stringify(profile)).toBe(snapshot);
+    expect(panel?.querySelectorAll("input, select, textarea")).toHaveLength(0);
+  });
+
+  it("treats repeated manual runs as independent requests", async () => {
+    const { view, elements } = setup();
+    let resolveFirst = (_value: StepRunResult): void => {};
+    let resolveSecond = (_value: StepRunResult): void => {};
+    const first = new Promise<StepRunResult>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const second = new Promise<StepRunResult>((resolve) => {
+      resolveSecond = resolve;
+    });
+    const onRunStep = vi
+      .fn<(stepId: string) => Promise<StepRunResult>>()
+      .mockReturnValueOnce(first)
+      .mockReturnValueOnce(second);
+    view.open(
+      detail({
+        recipe: recipePayload({
+          variants: [
+            {
+              id: "main",
+              type: "video",
+              steps: [{ id: "llm_step", cube: "llm", workType: "llm" }],
+            },
+          ],
+          checks: [],
+        }),
+      }),
+      prompts(),
+      { onRunStep },
+    );
+    const button = elements.panes.overview?.querySelector<HTMLButtonElement>(
+      '[data-run-step="llm_step"]',
+    );
+    const result = elements.panes.overview?.querySelector<HTMLElement>(
+      '[data-run-result="llm_step"]',
+    );
+
+    button?.click();
+    button?.click();
+    expect(onRunStep).toHaveBeenCalledTimes(2);
+    expect(result?.textContent).toBe("Запуск…");
+
+    resolveSecond({ profileId: "profile_1", step: "llm_step", status: "started", flowRunId: "b" });
+    await flush();
+    expect(result?.textContent).toBe("Запущено · b");
+    resolveFirst({ profileId: "profile_1", step: "llm_step", status: "started", flowRunId: "a" });
+    await flush();
+    expect(result?.textContent).toBe("Запущено · a");
+  });
+
+  it("renders large prompt card sets without pagination", () => {
+    const { view, elements } = setup();
+    const cards = Array.from({ length: 30 }, (_, index) => ({
+      id: `card_${index + 1}`,
+      title: `Карточка ${index + 1}`,
+      description: `Описание ${index + 1}`,
+      body: `Текст ${index + 1}`,
+    }));
+    view.open(
+      detail(),
+      prompts({
+        roleOrder: ["text"],
+        roles: {
+          text: {
+            role: "text",
+            count: 30,
+            rotation: "round_robin",
+            next: "card_1",
+            message: null,
+            label: "Текст (30)",
+            note: "ротация по кругу",
+            readonly: true,
+            zero: false,
+            cards,
+            emptyCard: null,
+          },
+        },
+      }),
+    );
+    elements.tabButtons[1]?.click();
+    expect(elements.panes.prompts?.querySelectorAll(".prompt-item")).toHaveLength(30);
+    expect(elements.panes.prompts?.textContent).not.toContain("пагинац");
+    elements.panes.prompts
+      ?.querySelector<HTMLButtonElement>(".prompt-item[data-prompt='29']")
+      ?.click();
+    expect(elements.panes.prompts?.querySelector(".mini-label")?.textContent).toBe(
+      "Текст · карточка 30 из 30",
+    );
+    expect(elements.panes.prompts?.querySelector(".prompt-text")?.textContent).toBe("Текст 30");
   });
 
   it("keeps missing panes harmless", () => {

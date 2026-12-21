@@ -51,6 +51,16 @@ describe("http helpers", () => {
 
     vi.stubGlobal(
       "fetch",
+      vi.fn().mockResolvedValue(response({ detail: "step run unavailable" }, 503)),
+    );
+    await expect(requestJson("/api")).rejects.toMatchObject({
+      status: 503,
+      detail: "step run unavailable",
+      message: MESSAGES.disabled,
+    });
+
+    vi.stubGlobal(
+      "fetch",
       vi.fn().mockResolvedValue(response({ detail: "archive not found" }, 404)),
     );
     await expect(requestJson("/api")).rejects.toMatchObject({

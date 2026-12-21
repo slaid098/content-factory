@@ -988,6 +988,145 @@ export function profileDetailPayload(id: string): Record<string, unknown> | null
   };
 }
 
+export function recipeDetailPayload(id: string): Record<string, unknown> | null {
+  const profile = profileByAnyId(id);
+  if (profile === null) {
+    return null;
+  }
+  return {
+    ...summaryPayload(profile),
+    production: [],
+    stages: [],
+    recipe: {
+      variants: [
+        {
+          id: "main",
+          type: "video",
+          steps: [
+            { id: "llm_step", cube: "llm", work_type: "llm" },
+            { id: "local_step", cube: "prompts", work_type: "local" },
+          ],
+        },
+        {
+          id: "photo",
+          type: "photo",
+          steps: [{ id: "gen_step", cube: "comfy", work_type: "generate" }],
+        },
+      ],
+      checks: [
+        {
+          id: "check_video",
+          name: "Видео",
+          kind: "deterministic",
+          stage: "final",
+          enabled: true,
+          description: "Проверка финального файла",
+          params: { width: 1080, height: 1920, expect_audio: true },
+          thresholds: {},
+          floors: {},
+          pass_score: null,
+          artifact: null,
+          model: null,
+          reasoning_effort: null,
+          frames: null,
+          attempts: null,
+          timeout_seconds: null,
+          criteria: [],
+          rules: ["размер ≥ 10 KiB", "видео/аудио"],
+        },
+        {
+          id: "judge",
+          name: "Судья текста",
+          kind: "llm",
+          stage: "text",
+          enabled: true,
+          description: "Оценивает хук и панч",
+          params: { attempts: 2 },
+          thresholds: { hook: 0.7 },
+          floors: { hook: 6 },
+          pass_score: 80,
+          artifact: null,
+          model: "judge-model",
+          reasoning_effort: "low",
+          frames: null,
+          attempts: 2,
+          timeout_seconds: 30,
+          criteria: ["hook", "punch"],
+          rules: ["критерии: hook, punch", "проходной балл ≥ 80"],
+        },
+      ],
+    },
+  };
+}
+
+export function productionItemsPayload(id = "profile_1"): Record<string, unknown> {
+  return {
+    profile_id: id,
+    items: [
+      {
+        profile_id: id,
+        variant_id: "main",
+        item_key: "second",
+        step_id: "llm_step",
+        status: "rejected",
+        outputs: {},
+        reason: "Плохой кадр: проверка не прошла",
+        error: null,
+        created_at: "2026-12-15T19:30:05Z",
+        updated_at: "2026-12-15T19:32:00Z",
+      },
+      {
+        profile_id: id,
+        variant_id: "main",
+        item_key: "first",
+        step_id: "local_step",
+        status: "done",
+        outputs: { clip: { path: "001.mp4", meta: { tags: ["готово"] } }, score: 0.9 },
+        reason: null,
+        error: null,
+        created_at: "2026-12-15T19:30:00Z",
+        updated_at: "2026-12-15T19:31:00Z",
+      },
+    ],
+  };
+}
+
+export function productionJournalPayload(id = "profile_1"): Record<string, unknown> {
+  return {
+    profile_id: id,
+    entries: [
+      {
+        event_id: "evt-2",
+        profile_id: id,
+        variant_id: "main",
+        item_key: "second",
+        step_id: "llm_step",
+        event: "rejected",
+        reason: "Плохой кадр: проверка не прошла",
+        created_at: "2026-12-15T19:32:00Z",
+      },
+      {
+        event_id: "evt-1",
+        profile_id: id,
+        variant_id: "main",
+        item_key: "first",
+        step_id: "local_step",
+        event: "ok",
+        reason: null,
+        created_at: "2026-12-15T19:31:00Z",
+      },
+    ],
+  };
+}
+
+export function emptyProductionItemsPayload(id = "profile_1"): Record<string, unknown> {
+  return { profile_id: id, items: [] };
+}
+
+export function emptyProductionJournalPayload(id = "profile_1"): Record<string, unknown> {
+  return { profile_id: id, entries: [] };
+}
+
 function stripNumber(title: string): string {
   return title.replace(/^\d{2} · /, "");
 }

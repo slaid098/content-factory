@@ -128,6 +128,7 @@ class DeviceGateMiddleware(BaseHTTPMiddleware):
             return _unavailable(request)
         if device is None:
             return _deny(request)
+        request.state.device_trusted = True
         return await call_next(request)
 
     async def _delivery(

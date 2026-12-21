@@ -92,8 +92,88 @@ export interface PipelineStage {
   checks: PipelineStageCheck[];
 }
 
+export interface RecipeStep {
+  id: string;
+  cube: string;
+  workType: string;
+}
+
+export interface RecipeVariant {
+  id: string;
+  type: string;
+  steps: RecipeStep[];
+}
+
+export interface RecipeCheck {
+  id: string;
+  name: string;
+  kind: string;
+  stage: string;
+  enabled: boolean;
+  description: string | null;
+  params: Record<string, unknown>;
+  thresholds: Record<string, number>;
+  floors: Record<string, number>;
+  passScore: number | null;
+  artifact: string | null;
+  model: string | null;
+  reasoningEffort: string | null;
+  frames: number | null;
+  attempts: number | null;
+  timeoutSeconds: number | null;
+  criteria: string[];
+  rules: string[];
+}
+
+export interface ProfileRecipe {
+  variants: RecipeVariant[];
+  checks: RecipeCheck[];
+}
+
 export interface ProfileDetail extends ProfileSummary {
   stages: PipelineStage[];
+  recipe: ProfileRecipe | null;
+}
+
+export interface ProductionItem {
+  profileId: string;
+  variantId: string;
+  itemKey: string;
+  stepId: string;
+  status: string;
+  outputs: Record<string, unknown>;
+  reason: string | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProductionItemsPayload {
+  profileId: string;
+  items: ProductionItem[];
+}
+
+export interface ProductionJournalEntry {
+  eventId: string;
+  profileId: string;
+  variantId: string;
+  itemKey: string;
+  stepId: string;
+  event: string;
+  reason: string | null;
+  createdAt: string;
+}
+
+export interface ProductionJournalPayload {
+  profileId: string;
+  entries: ProductionJournalEntry[];
+}
+
+export interface StepRunResult {
+  profileId: string;
+  step: string;
+  status: string;
+  flowRunId: string | null;
 }
 
 export interface PromptLibraryCard {
@@ -207,6 +287,44 @@ export function profilePromptsUrl(id: string): string {
   return `${profileUrl(id)}/prompts`;
 }
 
+/** Pick the ``category/name`` identifier accepted by production routes. */
+export function profileRouteId(profile: {
+  id: string;
+  legacyId: string;
+  category: string;
+  name: string;
+}): string {
+  if (profile.category !== "" && profile.name !== "") {
+    return `${profile.category}/${profile.name}`;
+  }
+  if (profile.legacyId !== "") {
+    return profile.legacyId;
+  }
+  return profile.id;
+}
+
+/** Encode a canonical or legacy profile id as production API path segments. */
+function productionProfileUrl(id: string): string {
+  const parts = id.split("/").map((part) => encodeURIComponent(part));
+  return `/api/v1/production/profiles/${parts.join("/")}`;
+}
+
+/** URL of the read-only item queue of one profile. */
+export function profileItemsUrl(id: string): string {
+  return `${productionProfileUrl(id)}/items`;
+}
+
+/** URL of the read-only journal of one profile. */
+export function profileJournalUrl(id: string): string {
+  return `${productionProfileUrl(id)}/journal`;
+}
+
+/** URL of the manual run endpoint of one recipe step. */
+export function stepRunUrl(profileId: string, stepId: string): string {
+  const parts = profileId.split("/").map((part) => encodeURIComponent(part));
+  return `/api/v1/production/steps/${parts.join("/")}/${encodeURIComponent(stepId)}/run`;
+}
+
 /** Fetch the flat profile list with additive card summaries and filter catalog. */
 export async function fetchProfiles(filters: ProfileFilters = {}): Promise<ProfilesPayload> {
   const params = new URLSearchParams();
@@ -254,7 +372,48 @@ export async function fetchProfileDetail(id: string): Promise<ProfileDetail> {
   if (summary.id === "") {
     throw new ApiError(MESSAGES.badResponse, 0);
   }
-  return { ...summary, stages: listOf(body.stages).map((item) => parseStage(objectOf(item))) };
+  return {
+    ...summary,
+    stages: listOf(body.stages).map((item) => parseStage(objectOf(item))),
+    recipe: parseRecipe(body.recipe),
+  };
+}
+
+/** Fetch the newest item queue rows of one profile. */
+export async function fetchProfileItems(
+  id: string,
+  limit?: number,
+): Promise<ProductionItemsPayload> {
+  const query = limit === undefined ? "" : `?limit=${encodeURIComponent(String(limit))}`;
+  const body = objectOf(await requestJson(`${profileItemsUrl(id)}${query}`));
+  return {
+    profileId: textValue(body.profile_id),
+    items: listOf(body.items).map((item) => parseProductionItem(objectOf(item))),
+  };
+}
+
+/** Fetch the newest journal events of one profile. */
+export async function fetchProfileJournal(
+  id: string,
+  limit?: number,
+): Promise<ProductionJournalPayload> {
+  const query = limit === undefined ? "" : `?limit=${encodeURIComponent(String(limit))}`;
+  const body = objectOf(await requestJson(`${profileJournalUrl(id)}${query}`));
+  return {
+    profileId: textValue(body.profile_id),
+    entries: listOf(body.entries).map((item) => parseJournalEntry(objectOf(item))),
+  };
+}
+
+/** Ask the server to start one manual run of a recipe step. */
+export async function runProfileStep(profileId: string, stepId: string): Promise<StepRunResult> {
+  const body = objectOf(await requestJson(stepRunUrl(profileId, stepId), { method: "POST" }));
+  return {
+    profileId: textValue(body.profile_id) || profileId,
+    step: textValue(body.step) || stepId,
+    status: textValue(body.status) || "started",
+    flowRunId: textValue(body.flow_run_id) || null,
+  };
 }
 
 /** Fetch the read-only prompt library of one profile. */
@@ -458,6 +617,99 @@ function parseStage(body: JsonObject): PipelineStage {
           .filter((rule) => rule !== ""),
       };
     }),
+  };
+}
+
+function parseRecipe(value: unknown): ProfileRecipe | null {
+  if (value === null || value === undefined || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  const body = objectOf(value);
+  return {
+    variants: listOf(body.variants).map((item) => parseRecipeVariant(objectOf(item))),
+    checks: listOf(body.checks).map((item) => parseRecipeCheck(objectOf(item))),
+  };
+}
+
+function parseRecipeVariant(body: JsonObject): RecipeVariant {
+  return {
+    id: textValue(body.id),
+    type: textValue(body.type),
+    steps: listOf(body.steps).map((item) => {
+      const step = objectOf(item);
+      return {
+        id: textValue(step.id),
+        cube: textValue(step.cube),
+        workType: textValue(step.work_type),
+      };
+    }),
+  };
+}
+
+function parseNumberRecord(value: unknown): Record<string, number> {
+  const result: Record<string, number> = {};
+  for (const [key, item] of Object.entries(objectOf(value))) {
+    const parsed = numberValue(item);
+    if (parsed !== null) {
+      result[key] = parsed;
+    }
+  }
+  return result;
+}
+
+function parseRecipeCheck(body: JsonObject): RecipeCheck {
+  const id = textValue(body.id);
+  return {
+    id,
+    name: textValue(body.name) || id,
+    kind: textValue(body.kind),
+    stage: textValue(body.stage),
+    enabled: body.enabled !== false,
+    description: textValue(body.description) || null,
+    params: objectOf(body.params),
+    thresholds: parseNumberRecord(body.thresholds),
+    floors: parseNumberRecord(body.floors),
+    passScore: numberValue(body.pass_score),
+    artifact: textValue(body.artifact) || null,
+    model: textValue(body.model) || null,
+    reasoningEffort: textValue(body.reasoning_effort) || null,
+    frames: numberValue(body.frames),
+    attempts: numberValue(body.attempts),
+    timeoutSeconds: numberValue(body.timeout_seconds),
+    criteria: listOf(body.criteria)
+      .map((item) => textValue(item))
+      .filter((item) => item !== ""),
+    rules: listOf(body.rules)
+      .map((item) => textValue(item))
+      .filter((item) => item !== ""),
+  };
+}
+
+function parseProductionItem(body: JsonObject): ProductionItem {
+  return {
+    profileId: textValue(body.profile_id),
+    variantId: textValue(body.variant_id),
+    itemKey: textValue(body.item_key),
+    stepId: textValue(body.step_id),
+    status: textValue(body.status),
+    outputs: objectOf(body.outputs),
+    reason: textValue(body.reason) || null,
+    error: textValue(body.error) || null,
+    createdAt: textValue(body.created_at),
+    updatedAt: textValue(body.updated_at),
+  };
+}
+
+function parseJournalEntry(body: JsonObject): ProductionJournalEntry {
+  return {
+    eventId: textValue(body.event_id),
+    profileId: textValue(body.profile_id),
+    variantId: textValue(body.variant_id),
+    itemKey: textValue(body.item_key),
+    stepId: textValue(body.step_id),
+    event: textValue(body.event),
+    reason: textValue(body.reason) || null,
+    createdAt: textValue(body.created_at),
   };
 }
 

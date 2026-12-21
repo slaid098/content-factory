@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import stat
@@ -20,6 +21,7 @@ from tests.unit.common.profile_helpers import (
     add_profile,
     add_profile_photo,
     add_profile_video,
+    add_recipe_profile,
     make_programmatic_profile,
     make_uniq_profile,
     set_profile_step,
@@ -35,6 +37,7 @@ from tests.unit.common.profile_text_helpers import (
 from tests.unit.generator.helpers import make_profile
 
 from content_factory.api.app import create_app
+from content_factory.config.settings import get_settings as config_settings
 from content_factory.constants import (
     CONFIG_DIR,
     DB_DIR,
@@ -1185,6 +1188,7 @@ def test_get_detail_returns_outputs_recipe_and_safe_settings(data_dir: Path) -> 
             "checks": [{"name": "clef", "stage": "source"}],
         },
     ]
+    assert body["recipe"] is None
     settings = body["settings"]
     assert settings["video"] == {
         "width": 544,
@@ -1235,6 +1239,331 @@ def test_get_detail_uses_the_registry_recipe_of_a_posts_profile(
 
     assert body["outputs"] == ["photo"]
     assert [step["producer"] for step in body["production"]] == ["card"]
+    assert body["recipe"] is None
+
+
+def test_get_detail_exposes_read_only_recipe_variants_and_checks(data_dir: Path) -> None:
+    add_recipe_profile(
+        data_dir,
+        variants={
+            "main": {
+                "type": "video",
+                "steps": [
+                    {"id": "llm_step", "cube": "llm"},
+                    {"id": "local_step", "cube": "prompts"},
+                ],
+            },
+            "photo": {
+                "type": "photo",
+                "steps": [
+                    {"id": "gen_step", "cube": "comfy"},
+                    {"id": "llm_step", "cube": "llm"},
+                ],
+            },
+        },
+        checks=[
+            {
+                "id": "check_video",
+                "kind": "deterministic",
+                "stage": "final",
+                "name": "Видео",
+                "description": "Проверка финального файла",
+                "params": {"width": 1080, "height": 1920, "expect_audio": True},
+            },
+            {
+                "id": "judge",
+                "kind": "llm",
+                "stage": "text",
+                "name": "Судья текста",
+                "description": "Оценивает хук и панч",
+                "criteria": ["hook", "punch"],
+                "thresholds": {"hook": 0.7},
+                "floors": {"hook": 6},
+                "pass_score": 80,
+                "prompt": "СЕКРЕТНЫЙ ПРОМПТ НЕ ДОЛЖЕН УТЕЧЬ",
+                "rubric": "СЕКРЕТНАЯ РУБРИКА",
+                "questions": {"hook": "ТЕКСТ ВОПРОСА"},
+                "params": {
+                    "attempts": 2,
+                    "prompt": "ПАРАМ ПРОМПТ",
+                    "system_prompt": "СИСТЕМНЫЙ ПРОМПТ",
+                    "rules": "СЕКРЕТНЫЕ ПРАВИЛА",
+                    "template": "ШАБЛОН ПРОМПТА",
+                    "nested": {"prompt": "ВЛОЖЕННЫЙ ПРОМПТ"},
+                    "free_text": "СВОБОДНЫЙ ТЕКСТ",
+                },
+            },
+        ],
+    )
+
+    response = _get(_client(), f"{_PREFIX}/dating/profile_1")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["production"] == []
+    recipe = body["recipe"]
+    assert recipe["variants"] == [
+        {
+            "id": "main",
+            "type": "video",
+            "steps": [
+                {"id": "llm_step", "cube": "llm", "work_type": "llm"},
+                {"id": "local_step", "cube": "prompts", "work_type": "local"},
+            ],
+        },
+        {
+            "id": "photo",
+            "type": "photo",
+            "steps": [
+                {"id": "gen_step", "cube": "comfy", "work_type": "generate"},
+                {"id": "llm_step", "cube": "llm", "work_type": "llm"},
+            ],
+        },
+    ]
+    checks = {check["id"]: check for check in recipe["checks"]}
+    assert list(checks) == ["check_video", "judge"]
+    video = checks["check_video"]
+    assert video["name"] == "Видео"
+    assert video["kind"] == "deterministic"
+    assert video["stage"] == "final"
+    assert video["enabled"] is True
+    assert video["description"] == "Проверка финального файла"
+    assert video["params"] == {"width": 1080, "height": 1920, "expect_audio": True}
+    assert video["rules"]
+    judge = checks["judge"]
+    assert judge["params"] == {"attempts": 2}
+    assert judge["thresholds"] == {"hook": 0.7}
+    assert judge["floors"] == {"hook": 6}
+    assert judge["pass_score"] == 80
+    assert judge["criteria"] == ["hook", "punch"]
+    assert any("критерии: hook, punch" in rule for rule in judge["rules"])
+    assert any("проходной балл ≥ 80" in rule for rule in judge["rules"])
+    dumped = json.dumps(recipe, ensure_ascii=False)
+    assert "СЕКРЕТНЫЙ ПРОМПТ" not in dumped
+    assert "СЕКРЕТНАЯ РУБРИКА" not in dumped
+    assert "ТЕКСТ ВОПРОСА" not in dumped
+    assert "ПАРАМ ПРОМПТ" not in dumped
+    assert "СИСТЕМНЫЙ ПРОМПТ" not in dumped
+    assert "СЕКРЕТНЫЕ ПРАВИЛА" not in dumped
+    assert "ШАБЛОН ПРОМПТА" not in dumped
+    assert "ВЛОЖЕННЫЙ ПРОМПТ" not in dumped
+    assert "СВОБОДНЫЙ ТЕКСТ" not in dumped
+    assert str(data_dir) not in response.text
+    assert _TOKEN not in response.text
+
+
+def test_get_detail_recipe_reads_checks_from_recipe_steps(data_dir: Path) -> None:
+    add_recipe_profile(
+        data_dir,
+        variants={
+            "main": {
+                "type": "video",
+                "steps": [
+                    {"id": "llm_step", "cube": "llm"},
+                    {
+                        "id": "image_check",
+                        "cube": "check",
+                        "config": {
+                            "kind": "image",
+                            "image": {
+                                "width": 1080,
+                                "height": 1080,
+                                "formats": ["png", "jpeg"],
+                                "min_bytes": 1000,
+                            },
+                        },
+                    },
+                    {
+                        "id": "judge_step",
+                        "cube": "llm",
+                        "config": {
+                            "role": "judge",
+                            "model": "judge-model",
+                            "prompt": "СЕКРЕТ ПРОМПТА ШАГА",
+                            "verdict": {
+                                "scores": {"hook": {"max": 10, "floor": 6}},
+                                "pass_score": 8,
+                            },
+                        },
+                    },
+                ],
+            }
+        },
+    )
+
+    response = _get(_client(), f"{_PREFIX}/dating/profile_1")
+
+    assert response.status_code == 200
+    checks = {check["id"]: check for check in response.json()["recipe"]["checks"]}
+    assert list(checks) == ["image_check", "judge_step"]
+    image = checks["image_check"]
+    assert image["name"] == "image_check"
+    assert image["kind"] == "deterministic"
+    assert image["stage"] == "final"
+    assert image["params"] == {
+        "width": 1080,
+        "height": 1080,
+        "formats": ["png", "jpeg"],
+        "min_bytes": 1000,
+    }
+    assert any("ширина изображения не совпадает с 1080" in rule for rule in image["rules"])
+    assert any("высота изображения не совпадает с 1080" in rule for rule in image["rules"])
+    assert any("формат изображения не входит в png, jpeg" in rule for rule in image["rules"])
+    assert any("файл меньше 1000 байт" in rule for rule in image["rules"])
+    judge = checks["judge_step"]
+    assert judge["kind"] == "llm"
+    assert judge["model"] == "judge-model"
+    assert judge["params"]["hook_max"] == 10
+    assert judge["thresholds"] == {}
+    assert judge["floors"] == {"hook": 6}
+    assert judge["pass_score"] == 8
+    assert any("шкала: hook 0..10" in rule for rule in judge["rules"])
+    assert any("минимумы: hook ≥ 6" in rule for rule in judge["rules"])
+    assert any("проходной балл ≥ 8" in rule for rule in judge["rules"])
+    assert not any("hook ≥ 10" in rule for rule in judge["rules"])
+    dumped = json.dumps(response.json()["recipe"], ensure_ascii=False)
+    assert "СЕКРЕТ ПРОМПТА ШАГА" not in dumped
+    assert "prompt" not in {key for check in checks.values() for key in check["params"]}
+
+
+def test_get_detail_recipe_marks_clef_step_as_clef(data_dir: Path) -> None:
+    add_recipe_profile(
+        data_dir,
+        variants={
+            "main": {
+                "type": "video",
+                "steps": [
+                    {
+                        "id": "clef_step",
+                        "cube": "clef",
+                        "config": {
+                            "model": "clef-model",
+                            "thresholds": {"hook": 0.7},
+                            "prompt": "СЕКРЕТ CLEF",
+                            "questions": {"hook": "СЕКРЕТНЫЙ ВОПРОС"},
+                        },
+                    }
+                ],
+            }
+        },
+    )
+
+    response = _get(_client(), f"{_PREFIX}/dating/profile_1")
+
+    assert response.status_code == 200
+    check = response.json()["recipe"]["checks"][0]
+    assert check["id"] == "clef_step"
+    assert check["kind"] == "clef"
+    assert check["model"] == "clef-model"
+    assert check["thresholds"] == {"hook": 0.7}
+    assert any("пороги: hook ≥ 0.7" in rule for rule in check["rules"])
+    dumped = json.dumps(response.json()["recipe"], ensure_ascii=False)
+    assert "СЕКРЕТ CLEF" not in dumped
+    assert "СЕКРЕТНЫЙ ВОПРОС" not in dumped
+
+
+def test_get_detail_recipe_without_checks_is_empty_and_recipe_without_legacy_keys(
+    data_dir: Path,
+) -> None:
+    add_recipe_profile(
+        data_dir,
+        variants={
+            "main": {
+                "type": "video",
+                "steps": [{"id": "only_step", "cube": "llm"}],
+            }
+        },
+    )
+
+    response = _get(_client(), f"{_PREFIX}/profile_1")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["production"] == []
+    assert body["recipe"] == {
+        "variants": [
+            {
+                "id": "main",
+                "type": "video",
+                "steps": [{"id": "only_step", "cube": "llm", "work_type": "llm"}],
+            }
+        ],
+        "checks": [],
+    }
+
+
+def test_get_detail_recipe_merges_stored_checks_without_prompt_texts(data_dir: Path) -> None:
+    add_recipe_profile(data_dir)
+    seed_check(
+        data_dir,
+        profile_db_id(data_dir, "dating/profile_1"),
+        check_id="judge_db",
+        kind="llm",
+        stage="text",
+        name="Судья БД",
+        prompt="СЕКРЕТ ИЗ БД",
+        rubric="РУБРИКА ИЗ БД",
+        criteria=("clarity",),
+        thresholds={"clarity": 0.8},
+        params={"attempts": 3},
+        pass_score=85,
+    )
+
+    response = _get(_client(), f"{_PREFIX}/dating/profile_1")
+
+    assert response.status_code == 200
+    recipe = response.json()["recipe"]
+    judge = next(check for check in recipe["checks"] if check["id"] == "judge_db")
+    assert judge["name"] == "Судья БД"
+    assert judge["params"] == {"attempts": 3}
+    assert judge["thresholds"] == {"clarity": 0.8}
+    assert judge["pass_score"] == 85
+    dumped = json.dumps(recipe, ensure_ascii=False)
+    assert "СЕКРЕТ ИЗ БД" not in dumped
+    assert "РУБРИКА ИЗ БД" not in dumped
+
+
+def test_get_broken_recipe_profile_returns_404_without_details(data_dir: Path) -> None:
+    directory = add_recipe_profile(data_dir)
+    (directory / "profile.yaml").write_text(
+        "profile_type: shorts\n"
+        "method: generation\n"
+        "pipeline: [generation, assembly]\n"
+        "language: ru\n"
+        "niche: dating\n"
+        "recipe:\n"
+        "  variants:\n"
+        "    main:\n"
+        "      type: video\n"
+        "      steps:\n"
+        "        - id: bad_step\n"
+        "          cube: missing_cube\n",
+        encoding="utf-8",
+    )
+
+    response = _get(_client(), f"{_PREFIX}/dating/profile_1")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "profile not found"}
+    assert str(data_dir) not in response.text
+    assert "missing_cube" not in response.text
+
+
+def test_get_recipe_detail_requires_token_and_configured_token(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_recipe_profile(data_dir)
+    client = _client()
+
+    unauthorized = _get(client, f"{_PREFIX}/dating/profile_1", token="wrong")
+    assert unauthorized.status_code == 401
+    assert unauthorized.headers["www-authenticate"] == "Bearer"
+
+    monkeypatch.delenv("CONTENT_FACTORY_DELIVERY_TOKEN")
+    config_settings.cache_clear()
+    disabled = _get(_client(), f"{_PREFIX}/dating/profile_1")
+    assert disabled.status_code == 503
 
 
 def test_prompts_are_stable_and_have_no_text_without_a_text_block(

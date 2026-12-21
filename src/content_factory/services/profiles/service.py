@@ -45,6 +45,7 @@ from content_factory.services.profiles.prompts import (
     write_prompt_template,
     write_text_prompt,
 )
+from content_factory.services.profiles.recipe import recipe_view
 from content_factory.services.profiles.refill import decide_refill
 from content_factory.services.profiles.registry import (
     get_profile,
@@ -259,6 +260,7 @@ def get_profile_detail(
         stages=stages,
         pipeline_stages=stages,
         production=_production(loaded),
+        recipe=recipe_view(info, loaded, data_dir=data_dir),
         settings=_settings(loaded, info),
     )
 

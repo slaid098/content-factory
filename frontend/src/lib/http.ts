@@ -91,7 +91,8 @@ async function statusError(response: Response): Promise<ApiError> {
     return new ApiError(MESSAGES.unauthorized, 401);
   }
   if (response.status === 503) {
-    return new ApiError(MESSAGES.disabled, 503);
+    const detail = await errorDetail(response);
+    return new ApiError(MESSAGES.disabled, 503, detail);
   }
   const detail = await errorDetail(response);
   if (response.status === 404) {
