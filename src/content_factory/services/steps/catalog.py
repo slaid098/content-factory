@@ -2,36 +2,22 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
 import yaml
 
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.cubes.contract import WorkType
-from content_factory.schemas.cubes.recipe import RecipeStep, RecipeVariant
+from content_factory.schemas.cubes.recipe import RecipeVariant
 from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.steps.catalog import (
+    RecipeStepBinding,
+    RecipeStepEntry,
+)
 from content_factory.schemas.steps.settings import require_step_id
-from content_factory.services.cubes.recipe import plan_variants, read_variants
+from content_factory.services.cubes import plan_variants, read_variants
 
 _PROFILE_FILENAME = "profile.yaml"
-
-
-@dataclass(frozen=True, slots=True)
-class RecipeStepEntry:
-    """One variant that declares a recipe step."""
-
-    variant: RecipeVariant
-    step: RecipeStep
-
-
-@dataclass(frozen=True, slots=True)
-class RecipeStepBinding:
-    """Recipe step id with every variant occurrence in declaration order."""
-
-    id: str
-    work_type: WorkType
-    entries: tuple[RecipeStepEntry, ...]
 
 
 def read_profile_data(profile: ProfileInfo) -> dict[str, Any]:
@@ -120,8 +106,6 @@ def find_binding(
 
 
 __all__ = [
-    "RecipeStepBinding",
-    "RecipeStepEntry",
     "bindings_for_variants",
     "find_binding",
     "profile_step_bindings",

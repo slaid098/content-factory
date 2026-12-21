@@ -12,7 +12,7 @@ from content_factory.db.connection import connect
 from content_factory.flows.schedule.flow import scheduled_run
 from content_factory.schemas.cubes.contract import WorkType
 from content_factory.services.cubes import default_registry
-from content_factory.services.steps.recipe_tick import run_recipe_tick
+from content_factory.services.steps import run_recipe_tick
 
 _FLOW = "local_tick"
 _WORK_TYPE = WorkType.LOCAL

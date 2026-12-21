@@ -9,7 +9,6 @@ step is paused and leaves the settings and guard state untouched.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -23,52 +22,24 @@ from content_factory.schemas.cubes.contract import CubeContext, WorkType
 from content_factory.schemas.cubes.runner import StepPassReport
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.steps.catalog import RecipeStepBinding
 from content_factory.schemas.steps.settings import (
     StepMode,
     StepSettings,
     TickOutcome,
     require_step_id,
 )
-from content_factory.services.cubes.registry import CubeRegistry, default_registry
-from content_factory.services.cubes.runner import run_step_pass
-from content_factory.services.profiles import list_profiles
-from content_factory.services.profiles.registry import is_safe_profile_id
-from content_factory.services.steps.catalog import RecipeStepBinding, profile_step_bindings
+from content_factory.schemas.steps.tick import (
+    RecipeStepTick,
+    RecipeTickReport,
+    combine_reports,
+)
+from content_factory.services.cubes import CubeRegistry, default_registry, run_step_pass
+from content_factory.services.profiles import is_safe_profile_id, list_profiles
+from content_factory.services.steps.catalog import profile_step_bindings
 from content_factory.services.steps.service import record_tick
 
 _EMPTY_REPORT = StepPassReport()
-
-
-@dataclass(frozen=True, slots=True)
-class RecipeStepTick:
-    """Outcome of one profile and recipe step inside a tick."""
-
-    profile_id: str
-    step: str
-    work_type: WorkType
-    outcome: TickOutcome
-    report: StepPassReport
-    scheduled: bool
-    reason: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class RecipeTickReport:
-    """Outcomes of every recipe step touched by one tick."""
-
-    results: tuple[RecipeStepTick, ...] = ()
-
-    @property
-    def totals(self) -> StepPassReport:
-        """Return the summed pass counters of every step."""
-        total = _EMPTY_REPORT
-        for item in self.results:
-            total = _combine(total, item.report)
-        return total
-
-    def code(self) -> str:
-        """Return the stable outcome code of the whole tick."""
-        return self.totals.code
 
 
 def run_recipe_tick(
@@ -101,56 +72,116 @@ def run_recipe_tick(
     """
     moment = now or datetime.now(UTC)
     cubes = registry if registry is not None else default_registry()
-    profiles = list_profiles(data_dir)
-    profiles = _filter_profiles(profiles, profile)
+    profiles = _filter_profiles(list_profiles(data_dir), profile)
     if profile is not None and not profiles:
         return RecipeTickReport()
     step_filter = _filter_step(step)
     if step is not None and step_filter is None:
         return RecipeTickReport()
-    results: list[RecipeStepTick] = []
-    step_matched = False
-    for item in profiles:
-        try:
-            bindings = profile_step_bindings(item, cubes=cubes)
-        except ProfileError as ex:
-            logger.bind(profile_id=item.id, error=ex, error_type=type(ex).__name__).warning(
-                "Профиль {} пропущен: {}", item.id, ex
-            )
-            continue
-        if not bindings:
-            continue
-        profile_matched = False
-        for binding in bindings:
-            if binding.work_type is not work_type:
-                continue
-            if step_filter is not None and binding.id != step_filter:
-                continue
-            profile_matched = True
-            step_matched = True
-            result = _tick_binding(
-                connection,
-                data_dir=data_dir,
-                profile=item,
-                binding=binding,
-                config=config,
-                scheduled=scheduled,
-                registry=cubes,
-                now=moment,
-            )
-            results.append(result)
-        if profile is not None and step_filter is not None and not profile_matched:
-            logger.bind(profile_id=item.id, step=step_filter, work_type=work_type.value).warning(
-                "Шаг {} не найден в рецепте профиля {} для тика {}",
-                step_filter,
-                item.id,
-                work_type.value,
-            )
+    results, step_matched = _tick_profiles(
+        connection,
+        data_dir=data_dir,
+        profiles=profiles,
+        work_type=work_type,
+        config=config,
+        scheduled=scheduled,
+        profile_filtered=profile is not None,
+        step_filter=step_filter,
+        cubes=cubes,
+        now=moment,
+    )
     if step_filter is not None and not step_matched:
         logger.bind(step=step_filter, work_type=work_type.value).warning(
             "Шаг {} не найден для тика {}", step_filter, work_type.value
         )
     return RecipeTickReport(results=tuple(results))
+
+
+def _tick_profiles(
+    connection: Connection,
+    *,
+    data_dir: Path,
+    profiles: tuple[ProfileInfo, ...],
+    work_type: WorkType,
+    config: GeneratorConfig,
+    scheduled: bool,
+    profile_filtered: bool,
+    step_filter: str | None,
+    cubes: CubeRegistry,
+    now: datetime,
+) -> tuple[list[RecipeStepTick], bool]:
+    """Tick every matching profile and return results plus step match flag."""
+    results: list[RecipeStepTick] = []
+    step_matched = False
+    for item in profiles:
+        found, matched = _tick_profile(
+            connection,
+            data_dir=data_dir,
+            profile=item,
+            work_type=work_type,
+            config=config,
+            scheduled=scheduled,
+            profile_filtered=profile_filtered,
+            step_filter=step_filter,
+            cubes=cubes,
+            now=now,
+        )
+        results.extend(found)
+        step_matched = step_matched or matched
+    return results, step_matched
+
+
+def _tick_profile(
+    connection: Connection,
+    *,
+    data_dir: Path,
+    profile: ProfileInfo,
+    work_type: WorkType,
+    config: GeneratorConfig,
+    scheduled: bool,
+    profile_filtered: bool,
+    step_filter: str | None,
+    cubes: CubeRegistry,
+    now: datetime,
+) -> tuple[list[RecipeStepTick], bool]:
+    """Tick matching steps of one profile and report whether any matched."""
+    try:
+        bindings = profile_step_bindings(profile, cubes=cubes)
+    except ProfileError as ex:
+        logger.bind(profile_id=profile.id, error=ex, error_type=type(ex).__name__).warning(
+            "Профиль {} пропущен: {}", profile.id, ex
+        )
+        return [], False
+    if not bindings:
+        return [], False
+    results: list[RecipeStepTick] = []
+    matched = False
+    for binding in bindings:
+        if binding.work_type is not work_type:
+            continue
+        if step_filter is not None and binding.id != step_filter:
+            continue
+        matched = True
+        results.append(
+            _tick_binding(
+                connection,
+                data_dir=data_dir,
+                profile=profile,
+                binding=binding,
+                config=config,
+                scheduled=scheduled,
+                registry=cubes,
+                now=now,
+            )
+        )
+    if profile_filtered and step_filter is not None and not matched:
+        logger.bind(profile_id=profile.id, step=step_filter, work_type=work_type.value).warning(
+            "Шаг {} не найден в рецепте профиля {} для тика {}",
+            step_filter,
+            profile.id,
+            work_type.value,
+        )
+    return results, matched
 
 
 def _filter_profiles(
@@ -207,43 +238,9 @@ def _tick_binding(
             binding.work_type,
         )
     except Exception as ex:  # a broken settings read must not stop other steps
-        failure_reason = f"не удалось прочитать настройки шага: {ex}"
-        logger.bind(
-            profile_id=profile.id,
-            step=binding.id,
-            error=ex,
-            error_type=type(ex).__name__,
-        ).error("Настройки шага {} профиля {} недоступны: {}", binding.id, profile.id, ex)
-        return RecipeStepTick(
-            profile_id=profile.id,
-            step=binding.id,
-            work_type=binding.work_type,
-            outcome=TickOutcome.FAILED,
-            report=_EMPTY_REPORT,
-            scheduled=scheduled,
-            reason=failure_reason,
-        )
+        return _settings_failure(profile, binding, scheduled, ex)
     if scheduled and settings.mode is not StepMode.AUTO:
-        _record_safe(connection, settings, TickOutcome.SKIPPED, now=now)
-        logger.bind(
-            profile_id=profile.id,
-            step=binding.id,
-            mode=settings.mode.value,
-        ).info(
-            "Тик шага {} профиля {} пропущен: режим {}",
-            binding.id,
-            profile.id,
-            settings.mode.value,
-        )
-        return RecipeStepTick(
-            profile_id=profile.id,
-            step=binding.id,
-            work_type=binding.work_type,
-            outcome=TickOutcome.SKIPPED,
-            report=_EMPTY_REPORT,
-            scheduled=True,
-            reason="режим manual",
-        )
+        return _skip_scheduled(connection, profile, binding, settings, now)
     report, pass_error = _run_binding_pass(
         connection,
         data_dir=data_dir,
@@ -277,6 +274,61 @@ def _tick_binding(
         report=report,
         scheduled=scheduled,
         reason=reason,
+    )
+
+
+def _settings_failure(
+    profile: ProfileInfo,
+    binding: RecipeStepBinding,
+    scheduled: bool,
+    error: Exception,
+) -> RecipeStepTick:
+    """Build the failed outcome of an unreadable step settings row."""
+    reason = f"не удалось прочитать настройки шага: {error}"
+    logger.bind(
+        profile_id=profile.id,
+        step=binding.id,
+        error=error,
+        error_type=type(error).__name__,
+    ).error("Настройки шага {} профиля {} недоступны: {}", binding.id, profile.id, error)
+    return RecipeStepTick(
+        profile_id=profile.id,
+        step=binding.id,
+        work_type=binding.work_type,
+        outcome=TickOutcome.FAILED,
+        report=_EMPTY_REPORT,
+        scheduled=scheduled,
+        reason=reason,
+    )
+
+
+def _skip_scheduled(
+    connection: Connection,
+    profile: ProfileInfo,
+    binding: RecipeStepBinding,
+    settings: StepSettings,
+    now: datetime,
+) -> RecipeStepTick:
+    """Record and return the skipped outcome of a manual step."""
+    _record_safe(connection, settings, TickOutcome.SKIPPED, now=now)
+    logger.bind(
+        profile_id=profile.id,
+        step=binding.id,
+        mode=settings.mode.value,
+    ).info(
+        "Тик шага {} профиля {} пропущен: режим {}",
+        binding.id,
+        profile.id,
+        settings.mode.value,
+    )
+    return RecipeStepTick(
+        profile_id=profile.id,
+        step=binding.id,
+        work_type=binding.work_type,
+        outcome=TickOutcome.SKIPPED,
+        report=_EMPTY_REPORT,
+        scheduled=True,
+        reason="режим manual",
     )
 
 
@@ -319,7 +371,7 @@ def _run_binding_pass(
                 error_type=type(ex).__name__,
             ).error("Проход шага {} профиля {} прерван: {}", binding.id, profile.id, ex)
             return total, f"проход шага прерван: {ex}"
-        total = _combine(total, report)
+        total = combine_reports(total, report)
         remaining -= report.claimed
     return total, None
 
@@ -451,20 +503,4 @@ def _cube_context(data_dir: Path, profile: ProfileInfo) -> CubeContext:
     return CubeContext(data_dir=data_dir, work_dir=work_dir)
 
 
-def _combine(first: StepPassReport, second: StepPassReport) -> StepPassReport:
-    """Sum counters of two passes over the same step."""
-    return StepPassReport(
-        claimed=first.claimed + second.claimed,
-        ok=first.ok + second.ok,
-        rejected=first.rejected + second.rejected,
-        retry=first.retry + second.retry,
-        failed=first.failed + second.failed,
-        released=first.released + second.released,
-    )
-
-
-__all__ = [
-    "RecipeStepTick",
-    "RecipeTickReport",
-    "run_recipe_tick",
-]
+__all__ = ["run_recipe_tick"]

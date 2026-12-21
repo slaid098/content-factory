@@ -16,14 +16,15 @@ from content_factory.api.v1.routes.content import (
 from content_factory.config.runtime import load_runtime_config
 from content_factory.config.settings import Settings
 from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME
-from content_factory.db.errors import DatabaseError
 from content_factory.exceptions.errors import (
     ConfigError,
+    DatabaseError,
     ProfileStorageError,
     ProfileValidationError,
     StepRunError,
 )
 from content_factory.exceptions.generator import ProfileError
+from content_factory.flows.step_run.flow import start_tick_deployment
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.steps.api import (
     StepModeRequest,
@@ -416,7 +417,12 @@ def post_step_run(
     profile_id = _profile_id(category, name)
     step_id = _step(step)
     try:
-        return run_step(settings.data_dir, profile_id, step_id)
+        return run_step(
+            settings.data_dir,
+            profile_id,
+            step_id,
+            starter=start_tick_deployment,
+        )
     except StepRunError as ex:
         logger.bind(
             profile_id=profile_id,

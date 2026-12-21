@@ -10,7 +10,7 @@ adapters over the step settings and state.
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -28,6 +28,7 @@ from content_factory.schemas.cubes.contract import WorkType
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.profiles.registry import ProfileInfo
 from content_factory.schemas.steps.api import StepView
+from content_factory.schemas.steps.catalog import StepTarget
 from content_factory.schemas.steps.settings import (
     StepMode,
     StepName,
@@ -37,7 +38,7 @@ from content_factory.schemas.steps.settings import (
     normalize_step,
     require_step_id,
 )
-from content_factory.services.cubes.registry import CubeRegistry
+from content_factory.services.cubes import CubeRegistry
 from content_factory.services.profiles import get_profile
 from content_factory.services.steps.catalog import (
     find_binding,
@@ -45,20 +46,10 @@ from content_factory.services.steps.catalog import (
 )
 from content_factory.utils.storage import log_storage_failure
 
-StepId = str | StepName
+_StepId = str | StepName
 
 
-@dataclass(frozen=True, slots=True)
-class StepTarget:
-    """Resolved profile step with the work type of a recipe cube."""
-
-    profile: ProfileInfo
-    step: StepId
-    work_type: WorkType | None
-    recipe: bool = False
-
-
-def _step_for_context(step: StepId, work_type: WorkType | None) -> StepId:
+def _step_for_context(step: _StepId, work_type: WorkType | None) -> _StepId:
     """Keep recipe step ids as plain strings and normalize legacy names."""
     if work_type is not None:
         return require_step_id(step)
@@ -68,7 +59,7 @@ def _step_for_context(step: StepId, work_type: WorkType | None) -> StepId:
 def pause(
     connection: Connection,
     profile_id: str,
-    step: StepId,
+    step: _StepId,
     reason: str,
     *,
     config: GeneratorConfig,
@@ -118,7 +109,7 @@ def pause(
 def pause_step(
     data_dir: Path,
     profile_id: str,
-    step: StepId,
+    step: _StepId,
     reason: str,
     *,
     config: GeneratorConfig,
@@ -172,7 +163,7 @@ def pause_step(
 def set_mode(
     connection: Connection,
     profile_id: str,
-    step: StepId,
+    step: _StepId,
     mode: StepMode,
     *,
     config: GeneratorConfig,
@@ -218,7 +209,7 @@ def set_mode(
     return updated
 
 
-def require_auto_target(step: StepId, settings: StepSettings) -> None:
+def require_auto_target(step: _StepId, settings: StepSettings) -> None:
     """Reject the automatic mode of a uniq step without a positive target."""
     if (
         isinstance(step, StepName)
@@ -232,7 +223,7 @@ def require_auto_target(step: StepId, settings: StepSettings) -> None:
 def reset(
     connection: Connection,
     profile_id: str,
-    step: StepId,
+    step: _StepId,
     *,
     config: GeneratorConfig,
     now: datetime,
@@ -265,7 +256,7 @@ def reset(
     return updated
 
 
-def reset_mode(step: StepId) -> StepMode:
+def reset_mode(step: _StepId) -> StepMode:
     """Return the mode a reset restores for one step.
 
     The paid uniq render and its independent QC gate stay ``manual``: a reset
@@ -279,7 +270,7 @@ def reset_mode(step: StepId) -> StepMode:
 def update_step_mode(
     data_dir: Path,
     profile_id: str,
-    step: StepId,
+    step: _StepId,
     mode: StepMode,
     *,
     config: GeneratorConfig,
@@ -394,33 +385,8 @@ def update_profile_mode(
             )
             for item in targets
         }
-        updated_settings = {
-            item.step: replace(
-                current_settings[item.step],
-                mode=mode,
-                target=(
-                    target
-                    if target is not None
-                    and isinstance(item.step, StepName)
-                    and item.step is StepName.UNIQ
-                    else current_settings[item.step].target
-                ),
-            )
-            for item in targets
-        }
-        for item in targets:
-            require_auto_target(item.step, updated_settings[item.step])
-        views: list[StepView] = []
-        for item in targets:
-            updated = updated_settings[item.step]
-            upsert_settings(connection, updated, moment.isoformat())
-            views.append(
-                _view(
-                    updated,
-                    get_state(connection, profile.id, item.step),
-                    profile.public_id,
-                )
-            )
+        updated_settings = _mode_changes(targets, current_settings, mode, target)
+        views = _write_profile_modes(connection, profile, targets, updated_settings, moment)
         connection.commit()
     except DatabaseError as ex:
         with contextlib.suppress(DatabaseError):
@@ -430,6 +396,54 @@ def update_profile_mode(
     finally:
         connection.close()
     return tuple(views)
+
+
+def _mode_changes(
+    targets: tuple[StepTarget, ...],
+    current_settings: dict[_StepId, StepSettings],
+    mode: StepMode,
+    target: int | None,
+) -> dict[_StepId, StepSettings]:
+    """Apply the new mode and optional uniq target to every pipeline step."""
+    updated = {
+        item.step: replace(
+            current_settings[item.step],
+            mode=mode,
+            target=(
+                target
+                if target is not None
+                and isinstance(item.step, StepName)
+                and item.step is StepName.UNIQ
+                else current_settings[item.step].target
+            ),
+        )
+        for item in targets
+    }
+    for item in targets:
+        require_auto_target(item.step, updated[item.step])
+    return updated
+
+
+def _write_profile_modes(
+    connection: Connection,
+    profile: ProfileInfo,
+    targets: tuple[StepTarget, ...],
+    updated_settings: dict[_StepId, StepSettings],
+    moment: datetime,
+) -> list[StepView]:
+    """Persist updated step settings and build their views."""
+    views: list[StepView] = []
+    for item in targets:
+        updated = updated_settings[item.step]
+        upsert_settings(connection, updated, moment.isoformat())
+        views.append(
+            _view(
+                updated,
+                get_state(connection, profile.id, item.step),
+                profile.public_id,
+            )
+        )
+    return views
 
 
 def _pipeline_steps(
@@ -459,7 +473,7 @@ def _pipeline_steps(
 def _require_applicable(
     data_dir: Path,
     profile_id: str,
-    step: StepId,
+    step: _StepId,
     *,
     cubes: CubeRegistry | None = None,
 ) -> StepTarget:

@@ -224,7 +224,7 @@ def test_run_recipe_step_starts_the_work_type_deployment(
         calls.append((deployment, parameters, timeout))
         return SimpleNamespace(id=f"flow-run-{len(calls)}")
 
-    monkeypatch.setattr(step_service, "run_deployment", fake_run)
+    monkeypatch.setattr(steps_routes, "start_tick_deployment", fake_run)
     client = _client()
 
     expected = [
@@ -258,7 +258,7 @@ def test_run_starter_failure_returns_503_json(
     def failing(*_args: Any, **_kwargs: Any) -> Any:
         raise RuntimeError("prefect unavailable")
 
-    monkeypatch.setattr(step_service, "run_deployment", failing)
+    monkeypatch.setattr(steps_routes, "start_tick_deployment", failing)
 
     response = _post(_client(), f"{_PREFIX}/dating/profile_1/llm_step/run")
 
@@ -283,8 +283,8 @@ def test_run_rejects_legacy_unknown_unsafe_and_missing(
     add_recipe_profile(data_dir)
     calls: list[object] = []
     monkeypatch.setattr(
-        step_service,
-        "run_deployment",
+        steps_routes,
+        "start_tick_deployment",
         lambda *args, **kwargs: calls.append((args, kwargs)),
     )
 
@@ -301,8 +301,8 @@ def test_run_legacy_profile_returns_422(
     add_profile(data_dir, "dating", "profile_1")
     calls: list[object] = []
     monkeypatch.setattr(
-        step_service,
-        "run_deployment",
+        steps_routes,
+        "start_tick_deployment",
         lambda *args, **kwargs: calls.append((args, kwargs)),
     )
 
@@ -328,7 +328,7 @@ def test_repeated_runs_start_independent_runs_without_cancel(
         calls.append((deployment, parameters, timeout))
         return SimpleNamespace(id=f"run-{len(calls)}")
 
-    monkeypatch.setattr(step_service, "run_deployment", fake_run)
+    monkeypatch.setattr(steps_routes, "start_tick_deployment", fake_run)
     client = _client()
 
     first = _post(client, f"{_PREFIX}/dating/profile_1/llm_step/run")
@@ -416,8 +416,8 @@ def test_run_endpoint_does_not_mutate_step_settings_or_state(
     finally:
         connection.close()
     monkeypatch.setattr(
-        step_service,
-        "run_deployment",
+        steps_routes,
+        "start_tick_deployment",
         lambda *_args, **_kwargs: SimpleNamespace(id="run-1"),
     )
 
@@ -550,7 +550,7 @@ def test_recipe_step_with_legacy_name_is_listed_controlled_and_run(
         calls.append((deployment, parameters, timeout))
         return SimpleNamespace(id=f"run-{len(calls)}")
 
-    monkeypatch.setattr(step_service, "run_deployment", fake_run)
+    monkeypatch.setattr(steps_routes, "start_tick_deployment", fake_run)
     client = _client()
 
     list_response = _get(client)

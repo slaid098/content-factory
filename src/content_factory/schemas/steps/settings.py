@@ -23,7 +23,7 @@ DEFAULT_MAX_ERRORS = 3
 DEFAULT_MAX_IDLE_TICKS = 6
 MAX_STEP_ID_LENGTH = 64
 
-_STEP_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
+STEP_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
 
 class StepName(StrEnum):
@@ -73,7 +73,7 @@ def is_safe_step_id(step: object) -> bool:
     if not isinstance(step, str):
         return False
     value = step.value if isinstance(step, StepName) else step
-    return len(value) <= MAX_STEP_ID_LENGTH and _STEP_ID_RE.fullmatch(value) is not None
+    return len(value) <= MAX_STEP_ID_LENGTH and STEP_ID_RE.fullmatch(value) is not None
 
 
 def require_step_id(step: object) -> str:
@@ -91,7 +91,7 @@ def require_step_id(step: object) -> str:
     value = step.value if isinstance(step, StepName) else step
     if not isinstance(value, str) or len(value) > MAX_STEP_ID_LENGTH:
         raise ValueError(f"недопустимый id шага: {value!r}")
-    if _STEP_ID_RE.fullmatch(value) is None:
+    if STEP_ID_RE.fullmatch(value) is None:
         raise ValueError(
             f"недопустимый id шага {value!r}: допустимы [a-z0-9][a-z0-9_-]*, "
             f"не длиннее {MAX_STEP_ID_LENGTH}"
@@ -265,6 +265,7 @@ __all__ = [
     "DEFAULT_QUEUE_LIMIT",
     "EMPTY_STATE",
     "MAX_STEP_ID_LENGTH",
+    "STEP_ID_RE",
     "StepMode",
     "StepName",
     "StepSettings",
