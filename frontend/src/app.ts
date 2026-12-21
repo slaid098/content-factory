@@ -6,12 +6,18 @@ import {
   type ArchiveItem,
   fetchArchives,
   fetchProfileDetail,
+  fetchProfileItems,
+  fetchProfileJournal,
   fetchProfilePrompts,
   fetchProfiles,
   fetchSettingsOverview,
   fetchStock,
+  type ProductionItemsPayload,
+  type ProductionJournalPayload,
   type ProfileFilters,
   type ProfileSummary,
+  profileRouteId,
+  runProfileStep,
   type SettingsPayload,
   type StockPayload,
 } from "./api";
@@ -282,12 +288,41 @@ export function startApp(): () => void {
       if (state.loadingId !== canonical) {
         return false;
       }
+      let items: ProductionItemsPayload | null = null;
+      let journal: ProductionJournalPayload | null = null;
+      let itemsError: string | null = null;
+      let journalError: string | null = null;
+      const routeId = profileRouteId(detail);
+      if (detail.recipe !== null) {
+        const [itemsResult, journalResult] = await Promise.allSettled([
+          fetchProfileItems(routeId),
+          fetchProfileJournal(routeId),
+        ]);
+        if (itemsResult.status === "fulfilled") {
+          items = itemsResult.value;
+        } else {
+          itemsError = errorMessage(itemsResult.reason);
+        }
+        if (journalResult.status === "fulfilled") {
+          journal = journalResult.value;
+        } else {
+          journalError = errorMessage(journalResult.reason);
+        }
+      }
+      if (state.loadingId !== canonical) {
+        return false;
+      }
       if (!detailView.isOpen()) {
         state.catalogScroll = currentScroll();
       }
       applyView("profiles");
       detailView.open(detail, prompts, {
         focusBack: options.keyboard === true,
+        items,
+        journal,
+        itemsError,
+        journalError,
+        onRunStep: detail.recipe === null ? null : (stepId) => runProfileStep(routeId, stepId),
       });
       state.currentId = detail.canonicalId || canonical;
       if (options.recordHistory === true) {

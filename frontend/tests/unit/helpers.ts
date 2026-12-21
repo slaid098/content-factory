@@ -85,3 +85,13 @@ export function bodyOf(init: RequestInit | undefined): Record<string, unknown> {
   }
   return JSON.parse(init.body) as Record<string, unknown>;
 }
+
+export function stepRunPayload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    profile_id: "profile_1",
+    step: "llm_step",
+    status: "started",
+    flow_run_id: "flow-run-1",
+    ...overrides,
+  };
+}

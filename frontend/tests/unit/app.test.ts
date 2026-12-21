@@ -3,9 +3,14 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { MESSAGES } from "../../src/lib/http";
 import {
   archivesPayload,
+  emptyProductionItemsPayload,
+  emptyProductionJournalPayload,
+  productionItemsPayload,
+  productionJournalPayload,
   profileDetailPayload,
   profilesPayload,
   promptsPayload,
+  recipeDetailPayload,
   settingsOverviewPayload,
   stockPayload,
 } from "../e2e/parity-fixtures";
@@ -19,6 +24,7 @@ import {
   mockFetch,
   node,
   resetPage,
+  stepRunPayload,
   stopIntervals,
 } from "./helpers";
 
@@ -668,6 +674,216 @@ describe("profile open and history", () => {
     window.dispatchEvent(new PopStateEvent("popstate"));
     await flush();
     expect(node("view-delivery").classList.contains("hidden")).toBe(false);
+  });
+
+  it("does not fetch recipe journal or items for legacy profiles", async () => {
+    const fetched = await boot();
+
+    clickCard(cards()[0] as HTMLButtonElement);
+    await flush();
+    await flush();
+    await flush();
+
+    expect(node("detail").classList.contains("hidden")).toBe(false);
+    expect(callsTo(fetched, "/api/v1/content/profiles/profile_1")).toBe(1);
+    expect(callsTo(fetched, "/api/v1/content/profiles/profile_1/prompts")).toBe(1);
+    expect(callsTo(fetched, "/api/v1/production/profiles/psychology/profile_1/items")).toBe(0);
+    expect(callsTo(fetched, "/api/v1/production/profiles/psychology/profile_1/journal")).toBe(0);
+    expect(node("pane-overview").textContent).not.toContain("Рецепт");
+    expect(node("pane-overview").textContent).not.toContain("Журнал");
+    expect(document.querySelectorAll("#detail [data-run-step]")).toHaveLength(0);
+    expect(fetched.calls().every((call) => (call.init?.method ?? "GET") === "GET")).toBe(true);
+  });
+
+  it("opens recipe profiles with items and journal and renders read-only sections", async () => {
+    const fetched = await boot({
+      onRequest: (url, _init, method) => {
+        if (method === "GET" && url.pathname === "/api/v1/content/profiles/profile_1") {
+          return jsonResponse(recipeDetailPayload("profile_1"));
+        }
+        if (
+          method === "GET" &&
+          url.pathname === "/api/v1/production/profiles/psychology/profile_1/items"
+        ) {
+          return jsonResponse(productionItemsPayload());
+        }
+        if (
+          method === "GET" &&
+          url.pathname === "/api/v1/production/profiles/psychology/profile_1/journal"
+        ) {
+          return jsonResponse(productionJournalPayload());
+        }
+        return undefined;
+      },
+    });
+
+    clickCard(cards()[0] as HTMLButtonElement);
+    await flush();
+    await flush();
+    await flush();
+    await flush();
+
+    expect(node("detail").classList.contains("hidden")).toBe(false);
+    expect(callsTo(fetched, "/api/v1/content/profiles/profile_1")).toBe(1);
+    expect(callsTo(fetched, "/api/v1/content/profiles/profile_1/prompts")).toBe(1);
+    expect(callsTo(fetched, "/api/v1/production/profiles/psychology/profile_1/items")).toBe(1);
+    expect(callsTo(fetched, "/api/v1/production/profiles/psychology/profile_1/journal")).toBe(1);
+    expect(node("pane-overview").textContent).toContain("Рецепт");
+    expect(node("pane-overview").textContent).toContain("main · video");
+    expect(node("pane-overview").textContent).toContain("llm_step · llm · llm");
+    expect(node("pane-overview").textContent).toContain("Журнал");
+    expect(node("pane-overview").textContent).toContain("Плохой кадр: проверка не прошла");
+    expect(node("pane-overview").querySelectorAll("[data-run-step]")).toHaveLength(3);
+
+    node("d-tabs").querySelector<HTMLButtonElement>('[data-tab="pipeline"]')?.click();
+    expect(node("pane-pipeline").textContent).toContain("Проверки");
+    expect(node("pane-pipeline").textContent).toContain("параметры: width=1080");
+    expect(node("pane-pipeline").textContent).toContain("проходной балл ≥ 80");
+    expect(
+      document.querySelectorAll(
+        "#detail textarea, #detail input, #detail select, #detail [contenteditable='true']",
+      ),
+    ).toHaveLength(0);
+    expect(fetched.calls().every((call) => (call.init?.method ?? "GET") === "GET")).toBe(true);
+  });
+
+  it("runs recipe steps manually and shows 202, 503, 422 and network results", async () => {
+    let mode: "ok" | "noflow" | "503" | "422" | "network" = "ok";
+    let runCalls = 0;
+    const fetched = await boot({
+      onRequest: (url, _init, method) => {
+        if (method === "GET" && url.pathname === "/api/v1/content/profiles/profile_1") {
+          return jsonResponse(recipeDetailPayload("profile_1"));
+        }
+        if (
+          method === "GET" &&
+          url.pathname === "/api/v1/production/profiles/psychology/profile_1/items"
+        ) {
+          return jsonResponse(emptyProductionItemsPayload());
+        }
+        if (
+          method === "GET" &&
+          url.pathname === "/api/v1/production/profiles/psychology/profile_1/journal"
+        ) {
+          return jsonResponse(emptyProductionJournalPayload());
+        }
+        if (
+          method === "POST" &&
+          url.pathname === "/api/v1/production/steps/psychology/profile_1/llm_step/run"
+        ) {
+          runCalls += 1;
+          if (mode === "network") {
+            throw new TypeError("offline");
+          }
+          if (mode === "503") {
+            return jsonResponse({ detail: "tick deployment failed" }, 503);
+          }
+          if (mode === "422") {
+            return jsonResponse({ detail: "legacy step is not runnable" }, 422);
+          }
+          return jsonResponse(stepRunPayload(mode === "noflow" ? { flow_run_id: null } : {}));
+        }
+        return undefined;
+      },
+    });
+
+    clickCard(cards()[0] as HTMLButtonElement);
+    await flush();
+    await flush();
+    await flush();
+    await flush();
+
+    const button = node("pane-overview").querySelector<HTMLButtonElement>(
+      '[data-run-step="llm_step"]',
+    );
+    const result = node("pane-overview").querySelector<HTMLElement>('[data-run-result="llm_step"]');
+    expect(button?.textContent).toBe("Выполнить");
+
+    button?.click();
+    await flush();
+    expect(result?.textContent).toBe("Запущено · flow-run-1");
+    const post = fetched.calls().find((call) => call.init?.method === "POST");
+    expect(post?.url).toBe("/api/v1/production/steps/psychology/profile_1/llm_step/run");
+    expect(post?.init?.method).toBe("POST");
+
+    mode = "noflow";
+    button?.click();
+    await flush();
+    expect(result?.textContent).toBe("Запущено");
+
+    mode = "503";
+    button?.click();
+    await flush();
+    expect(result?.textContent).toBe("Ошибка старта: tick deployment failed");
+
+    mode = "422";
+    button?.click();
+    await flush();
+    expect(result?.textContent).toBe("legacy step is not runnable");
+
+    mode = "network";
+    button?.click();
+    await flush();
+    expect(result?.textContent).toBe(MESSAGES.offline);
+
+    mode = "ok";
+    button?.click();
+    button?.click();
+    await flush();
+    await flush();
+    expect(runCalls).toBe(7);
+    expect(result?.textContent).toBe("Запущено · flow-run-1");
+
+    expect(node("detail").classList.contains("hidden")).toBe(false);
+    expect(node("pane-overview").textContent).toContain("Рецепт");
+    expect(node("pane-overview").querySelectorAll("[data-run-step]")).toHaveLength(3);
+    const mutations = fetched
+      .calls()
+      .filter((call) => call.init?.method !== undefined && call.init.method !== "GET");
+    expect(mutations).toHaveLength(7);
+    expect(
+      mutations.every(
+        (call) =>
+          call.init?.method === "POST" &&
+          call.url === "/api/v1/production/steps/psychology/profile_1/llm_step/run",
+      ),
+    ).toBe(true);
+    expect(
+      fetched.calls().some((call) => call.url.includes("/reset") || call.url.includes("/mode")),
+    ).toBe(false);
+  });
+
+  it("keeps recipe detail open and reports journal fetch errors", async () => {
+    await boot({
+      onRequest: (url, _init, method) => {
+        if (method === "GET" && url.pathname === "/api/v1/content/profiles/profile_1") {
+          return jsonResponse(recipeDetailPayload("profile_1"));
+        }
+        if (
+          method === "GET" &&
+          url.pathname === "/api/v1/production/profiles/psychology/profile_1/items"
+        ) {
+          return jsonResponse({ detail: "items unavailable" }, 500);
+        }
+        if (
+          method === "GET" &&
+          url.pathname === "/api/v1/production/profiles/psychology/profile_1/journal"
+        ) {
+          return jsonResponse(emptyProductionJournalPayload());
+        }
+        return undefined;
+      },
+    });
+
+    clickCard(cards()[0] as HTMLButtonElement);
+    await flush();
+    await flush();
+    await flush();
+    await flush();
+
+    expect(node("detail").classList.contains("hidden")).toBe(false);
+    expect(node("pane-overview").textContent).toContain("Рецепт");
+    expect(node("pane-overview").textContent).toContain("Журнал недоступен: items unavailable");
   });
 
   it("leaves an open detail when popstate navigates to another view", async () => {

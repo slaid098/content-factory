@@ -69,6 +69,7 @@ from content_factory.services.profiles.views import (
     aggregate_state,
     default_profile_settings,
     profile_steps,
+    recipe_view,
     select_profiles,
 )
 from content_factory.services.stock import sync_stock
@@ -259,6 +260,7 @@ def get_profile_detail(
         stages=stages,
         pipeline_stages=stages,
         production=_production(loaded),
+        recipe=recipe_view(info, loaded, data_dir=data_dir),
         settings=_settings(loaded, info),
     )
 

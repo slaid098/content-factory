@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi import Path as PathParam
 from loguru import logger
 
@@ -27,6 +27,8 @@ from content_factory.exceptions.generator import ProfileError
 from content_factory.flows.step_run.flow import start_tick_deployment
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.steps.api import (
+    ProductionItemsResponse,
+    ProductionJournalResponse,
     StepModeRequest,
     StepRunResponse,
     StepsResponse,
@@ -40,6 +42,14 @@ from content_factory.services.steps import (
     run_step,
     update_profile_mode,
     update_step_mode,
+)
+from content_factory.services.steps.items import (
+    ITEMS_DEFAULT_LIMIT,
+    ITEMS_MAX_LIMIT,
+    JOURNAL_DEFAULT_LIMIT,
+    JOURNAL_MAX_LIMIT,
+    list_profile_items,
+    list_profile_journal,
 )
 from content_factory.utils.storage import log_storage_failure
 
@@ -442,6 +452,68 @@ def post_step_run(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="step run failed",
+        ) from ex
+
+
+@steps_router.get(
+    "/production/profiles/{category}/{name}/items",
+    response_model=ProductionItemsResponse,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {
+            "description": "Unsafe id, missing or broken profile"
+        },
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "Items cannot be read"},
+    },
+)
+def get_profile_items(
+    category: Annotated[str, PathParam(min_length=1, max_length=100)],
+    name: Annotated[str, PathParam(min_length=1, max_length=100)],
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+    limit: Annotated[int, Query(ge=1, le=ITEMS_MAX_LIMIT)] = ITEMS_DEFAULT_LIMIT,
+) -> ProductionItemsResponse:
+    """Return the newest item queue rows of one profile without writing."""
+    profile_id = _profile_id(category, name)
+    try:
+        return list_profile_items(settings.data_dir, profile_id, limit=limit)
+    except ProfileError as ex:
+        raise _missing_profile(ex, profile_id) from ex
+    except (DatabaseError, OSError, ConfigError) as ex:
+        log_storage_failure(ex, "прочитать", subject="элементы профиля")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="items unavailable",
+        ) from ex
+
+
+@steps_router.get(
+    "/production/profiles/{category}/{name}/journal",
+    response_model=ProductionJournalResponse,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {
+            "description": "Unsafe id, missing or broken profile"
+        },
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "Journal cannot be read"},
+    },
+)
+def get_profile_journal(
+    category: Annotated[str, PathParam(min_length=1, max_length=100)],
+    name: Annotated[str, PathParam(min_length=1, max_length=100)],
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+    limit: Annotated[int, Query(ge=1, le=JOURNAL_MAX_LIMIT)] = JOURNAL_DEFAULT_LIMIT,
+) -> ProductionJournalResponse:
+    """Return the newest journal events of one profile without writing."""
+    profile_id = _profile_id(category, name)
+    try:
+        return list_profile_journal(settings.data_dir, profile_id, limit=limit)
+    except ProfileError as ex:
+        raise _missing_profile(ex, profile_id) from ex
+    except (DatabaseError, OSError, ConfigError) as ex:
+        log_storage_failure(ex, "прочитать", subject="журнал профиля")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="journal unavailable",
         ) from ex
 
 
