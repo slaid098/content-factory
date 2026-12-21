@@ -287,6 +287,19 @@ def load_profile(name: str, root: Path, *, text_from_db: bool = False) -> _Profi
     variants = read_variants(data, directory)
     if variants:
         return _load_recipe_profile(name, directory, root, data, identity, variants)
+    return _load_legacy_profile(name, directory, root, data, identity, text_from_db=text_from_db)
+
+
+def _load_legacy_profile(
+    name: str,
+    directory: Path,
+    root: Path,
+    data: Mapping[str, Any],
+    identity: ProfileIdentity,
+    *,
+    text_from_db: bool,
+) -> _Profile:
+    """Build and validate a legacy production profile."""
     recipe = production.read_recipe(data, name, directory=None if text_from_db else directory)
     generation = identity.method is ProductionMethod.GENERATION
     producers = {layer.producer for layer in recipe.layers}
@@ -332,11 +345,21 @@ def load_profile(name: str, root: Path, *, text_from_db: bool = False) -> _Profi
         rent=_method_rent(data, generation, name),
         style=_overlay_style(data),
     )
+    _check_legacy_prompts(profile, producers, wants_text, text_from_db)
+    return profile
+
+
+def _check_legacy_prompts(
+    profile: _Profile,
+    producers: set[str],
+    wants_text: bool,
+    text_from_db: bool,
+) -> None:
+    """Ensure prompt files needed by a legacy profile are readable."""
     if production.VAST_PRODUCER in producers:
         prompt_template(profile)
     if wants_text and not text_from_db:
         text_prompt(profile)
-    return profile
 
 
 def _load_recipe_profile(

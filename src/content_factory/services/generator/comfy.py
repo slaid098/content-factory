@@ -25,7 +25,12 @@ from content_factory.services.generator.comfy_client import _ComfyTransport as _
 from content_factory.services.generator.comfy_client import _OutputFile as _OutputFile
 from content_factory.services.generator.plan import _PlannedItem
 from content_factory.services.generator.profiles import _Profile
-from content_factory.services.generator.workflow import _roles_from, extract_scene_prompt
+from content_factory.services.generator.workflow import (
+    _roles_from,
+    _scene_from_graph_candidate,
+    _scene_from_history,
+    extract_scene_prompt,
+)
 
 _MAX_IN_FLIGHT = 2
 _MAX_ATTEMPTS = 3
@@ -198,33 +203,6 @@ def _queue_entry(payload: dict[str, Any], prompt_id: str) -> list[Any] | None:
     for entry in _queue_entries(payload):
         if str(entry[1]) == prompt_id:
             return entry
-    return None
-
-
-def _scene_from_history(
-    history: object, roles: Mapping[str, Any] | None = None
-) -> ScenePrompt | None:
-    """Read scene values from a ComfyUI history item's stored prompt graph."""
-    if not isinstance(history, dict):
-        return None
-    return _scene_from_graph_candidate(history.get("prompt"), roles)
-
-
-def _scene_from_graph_candidate(
-    value: object, roles: Mapping[str, Any] | None = None
-) -> ScenePrompt | None:
-    """Extract scene values from a graph or a ComfyUI prompt wrapper."""
-    scene = extract_scene_prompt(value, roles)
-    if scene is not None:
-        return scene
-    if isinstance(value, list) and len(value) > 2:
-        scene = extract_scene_prompt(value[2], roles)
-        if scene is not None:
-            return scene
-    if isinstance(value, dict):
-        nested = value.get("prompt")
-        if nested is not None and nested is not value:
-            return _scene_from_graph_candidate(nested, roles)
     return None
 
 

@@ -144,6 +144,33 @@ def extract_scene_prompt(
     return ScenePrompt(prompt=prompt, negative_prompt=negative, seed=seed)
 
 
+def _scene_from_history(
+    history: object, roles: Mapping[str, Any] | None = None
+) -> ScenePrompt | None:
+    """Read scene values from a ComfyUI history item's stored prompt graph."""
+    if not isinstance(history, dict):
+        return None
+    return _scene_from_graph_candidate(history.get("prompt"), roles)
+
+
+def _scene_from_graph_candidate(
+    value: object, roles: Mapping[str, Any] | None = None
+) -> ScenePrompt | None:
+    """Extract scene values from a graph or a ComfyUI prompt wrapper."""
+    scene = extract_scene_prompt(value, roles)
+    if scene is not None:
+        return scene
+    if isinstance(value, list) and len(value) > 2:
+        scene = extract_scene_prompt(value[2], roles)
+        if scene is not None:
+            return scene
+    if isinstance(value, dict):
+        nested = value.get("prompt")
+        if nested is not None and nested is not value:
+            return _scene_from_graph_candidate(nested, roles)
+    return None
+
+
 def _node_text(graph: dict[str, Any], node_id: str) -> str | None:
     """Return the raw text input of one graph node when it is a string."""
     inputs = _node_inputs(graph, node_id)

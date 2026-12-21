@@ -494,16 +494,27 @@ def _generate_on_servers(
                 roles=roles,
             )
         except GeneratorError as ex:
-            logger.bind(
-                run_id=run.run_id,
-                contract_id=server.row.contract_id,
-                error=str(ex),
-                error_type=type(ex).__name__,
-            ).error("Сервер рана не продолжил генерацию — его элементы failed")
-            results.extend(comfy._JobResult(item=plans[row.file], error=str(ex)) for row in own)
+            results.extend(_failed_server_results(run, server, own, plans, ex))
             continue
         results.extend(generated)
     return results
+
+
+def _failed_server_results(
+    run: generator_runs.GeneratorRunRow,
+    server: _LiveServer,
+    own: Sequence[generator_runs.GeneratorItemRow],
+    plans: dict[str, _PlannedItem],
+    ex: Exception,
+) -> list[comfy._JobResult]:
+    """Log a server failure and return failed job results for its items."""
+    logger.bind(
+        run_id=run.run_id,
+        contract_id=server.row.contract_id,
+        error=str(ex),
+        error_type=type(ex).__name__,
+    ).error("Сервер рана не продолжил генерацию — его элементы failed")
+    return [comfy._JobResult(item=plans[row.file], error=str(ex)) for row in own]
 
 
 def _assigned_rows(

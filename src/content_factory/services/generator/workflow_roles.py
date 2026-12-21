@@ -15,14 +15,14 @@ from typing import Any
 
 from content_factory.exceptions.generator import ProfileError
 
-REQUIRED_ROLES: tuple[str, ...] = (
+_REQUIRED_ROLES: tuple[str, ...] = (
     "video_latent",
     "prompt",
     "conditioning",
     "sampler",
     "output",
 )
-OPTIONAL_ROLES: tuple[str, ...] = ("audio_latent", "negative")
+_OPTIONAL_ROLES: tuple[str, ...] = ("audio_latent", "negative")
 ROLES_PATH = Path(__file__).with_name("data") / "workflow_roles.json"
 
 
@@ -42,14 +42,14 @@ def validate_roles(raw: object) -> dict[str, str]:
     if not isinstance(raw, Mapping):
         raise ProfileError("карта ролей workflow должна быть объектом")
     roles: dict[str, str] = {}
-    for role in (*REQUIRED_ROLES, *OPTIONAL_ROLES):
+    for role in (*_REQUIRED_ROLES, *_OPTIONAL_ROLES):
         if role not in raw:
             continue
         node = raw[role]
         if not isinstance(node, str) or not node:
             raise ProfileError(f"роль {role!r} должна быть строковым ID узла")
         roles[role] = node
-    for role in REQUIRED_ROLES:
+    for role in _REQUIRED_ROLES:
         if role not in roles:
             raise ProfileError(f"в карте ролей workflow нет обязательной роли {role!r}")
     return roles
