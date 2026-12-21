@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -103,19 +103,21 @@ def read_variants(
         )
         for variant in raw
     ]
-    _validate_variant_audio(variants, data, profile_dir)
+    _validate_variant_audio_inputs(variants, data, profile_dir)
     return tuple(variants)
 
 
-def _validate_variant_audio(
+def _validate_variant_audio_inputs(
     variants: list[Any],
     data: Mapping[str, Any],
     profile_dir: Path,
 ) -> None:
-    """Validate audio track inputs of variants that expect external audio."""
+    """Validate audio inputs and canonicalize relative tracks to absolute paths."""
+    base = profile_dir.resolve()
     for variant in variants:
         needs_audio = False
-        explicit_inputs: list[object] = []
+        external_audio = False
+        explicit_inputs: list[tuple[Any, str, object]] = []
         for step in variant.steps:
             cube = getattr(step, "cube", None)
             config = getattr(step, "config", {})
@@ -131,14 +133,15 @@ def _validate_variant_audio(
                 raw = inputs.get(name) if isinstance(inputs, Mapping) else None
                 if isinstance(raw, Mapping):
                     needs_audio = True
+                    external_audio = True
                     continue
-                explicit_inputs.append(raw)
+                explicit_inputs.append((step, name, raw))
                 needs_audio = True
         if not needs_audio:
             continue
         if explicit_inputs:
-            base = profile_dir.resolve()
-            for raw in explicit_inputs:
+            changed: dict[int, Any] = {}
+            for step, name, raw in explicit_inputs:
                 if not isinstance(raw, str) or not raw:
                     raise ProfileError(f"вариант {variant.id}: не задан путь аудиодорожки")
                 path = (profile_dir / raw).resolve()
@@ -148,6 +151,10 @@ def _validate_variant_audio(
                     raise ProfileError(f"вариант {variant.id}: аудио вне каталога профиля") from exc
                 if path.suffix.lower() not in {".mp3", ".wav"} or not path.is_file():
                     raise ProfileError(f"вариант {variant.id}: нет аудиодорожки {raw}")
+                changed[id(step)] = replace(step, inputs={**step.inputs, name: str(path)})
+            steps = tuple(changed.get(id(step), step) for step in variant.steps)
+            object.__setattr__(variant, "steps", steps)
+        if external_audio:
             continue
         audio_dir = str(data.get("audio_dir") or "audio")
         folder = profile_dir / audio_dir

@@ -40,7 +40,7 @@ from content_factory.services.generator.report import (
     _write_report,
 )
 from content_factory.services.generator.session_factory import _production_sessions
-from content_factory.services.generator.workflow import workflow_builder
+from content_factory.services.generator.workflow import _roles_from, workflow_builder
 from content_factory.utils.run_id import profile_run_dir
 
 _SOURCE_DIR = "source"
@@ -370,6 +370,7 @@ def _remote_one(
         verify=verify,
         on_submit=on_submit,
         on_download=on_download,
+        roles=_roles_from(profile, None),
     )
     return results, _server(profile, info)
 

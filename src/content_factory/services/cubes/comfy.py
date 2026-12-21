@@ -359,12 +359,20 @@ class ComfyCube:
             if stage.graph_input is not None:
                 raw_graph = item.inputs.get(stage.graph_input)
                 try:
-                    runtime_stage = _Stage(
-                        graph=_parse_graph(raw_graph, index),
-                        outputs=stage.outputs,
-                    )
+                    graph = _parse_graph(raw_graph, index)
                 except CubePermanentError as ex:
                     return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
+                for output_name, node_id in stage.outputs:
+                    if node_id not in graph:
+                        return _outcome(
+                            item,
+                            CubeOutcomeStatus.FAILED,
+                            reason=(
+                                f"стадия {index}: выход {output_name!r} ссылается "
+                                f"на отсутствующий узел {node_id!r}"
+                            ),
+                        )
+                runtime_stage = _Stage(graph=graph, outputs=stage.outputs)
             if durable:
                 outcome = self._run_stage_durable(
                     item,

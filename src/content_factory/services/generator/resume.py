@@ -9,7 +9,7 @@ those rows instead of starting a second batch.
 from __future__ import annotations
 
 import random
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -54,7 +54,7 @@ from content_factory.services.generator.vast import (
     present_contracts,
 )
 from content_factory.services.generator.vast_cli import VastProvider
-from content_factory.services.generator.workflow import workflow_builder
+from content_factory.services.generator.workflow import _roles_from, workflow_builder
 from content_factory.utils.clock import now_iso, start_moment
 from content_factory.utils.fields import optional_int, optional_text
 from content_factory.utils.run_id import profile_run_dir
@@ -462,7 +462,16 @@ def _generate_on_servers(
         own = assigned.get(server.row.id, [])
         if not own:
             continue
-        adopted = _adopted(server.info, own, plans, client_factory, journal, run.run_id)
+        roles = _roles_from(profile, None)
+        adopted = _adopted(
+            server.info,
+            own,
+            plans,
+            client_factory,
+            journal,
+            run.run_id,
+            roles,
+        )
         adopted_names = {item.filename for item, _, _ in adopted}
         try:
             _, generated = comfy.run_server(
@@ -482,6 +491,7 @@ def _generate_on_servers(
                 ),
                 initial=adopted,
                 start_attempts=attempts,
+                roles=roles,
             )
         except GeneratorError as ex:
             logger.bind(
@@ -568,6 +578,7 @@ def _rent_and_generate(
                 text_ready=PipelineBlock.TEXT not in profile.pipeline,
             ),
             start_attempts=attempts,
+            roles=_roles_from(profile, None),
         )
     except GeneratorError as ex:
         logger.bind(run_id=run.run_id, error=str(ex), error_type=type(ex).__name__).error(
@@ -644,6 +655,7 @@ def _adopted(
     client_factory: Callable[[ServerConnection], comfy._ComfyTransport],
     journal: RunJournalWriter,
     run_id: str,
+    roles: Mapping[str, Any] | None = None,
 ) -> list[tuple[_PlannedItem, int, str]]:
     """Find prompts that still run or already finished on the adopted server."""
     client = client_factory(info.connection)
@@ -651,7 +663,7 @@ def _adopted(
     try:
         for row in rows:
             item = plans[row.file]
-            found = comfy.find_prompt_scene(client, item, row.prompt_id)
+            found = comfy.find_prompt_scene(client, item, row.prompt_id, roles=roles)
             if found is None:
                 continue
             prompt_id, scene = found

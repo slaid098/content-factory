@@ -452,3 +452,82 @@ def test_overlay_profile_missing_required_role_node_raises(tmp_path: Any) -> Non
     shared.write_text(json.dumps(graph), encoding="utf-8")
     with pytest.raises(ProfileError, match="sampler"):
         load_overlay_profile("overlay/profile_1", root)
+
+
+def test_renumbered_profile_submit_and_scene_extraction_use_profile_roles(
+    tmp_path: Any,
+) -> None:
+    from tests.unit.generator.helpers import SHARED_WORKFLOW, make_profile
+
+    from content_factory.services.generator.comfy import (
+        find_prompt_scene,
+        run_jobs,
+    )
+    from content_factory.services.generator.plan import plan_batch
+    from content_factory.services.generator.profiles import load_profile
+
+    root = tmp_path / "profiles"
+    directory = make_profile(root, workflow=True)
+    _, roles = _renumber_roles()
+    graph_template = _renumber_graph(SHARED_WORKFLOW)
+    (directory / "workflow.json").write_text(
+        json.dumps({"roles": roles, "graph": graph_template}), encoding="utf-8"
+    )
+    profile = load_profile("dating/profile_2", root)
+    item = plan_batch(profile, 1, "run", rng=random.Random(3))[0]
+
+    def build(planned: Any, attempt: int) -> dict[str, Any]:
+        return build_workflow(profile, planned, "сцена", seed=planned.seed + attempt)
+
+    seen: list[tuple[int, str, Any]] = []
+
+    class _Transport:
+        def __init__(self) -> None:
+            self.submitted: list[dict[str, Any]] = []
+
+        def submit(self, graph: dict[str, Any]) -> str:
+            self.submitted.append(graph)
+            return "p1"
+
+        def history(self, _prompt_id: str) -> Any:
+            return {
+                "status": {"completed": True},
+                "outputs": {},
+                "prompt": [1, "p1", self.submitted[0], {}, {}],
+            }
+
+        def queue(self) -> dict[str, Any]:
+            return {}
+
+        def history_all(self) -> dict[str, Any]:
+            return {}
+
+    transport = _Transport()
+
+    def on_submit(
+        planned: Any,
+        attempt: int,
+        prompt_id: str,
+        scene: Any,
+    ) -> None:
+        del planned
+        seen.append((attempt, prompt_id, scene))
+
+    run_jobs(
+        transport,
+        (item,),
+        build,
+        tmp_path / "source",
+        store=lambda path, content: path.write_bytes(content),
+        on_submit=on_submit,
+        roles=roles,
+    )
+    assert seen and seen[0][0] == 1
+    scene = seen[0][2]
+    assert scene is not None
+    assert scene.prompt == "сцена"
+    assert scene.seed == item.seed + 1
+
+    found = find_prompt_scene(transport, item, "p1", roles=roles)
+    assert found is not None
+    assert found[1] is not None and found[1].prompt == "сцена"

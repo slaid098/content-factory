@@ -72,7 +72,10 @@ def test_ltx_variants_resolve_templates_by_file_marker() -> None:
     voice = {step.id: step for step in variants["voice"].steps}
     assert [step.cube for step in variants["voice"].steps] == VOICE_CUBES
     assert voice["mix"].config["audio_input"] == "audio"
-    assert voice["mix"].inputs["audio"] == "audio/track.mp3"
+    assert (
+        Path(str(voice["mix"].inputs["audio"])).resolve()
+        == (FIXTURE / "audio" / "track.mp3").resolve()
+    )
     assert voice["check"].config["video"]["audio"] == "required"
     assert silent["check"].config["video"]["audio"] == "forbidden"
 
@@ -222,3 +225,71 @@ def test_legacy_audio_flag_semantics(tmp_path: Path) -> None:
 def test_checks_reject_unsupported_video_formats() -> None:
     with pytest.raises(CubePermanentError):
         check._parse_config({"kind": "video", "video": {"formats": ["mp4"], "min_bytes": 1}})
+
+
+def test_voice_audio_input_is_canonicalized_and_runs_overlay_in_other_work_dir(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    from PIL import ImageFont
+
+    from content_factory.services.cubes._local import VideoFacts
+    from content_factory.services.cubes.overlay import OverlayCube
+
+    class _Ffmpeg:
+        def __init__(self) -> None:
+            self.commands: list[list[str]] = []
+
+        def __call__(self, command: list[str]) -> object:
+            self.commands.append(list(command))
+            Path(command[-1]).write_bytes(b"rendered")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+    root, target = _copy_profile(tmp_path)
+    variants = {variant.id: variant for variant in load_profile("dating/ltx", root).variants}
+    voice = {step.id: step for step in variants["voice"].steps}
+    mix = voice["mix"]
+    expected_audio = (target / "audio" / "track.mp3").resolve()
+    assert mix.inputs["audio"] == str(expected_audio)
+
+    work = tmp_path / "other-work"
+    work.mkdir()
+    media = work / "dating_ltx_voice.mp4"
+    media.write_bytes(b"video")
+    ctx = CubeContext(data_dir=tmp_path, work_dir=work)
+    ffmpeg = _Ffmpeg()
+    cube = OverlayCube(
+        probe=lambda _path, timeout=None: VideoFacts(
+            duration=5.0,
+            width=704,
+            height=1280,
+            has_video=True,
+            has_audio=False,
+        ),
+        ffmpeg=ffmpeg,
+        font_loader=lambda source, size: ImageFont.load_default(size=max(1, int(size))),
+    )
+    item = CubeItem(
+        key="a",
+        inputs={"media": str(media), "audio": mix.inputs["audio"], "text": "подпись"},
+    )
+    outcome = cube.run([item], mix.config, context=ctx).outcomes[0]
+    assert outcome.status.value == "ok", outcome.reason
+    assert any(str(expected_audio) in command for command in ffmpeg.commands)
+
+
+def test_voice_external_step_audio_does_not_require_audio_dir(tmp_path: Path) -> None:
+    data = _data()
+    voice = data["recipe"]["variants"]["voice"]
+    for step in voice["steps"]:
+        if step["cube"] == "overlay":
+            step["inputs"]["audio"] = {"$step": "server", "output": "server"}
+    copy = tmp_path / "ltx"
+    shutil.copytree(FIXTURE, copy)
+    (copy / "audio" / "track.mp3").unlink()
+    (copy / "audio").rmdir()
+    variants = {variant.id: variant for variant in read_variants(data, copy)}
+    mix = {step.id: step for step in variants["voice"].steps}["mix"]
+    assert isinstance(mix.inputs["audio"], dict)
+    assert plan_variants(tuple(variants.values()))
