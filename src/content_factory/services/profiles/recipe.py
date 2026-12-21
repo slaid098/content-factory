@@ -259,15 +259,16 @@ def _judge_criteria(config: Mapping[str, Any]) -> tuple[str, ...]:
 
 def _judge_verdict(
     config: Mapping[str, Any],
-) -> tuple[dict[str, float], dict[str, int], int | None]:
-    """Merge explicit thresholds, floors and pass score with llm verdict spec."""
+) -> tuple[dict[str, float], dict[str, int], int | None, dict[str, float]]:
+    """Merge thresholds, floors, pass score and verdict scale maxima."""
     thresholds = _float_mapping(config.get("thresholds"))
     floors = _int_mapping(config.get("floors"))
     raw_pass = config.get("pass_score")
     pass_score: int | None = int(raw_pass) if _is_finite_number(raw_pass) else None
+    scales: dict[str, float] = {}
     verdict = config.get("verdict")
     if not isinstance(verdict, Mapping):
-        return thresholds, floors, pass_score
+        return thresholds, floors, pass_score, scales
     scores = verdict.get("scores")
     if isinstance(scores, Mapping):
         for key, spec in scores.items():
@@ -276,13 +277,13 @@ def _judge_verdict(
             maximum = spec.get("max")
             floor = spec.get("floor")
             if _is_finite_number(maximum):
-                thresholds[str(key)] = float(maximum)
+                scales[str(key)] = float(maximum)
             if _is_finite_number(floor):
                 floors[str(key)] = int(floor)
     verdict_pass = verdict.get("pass_score")
     if _is_finite_number(verdict_pass):
         pass_score = int(verdict_pass)
-    return thresholds, floors, pass_score
+    return thresholds, floors, pass_score, scales
 
 
 def _judge_rules(
@@ -292,9 +293,14 @@ def _judge_rules(
     floors: Mapping[str, int],
     pass_score: int | None,
     criteria: tuple[str, ...],
+    scales: Mapping[str, float],
 ) -> tuple[str, ...]:
     """Explain refusal reasons without prompt texts or question bodies."""
     rules: list[str] = []
+    if scales:
+        rules.append(
+            "шкала: " + ", ".join(f"{key} 0..{value:g}" for key, value in sorted(scales.items()))
+        )
     if thresholds:
         rules.append(
             "пороги: "
@@ -322,8 +328,11 @@ def _judge_step_check(
     """Build a safe LLM/Clef check view without prompts, rubrics or questions."""
     model = config.get("model")
     model_name = model.strip() if isinstance(model, str) and model.strip() else None
-    thresholds, floors, pass_score = _judge_verdict(config)
+    thresholds, floors, pass_score, scales = _judge_verdict(config)
     criteria = _judge_criteria(config)
+    params = _safe_check_params(config)
+    for key, maximum in scales.items():
+        params[f"{key}_max"] = maximum
     effort = config.get("reasoning_effort")
     frames = config.get("frames")
     attempts = config.get("attempts")
@@ -331,11 +340,11 @@ def _judge_step_check(
     return ProfileRecipeCheck(
         id=step_id,
         name=step_id,
-        kind="llm",
+        kind=kind,
         stage="text",
         enabled=True,
         description="Проверка Clef" if kind == "clef" else "Проверка LLM-судьи",
-        params=_safe_check_params(config),
+        params=params,
         thresholds=thresholds,
         floors=floors,
         pass_score=pass_score,
@@ -352,6 +361,7 @@ def _judge_step_check(
             floors=floors,
             pass_score=pass_score,
             criteria=criteria,
+            scales=scales,
         ),
     )
 

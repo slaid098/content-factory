@@ -1413,13 +1413,53 @@ def test_get_detail_recipe_reads_checks_from_recipe_steps(data_dir: Path) -> Non
     judge = checks["judge_step"]
     assert judge["kind"] == "llm"
     assert judge["model"] == "judge-model"
-    assert judge["thresholds"] == {"hook": 10}
+    assert judge["params"]["hook_max"] == 10
+    assert judge["thresholds"] == {}
     assert judge["floors"] == {"hook": 6}
     assert judge["pass_score"] == 8
+    assert any("шкала: hook 0..10" in rule for rule in judge["rules"])
+    assert any("минимумы: hook ≥ 6" in rule for rule in judge["rules"])
     assert any("проходной балл ≥ 8" in rule for rule in judge["rules"])
+    assert not any("hook ≥ 10" in rule for rule in judge["rules"])
     dumped = json.dumps(response.json()["recipe"], ensure_ascii=False)
     assert "СЕКРЕТ ПРОМПТА ШАГА" not in dumped
     assert "prompt" not in {key for check in checks.values() for key in check["params"]}
+
+
+def test_get_detail_recipe_marks_clef_step_as_clef(data_dir: Path) -> None:
+    add_recipe_profile(
+        data_dir,
+        variants={
+            "main": {
+                "type": "video",
+                "steps": [
+                    {
+                        "id": "clef_step",
+                        "cube": "clef",
+                        "config": {
+                            "model": "clef-model",
+                            "thresholds": {"hook": 0.7},
+                            "prompt": "СЕКРЕТ CLEF",
+                            "questions": {"hook": "СЕКРЕТНЫЙ ВОПРОС"},
+                        },
+                    }
+                ],
+            }
+        },
+    )
+
+    response = _get(_client(), f"{_PREFIX}/dating/profile_1")
+
+    assert response.status_code == 200
+    check = response.json()["recipe"]["checks"][0]
+    assert check["id"] == "clef_step"
+    assert check["kind"] == "clef"
+    assert check["model"] == "clef-model"
+    assert check["thresholds"] == {"hook": 0.7}
+    assert any("пороги: hook ≥ 0.7" in rule for rule in check["rules"])
+    dumped = json.dumps(response.json()["recipe"], ensure_ascii=False)
+    assert "СЕКРЕТ CLEF" not in dumped
+    assert "СЕКРЕТНЫЙ ВОПРОС" not in dumped
 
 
 def test_get_detail_recipe_without_checks_is_empty_and_recipe_without_legacy_keys(
