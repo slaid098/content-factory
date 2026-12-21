@@ -528,7 +528,7 @@ class ServerCube:
             )
         provider = self._resolve_provider_for_adopt()
         state, instance, reason = self._check_owner(provider, ref)
-        if state == "foreign":
+        if state in {"foreign", "permanent"}:
             return _outcomes(items, CubeOutcomeStatus.FAILED, reason)
         if state == "transient":
             return _outcomes(items, CubeOutcomeStatus.RETRY, reason)
@@ -582,9 +582,7 @@ class ServerCube:
             try:
                 instance = show(ref.contract_id)
             except RentError as ex:
-                if _is_gone(ex):
-                    return "lost", None, f"сервер {ref.contract_id} потерян: {ex}"
-                return "transient", None, f"сервер {ref.contract_id} недоступен: {ex}"
+                return self._owner_error(ref, ex)
             except Exception as ex:  # noqa: BLE001 — provider error is not ownership
                 return (
                     "transient",
@@ -600,6 +598,8 @@ class ServerCube:
         if callable(listing):
             try:
                 instances = listing()
+            except RentError as ex:
+                return self._owner_error(ref, ex)
             except Exception as ex:  # noqa: BLE001 — provider error is not ownership
                 return (
                     "transient",
@@ -617,6 +617,18 @@ class ServerCube:
             None,
             f"провайдер не подтвердил владение сервером {ref.contract_id}",
         )
+
+    def _owner_error(
+        self,
+        ref: _ServerRef,
+        error: RentError,
+    ) -> tuple[str, Mapping[str, Any] | None, str]:
+        """Classify a provider lookup error: gone, permanent or transient."""
+        if _is_gone(error):
+            return "lost", None, f"сервер {ref.contract_id} потерян: {error}"
+        if self._is_permanent_rent_error(error):
+            return "permanent", None, f"сервер {ref.contract_id} недоступен: {error}"
+        return "transient", None, f"сервер {ref.contract_id} недоступен: {error}"
 
     def _check_instance_label(
         self,
@@ -644,28 +656,23 @@ class ServerCube:
         ref: _ServerRef,
         instance: Mapping[str, Any] | None,
     ) -> _ServerRef:
-        """Fill missing connection fields from the provider instance payload."""
-        if instance is None:
-            return ref
-        values: dict[str, Any] = {}
-        if not ref.ip or ref.port is None:
-            try:
-                connection = connection_from_instance(ref.contract_id, instance)
-            except Exception:  # noqa: BLE001 — fall back to the flat fields below
-                connection = None
-            if connection is not None:
-                values["ip"] = connection.ip
-                values["port"] = connection.port
-                if not ref.gpu:
-                    values["gpu"] = connection.gpu
-                if not ref.image:
-                    values["image"] = connection.image
-        if not ref.ip and "ip" not in values:
-            raw_ip = instance.get("ip") or instance.get("public_ipaddr")
+        """Replace connection fields with the provider-confirmed instance only."""
+        source = instance if isinstance(instance, Mapping) else {}
+        values: dict[str, Any] = {"ip": "", "port": None, "gpu": "", "image": ""}
+        try:
+            connection = connection_from_instance(ref.contract_id, source)
+        except Exception:  # noqa: BLE001 — fall back to the flat fields below
+            connection = None
+        if connection is not None:
+            values.update(ip=connection.ip, port=connection.port)
+            if connection.gpu and connection.gpu != "Unknown":
+                values["gpu"] = connection.gpu
+            values["image"] = connection.image
+        else:
+            raw_ip = source.get("ip") or source.get("public_ipaddr")
             if isinstance(raw_ip, str) and raw_ip.strip():
                 values["ip"] = raw_ip.strip()
-        if ref.port is None and "port" not in values:
-            raw_port = instance.get("port")
+            raw_port = source.get("port")
             if isinstance(raw_port, str) and raw_port.strip().isdigit():
                 raw_port = int(raw_port.strip())
             if (
@@ -674,22 +681,17 @@ class ServerCube:
                 and 1 <= raw_port <= 65535
             ):
                 values["port"] = raw_port
-        if not ref.gpu and "gpu" not in values:
-            gpu = instance.get("gpu_name") or instance.get("gpu")
-            if isinstance(gpu, str) and gpu.strip():
-                values["gpu"] = gpu
-        if not ref.image and "image" not in values:
-            image = instance.get("image_uuid") or instance.get("image")
-            if isinstance(image, str) and image.strip():
-                values["image"] = image
-        return replace(ref, **values) if values else ref
+        gpu = source.get("gpu_name") or source.get("gpu")
+        if isinstance(gpu, str) and gpu.strip():
+            values["gpu"] = gpu
+        image = source.get("image_uuid") or source.get("image")
+        if isinstance(image, str) and image.strip():
+            values["image"] = image
+        return replace(ref, **values)
 
     def _mark_lost(self, journal: ServerJournal, ref: _ServerRef, reason: str) -> None:
-        """Mark the adopted server lost when its journal row can be found."""
+        """Mark the row bound to the verified contract_id lost."""
         try:
-            if ref.server_id is not None:
-                journal.lost(ref.server_id, reason)
-                return
             by_contract = getattr(journal, "lost_by_contract", None)
             if callable(by_contract):
                 by_contract(ref.contract_id, reason)
@@ -697,11 +699,18 @@ class ServerCube:
             lookup = getattr(journal, "get_by_contract", None)
             if callable(lookup):
                 row = lookup(ref.contract_id)
-                row_id = getattr(row, "id", None) if row is not None else None
-                if isinstance(row_id, str):
+                row_id = row.get("id") if isinstance(row, Mapping) else getattr(row, "id", None)
+                row_contract = (
+                    row.get("contract_id")
+                    if isinstance(row, Mapping)
+                    else getattr(row, "contract_id", None)
+                )
+                if isinstance(row_id, str) and row_contract == ref.contract_id:
                     journal.lost(row_id, reason)
                     return
-            journal.lost(ref.contract_id, reason)
+            logger.bind(contract_id=ref.contract_id).warning(
+                "Журнал не привязал строку к contract_id; lost не записан"
+            )
         except Exception as ex:  # noqa: BLE001 — journal failure must not lose retry
             logger.bind(contract_id=ref.contract_id, error=str(ex)).warning(
                 "Не удалось записать lost в журнал серверов"
