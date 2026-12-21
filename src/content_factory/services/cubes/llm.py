@@ -14,9 +14,8 @@ from typing import Any, Protocol
 import httpx
 from PIL import Image
 
-from content_factory.config.settings import GeneratorSettings, load_generator_settings
+from content_factory.config.settings import GeneratorSettings
 from content_factory.exceptions.cubes import CubePermanentError
-from content_factory.exceptions.errors import ConfigError
 from content_factory.schemas.cubes.contract import (
     CubeContext,
     CubeItem,
@@ -33,11 +32,16 @@ from content_factory.schemas.cubes.llm import (
     _VerdictRules,
     _VerdictScoreSpec,
 )
-from content_factory.services.cubes.validation import validate_unique_items
+from content_factory.services.cubes.cube_support import (
+    _base_url,
+    _load_settings,
+    _outcome,
+    _require_key,
+)
+from content_factory.services.cubes.validation import _is_json_value, validate_unique_items
 
 _REQUEST_TIMEOUT = 120.0
 _RETRY_STATUSES = frozenset({408, 425, 429})
-_PRINTABLE_KEY_RANGE = range(33, 127)
 _SCHEMA_TYPES = frozenset({"string", "number", "integer", "boolean", "array", "object"})
 _PLACEHOLDER_RE = re.compile(r"\{([\w.-]+)\}")
 
@@ -141,19 +145,6 @@ def _as_number(value: object) -> float | None:
 def _is_number(value: object) -> bool:
     """Return whether *value* is a finite non-bool number."""
     return _as_number(value) is not None
-
-
-def _is_json_value(value: object) -> bool:
-    """Return whether *value* is a JSON-compatible value."""
-    if value is None or isinstance(value, (bool, int, str)):
-        return True
-    if isinstance(value, float):
-        return math.isfinite(value)
-    if isinstance(value, list):
-        return all(_is_json_value(item) for item in value)
-    if isinstance(value, Mapping):
-        return all(isinstance(key, str) and _is_json_value(item) for key, item in value.items())
-    return False
 
 
 def _parse_schema(raw: object) -> _SchemaSpec:
@@ -299,45 +290,6 @@ def _parse_config(config: Mapping[str, Any]) -> LlmCubeConfig:
         schema_spec=schema_spec,
         verdict=verdict,
     )
-
-
-def _load_settings(settings: GeneratorSettings | None) -> GeneratorSettings:
-    """Use explicit settings or read the environment safely."""
-    if settings is not None:
-        return settings
-    try:
-        return load_generator_settings()
-    except ConfigError as ex:
-        raise CubePermanentError(str(ex)) from ex
-
-
-def _secret_text(raw: object) -> str | None:
-    """Return the secret text of a SecretStr or plain string."""
-    if raw is None:
-        return None
-    getter = getattr(raw, "get_secret_value", None)
-    value = getter() if callable(getter) else raw
-    if not isinstance(value, str) or not value:
-        return None
-    return value
-
-
-def _require_key(settings: GeneratorSettings) -> str:
-    """Return the validated OpenAI API key or raise a permanent config error."""
-    value = _secret_text(settings.api_key)
-    if value is None:
-        raise CubePermanentError("не задан OPENAI_API_KEY")
-    if any(ord(char) not in _PRINTABLE_KEY_RANGE for char in value):
-        raise CubePermanentError("ключ OpenAI содержит недопустимые символы")
-    return value
-
-
-def _base_url(settings: GeneratorSettings) -> str:
-    """Return the validated OpenAI-compatible base URL without a trailing slash."""
-    url = getattr(settings, "api_url", None)
-    if not isinstance(url, str) or not url.strip():
-        raise CubePermanentError("не задан OPENAI_BASE_URL")
-    return url.rstrip("/")
 
 
 def _render_template(template: str, inputs: Mapping[str, Any]) -> str:
@@ -754,22 +706,6 @@ class LlmCube:
                 reason=reason or "вердикт не пройден",
             )
         return _outcome(item, CubeOutcomeStatus.OK, outputs=outputs)
-
-
-def _outcome(
-    item: CubeItem,
-    status: CubeOutcomeStatus,
-    *,
-    outputs: Mapping[str, Any] | None = None,
-    reason: str | None = None,
-) -> CubeOutcome:
-    """Build one cube outcome with optional outputs and reason."""
-    return CubeOutcome(
-        key=item.key,
-        status=status,
-        outputs=outputs or {},
-        reason=reason,
-    )
 
 
 __all__ = ["LlmCube"]
