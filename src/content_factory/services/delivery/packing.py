@@ -66,11 +66,11 @@ def remove_sources(
     sources: Sequence[Path],
     content_type: ContentType = ContentType.VIDEO,
 ) -> None:
-    """Delete delivered media and photo sidecars; a failed unlink is logged."""
+    """Delete delivered media and their JSON sidecars; a failed unlink is logged."""
+    del content_type
     for source in sources:
         _remove(source)
-        if content_type is ContentType.PHOTO:
-            _remove(photo_sidecar(source))
+        _remove(photo_sidecar(source))
 
 
 def _entry_sidecar(asset: DeliveryAsset) -> dict[str, object]:

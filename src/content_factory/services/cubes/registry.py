@@ -6,13 +6,17 @@ from collections.abc import Callable, Mapping
 
 from content_factory.exceptions.cubes import CubeError
 from content_factory.schemas.cubes.contract import Cube
+from content_factory.services.cubes.check import CheckCube
 from content_factory.services.cubes.clef import ClefCube
 from content_factory.services.cubes.comfy import ComfyCube
 from content_factory.services.cubes.download import DownloadCube
 from content_factory.services.cubes.llm import LlmCube
+from content_factory.services.cubes.overlay import OverlayCube
 from content_factory.services.cubes.patch import PatchCube
 from content_factory.services.cubes.prompts import PromptsCube
+from content_factory.services.cubes.publish import PublishCube
 from content_factory.services.cubes.server import ServerCube
+from content_factory.services.cubes.sidecar import SidecarCube
 
 _PROMPTS_CUBE = "prompts"
 _PATCH_CUBE = "patch"
@@ -21,6 +25,10 @@ _LLM_CUBE = "llm"
 _SERVER_CUBE = "server"
 _COMFY_CUBE = "comfy"
 _DOWNLOAD_CUBE = "download"
+_CHECK_CUBE = "check"
+_OVERLAY_CUBE = "overlay"
+_SIDECAR_CUBE = "sidecar"
+_PUBLISH_CUBE = "publish"
 
 _CubeFactory = Callable[[], Cube]
 
@@ -60,6 +68,26 @@ def _download() -> Cube:
     return DownloadCube()
 
 
+def _check() -> Cube:
+    """Build the local media check cube."""
+    return CheckCube()
+
+
+def _overlay() -> Cube:
+    """Build the local media overlay cube."""
+    return OverlayCube()
+
+
+def _sidecar() -> Cube:
+    """Build the local JSON sidecar cube."""
+    return SidecarCube()
+
+
+def _publish() -> Cube:
+    """Build the local stock publish cube."""
+    return PublishCube()
+
+
 _BUILTINS: Mapping[str, _CubeFactory] = {
     _PROMPTS_CUBE: _prompts,
     _PATCH_CUBE: _patch,
@@ -68,6 +96,10 @@ _BUILTINS: Mapping[str, _CubeFactory] = {
     _SERVER_CUBE: _server,
     _COMFY_CUBE: _comfy,
     _DOWNLOAD_CUBE: _download,
+    _CHECK_CUBE: _check,
+    _OVERLAY_CUBE: _overlay,
+    _SIDECAR_CUBE: _sidecar,
+    _PUBLISH_CUBE: _publish,
 }
 
 
