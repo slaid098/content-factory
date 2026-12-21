@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -18,7 +17,7 @@ from content_factory.schemas.cubes.contract import (
     WorkType,
 )
 from content_factory.services.cubes.prompts import _TemplateError, digest_index, render_template
-from content_factory.services.cubes.validation import validate_unique_items
+from content_factory.services.cubes.validation import _is_json_value, validate_unique_items
 
 _SEED_MIN = 1
 _SEED_MAX = 2**48 - 1
@@ -41,19 +40,6 @@ class _Rule:
     step: int = 1
     options: tuple[Any, ...] = ()
     template: str = ""
-
-
-def _is_json_value(value: object) -> bool:
-    """Return whether *value* is a JSON-compatible value."""
-    if value is None or isinstance(value, (bool, int, str)):
-        return True
-    if isinstance(value, float):
-        return math.isfinite(value)
-    if isinstance(value, list):
-        return all(_is_json_value(item) for item in value)
-    if isinstance(value, Mapping):
-        return all(isinstance(key, str) and _is_json_value(item) for key, item in value.items())
-    return False
 
 
 def _clone_json(value: Any) -> Any:

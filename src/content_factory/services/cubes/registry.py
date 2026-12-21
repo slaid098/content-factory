@@ -6,11 +6,15 @@ from collections.abc import Callable, Mapping
 
 from content_factory.exceptions.cubes import CubeError
 from content_factory.schemas.cubes.contract import Cube
+from content_factory.services.cubes.clef import ClefCube
+from content_factory.services.cubes.llm import LlmCube
 from content_factory.services.cubes.patch import PatchCube
 from content_factory.services.cubes.prompts import PromptsCube
 
 _PROMPTS_CUBE = "prompts"
 _PATCH_CUBE = "patch"
+_CLEF_CUBE = "clef"
+_LLM_CUBE = "llm"
 
 _CubeFactory = Callable[[], Cube]
 
@@ -25,9 +29,21 @@ def _patch() -> Cube:
     return PatchCube()
 
 
+def _clef() -> Cube:
+    """Build the universal Clef check cube."""
+    return ClefCube()
+
+
+def _llm() -> Cube:
+    """Build the universal LLM cube."""
+    return LlmCube()
+
+
 _BUILTINS: Mapping[str, _CubeFactory] = {
     _PROMPTS_CUBE: _prompts,
     _PATCH_CUBE: _patch,
+    _CLEF_CUBE: _clef,
+    _LLM_CUBE: _llm,
 }
 
 

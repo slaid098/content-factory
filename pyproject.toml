@@ -197,6 +197,15 @@ check_id = "duplicate_code"
 path = "src/content_factory/services/supplier/llm.py"
 reason = "обёртки OpenAI-ответа различаются типом ошибки домена; унификация — вместе с titles"
 
+# LlmCube.__init__ совпадает по форме с конструкторами адаптеров: несколько
+# присваиваний полей и выбор транспорта. _message_content повторяет разбор
+# choices[0] из generator/texts.py, но переводит ошибки в _LlmRetryable;
+# правка legacy texts или общий базовый класс ради обёртки не оправданы.
+[[tool.audit.ignore]]
+check_id = "duplicate_code"
+path = "src/content_factory/services/cubes/llm.py"
+reason = "тривиальный конструктор и разбор ответа модели с доменной ошибкой _LlmRetryable; legacy texts не трогаем"
+
 # commit/rollback/close у SQLite и PostgreSQL совпадают по форме: это три
 # тонкие обёртки над драйвером. Отличается только тип переводимого
 # исключения, поэтому общий базовый класс связал бы два адаптера ради трёх

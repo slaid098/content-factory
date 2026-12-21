@@ -2,10 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import math
+from collections.abc import Mapping, Sequence
 
 from content_factory.exceptions.cubes import CubePermanentError
 from content_factory.schemas.cubes.contract import CubeItem
+
+
+def _is_json_value(value: object) -> bool:
+    """Return whether *value* is a JSON-compatible value."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, list):
+        return all(_is_json_value(item) for item in value)
+    if isinstance(value, Mapping):
+        return all(isinstance(key, str) and _is_json_value(item) for key, item in value.items())
+    return False
 
 
 def validate_unique_items(items: Sequence[CubeItem]) -> None:
