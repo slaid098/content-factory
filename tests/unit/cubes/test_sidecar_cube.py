@@ -178,6 +178,18 @@ def test_media_without_suffix_is_failed(tmp_path: Path) -> None:
     assert "расширения" in str(outcome.reason)
 
 
+def test_media_with_json_suffix_is_failed_and_preserved(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    media = context.work_dir / "document.json"
+    media.write_text('{"original": true}', encoding="utf-8")
+
+    outcome = _run(context, {"media": media, "payload": {"type": "video", "language": "ru"}})
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert "json" in str(outcome.reason).lower()
+    assert media.read_text(encoding="utf-8") == '{"original": true}'
+
+
 def test_media_symlink_escape_is_failed(tmp_path: Path) -> None:
     context = _context(tmp_path)
     outside = tmp_path / "outside.mp4"

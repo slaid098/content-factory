@@ -22,6 +22,12 @@ from content_factory.schemas.cubes.media import VideoFacts
 
 _FILE_MODE = 0o644
 _DEFAULT_TIMEOUT = 60.0
+MEDIA_INPUT_ARGS = (
+    "-protocol_whitelist",
+    "file",
+    "-format_whitelist",
+    "mp4,mov,webm,matroska",
+)
 
 
 def resolve_input_path(raw: object, context: CubeContext, *, label: str = "media") -> Path:
@@ -105,6 +111,7 @@ def probe_video(path: Path, *, timeout: float = _DEFAULT_TIMEOUT) -> VideoFacts:
         "json",
         "-show_format",
         "-show_streams",
+        *MEDIA_INPUT_ARGS,
         str(path),
     ]
     try:
@@ -221,6 +228,7 @@ def _duration(payload: dict[str, Any], video: dict[str, Any] | None) -> float | 
 
 
 __all__ = [
+    "MEDIA_INPUT_ARGS",
     "InputPathError",
     "MediaReadError",
     "ToolUnavailableError",

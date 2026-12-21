@@ -129,6 +129,12 @@ class SidecarCube:
             return _outcome(item, CubeOutcomeStatus.FAILED, reason="файл медиа не найден")
         if not media.suffix:
             return _outcome(item, CubeOutcomeStatus.FAILED, reason="у медиа нет расширения")
+        if media.suffix.lower() == ".json":
+            return _outcome(
+                item,
+                CubeOutcomeStatus.FAILED,
+                reason="медиа не может иметь расширение .json",
+            )
         try:
             payload = _payload_from_inputs(item, config)
             _validate_payload(payload)
@@ -136,6 +142,12 @@ class SidecarCube:
         except (TypeError, ValueError) as ex:
             return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
         sidecar = media.with_suffix(".json")
+        if sidecar == media:
+            return _outcome(
+                item,
+                CubeOutcomeStatus.FAILED,
+                reason="путь sidecar совпадает с путём медиа",
+            )
 
         def write_temp(temp: Path) -> None:
             temp.write_bytes(encoded)

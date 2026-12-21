@@ -36,6 +36,8 @@ from content_factory.services.cubes.validation import run_local_batch
 _FILE_MODE = 0o644
 _CONFIG_KEYS = frozenset({"type", "niche", "language", "profile_id"})
 _CANONICAL_PROFILE_RE = re.compile(r"profile_([1-9]\d*)")
+_VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".mkv"})
+_PHOTO_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 
 
 def _is_safe_profile_id(profile_id: str) -> bool:
@@ -182,17 +184,21 @@ def _destination(
 
 def _place(source: Path, destination: Path) -> _Placed:
     """Copy one file atomically with mode 0644 or accept its identical twin."""
-    if destination.exists() or destination.is_symlink():
-        return _existing(source, destination)
-    descriptor, temp_name = tempfile.mkstemp(
-        dir=destination.parent,
-        prefix=f".{destination.name}.",
-        suffix=".tmp",
-    )
-    temp = Path(temp_name)
+    descriptor = -1
+    temp: Path | None = None
     try:
-        with os.fdopen(descriptor, "wb") as writer, source.open("rb") as reader:
-            shutil.copyfileobj(reader, writer)
+        if destination.exists() or destination.is_symlink():
+            return _existing(source, destination)
+        descriptor, temp_name = tempfile.mkstemp(
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+        )
+        temp = Path(temp_name)
+        with os.fdopen(descriptor, "wb") as writer:
+            descriptor = -1
+            with source.open("rb") as reader:
+                shutil.copyfileobj(reader, writer)
             os.fchmod(writer.fileno(), _FILE_MODE)
         try:
             os.link(temp, destination)
@@ -200,12 +206,24 @@ def _place(source: Path, destination: Path) -> _Placed:
             return _existing(source, destination)
         except OSError:
             return _copy_exclusive(temp, source, destination)
-        return _Placed(destination.stat(), True)
+        try:
+            stat = destination.stat()
+        except OSError as ex:
+            with contextlib.suppress(OSError):
+                destination.unlink(missing_ok=True)
+            raise _PublishItemError("не удалось проверить созданный файл стока") from ex
+        return _Placed(stat, True)
+    except _PublishItemError:
+        raise
     except OSError as ex:
         raise _PublishItemError("не удалось записать файл в сток") from ex
     finally:
-        with contextlib.suppress(OSError):
-            temp.unlink(missing_ok=True)
+        if descriptor >= 0:
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+        if temp is not None:
+            with contextlib.suppress(OSError):
+                temp.unlink(missing_ok=True)
 
 
 def _existing(source: Path, destination: Path) -> _Placed:
@@ -246,8 +264,12 @@ def _copy_exclusive(temp: Path, source: Path, destination: Path) -> _Placed:
     finally:
         with contextlib.suppress(OSError):
             writer.close()
-        if not completed and created is not None:
-            _remove_if_same(destination, created)
+        if not completed:
+            if created is not None:
+                _remove_if_same(destination, created)
+            else:
+                with contextlib.suppress(OSError):
+                    destination.unlink(missing_ok=True)
 
 
 def _remove_if_same(path: Path, expected: os.stat_result) -> None:
@@ -283,7 +305,7 @@ def _publish_pair(
             placed = _place(source, destination)
             if placed.created:
                 created.append((destination, placed.stat))
-    except _PublishItemError:
+    except BaseException:
         for path, stat in reversed(created):
             _remove_if_same(path, stat)
         raise
@@ -325,6 +347,11 @@ class PublishCube:
             media, sidecar = _item_paths(item, context)
             if media.with_suffix(".json") != sidecar:
                 raise _PublishItemError("имя sidecar должно совпадать с именем медиа")
+            allowed = _VIDEO_SUFFIXES if config.type == "video" else _PHOTO_SUFFIXES
+            if media.suffix.lower() not in allowed:
+                raise _PublishItemError(
+                    f"расширение медиа {media.suffix.lower()} не соответствует type={config.type}"
+                )
             if config.type == "photo" and config.profile_id is None:
                 raise _PublishItemError("фото без профиля публиковать запрещено")
             payload = _read_sidecar(sidecar)

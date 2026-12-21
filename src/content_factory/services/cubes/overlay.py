@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import tempfile
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ from content_factory.schemas.cubes.overlay import (
     OverlayStyle,
 )
 from content_factory.services.cubes._local import (
+    MEDIA_INPUT_ARGS,
     InputPathError,
     MediaReadError,
     ToolUnavailableError,
@@ -59,6 +61,12 @@ _SYSTEM_FONT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _CONFIG_KEYS = frozenset({"output", "style", "audio_input"})
 _FILE_MODE = 0o644
 _MAX_STDERR = 400
+_AUDIO_INPUT_ARGS = (
+    "-protocol_whitelist",
+    "file",
+    "-format_whitelist",
+    "mp4,m4a,mov,mp3,aac,wav,ogg,flac,opus,matroska,webm",
+)
 
 
 def _parse_config(
@@ -168,6 +176,9 @@ def _probe_result(facts: VideoFacts) -> str | None:
         return "в файле нет видеопотока"
     if facts.width <= 0 or facts.height <= 0:
         return "не удалось определить размеры видео"
+    limit = Image.MAX_IMAGE_PIXELS
+    if limit is not None and facts.width * facts.height > limit:
+        return "слишком большое разрешение видео"
     return None
 
 
@@ -180,9 +191,21 @@ def _ffmpeg_command(
     source_audio: bool,
 ) -> list[str]:
     """Build the ffmpeg command for a video overlay with audio policy."""
-    command = ["ffmpeg", "-y", "-v", "error", "-i", str(source), "-i", str(layer)]
+    command = [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        *MEDIA_INPUT_ARGS,
+        "-i",
+        str(source),
+        "-protocol_whitelist",
+        "file",
+        "-i",
+        str(layer),
+    ]
     if audio is not None:
-        command += ["-stream_loop", "-1", "-i", str(audio)]
+        command += [*_AUDIO_INPUT_ARGS, "-stream_loop", "-1", "-i", str(audio)]
     command += [
         "-filter_complex",
         "[0:v][1:v]overlay=0:0:format=auto,format=yuv420p[v]",
@@ -220,6 +243,40 @@ def _ffmpeg_failed(result: object) -> str | None:
         tail = str(getattr(result, "stderr", "") or "").strip()[-_MAX_STDERR:]
         return f"ffmpeg завершился с кодом {code}: {tail}".strip()
     return None
+
+
+def _close_fd(descriptor: int | None) -> None:
+    """Close one temporary file descriptor, ignoring close errors."""
+    if descriptor is not None:
+        with contextlib.suppress(OSError):
+            os.close(descriptor)
+
+
+def _create_video_temps(output_path: Path) -> tuple[Path, Path]:
+    """Create layer and output temp files, removing a half-created pair."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    layer_fd: int | None = None
+    output_fd: int | None = None
+    layer_path: Path | None = None
+    temp_output: Path | None = None
+    try:
+        layer_fd, layer_name = tempfile.mkstemp(
+            dir=output_path.parent, prefix=f".{output_path.stem}.", suffix=".layer.png"
+        )
+        layer_path = Path(layer_name)
+        output_fd, output_name = tempfile.mkstemp(
+            dir=output_path.parent, prefix=f".{output_path.stem}.", suffix=output_path.suffix
+        )
+        temp_output = Path(output_name)
+        return layer_path, temp_output
+    except BaseException:
+        if layer_path is not None:
+            with contextlib.suppress(OSError):
+                layer_path.unlink(missing_ok=True)
+        raise
+    finally:
+        _close_fd(layer_fd)
+        _close_fd(output_fd)
 
 
 _PASSPORT = CubePassport(
@@ -400,16 +457,18 @@ class OverlayCube:
     ) -> CubeOutcome:
         """Draw the style layer over a decoded image and replace the output."""
         try:
-            with Image.open(media) as source:
-                if source.format not in {"PNG", "JPEG"}:
-                    return _outcome(
-                        item,
-                        CubeOutcomeStatus.FAILED,
-                        reason=f"неподдерживаемый формат изображения: {source.format}",
-                    )
-                source.load()
-                size = source.size
-                base = source.convert("RGBA")
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", Image.DecompressionBombWarning)
+                with Image.open(media) as source:
+                    if source.format not in {"PNG", "JPEG"}:
+                        return _outcome(
+                            item,
+                            CubeOutcomeStatus.FAILED,
+                            reason=f"неподдерживаемый формат изображения: {source.format}",
+                        )
+                    source.load()
+                    size = source.size
+                    base = source.convert("RGBA")
             layer = render_layer(size[0], size[1], style, values, self._font_for(context))
             combined = Image.alpha_composite(base, layer)
             image_format = "PNG" if output_path.suffix.lower() == ".png" else "JPEG"
@@ -420,7 +479,7 @@ class OverlayCube:
                 lambda temp: combined.save(temp, format=image_format),
                 mode=_FILE_MODE,
             )
-        except Image.DecompressionBombError:
+        except (Image.DecompressionBombError, Image.DecompressionBombWarning):
             return _outcome(item, CubeOutcomeStatus.FAILED, reason="слишком большое изображение")
         except StyleError as ex:
             return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
@@ -526,21 +585,11 @@ class OverlayCube:
         audio: Path | None,
     ) -> CubeOutcome:
         """Render the layer, run ffmpeg and atomically replace the output."""
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        layer_fd, layer_name = tempfile.mkstemp(
-            dir=output_path.parent, prefix=f".{output_path.stem}.", suffix=".layer.png"
-        )
-        output_fd, output_name = tempfile.mkstemp(
-            dir=output_path.parent, prefix=f".{output_path.stem}.", suffix=output_path.suffix
-        )
-        layer_path = Path(layer_name)
-        temp_output = Path(output_name)
+        layer_path: Path | None = None
+        temp_output: Path | None = None
         moved = False
         try:
-            with contextlib.suppress(OSError):
-                os.close(layer_fd)
-            with contextlib.suppress(OSError):
-                os.close(output_fd)
+            layer_path, temp_output = _create_video_temps(output_path)
             layer = render_layer(facts.width, facts.height, style, values, self._font_for(context))
             layer.save(layer_path, format="PNG")
             command = _ffmpeg_command(
@@ -562,10 +611,19 @@ class OverlayCube:
             temp_output.chmod(_FILE_MODE)
             os.replace(temp_output, output_path)  # noqa: PTH105 - контракт: os.replace
             moved = True
+        except OSError as ex:
+            return _outcome(
+                item,
+                CubeOutcomeStatus.FAILED,
+                reason=f"ошибка записи видео: {ex}",
+            )
         finally:
-            layer_path.unlink(missing_ok=True)
-            if not moved:
-                temp_output.unlink(missing_ok=True)
+            if layer_path is not None:
+                with contextlib.suppress(OSError):
+                    layer_path.unlink(missing_ok=True)
+            if temp_output is not None and not moved:
+                with contextlib.suppress(OSError):
+                    temp_output.unlink(missing_ok=True)
         return _outcome(
             item,
             CubeOutcomeStatus.OK,

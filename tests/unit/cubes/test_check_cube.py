@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -338,6 +339,34 @@ def test_video_tool_failures_are_retry_and_bad_media_rejected(
     )
     outcome = CheckCube().run(_item(path), config, context=context).outcomes[0]
     assert outcome.status is CubeOutcomeStatus.RETRY
+
+
+def test_probe_video_restricts_protocols_and_demuxers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from content_factory.services.cubes import _local
+
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(b"video")
+    seen: dict[str, Any] = {}
+
+    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen["command"] = list(command)
+        payload = {
+            "format": {"duration": "2.5"},
+            "streams": [{"codec_type": "video", "width": 320, "height": 240}],
+        }
+        return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
+
+    monkeypatch.setattr(_local.subprocess, "run", fake_run)
+    facts = _local.probe_video(path, timeout=1.0)
+
+    assert facts.width == 320
+    command = seen["command"]
+    protocol_index = command.index("-protocol_whitelist")
+    assert command[protocol_index + 1] == "file"
+    assert "-format_whitelist" in command
 
 
 def test_video_path_errors_and_relative_media(tmp_path: Path) -> None:

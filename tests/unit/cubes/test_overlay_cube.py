@@ -16,6 +16,7 @@ from content_factory.schemas.cubes.contract import (
     CubeOutcomeStatus,
 )
 from content_factory.services.cubes import OverlayCube
+from content_factory.services.cubes import overlay as overlay_module
 from content_factory.services.cubes._local import (
     MediaReadError,
     ToolUnavailableError,
@@ -266,6 +267,9 @@ def test_video_without_external_audio_keeps_source_audio(tmp_path: Path) -> None
     assert "-map" in command and "0:a?" in command
     assert "-an" not in command
     assert command[-1].endswith(".mp4")
+    protocol_index = command.index("-protocol_whitelist")
+    assert command[protocol_index + 1] == "file"
+    assert "-format_whitelist" in command
 
 
 def test_video_silent_and_external_audio_replace_policy(tmp_path: Path) -> None:
@@ -448,3 +452,100 @@ def test_video_output_type_mismatch_is_failed(tmp_path: Path) -> None:
     ).outcomes[0]
     assert outcome.status is CubeOutcomeStatus.FAILED
     assert outcome.reason
+
+
+def test_image_decompression_bomb_warning_is_failed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context = _context(tmp_path)
+    source = _image(context.work_dir / "input.png")
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 7000)
+    cube = OverlayCube(font_loader=_font_loader)
+
+    outcome = cube.run(
+        _item(source),
+        {"output": "out.png", "style": _style()},
+        context=context,
+    ).outcomes[0]
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert "большое" in str(outcome.reason)
+    assert not (context.work_dir / "out.png").exists()
+
+
+def test_video_huge_frame_is_failed_before_render(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    source = _video(tmp_path)
+    ffmpeg = _FakeFfmpeg()
+    cube = OverlayCube(
+        probe=lambda _path, timeout=None: _facts(width=100000, height=100000),
+        ffmpeg=ffmpeg,
+        font_loader=_font_loader,
+    )
+
+    outcome = cube.run(
+        _item(source),
+        {"output": "out.mp4", "style": _style()},
+        context=context,
+    ).outcomes[0]
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert "разрешение" in str(outcome.reason)
+    assert ffmpeg.commands == []
+    assert not (context.work_dir / "out.mp4").exists()
+
+
+def test_video_output_directory_failure_is_failed(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    source = _video(tmp_path)
+    blocker = context.work_dir / "blocker"
+    blocker.write_bytes(b"file")
+    cube = OverlayCube(
+        probe=lambda _path, timeout=None: _facts(),
+        ffmpeg=_FakeFfmpeg(),
+        font_loader=_font_loader,
+    )
+
+    outcome = cube.run(
+        _item(source),
+        {"output": "blocker/out.mp4", "style": _style()},
+        context=context,
+    ).outcomes[0]
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert blocker.read_bytes() == b"file"
+    assert not [path.name for path in context.work_dir.iterdir() if path.name.startswith(".out.")]
+
+
+def test_second_temp_file_failure_cleans_first(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context = _context(tmp_path)
+    source = _video(tmp_path)
+    original = overlay_module.tempfile.mkstemp
+    calls = 0
+
+    def failing_mkstemp(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("no space left")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(overlay_module.tempfile, "mkstemp", failing_mkstemp)
+    cube = OverlayCube(
+        probe=lambda _path, timeout=None: _facts(),
+        ffmpeg=_FakeFfmpeg(),
+        font_loader=_font_loader,
+    )
+
+    outcome = cube.run(
+        _item(source),
+        {"output": "out.mp4", "style": _style()},
+        context=context,
+    ).outcomes[0]
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert not [path.name for path in context.work_dir.iterdir() if path.name.startswith(".out.")]

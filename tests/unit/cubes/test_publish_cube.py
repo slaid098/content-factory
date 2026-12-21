@@ -381,6 +381,88 @@ def test_second_write_failure_rolls_back_first_file(
     assert list(destination_dir.iterdir()) == []
 
 
+def test_oserror_on_second_place_rolls_back_first_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context = _context(tmp_path)
+    media, sidecar = _pair(context)
+    config = {"type": "video", "niche": "general", "language": "ru"}
+    expected_media = context.data_dir / "content" / "general" / "ru" / "clip.mp4"
+    original = publish_module._place
+
+    def failing_media_place(source: Path, destination: Path) -> Any:
+        if destination == expected_media.resolve():
+            raise OSError("disk full")
+        return original(source, destination)
+
+    monkeypatch.setattr(publish_module, "_place", failing_media_place)
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    destination_dir = context.data_dir / "content" / "general" / "ru"
+    assert list(destination_dir.iterdir()) == []
+
+
+def test_mkstemp_failure_on_second_file_rolls_back_first(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context = _context(tmp_path)
+    media, sidecar = _pair(context)
+    config = {"type": "video", "niche": "general", "language": "ru"}
+    original = publish_module.tempfile.mkstemp
+    calls = 0
+
+    def failing_mkstemp(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("no space left")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(publish_module.tempfile, "mkstemp", failing_mkstemp)
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    destination_dir = context.data_dir / "content" / "general" / "ru"
+    assert list(destination_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("config_type", "media_name", "sidecar_payload"),
+    [
+        ("video", "post.jpg", {"type": "video", "language": "ru"}),
+        ("video", "clip.gif", {"type": "video", "language": "ru"}),
+        (
+            "photo",
+            "clip.mp4",
+            {"type": "photo", "language": "ru", "text": "Текст"},
+        ),
+    ],
+)
+def test_media_extension_must_match_config_type(
+    tmp_path: Path,
+    config_type: str,
+    media_name: str,
+    sidecar_payload: dict[str, Any],
+) -> None:
+    context = _context(tmp_path)
+    media, sidecar = _pair(context, media_name=media_name, sidecar=sidecar_payload)
+    config = {
+        "type": config_type,
+        "niche": "general" if config_type == "video" else "dating",
+        "language": "ru",
+        "profile_id": "dating/profile_1",
+    }
+
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert "расширение" in str(outcome.reason)
+    assert not (context.data_dir / "content").exists()
+
+
 def test_duplicate_item_keys_are_permanent(tmp_path: Path) -> None:
     context = _context(tmp_path)
     media, sidecar = _pair(context)
