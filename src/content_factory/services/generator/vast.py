@@ -88,6 +88,10 @@ class VastSession:
         self._servers: dict[str, str] = {}
         self._info: ServerInfo | None = None
 
+    def server_id_for(self, contract_id: str) -> str | None:
+        """Return the journal row id bound to *contract_id*, when known."""
+        return self._servers.get(contract_id)
+
     def open(self) -> ServerInfo:
         """Clean stale instances, rent a server and wait for ComfyUI.
 

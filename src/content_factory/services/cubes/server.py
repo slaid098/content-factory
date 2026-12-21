@@ -6,7 +6,7 @@ import contextlib
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from loguru import logger
 
@@ -23,23 +23,39 @@ from content_factory.schemas.cubes.contract import (
     CubeResult,
     WorkType,
 )
-from content_factory.schemas.generator.server import RentOptions, ServerConnection
+from content_factory.schemas.generator.server import RentOptions, ServerConnection, ServerInfo
+from content_factory.services.cubes import ownership
 from content_factory.services.cubes._shared import (
     _OWN_LABEL,
     _ArtifactError,
     _ServerRef,
-    extract_server_ref,
     is_finite_number,
+    parse_server_ref,
     resolve_client,
 )
 from content_factory.services.cubes.generator_ports import (
-    connection_from_instance,
     default_comfy_client,
-    default_server_journal,
-    default_vast_provider,
     default_vast_session,
     is_permanent_vast_rent_error,
     vast_healthy,
+)
+from content_factory.services.cubes.generator_ports import (
+    default_server_journal as default_server_journal,
+)
+from content_factory.services.cubes.generator_ports import (
+    default_vast_provider as default_vast_provider,
+)
+from content_factory.services.cubes.state import (
+    block_rent,
+    checkpoint,
+    clear_server_state,
+    current_server_ref,
+    item_server_ref,
+    load_state,
+    mark_server_lost,
+    record_server,
+    record_session,
+    server_gone,
 )
 from content_factory.services.cubes.validation import validate_unique_items
 
@@ -66,17 +82,6 @@ _CONFIG_KEYS = (
 _INT_RENT_KEYS = ("disk_space", "gpu_ram", "inet_down")
 _FLOAT_RENT_KEYS = ("inet_up_cost", "inet_down_cost")
 _PROFILE_KEYS = frozenset({"name", "gpu", "image", "max_cost", "rent", "rent_options"}) | _RENT_KEYS
-_GONE_MARKERS = (
-    "not found",
-    "notfound",
-    "does not exist",
-    "no such instance",
-    "already destroyed",
-    "already deleted",
-    "already gone",
-    "no longer exists",
-    "не найден",
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,12 +248,6 @@ def _outcomes(
     )
 
 
-def _is_gone(error: BaseException) -> bool:
-    """Return whether a provider error says the instance disappeared."""
-    message = str(error).lower()
-    return any(marker in message for marker in _GONE_MARKERS)
-
-
 def _connection_of(info: Any) -> ServerConnection:
     """Extract the ready connection from ``ServerInfo`` or a direct connection."""
     connection = getattr(info, "connection", info)
@@ -341,7 +340,7 @@ class ServerCube:
         if not isinstance(config, Mapping):
             raise CubePermanentError("config кубика server должен быть словарём")
         profile = _parse_profile(config)
-        run_id = _parse_run_id(config, self._run_id)
+        run_id = _pass_run_id(context) or _parse_run_id(config, self._run_id)
         if not items:
             return CubeResult(outcomes=())
         adopt = self._adopt_ref(items)
@@ -352,15 +351,27 @@ class ServerCube:
         settings = settings.model_copy(update={"rent_pool_size": 1})
         journal = self._journal if self._journal is not None else self._make_journal(context)
         if adopt is not None:
-            return self._run_adopt(items, profile, journal, adopt)
-        return self._run_rent(items, profile, settings, journal, run_id)
+            return self._run_adopt(items, profile, journal, adopt, context)
+        pass_ref = current_server_ref(context)
+        if pass_ref is not None:
+            return self._run_adopt(items, profile, journal, pass_ref, context)
+        candidate = self._take_candidate(context, profile.name)
+        if candidate is not None:
+            return self._run_adopt(items, profile, journal, candidate, context)
+        if not self._rent_allowed(context, profile.name):
+            return _outcomes(
+                items,
+                CubeOutcomeStatus.RETRY,
+                "аренда сервера в этом проходе уже недоступна",
+            )
+        return self._run_rent(items, profile, settings, journal, run_id, context)
 
     def _adopt_ref(self, items: Sequence[CubeItem]) -> _ServerRef | None:
         """Read one own server reference shared by the input items."""
         refs: list[_ServerRef] = []
         for item in items:
             try:
-                ref = extract_server_ref(item.inputs)
+                ref = item_server_ref(item)
             except _ArtifactError as ex:
                 raise CubePermanentError(str(ex)) from ex
             if ref is not None:
@@ -371,8 +382,56 @@ class ServerCube:
             raise CubePermanentError(f"в батче смешаны разные server.contract_id: {listed}")
         return refs[0] if refs else None
 
+    def _take_candidate(
+        self,
+        context: CubeContext,
+        profile_name: str | None = None,
+    ) -> _ServerRef | None:
+        """Take a journal adoption candidate offered by the worker pass."""
+        tracker = context.servers
+        take = getattr(tracker, "take_candidate", None)
+        if not callable(take):
+            return None
+        try:
+            try:
+                entry = take(profile=profile_name)
+            except TypeError:
+                entry = take()
+        except Exception:  # noqa: BLE001 — a broken tracker candidate is ignored
+            return None
+        if entry is None:
+            return None
+        raw = getattr(entry, "link", entry)
+        try:
+            return parse_server_ref(raw)
+        except _ArtifactError as ex:
+            raise CubePermanentError(str(ex)) from ex
+
+    def _rent_allowed(self, context: CubeContext, profile: str | None = None) -> bool:
+        """Return whether this pass may still rent a new server."""
+        tracker = context.servers
+        method = getattr(tracker, "rent_allowed", None)
+        if not callable(method):
+            return True
+        try:
+            try:
+                return bool(method(profile))
+            except TypeError:
+                return bool(method())
+        except Exception:  # noqa: BLE001 — fail closed when tracking is broken
+            return False
+
     def _make_journal(self, context: CubeContext) -> ServerJournal:
         """Build the production journal bound to the context data directory."""
+        tracker = context.servers
+        journal_for = getattr(tracker, "journal_for", None)
+        if callable(journal_for):
+            try:
+                configured = journal_for("")
+            except Exception:  # noqa: BLE001 — broken tracker falls back to default
+                configured = None
+            if configured is not None:
+                return cast("ServerJournal", configured)
         return default_server_journal(context.data_dir)
 
     def _resolve_provider(self, settings: GeneratorSettings) -> Any:
@@ -446,15 +505,13 @@ class ServerCube:
         settings: GeneratorSettings,
         journal: ServerJournal,
         run_id: str | None,
+        context: CubeContext,
     ) -> CubeResult:
         """Rent one server through VastSession and share its link."""
         try:
-            provider = (
-                self._provider
-                if self._session_factory is not None
-                else self._resolve_provider(settings)
-            )
+            provider = self._rent_provider(settings, context)
             session = self._build_session(profile, settings, provider, journal, run_id)
+            record_session(context, session)
             info = session.open()
         except CubePermanentError:
             raise
@@ -470,6 +527,28 @@ class ServerCube:
                 CubeOutcomeStatus.RETRY,
                 f"{type(ex).__name__}: {ex}",
             )
+        return self._finish_rent(items, info, provider, journal, session, context)
+
+    def _rent_provider(
+        self,
+        settings: GeneratorSettings,
+        context: CubeContext,
+    ) -> Any:
+        """Resolve the provider used by one VastSession rental."""
+        if self._session_factory is not None:
+            return self._provider
+        return self._provider or self._tracker_provider(context) or self._resolve_provider(settings)
+
+    def _finish_rent(
+        self,
+        items: Sequence[CubeItem],
+        info: ServerInfo,
+        provider: Any,
+        journal: ServerJournal,
+        session: Any,
+        context: CubeContext,
+    ) -> CubeResult:
+        """Register and persist the server returned by a successful rental."""
         try:
             connection = _connection_of(info)
         except Exception as ex:  # noqa: BLE001 — a broken session response is permanent
@@ -481,7 +560,106 @@ class ServerCube:
             gpu=connection.gpu,
             image=connection.image,
         )
+        server_id = self._server_id(session, journal, ref.contract_id)
+        link = self._link_payload(ref, server_id)
+        record_server(
+            context,
+            ref,
+            provider=provider,
+            journal=journal,
+            session=session,
+            adopted=False,
+            server_id=server_id,
+            link=link,
+        )
+        error = self._persist_links(context, items, link, "сервер арендован")
+        if error is not None:
+            return _outcomes(items, CubeOutcomeStatus.RETRY, error)
         return _outcomes(items, CubeOutcomeStatus.OK, "", outputs={"server": ref.link()})
+
+    def _server_id(self, session: Any, journal: Any, contract_id: str) -> str | None:
+        """Resolve the journal row id of a rented contract when available."""
+        method = getattr(session, "server_id_for", None)
+        if callable(method):
+            try:
+                value = method(contract_id)
+            except Exception:  # noqa: BLE001 — journal id is best effort
+                value = None
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        lookup = getattr(journal, "get_by_contract", None)
+        if callable(lookup):
+            try:
+                row = lookup(contract_id)
+            except Exception:  # noqa: BLE001 — journal id is best effort
+                row = None
+            value = row.get("id") if isinstance(row, Mapping) else getattr(row, "id", None)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    def _journal_server_id(self, journal: Any, contract_id: str) -> str | None:
+        """Resolve the journal row id bound to *contract_id*, when available."""
+        lookup = getattr(journal, "get_by_contract", None)
+        if not callable(lookup):
+            return None
+        try:
+            row = lookup(contract_id)
+        except Exception:  # noqa: BLE001 — journal id is best effort
+            return None
+        value = row.get("id") if isinstance(row, Mapping) else getattr(row, "id", None)
+        return value.strip() if isinstance(value, str) and value.strip() else None
+
+    def _link_payload(self, ref: _ServerRef, server_id: str | None) -> dict[str, Any]:
+        """Build the durable server link stored in item state and journal."""
+        link = ref.link(full=True)
+        if server_id:
+            link["server_id"] = server_id
+        return link
+
+    def _persist_links(
+        self,
+        context: CubeContext,
+        items: Sequence[CubeItem],
+        link: Mapping[str, Any],
+        reason: str,
+    ) -> str | None:
+        """Checkpoint the server link into the state of every batch item."""
+        for item in items:
+            state = load_state(item)
+            state["server"] = dict(link)
+            try:
+                saved = checkpoint(
+                    context,
+                    item.key,
+                    state,
+                    reason=reason,
+                    data={"server": dict(link), "contract_id": link.get("contract_id")},
+                )
+            except Exception as ex:  # noqa: BLE001 — a lost checkpoint is a retry
+                return f"не удалось сохранить ссылку на сервер: {type(ex).__name__}: {ex}"
+            if not saved:
+                return "состояние элемента не сохранено: аренда элемента потеряна"
+        return None
+
+    def _clear_links(
+        self,
+        context: CubeContext,
+        items: Sequence[CubeItem],
+        reason: str,
+    ) -> None:
+        """Drop a lost own server link from every item state."""
+        for item in items:
+            state = clear_server_state(load_state(item))
+            try:
+                checkpoint(context, item.key, state, reason=reason)
+            except Exception as ex:  # noqa: BLE001 — loss outcome stays retry either way
+                logger.bind(
+                    item=item.key,
+                    error=str(ex),
+                    error_type=type(ex).__name__,
+                ).warning("Не удалось очистить ссылку на потерянный сервер: {}", ex)
+                continue
 
     def _build_session(
         self,
@@ -518,6 +696,7 @@ class ServerCube:
         profile: _CubeRentProfile,
         journal: ServerJournal,
         ref: _ServerRef,
+        context: CubeContext | None = None,
     ) -> CubeResult:
         """Check an existing own server and reuse it or declare it lost."""
         if ref.label is not None and ref.label != _OWN_LABEL:
@@ -526,34 +705,92 @@ class ServerCube:
                 CubeOutcomeStatus.FAILED,
                 f"сервер {ref.contract_id} с чужим label {ref.label!r}",
             )
-        provider = self._resolve_provider_for_adopt()
-        state, instance, reason = self._check_owner(provider, ref)
-        if state in {"foreign", "permanent"}:
-            return _outcomes(items, CubeOutcomeStatus.FAILED, reason)
-        if state == "transient":
+        try:
+            provider = self._resolve_provider_for_adopt(context)
+        except CubePermanentError as ex:
+            if context is not None:
+                block_rent(context)
+            reason = f"сервер {ref.contract_id} не проверен: {ex}"
             return _outcomes(items, CubeOutcomeStatus.RETRY, reason)
+        state, instance, reason = self._check_owner(provider, ref)
+        if state != "ok":
+            return self._adopt_owner_failure(items, journal, ref, context, state, reason)
+        return self._adopt_live(items, profile, journal, ref, context, provider, instance)
+
+    def _adopt_owner_failure(
+        self,
+        items: Sequence[CubeItem],
+        journal: ServerJournal,
+        ref: _ServerRef,
+        context: CubeContext | None,
+        state: str,
+        reason: str,
+    ) -> CubeResult:
+        """Map an ownership check failure to a failed or retry verdict."""
         if state == "lost":
             self._mark_lost(journal, ref, reason)
+            if context is not None:
+                mark_server_lost(context, ref.contract_id, reason)
+                self._clear_links(context, items, "сервер потерян")
             return _outcomes(items, CubeOutcomeStatus.RETRY, reason)
+        if context is not None:
+            block_rent(context)
+        if state in {"foreign", "permanent"}:
+            return _outcomes(items, CubeOutcomeStatus.FAILED, reason)
+        return _outcomes(items, CubeOutcomeStatus.RETRY, reason)
+
+    def _adopt_live(
+        self,
+        items: Sequence[CubeItem],
+        profile: _CubeRentProfile,
+        journal: ServerJournal,
+        ref: _ServerRef,
+        context: CubeContext | None,
+        provider: Any,
+        instance: Mapping[str, Any] | None,
+    ) -> CubeResult:
+        """Probe and register an existing own server confirmed by the provider."""
         filled = self._fill_from_instance(ref, instance)
         if not filled.gpu:
             filled = replace(filled, gpu=profile.gpu)
         if not filled.image:
             filled = replace(filled, image=profile.image)
+        server_id = (
+            ref.server_id
+            or filled.server_id
+            or self._journal_server_id(journal, filled.contract_id)
+        )
+        link = self._link_payload(filled, server_id)
         try:
             connection = filled.connection()
         except _ArtifactError as ex:
+            if context is not None:
+                self._track_unusable(context, filled, provider, journal, link, server_id)
             return _outcomes(
                 items,
                 CubeOutcomeStatus.RETRY,
                 f"сервер {filled.contract_id} ещё не готов: {ex}",
             )
         if not self._probe_health(connection):
-            return _outcomes(
-                items,
-                CubeOutcomeStatus.RETRY,
-                f"сервер {filled.contract_id} не отвечает на system_stats",
+            return self._adopt_unhealthy(items, journal, filled, context, provider, link, server_id)
+        if context is not None:
+            record_server(
+                context,
+                filled,
+                provider=provider,
+                journal=journal,
+                adopted=True,
+                server_id=server_id,
+                link=link,
             )
+            if server_id:
+                ready = getattr(journal, "ready", None)
+                if callable(ready):
+                    with contextlib.suppress(Exception):
+                        ready(server_id, connection, None)
+            error = self._persist_links(context, items, link, "сервер подхвачен")
+            if error is not None:
+                return _outcomes(items, CubeOutcomeStatus.RETRY, error)
         return _outcomes(
             items,
             CubeOutcomeStatus.OK,
@@ -561,10 +798,70 @@ class ServerCube:
             outputs={"server": filled.link()},
         )
 
-    def _resolve_provider_for_adopt(self) -> Any:
+    def _adopt_unhealthy(
+        self,
+        items: Sequence[CubeItem],
+        journal: ServerJournal,
+        filled: _ServerRef,
+        context: CubeContext | None,
+        provider: Any,
+        link: Mapping[str, Any],
+        server_id: str | None,
+    ) -> CubeResult:
+        """Handle a confirmed own server that failed its health probe."""
+        reason = f"сервер {filled.contract_id} не отвечает на system_stats"
+        if context is not None and server_gone(context, filled.contract_id):
+            reason = f"сервер {filled.contract_id} потерян: {reason}"
+            self._mark_lost(journal, filled, reason)
+            mark_server_lost(context, filled.contract_id, reason)
+            self._clear_links(context, items, "сервер потерян")
+            return _outcomes(items, CubeOutcomeStatus.RETRY, reason)
+        if context is not None:
+            self._track_unusable(context, filled, provider, journal, link, server_id)
+        return _outcomes(items, CubeOutcomeStatus.RETRY, reason)
+
+    def _track_unusable(
+        self,
+        context: CubeContext,
+        ref: _ServerRef,
+        provider: Any,
+        journal: ServerJournal,
+        link: Mapping[str, Any],
+        server_id: str | None,
+    ) -> None:
+        """Track an own server that failed health so it is torn down in finally."""
+        block_rent(context)
+        record_server(
+            context,
+            ref,
+            provider=provider,
+            journal=journal,
+            adopted=True,
+            server_id=server_id,
+            link=link,
+            primary=False,
+            validated=False,
+        )
+
+    def _tracker_provider(self, context: CubeContext | None) -> Any:
+        """Return the provider supplied by the per-pass tracker, when any."""
+        if context is None:
+            return None
+        method = getattr(context.servers, "provider_for", None)
+        if not callable(method):
+            return None
+        try:
+            return method("")
+        except Exception:  # noqa: BLE001 — a broken tracker has no provider
+            return None
+
+    def _resolve_provider_for_adopt(self, context: CubeContext | None = None) -> Any:
         """Return the provider, requiring an explicit or token-backed one."""
         if self._provider is not None:
             return self._provider
+        tracked = self._tracker_provider(context)
+        if tracked is not None:
+            return tracked
         try:
             settings = self._settings or load_generator_settings()
         except ConfigError as ex:
@@ -577,46 +874,7 @@ class ServerCube:
         ref: _ServerRef,
     ) -> tuple[str, Mapping[str, Any] | None, str]:
         """Verify the contract belongs to this factory and still exists."""
-        show = getattr(provider, "show_instance", None)
-        if callable(show):
-            try:
-                instance = show(ref.contract_id)
-            except RentError as ex:
-                return self._owner_error(ref, ex)
-            except Exception as ex:  # noqa: BLE001 — provider error is not ownership
-                return (
-                    "transient",
-                    None,
-                    f"сервер {ref.contract_id} не проверен: {type(ex).__name__}: {ex}",
-                )
-            if instance is None:
-                return "lost", None, f"сервер {ref.contract_id} не найден в аккаунте"
-            if isinstance(instance, Mapping):
-                return self._check_instance_label(ref, instance)
-            return "transient", None, f"провайдер вернул битый инстанс {ref.contract_id}"
-        listing = getattr(provider, "list_instances", None)
-        if callable(listing):
-            try:
-                instances = listing()
-            except RentError as ex:
-                return self._owner_error(ref, ex)
-            except Exception as ex:  # noqa: BLE001 — provider error is not ownership
-                return (
-                    "transient",
-                    None,
-                    f"сервер {ref.contract_id} не проверен: {type(ex).__name__}: {ex}",
-                )
-            for instance in instances:
-                if not isinstance(instance, Mapping):
-                    continue
-                if str(instance.get("id") or "") == ref.contract_id:
-                    return self._check_instance_label(ref, instance)
-            return "lost", None, f"сервер {ref.contract_id} не найден в аккаунте"
-        return (
-            "foreign",
-            None,
-            f"провайдер не подтвердил владение сервером {ref.contract_id}",
-        )
+        return ownership.check_owner(provider, ref)
 
     def _owner_error(
         self,
@@ -624,11 +882,7 @@ class ServerCube:
         error: RentError,
     ) -> tuple[str, Mapping[str, Any] | None, str]:
         """Classify a provider lookup error: gone, permanent or transient."""
-        if _is_gone(error):
-            return "lost", None, f"сервер {ref.contract_id} потерян: {error}"
-        if self._is_permanent_rent_error(error):
-            return "permanent", None, f"сервер {ref.contract_id} недоступен: {error}"
-        return "transient", None, f"сервер {ref.contract_id} недоступен: {error}"
+        return ownership.owner_error(ref, error)
 
     def _check_instance_label(
         self,
@@ -636,20 +890,7 @@ class ServerCube:
         instance: Mapping[str, Any],
     ) -> tuple[str, Mapping[str, Any] | None, str]:
         """Accept only an instance whose label exactly matches our own."""
-        label = instance.get("label")
-        if str(label or "") != _OWN_LABEL:
-            return (
-                "foreign",
-                None,
-                f"сервер {ref.contract_id} имеет чужой или пустой label {label!r}",
-            )
-        if ref.label is not None and ref.label != _OWN_LABEL:
-            return (
-                "foreign",
-                None,
-                f"сервер {ref.contract_id} с чужим label {ref.label!r}",
-            )
-        return "ok", instance, ""
+        return ownership.check_instance_label(ref, instance)
 
     def _fill_from_instance(
         self,
@@ -657,37 +898,7 @@ class ServerCube:
         instance: Mapping[str, Any] | None,
     ) -> _ServerRef:
         """Replace connection fields with the provider-confirmed instance only."""
-        source = instance if isinstance(instance, Mapping) else {}
-        values: dict[str, Any] = {"ip": "", "port": None, "gpu": "", "image": ""}
-        try:
-            connection = connection_from_instance(ref.contract_id, source)
-        except Exception:  # noqa: BLE001 — fall back to the flat fields below
-            connection = None
-        if connection is not None:
-            values.update(ip=connection.ip, port=connection.port)
-            if connection.gpu and connection.gpu != "Unknown":
-                values["gpu"] = connection.gpu
-            values["image"] = connection.image
-        else:
-            raw_ip = source.get("ip") or source.get("public_ipaddr")
-            if isinstance(raw_ip, str) and raw_ip.strip():
-                values["ip"] = raw_ip.strip()
-            raw_port = source.get("port")
-            if isinstance(raw_port, str) and raw_port.strip().isdigit():
-                raw_port = int(raw_port.strip())
-            if (
-                isinstance(raw_port, int)
-                and not isinstance(raw_port, bool)
-                and 1 <= raw_port <= 65535
-            ):
-                values["port"] = raw_port
-        gpu = source.get("gpu_name") or source.get("gpu")
-        if isinstance(gpu, str) and gpu.strip():
-            values["gpu"] = gpu
-        image = source.get("image_uuid") or source.get("image")
-        if isinstance(image, str) and image.strip():
-            values["image"] = image
-        return replace(ref, **values)
+        return ownership.fill_from_instance(ref, instance)
 
     def _mark_lost(self, journal: ServerJournal, ref: _ServerRef, reason: str) -> None:
         """Mark the row bound to the verified contract_id lost."""
@@ -715,6 +926,19 @@ class ServerCube:
             logger.bind(contract_id=ref.contract_id, error=str(ex)).warning(
                 "Не удалось записать lost в журнал серверов"
             )
+
+
+def _pass_run_id(context: CubeContext) -> str | None:
+    """Return the journal run id marker of the worker pass, when present."""
+    tracker = context.servers
+    method = getattr(tracker, "run_id", None)
+    if not callable(method):
+        return None
+    try:
+        value = method()
+    except Exception:  # noqa: BLE001 — a broken tracker falls back to legacy id
+        return None
+    return value.strip() if isinstance(value, str) and value.strip() else None
 
 
 _PASSPORT = CubePassport(

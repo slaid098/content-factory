@@ -36,6 +36,7 @@ STATUSES = (
 
 EVENT_ENQUEUED = "enqueued"
 EVENT_STARTED = "started"
+EVENT_STATE = "state"
 EVENT_OK = "ok"
 EVENT_REJECTED = "rejected"
 EVENT_RETRY = "retry"
@@ -111,6 +112,14 @@ SET status = ?, reason = ?, error = ?,
     lease_owner = NULL, lease_until = NULL, leased_at = NULL, updated_at = ?
 WHERE profile_id = ? AND variant_id = ? AND item_key = ? AND step_id = ?
   AND status = ? AND (lease_until IS NULL OR lease_until <= ?)
+"""
+
+_STATE_ITEM = """
+UPDATE production_items
+SET state = ?, updated_at = ?
+WHERE profile_id = ? AND variant_id = ? AND item_key = ? AND step_id = ?
+  AND status = ? AND lease_owner = ?
+  AND (lease_until IS NULL OR lease_until > ?)
 """
 
 
@@ -402,6 +411,7 @@ __all__ = [
     "EVENT_REJECTED",
     "EVENT_RETRY",
     "EVENT_STARTED",
+    "EVENT_STATE",
     "STATUSES",
     "STATUS_DONE",
     "STATUS_FAILED",

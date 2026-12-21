@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from content_factory.db import generator_runs, generator_servers
+from content_factory.db import production_items as generic_queue
 from content_factory.exceptions.generator import RentError
+from content_factory.schemas.generator.journal import WORKER_RUN_ID
 from content_factory.schemas.generator.recovery import RecoveryOutcome
 from content_factory.services.generator import GENERATOR_LABEL, VastProvider, destroy_verified
 
@@ -53,6 +55,7 @@ def recover(
     """
     rows = generator_servers.list_unfinished(connection)
     reserved = {run.run_id for run in generator_runs.list_unfinished_runs(connection)}
+    active_contracts = generic_queue.active_server_contracts(connection, _moment(now))
     present = _instances(provider.list_instances())
     bound = {row.contract_id: row for row in rows if row.contract_id is not None}
     destroyed = 0
@@ -63,6 +66,10 @@ def recover(
             continue
         row = bound.get(contract_id)
         started = _number(instance.get("start_date"))
+        if contract_id in active_contracts:
+            if row is not None:
+                handled.add(row.id)
+            continue
         if row is None:
             if not _old_enough(started, now, "инстанс без строки журнала"):
                 continue
@@ -74,13 +81,25 @@ def recover(
         handled.add(row.id)
         if row.run_id in reserved:
             continue
-        if not _orphaned(row, started, now):
+        if row.status == generator_servers.DESTROYING and row.run_id == WORKER_RUN_ID:
+            ready = True
+        else:
+            ready = _orphaned(row, started, now)
+        if not ready:
             continue
         if _destroy_bound(connection, provider, row, now):
             destroyed += 1
         else:
             failed += 1
-    lost = _mark_lost(connection, rows, present, handled, now, reserved)
+    lost = _mark_lost(
+        connection,
+        rows,
+        present,
+        handled,
+        now,
+        reserved,
+        active_contracts,
+    )
     return RecoveryOutcome(destroyed=destroyed, lost=lost, failed=failed)
 
 
@@ -171,11 +190,14 @@ def _mark_lost(
     handled: set[str],
     now: float,
     reserved: set[str],
+    active_contracts: set[str],
 ) -> int:
     """Mark rows whose instance vanished, and old contract-less rentals, lost."""
     lost = 0
     for row in rows:
         if row.id in handled or row.run_id in reserved:
+            continue
+        if row.contract_id is not None and row.contract_id in active_contracts:
             continue
         if row.contract_id is None:
             if row.status != generator_servers.RENTING:
@@ -224,9 +246,14 @@ def _age(value: str | None, now: float) -> float | None:
     return now - moment.timestamp()
 
 
+def _moment(now: float) -> datetime:
+    """Return epoch seconds as an aware UTC datetime."""
+    return datetime.fromtimestamp(now, UTC)
+
+
 def _iso(now: float) -> str:
     """Render epoch seconds as the ISO 8601 used by the journal."""
-    return datetime.fromtimestamp(now, UTC).isoformat()
+    return _moment(now).isoformat()
 
 
 def _number(value: object) -> float | None:

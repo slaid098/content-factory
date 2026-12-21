@@ -449,6 +449,22 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/cubes/runner.py"
 reason = "адаптер очереди шага: db.production_items через db-порт, ORM-моделей нет (#342)"
 
+# state.py — адаптер шага durable-состояния: порт пишет checkpoint в
+# production_items через открытое соединение db-порта. ORM-моделей и обхода
+# слоя в капсуле нет.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/cubes/state.py"
+reason = "порт durable-состояния шага: db.production_items через db-порт, ORM-моделей нет (#345)"
+
+# generate_tick.py — адаптер GPU-тика: читает журнал generator_runs и
+# generator_servers через db-порт, чтобы подхватить серверы прошлого прохода.
+# ORM-моделей и обхода слоя здесь нет.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/steps/generate_tick.py"
+reason = "адаптер GPU-тика: журнал серверов через db-порт, ORM-моделей нет (#345)"
+
 # Producer теневого прогона — адаптер внешнего движка, как и UniqProducer:
 # источники и публикация идут через db-порт (connection/sources), ORM-моделей
 # в капсуле нет. Вынести доступ в отдельный repository ради проверки значило

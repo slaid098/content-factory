@@ -9,6 +9,7 @@ step is paused and leaves the settings and guard state untouched.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -53,6 +54,7 @@ def run_recipe_tick(
     step: str | None = None,
     registry: CubeRegistry | None = None,
     now: datetime | None = None,
+    context_factory: Callable[[ProfileInfo], CubeContext] | None = None,
 ) -> RecipeTickReport:
     """Run one pass of every recipe step of *work_type*.
 
@@ -66,6 +68,7 @@ def run_recipe_tick(
         step: Optional recipe step id filter.
         registry: Cube registry; the process registry when omitted.
         now: Moment of the tick; defaults to UTC now.
+        context_factory: Optional builder of the cube context of one profile.
 
     Returns:
         Per-step outcomes and the aggregate flow result code.
@@ -89,6 +92,7 @@ def run_recipe_tick(
         step_filter=step_filter,
         cubes=cubes,
         now=moment,
+        context_factory=context_factory,
     )
     if step_filter is not None and not step_matched:
         logger.bind(step=step_filter, work_type=work_type.value).warning(
@@ -109,6 +113,7 @@ def _tick_profiles(
     step_filter: str | None,
     cubes: CubeRegistry,
     now: datetime,
+    context_factory: Callable[[ProfileInfo], CubeContext] | None,
 ) -> tuple[list[RecipeStepTick], bool]:
     """Tick every matching profile and return results plus step match flag."""
     results: list[RecipeStepTick] = []
@@ -125,6 +130,7 @@ def _tick_profiles(
             step_filter=step_filter,
             cubes=cubes,
             now=now,
+            context_factory=context_factory,
         )
         results.extend(found)
         step_matched = step_matched or matched
@@ -143,6 +149,7 @@ def _tick_profile(
     step_filter: str | None,
     cubes: CubeRegistry,
     now: datetime,
+    context_factory: Callable[[ProfileInfo], CubeContext] | None,
 ) -> tuple[list[RecipeStepTick], bool]:
     """Tick matching steps of one profile and report whether any matched."""
     try:
@@ -172,6 +179,7 @@ def _tick_profile(
                 scheduled=scheduled,
                 registry=cubes,
                 now=now,
+                context_factory=context_factory,
             )
         )
     if profile_filtered and step_filter is not None and not matched:
@@ -227,6 +235,7 @@ def _tick_binding(
     scheduled: bool,
     registry: CubeRegistry,
     now: datetime,
+    context_factory: Callable[[ProfileInfo], CubeContext] | None,
 ) -> RecipeStepTick:
     """Run one step binding and apply guard semantics for its mode."""
     try:
@@ -249,6 +258,7 @@ def _tick_binding(
         settings=settings,
         registry=registry,
         now=now,
+        context_factory=context_factory,
     )
     outcome, tick_error, reason = _outcome(
         connection,
@@ -341,9 +351,12 @@ def _run_binding_pass(
     settings: StepSettings,
     registry: CubeRegistry,
     now: datetime,
+    context_factory: Callable[[ProfileInfo], CubeContext] | None,
 ) -> tuple[StepPassReport, str | None]:
     """Run bounded passes over every variant occurrence of the step."""
-    context = _cube_context(data_dir, profile)
+    context = (
+        _cube_context(data_dir, profile) if context_factory is None else context_factory(profile)
+    )
     total = _EMPTY_REPORT
     remaining = settings.limit
     for entry in binding.entries:

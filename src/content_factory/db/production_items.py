@@ -33,6 +33,7 @@ from content_factory.db.item_store import (
     EVENT_REJECTED,
     EVENT_RETRY,
     EVENT_STARTED,
+    EVENT_STATE,
     STATUS_DONE,
     STATUS_FAILED,
     STATUS_QUEUED,
@@ -53,6 +54,7 @@ from content_factory.db.item_store import (
     log_rejected_transition,
     validate_json_mapping,
 )
+from content_factory.db.production_state import active_server_contracts, update_state
 from content_factory.schemas.database.port import Connection
 from content_factory.utils.fields import require_text as _require_text
 
@@ -879,6 +881,7 @@ __all__ = [
     "EVENT_REJECTED",
     "EVENT_RETRY",
     "EVENT_STARTED",
+    "EVENT_STATE",
     "STATUSES",
     "STATUS_DONE",
     "STATUS_FAILED",
@@ -887,6 +890,7 @@ __all__ = [
     "STATUS_RUNNING",
     "JournalEntry",
     "ProductionItem",
+    "active_server_contracts",
     "advance",
     "append_event",
     "claim",
@@ -900,5 +904,6 @@ __all__ = [
     "mark_rejected",
     "mark_retry",
     "release_stale",
+    "update_state",
     "validate_json_mapping",
 ]
