@@ -1,0 +1,64 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "minimax_h3_image_pruned_int8_convrot.safetensors"
+    }
+  },
+  "2": {
+    "class_type": "ConditioningLoader",
+    "inputs": {
+      "conditioning_name": "h3enc_01.safetensors"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3_image_vae_fp16.safetensors"
+    }
+  },
+  "4": {
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": 60001,
+      "steps": 6,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "model": ["1", 0],
+      "positive": ["2", 0],
+      "negative": ["2", 0],
+      "latent_image": ["6", 0]
+    }
+  },
+  "5": {
+    "class_type": "LoadLatent",
+    "inputs": {
+      "latent_name": "h3latent_2304x4096.latent"
+    }
+  },
+  "6": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": ["4", 0],
+      "filename_prefix": "h3split_01"
+    }
+  },
+  "7": {
+    "class_type": "ImageComposite",
+    "inputs": {
+      "width": 1080,
+      "height": 1080,
+      "background_width": 270,
+      "blur_radius": 31,
+      "blur_sigma": 10,
+      "darken": "#D9D9D9",
+      "foreground_width": 608,
+      "foreground_height": 1080,
+      "x": 236,
+      "y": 0,
+      "image": ["6", 0],
+      "filename_prefix": "h3split_01_sq"
+    }
+  }
+}
