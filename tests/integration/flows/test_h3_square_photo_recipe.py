@@ -1262,6 +1262,150 @@ def test_download_after_adoption_is_atomic(
     assert events == ["ready", "destroying", "destroy_verified", "destroyed"]
 
 
+def test_h3_square_photo_full_chain_without_seeded_rows(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile_id = _setup_recipe(data_dir)
+    _enqueue(data_dir, step_id="server")
+    provider = _GEN._Provider()
+    journal = _GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME)
+    buffer = io.BytesIO()
+    Image.new("RGB", (1080, 1080), (12, 34, 56)).save(buffer, format="PNG")
+    png = buffer.getvalue()
+    comfy = _GEN._FakeComfy(
+        histories={
+            "p1": {
+                "outputs": {
+                    "9": {
+                        "images": [
+                            {
+                                "filename": "h3split_01_sq_00001_.png",
+                                "subfolder": "",
+                                "type": "output",
+                            }
+                        ]
+                    }
+                }
+            }
+        },
+        auto_history=False,
+        payload=png,
+    )
+    clef_transport = _ClefTransport([{"sharp": 0.1, "anatomy": 0.2}])
+    llm_transport = _LlmTransport([json.dumps({"text": "caption"})])
+    check_spy = _SpyCube(CheckCube())
+    registry = _GEN._registry(data_dir, provider, journal, comfy)
+    registry.register("clef", lambda: _clef_cube(clef_transport))
+    registry.register("llm", lambda: _llm_cube(llm_transport))
+    registry.register("check", lambda: check_spy)
+    registry.register("sidecar", lambda: SidecarCube())
+    registry.register("publish", lambda: PublishCube())
+
+    connection = _TICK._connection(data_dir)
+    try:
+        generated = run_generate_tick(
+            connection,
+            data_dir=data_dir,
+            config=_CONFIG,
+            scheduled=False,
+            profile=profile_id,
+            registry=registry,
+            now=_NOW,
+            tracker=_GEN.PassServerTracker(
+                provider=provider, journal=journal, sleep=lambda _s: None
+            ),
+        )
+    finally:
+        connection.close()
+
+    assert generated.code() == "done", [
+        (item.step_id, item.status, item.reason) for item in _items(data_dir)
+    ]
+    assert sorted(item.step_id for item in _items(data_dir, "done")) == [
+        "comfy",
+        "download",
+        "server",
+    ]
+    assert [item.step_id for item in _items(data_dir, "queued")] == ["check"]
+    assert _items(data_dir, "failed") == []
+    assert len(provider.created) == 1
+    assert provider.destroyed == ["c1"]
+    assert len(comfy.submitted) == 1
+    assert len(comfy.downloads) == 1
+
+    media = _media_path(data_dir)
+    assert media.is_file()
+    assert media.read_bytes() == png
+
+    def run_recipe_step(step: str) -> str:
+        monkeypatch.setattr(_TICK.local_module, "default_registry", lambda: registry)
+        monkeypatch.setattr(_TICK.llm_module, "default_registry", lambda: registry)
+        if _CUBE_TYPES[_STEP_CUBES[step]] is WorkType.LLM:
+            return str(
+                _TICK.llm_module.llm_tick.fn(scheduled_tick=True, profile=profile_id, step=step)
+            )
+        return str(
+            _TICK.local_module.local_tick.fn(scheduled_tick=True, profile=profile_id, step=step)
+        )
+
+    assert run_recipe_step("check") == "done"
+    check_done = [item for item in _items(data_dir, "done") if item.step_id == "check"]
+    assert len(check_done) == 1
+    assert check_done[0].outputs["media"] == str(media)
+    assert check_done[0].outputs["kind"] == "image"
+    assert check_done[0].outputs["width"] == 1080
+    assert check_done[0].outputs["height"] == 1080
+    assert check_done[0].outputs["bytes"] == len(png)
+    assert len(check_spy.calls) == 1
+    assert [item.step_id for item in _items(data_dir, "queued")] == ["clef"]
+
+    assert run_recipe_step("clef") == "done"
+    assert [item.step_id for item in _items(data_dir, "queued")] == ["signature"]
+    assert run_recipe_step("signature") == "done"
+    assert [item.step_id for item in _items(data_dir, "queued")] == ["sidecar"]
+    assert run_recipe_step("sidecar") == "done"
+    assert [item.step_id for item in _items(data_dir, "queued")] == ["publish"]
+    assert run_recipe_step("publish") == "done"
+    assert _items(data_dir, "queued") == []
+    assert _items(data_dir, "failed") == []
+
+    sidecar = media.with_suffix(".json")
+    assert json.loads(sidecar.read_text(encoding="utf-8")) == {
+        "type": "photo",
+        "language": "ru",
+        "text": "caption",
+    }
+    destination = _published_photo(data_dir)
+    assert destination.read_bytes() == png
+    assert json.loads(destination.with_suffix(".json").read_text(encoding="utf-8")) == {
+        "type": "photo",
+        "language": "ru",
+        "text": "caption",
+    }
+    assert len(_items(data_dir, "done")) == 8
+
+    seed_catalog(data_dir, themes=(), languages=("ru",), targets={"ru": 150})
+    get_settings.cache_clear()
+    client = TestClient(create_app())
+    response = client.post(
+        "/api/v1/content/deliveries",
+        json={
+            "count": 1,
+            "request_id": str(uuid4()),
+            "language": "ru",
+            "profile": "dating/profile_1",
+            "type": "photo",
+        },
+        headers={"Authorization": "Bearer delivery-secret"},
+    )
+    assert response.status_code == 200, response.text
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert archive.namelist() == ["001.png", "001.json"]
+        assert archive.read("001.png") == png
+        assert json.loads(archive.read("001.json"))["text"] == "caption"
+
+
 def test_transient_retry_at_comfy_boundary(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
