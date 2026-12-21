@@ -141,6 +141,7 @@ class _Profile:
     looks: tuple[_Look, ...] = ()
     audio_tracks: tuple[Path, ...] = ()
     workflow: Mapping[str, Any] = field(default_factory=dict)
+    workflow_roles: Mapping[str, str] | None = None
     production: tuple[Layer, ...] = ()
     variants: tuple[RecipeVariant, ...] = ()
     engine_profile: str | None = None
@@ -190,6 +191,38 @@ def profile_dir(name: str, root: Path) -> Path:
         names = ", ".join(path.relative_to(root).as_posix() for path in candidates)
         raise ProfileError(f"имя профиля неоднозначно, укажите категорию: {names}")
     return candidates[0]
+
+
+def _read_workflow_roles(directory: Path, root: Path) -> Mapping[str, str] | None:
+    """Read optional node roles for a profile graph.
+
+    Roles come from ``workflow_roles.json`` or from an embedded ``roles``
+    field next to a ``graph`` field in the workflow template used by the
+    profile. Returns ``None`` when no role data exists so legacy profiles fall
+    back to the shared packaged role map. Broken JSON or a non-object role map
+    raises ``ProfileError``.
+    """
+    companion = directory / "workflow_roles.json"
+    workflow = directory / "workflow.json"
+    if not workflow.is_file():
+        workflow = root / "_shared" / "workflows" / "video_gen_workflow.json"
+    for path in (workflow, companion):
+        if not path.is_file():
+            continue
+        try:
+            raw: Any = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ProfileError(f"битый JSON ролей workflow {path}: {exc}") from exc
+        if path == companion:
+            if not isinstance(raw, Mapping):
+                raise ProfileError(f"файл ролей workflow {path} должен быть объектом")
+            return raw
+        if isinstance(raw, Mapping) and "roles" in raw:
+            roles = raw["roles"]
+            if not isinstance(roles, Mapping):
+                raise ProfileError(f"роли workflow {path} должны быть объектом")
+            return roles
+    return None
 
 
 def _read_media_assets(
@@ -287,6 +320,9 @@ def load_profile(name: str, root: Path, *, text_from_db: bool = False) -> _Profi
         looks=_read_looks(directory) if video_source else (),
         audio_tracks=_method_audio(directory, data, generation),
         workflow=_read_workflow(directory, root) if production.VAST_PRODUCER in producers else {},
+        workflow_roles=(
+            _read_workflow_roles(directory, root) if production.VAST_PRODUCER in producers else None
+        ),
         production=recipe.layers,
         checks=() if text_from_db else read_profile_checks(data, name, directory=directory),
         jade=None if text_from_db else read_jade(data.get("jade"), directory),
@@ -654,6 +690,9 @@ def _read_workflow(directory: Path, root: Path) -> Mapping[str, Any]:
         raise ProfileError(f"не удалось прочитать workflow {path}: {ex}") from ex
     if not isinstance(payload, dict):
         raise ProfileError(f"workflow должен быть JSON-объектом: {path}")
+    graph = payload.get("graph")
+    if isinstance(graph, dict) and "roles" in payload:
+        return graph
     return payload
 
 

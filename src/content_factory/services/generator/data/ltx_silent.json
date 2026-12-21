@@ -1,0 +1,96 @@
+{
+  "roles": {
+    "video_latent": "5",
+    "audio_latent": "6",
+    "prompt": "8",
+    "negative": "9",
+    "conditioning": "10",
+    "sampler": "11",
+    "output": "15"
+  },
+  "graph": {
+    "1": {
+      "class_type": "CheckpointLoaderSimple",
+      "inputs": {
+        "ckpt_name": "ltx-video-2b-v0.9.5.safetensors"
+      }
+    },
+    "2": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "t5xxl_fp16.safetensors",
+        "type": "ltxv"
+      }
+    },
+    "5": {
+      "class_type": "EmptyLTXVLatentVideo",
+      "inputs": {
+        "width": 704,
+        "height": 1280,
+        "length": 97,
+        "batch_size": 1
+      }
+    },
+    "6": {
+      "class_type": "LTXVEmptyLatentAudio",
+      "inputs": {
+        "frames_number": 97,
+        "frame_rate": 25
+      }
+    },
+    "8": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "",
+        "clip": ["2", 0]
+      }
+    },
+    "9": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "",
+        "clip": ["2", 0]
+      }
+    },
+    "10": {
+      "class_type": "LTXVConditioning",
+      "inputs": {
+        "frame_rate": 25,
+        "positive": ["8", 0],
+        "negative": ["9", 0]
+      }
+    },
+    "11": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 0,
+        "steps": 30,
+        "cfg": 3.0,
+        "sampler_name": "euler",
+        "scheduler": "normal",
+        "denoise": 1.0,
+        "model": ["1", 0],
+        "positive": ["10", 0],
+        "negative": ["10", 1],
+        "latent_image": ["5", 0]
+      }
+    },
+    "12": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": ["11", 0],
+        "vae": ["1", 2]
+      }
+    },
+    "15": {
+      "class_type": "VHS_VideoCombine",
+      "inputs": {
+        "frame_rate": 25,
+        "filename_prefix": "ltx_silent",
+        "save_output": true,
+        "save_metadata": false,
+        "images": ["12", 0]
+      }
+    }
+  }
+}

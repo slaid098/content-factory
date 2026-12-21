@@ -1,0 +1,121 @@
+name: ltx
+profile_type: shorts
+method: programmatic
+pipeline: [generation, text, assembly]
+language: ru
+niche: dating
+recipe:
+  variants:
+    silent:
+      type: video
+      steps:
+        - id: server
+          cube: server
+          config:
+            profile:
+              name: dating/ltx
+              gpu: L40S
+              image: img
+              max_cost: 1.0
+        - id: comfy
+          cube: comfy
+          inputs:
+            server: {"$step": "server", "output": "server"}
+            graph: {"$file": "ltx_silent.json"}
+          config:
+            stages:
+              - graph: {"$file": "ltx_silent.json"}
+                outputs:
+                  video: "15"
+        - id: download
+          cube: download
+          inputs:
+            outputs: {"$step": "comfy", "output": "outputs"}
+            audio: false
+          config:
+            outputs:
+              video: dating_ltx_silent.mp4
+        - id: check
+          cube: check
+          inputs:
+            media: dating_ltx_silent.mp4
+          config:
+            kind: video
+            video:
+              formats: [mp4]
+              min_bytes: 1
+        - id: sidecar
+          cube: sidecar
+          inputs:
+            media: {"$step": "check", "output": "media"}
+          config:
+            fields:
+              type: video
+              language: ru
+        - id: publish
+          cube: publish
+          inputs:
+            media: {"$step": "check", "output": "media"}
+            sidecar: {"$step": "sidecar", "output": "sidecar"}
+          config:
+            type: video
+            niche: dating
+            language: ru
+            profile_id: dating/ltx
+    voice:
+      type: video
+      steps:
+        - id: server
+          cube: server
+          config:
+            profile:
+              name: dating/ltx
+              gpu: L40S
+              image: img
+              max_cost: 1.0
+        - id: comfy
+          cube: comfy
+          inputs:
+            server: {"$step": "server", "output": "server"}
+            graph: {"$file": "ltx_voice.json"}
+          config:
+            stages:
+              - graph: {"$file": "ltx_voice.json"}
+                outputs:
+                  video: "15"
+        - id: download
+          cube: download
+          inputs:
+            outputs: {"$step": "comfy", "output": "outputs"}
+            audio: true
+            audio_dir: audio
+          config:
+            outputs:
+              video: dating_ltx_voice.mp4
+        - id: check
+          cube: check
+          inputs:
+            media: dating_ltx_voice.mp4
+          config:
+            kind: video
+            video:
+              formats: [mp4]
+              min_bytes: 1
+        - id: sidecar
+          cube: sidecar
+          inputs:
+            media: {"$step": "check", "output": "media"}
+          config:
+            fields:
+              type: video
+              language: ru
+        - id: publish
+          cube: publish
+          inputs:
+            media: {"$step": "check", "output": "media"}
+            sidecar: {"$step": "sidecar", "output": "sidecar"}
+          config:
+            type: video
+            niche: dating
+            language: ru
+            profile_id: dating/ltx

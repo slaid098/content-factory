@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import random
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from content_factory.exceptions.generator import ProfileError
@@ -13,14 +13,20 @@ from content_factory.schemas.generator.prompt import ScenePrompt
 from content_factory.services.generator import profiles
 from content_factory.services.generator.plan import _PlannedItem, attempt_seed
 from content_factory.services.generator.profiles import _Profile
+from content_factory.services.generator.workflow_roles import resolve_roles
 
-_VIDEO_LATENT_NODE = "5"
-_AUDIO_LATENT_NODE = "6"
-_PROMPT_NODE = "8"
-_NEGATIVE_NODE = "9"
-_CONDITIONING_NODE = "10"
-_SAMPLER_NODE = "11"
-_OUTPUT_NODE = "15"
+
+def _roles_from(profile: object, roles: Mapping[str, Any] | None) -> dict[str, str]:
+    """Resolve explicit roles, roles stored on the profile, or shared data."""
+    if roles is not None:
+        return resolve_roles("video", roles)
+    embedded = getattr(profile, "workflow_roles", None)
+    if embedded is not None:
+        return resolve_roles("video", embedded)
+    embedded = getattr(profile, "roles", None)
+    if embedded is not None:
+        return resolve_roles("video", embedded)
+    return resolve_roles("video")
 
 
 def build_workflow(
@@ -28,50 +34,58 @@ def build_workflow(
     item: _PlannedItem,
     prompt: str,
     seed: int | None = None,
+    roles: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the graph of one video from the profile template.
 
-    Both latent nodes receive the same length: a desynchronized video and
-    audio latent gives a broken file. The sampler receives *seed* or, when it
-    is absent, the planned seed; the output node receives the file prefix and
-    frame rate.
+    Node IDs come from the role map (explicit, profile data or the packaged
+    shared roles). Both latent nodes receive the same length: a
+    desynchronized video and audio latent gives a broken file. The audio
+    branch is optional: a template without the role is left untouched. The
+    sampler receives *seed* or, when it is absent, the planned seed; the
+    output node receives the file prefix and frame rate.
 
     Args:
         profile: Loaded profile with the graph template.
         item: Planned video with seed, length and file name.
         prompt: Final scene prompt.
         seed: Seed of this generation attempt; defaults to ``item.seed``.
+        roles: Optional role map overriding the shared JSON roles.
 
     Returns:
         Fresh graph ready to be posted to ComfyUI.
 
     Raises:
-        ProfileError: The template lacks one of the required nodes.
+        ProfileError: The template lacks one of the required nodes or roles.
     """
+    role_map = _roles_from(profile, roles)
     graph: dict[str, Any] = copy.deepcopy(dict(profile.workflow))
     prefix = item.filename.removesuffix(".mp4")
     _update(
         graph,
-        _VIDEO_LATENT_NODE,
+        role_map["video_latent"],
         {"width": profile.width, "height": profile.height, "length": item.frames},
     )
-    _update(
-        graph,
-        _AUDIO_LATENT_NODE,
-        {"frames_number": item.frames, "frame_rate": profile.fps},
-    )
-    _update(graph, _PROMPT_NODE, {"text": prompt})
+    audio_node = role_map.get("audio_latent")
+    if audio_node is not None:
+        _update(
+            graph,
+            audio_node,
+            {"frames_number": item.frames, "frame_rate": profile.fps},
+        )
+    _update(graph, role_map["prompt"], {"text": prompt})
     negative = profile.negative_prompt
-    if negative:
-        _update(graph, _NEGATIVE_NODE, {"text": negative})
+    negative_node = role_map.get("negative")
+    if negative and negative_node is not None:
+        _update(graph, negative_node, {"text": negative})
     sampler: dict[str, Any] = {"seed": item.seed if seed is None else seed}
     if profile.cfg is not None:
         sampler["cfg"] = profile.cfg
-    _update(graph, _SAMPLER_NODE, sampler)
-    _update(graph, _CONDITIONING_NODE, {"frame_rate": profile.fps})
+    _update(graph, role_map["sampler"], sampler)
+    _update(graph, role_map["conditioning"], {"frame_rate": profile.fps})
     _update(
         graph,
-        _OUTPUT_NODE,
+        role_map["output"],
         {"frame_rate": profile.fps, "filename_prefix": prefix, "save_metadata": False},
     )
     return graph
@@ -97,29 +111,34 @@ def workflow_builder(
     return build
 
 
-def extract_scene_prompt(graph: object) -> ScenePrompt | None:
+def extract_scene_prompt(
+    graph: object, roles: Mapping[str, Any] | None = None
+) -> ScenePrompt | None:
     """Read the exact prompt, negative prompt and seed from an assembled graph.
 
-    The values are taken from the nodes that ComfyUI actually executes: node
-    ``8`` carries the scene prompt, node ``9`` the optional negative prompt and
-    node ``11`` the attempt seed. A graph without a usable prompt or seed
-    yields ``None`` instead of guessed values.
+    The values are taken from the role-mapped nodes that ComfyUI actually
+    executes: the prompt role carries the scene prompt, the optional negative
+    role the negative prompt and the sampler role the attempt seed. A graph
+    without a usable prompt or seed yields ``None`` instead of guessed values.
 
     Args:
         graph: Assembled ComfyUI graph.
+        roles: Optional role map overriding the shared JSON roles.
 
     Returns:
         Prompt values of the graph, or ``None`` when the graph is incomplete.
     """
     if not isinstance(graph, dict):
         return None
-    prompt = _node_text(graph, _PROMPT_NODE)
+    role_map = resolve_roles("video", roles)
+    prompt = _node_text(graph, role_map["prompt"])
     if prompt is None or not prompt.strip():
         return None
-    negative = _node_text(graph, _NEGATIVE_NODE)
+    negative_node = role_map.get("negative")
+    negative = _node_text(graph, negative_node) if negative_node is not None else None
     if negative is not None and not negative.strip():
         negative = None
-    seed = _node_seed(graph, _SAMPLER_NODE)
+    seed = _node_seed(graph, role_map["sampler"])
     if seed is None:
         return None
     return ScenePrompt(prompt=prompt, negative_prompt=negative, seed=seed)
