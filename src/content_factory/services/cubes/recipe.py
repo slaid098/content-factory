@@ -103,7 +103,65 @@ def read_variants(
         )
         for variant in raw
     ]
+    _validate_variant_audio(variants, data, profile_dir)
     return tuple(variants)
+
+
+def _validate_variant_audio(
+    variants: list[Any],
+    data: Mapping[str, Any],
+    profile_dir: Path,
+) -> None:
+    """Validate audio track inputs of variants that expect external audio."""
+    for variant in variants:
+        needs_audio = False
+        explicit_inputs: list[object] = []
+        for step in variant.steps:
+            cube = getattr(step, "cube", None)
+            config = getattr(step, "config", {})
+            if not isinstance(config, Mapping):
+                continue
+            if cube == "check":
+                video = config.get("video")
+                if isinstance(video, Mapping) and video.get("audio") == "required":
+                    needs_audio = True
+            if cube == "overlay" and config.get("audio_input"):
+                name = config["audio_input"]
+                inputs = getattr(step, "inputs", {})
+                raw = inputs.get(name) if isinstance(inputs, Mapping) else None
+                if isinstance(raw, Mapping):
+                    needs_audio = True
+                    continue
+                explicit_inputs.append(raw)
+                needs_audio = True
+        if not needs_audio:
+            continue
+        if explicit_inputs:
+            base = profile_dir.resolve()
+            for raw in explicit_inputs:
+                if not isinstance(raw, str) or not raw:
+                    raise ProfileError(f"вариант {variant.id}: не задан путь аудиодорожки")
+                path = (profile_dir / raw).resolve()
+                try:
+                    path.relative_to(base)
+                except ValueError as exc:
+                    raise ProfileError(f"вариант {variant.id}: аудио вне каталога профиля") from exc
+                if path.suffix.lower() not in {".mp3", ".wav"} or not path.is_file():
+                    raise ProfileError(f"вариант {variant.id}: нет аудиодорожки {raw}")
+            continue
+        audio_dir = str(data.get("audio_dir") or "audio")
+        folder = profile_dir / audio_dir
+        tracks = (
+            [
+                item
+                for item in sorted(folder.iterdir())
+                if item.is_file() and item.suffix.lower() in {".mp3", ".wav"}
+            ]
+            if folder.is_dir()
+            else []
+        )
+        if not tracks:
+            raise ProfileError(f"вариант {variant.id}: нет аудиодорожки в {audio_dir} (.mp3/.wav)")
 
 
 def _read_variants_block(data: Mapping[str, Any]) -> Mapping[Any, Any] | None:

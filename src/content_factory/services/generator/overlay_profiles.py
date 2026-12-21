@@ -27,6 +27,7 @@ from content_factory.services.generator.profiles import (
     _read_yaml,
     profile_dir,
 )
+from content_factory.services.generator.workflow_roles import resolve_roles
 from content_factory.utils.prompt_library import read_negative_prompt
 
 OVERLAY_CATEGORY = "overlay"
@@ -44,7 +45,7 @@ _MAX_SIDE = 8192
 _MAX_PIXELS = 16_777_216
 _NAME_RE = re.compile(r"^(?P<category>[a-z0-9_]+)/profile_(?P<number>\d+)$")
 _REQUIRED = ("count", "width", "height", "frames", "fps", "image", "gpu", "max_cost")
-_WORKFLOW_NODES = ("5", "8", "9", "10", "11", "15")
+_WORKFLOW_ROLES = "overlay"
 
 
 def load_overlay_profile(name: str, root: Path) -> OverlayProfile:
@@ -78,7 +79,7 @@ def load_overlay_profile(name: str, root: Path) -> OverlayProfile:
         raise ProfileError(
             f"в overlay-профиле {profile_name} промптов {len(prompts)}, а count={count}"
         )
-    workflow = _read_workflow(root)
+    workflow, workflow_roles = _read_workflow(root, directory)
     return OverlayProfile(
         name=profile_name,
         dir=directory,
@@ -93,6 +94,7 @@ def load_overlay_profile(name: str, root: Path) -> OverlayProfile:
         max_cost=_positive_float(data, "max_cost", profile_name),
         rent=_rent(data, profile_name),
         workflow=workflow,
+        workflow_roles=workflow_roles,
         prompts=prompts,
         min_density=minimum_density(
             _positive_float(data, "min_density", profile_name, DEFAULT_MIN_DENSITY)
@@ -208,8 +210,14 @@ def _parse_name(name: str) -> tuple[str, int]:
     return OVERLAY_CATEGORY, int(match.group("number"))
 
 
-def _read_workflow(root: Path) -> Mapping[str, Any]:
-    """Read the shared overlay graph and require every node the builder edits."""
+def _read_workflow(root: Path, directory: Path) -> tuple[Mapping[str, Any], Mapping[str, str]]:
+    """Read the shared overlay graph and its role map from JSON data.
+
+    Roles come from an embedded ``roles``/``graph`` template, a companion
+    ``workflow_roles.json`` in the profile directory, or the shared packaged
+    role map. Required role nodes must exist in the graph; an absent optional
+    negative role is allowed.
+    """
     path = root / _SHARED_DIR / _WORKFLOWS_DIR / _OVERLAY_WORKFLOW
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -217,10 +225,24 @@ def _read_workflow(root: Path) -> Mapping[str, Any]:
         raise ProfileError(f"не удалось прочитать overlay-workflow {path}: {ex}") from ex
     if not isinstance(payload, dict):
         raise ProfileError(f"в {path} ожидался JSON-объект")
-    absent = [node for node in _WORKFLOW_NODES if node not in payload]
-    if absent:
-        raise ProfileError(f"в overlay-workflow нет узлов {absent}")
-    return payload
+    raw_roles: object = None
+    graph: Mapping[str, Any] = payload
+    if isinstance(payload.get("graph"), dict) and "roles" in payload:
+        graph = payload["graph"]
+        raw_roles = payload["roles"]
+    companion = directory / "workflow_roles.json"
+    if raw_roles is None and companion.is_file():
+        try:
+            raw_roles = json.loads(companion.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as ex:
+            raise ProfileError(f"не удалось прочитать роли overlay {companion}: {ex}") from ex
+    if raw_roles is not None and not isinstance(raw_roles, Mapping):
+        raise ProfileError("роли overlay-workflow должны быть объектом")
+    roles = resolve_roles(_WORKFLOW_ROLES, raw_roles)
+    for role in ("video_latent", "prompt", "conditioning", "sampler", "output"):
+        if roles[role] not in graph:
+            raise ProfileError(f"в overlay-workflow нет узла роли {role}: {roles[role]}")
+    return graph, roles
 
 
 def _rent(data: Mapping[str, Any], name: str) -> RentOptions:

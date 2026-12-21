@@ -1,0 +1,21 @@
+{
+  "font": "arialbd.ttf",
+  "colors": {
+    "accent": "#ff0000",
+    "panel": [0, 0, 0, 128]
+  },
+  "blocks": [
+    {
+      "x": 10,
+      "y": 15,
+      "width": 90,
+      "height": 70,
+      "size": 20,
+      "color": "accent",
+      "background": "panel",
+      "align": "center",
+      "template": "{text}"
+    }
+  ],
+  "decorations": []
+}

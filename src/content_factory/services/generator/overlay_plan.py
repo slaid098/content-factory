@@ -106,7 +106,7 @@ def build_overlay_workflow(
     )
     _update(graph, role_map["prompt"], {"text": item.prompt})
     negative_node = role_map.get("negative")
-    if profile.negative_prompt and negative_node is not None:
+    if profile.negative_prompt and negative_node is not None and negative_node in graph:
         _update(graph, negative_node, {"text": profile.negative_prompt})
     sampler: dict[str, Any] = {"seed": seed}
     if profile.cfg is not None:

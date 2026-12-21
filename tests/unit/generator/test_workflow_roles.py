@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -139,6 +140,12 @@ def test_optional_roles_are_skipped_when_absent() -> None:
     built = build_workflow(profile, item, "text")
     assert "6" not in built and "9" not in built
 
+    profile.workflow_roles = template["roles"]
+    broken = {k: v for k, v in template["graph"].items() if k not in {"6", "9"}}
+    profile.workflow = broken
+    built_again = build_workflow(profile, item, "text")
+    assert "6" not in built_again and "9" not in built_again
+
 
 def test_missing_required_role_or_node_raises() -> None:
     template = _load_template("ltx_silent.json")
@@ -201,3 +208,247 @@ def test_renumbered_overlay_graph_uses_role_map() -> None:
     assert built["90"]["inputs"]["frame_rate"] == 25
     assert built["97"]["inputs"]["save_metadata"] is False
     assert "audio_latent" in template["roles"] and template["roles"] != roles
+
+
+@pytest.mark.parametrize(
+    ("broken", "expected"),
+    [
+        ({}, None),
+        ({"class_type": "KSampler"}, None),
+        ({"class_type": "KSampler", "inputs": ["bad"]}, None),
+        ("not-a-node", None),
+    ],
+)
+def test_broken_node_shapes_raise_profile_error(broken: object, expected: object) -> None:
+    roles = {
+        "video_latent": "5",
+        "prompt": "8",
+        "conditioning": "10",
+        "sampler": "11",
+        "output": "15",
+    }
+    graph: dict[str, Any] = {
+        "5": {"inputs": {"width": 1}},
+        "8": {"inputs": {"text": ""}},
+        "10": {"inputs": {"frame_rate": 25}},
+        "11": broken,
+        "15": {"inputs": {"save_metadata": False}},
+    }
+    profile = SimpleNamespace(
+        workflow=graph,
+        workflow_roles=roles,
+        width=10,
+        height=20,
+        fps=24,
+        negative_prompt="",
+        cfg=None,
+    )
+    item = SimpleNamespace(seed=1, filename="x.mp4", frames=10, look=None)
+    with pytest.raises(ProfileError):
+        build_workflow(profile, item, "text")
+    assert expected is None
+
+
+def test_broken_overlay_node_shapes_raise_profile_error() -> None:
+    from content_factory.services.generator.overlay_plan import build_overlay_workflow
+
+    roles = {
+        "video_latent": "5",
+        "prompt": "8",
+        "conditioning": "10",
+        "sampler": "11",
+        "output": "15",
+    }
+    for broken in ({}, "not-a-node", {"inputs": ["bad"]}):
+        graph = {
+            "5": {"inputs": {"width": 1}},
+            "8": {"inputs": {"text": ""}},
+            "10": {"inputs": {"frame_rate": 25}},
+            "11": broken,
+            "15": {"inputs": {"save_metadata": False}},
+        }
+        profile = SimpleNamespace(
+            workflow=graph,
+            workflow_roles=roles,
+            width=10,
+            height=20,
+            fps=24,
+            negative_prompt="",
+            cfg=None,
+        )
+        item = SimpleNamespace(frames=10, prompt="text", filename="x.mp4")
+        with pytest.raises(ProfileError):
+            build_overlay_workflow(profile, item, 1)
+
+
+def _renumber_roles() -> tuple[dict[str, str], dict[str, str]]:
+    mapping = {
+        "5": "50",
+        "6": "60",
+        "8": "80",
+        "9": "90",
+        "10": "100",
+        "11": "110",
+        "15": "150",
+    }
+    roles = {
+        "video_latent": "50",
+        "audio_latent": "60",
+        "prompt": "80",
+        "negative": "90",
+        "conditioning": "100",
+        "sampler": "110",
+        "output": "150",
+    }
+    return mapping, roles
+
+
+def _renumber_graph(graph: dict[str, Any]) -> dict[str, Any]:
+    mapping, _ = _renumber_roles()
+    return {mapping.get(key, key): value for key, value in graph.items()}
+
+
+def test_load_profile_reads_embedded_roles_and_unpacks_graph(tmp_path: Any) -> None:
+    from tests.unit.generator.helpers import SHARED_WORKFLOW, make_profile
+
+    from content_factory.services.generator.plan import plan_batch
+    from content_factory.services.generator.profiles import load_profile
+
+    root = tmp_path / "profiles"
+    directory = make_profile(root, workflow=True)
+    _, roles = _renumber_roles()
+    graph = _renumber_graph(SHARED_WORKFLOW)
+    (directory / "workflow.json").write_text(
+        json.dumps({"roles": roles, "graph": graph}), encoding="utf-8"
+    )
+    profile = load_profile("dating/profile_2", root)
+    assert profile.workflow == graph
+    assert dict(profile.workflow_roles or {}) == roles
+    item = plan_batch(profile, 1, "run", rng=random.Random(1))[0]
+    built = build_workflow(profile, item, "промпт")
+    assert built["50"]["inputs"]["length"] == item.frames
+    assert built["110"]["inputs"]["seed"] == item.seed
+
+
+def test_load_profile_reads_companion_roles_and_rejects_broken(tmp_path: Any) -> None:
+    from tests.unit.generator.helpers import SHARED_WORKFLOW, make_profile
+
+    from content_factory.services.generator.plan import plan_batch
+    from content_factory.services.generator.profiles import load_profile
+
+    root = tmp_path / "profiles"
+    directory = make_profile(root, workflow=True)
+    _, roles = _renumber_roles()
+    graph = _renumber_graph(SHARED_WORKFLOW)
+    (directory / "workflow.json").write_text(json.dumps(graph), encoding="utf-8")
+    companion = directory / "workflow_roles.json"
+    companion.write_text(json.dumps(roles), encoding="utf-8")
+    profile = load_profile("dating/profile_2", root)
+    assert dict(profile.workflow_roles or {}) == roles
+    item = plan_batch(profile, 1, "run", rng=random.Random(1))[0]
+    assert build_workflow(profile, item, "промпт")["80"]["inputs"]["text"] == "промпт"
+
+    companion.write_text("{broken", encoding="utf-8")
+    with pytest.raises(ProfileError, match="ролей workflow"):
+        load_profile("dating/profile_2", root)
+    companion.write_text("[1]", encoding="utf-8")
+    with pytest.raises(ProfileError, match="должен быть объектом"):
+        load_profile("dating/profile_2", root)
+
+
+def test_load_profile_falls_back_to_shared_roles(tmp_path: Any) -> None:
+    from tests.unit.generator.helpers import make_profile
+
+    from content_factory.services.generator.profiles import load_profile
+
+    root = tmp_path / "profiles"
+    make_profile(root, workflow=False)
+    profile = load_profile("dating/profile_2", root)
+    assert profile.workflow_roles is None
+
+
+def test_overlay_real_profile_reads_roles_and_allows_missing_negative(tmp_path: Any) -> None:
+    from tests.unit.generator.helpers import OVERLAY_GRAPH, make_overlay_profile
+
+    from content_factory.services.generator.overlay_plan import (
+        build_overlay_workflow,
+        overlay_builder,
+        plan_overlay,
+    )
+    from content_factory.services.generator.overlay_profiles import load_overlay_profile
+
+    root = tmp_path / "profiles"
+    directory = make_overlay_profile(root)
+    graph = {key: value for key, value in OVERLAY_GRAPH.items() if key != "9"}
+    roles = {
+        "video_latent": "5",
+        "prompt": "8",
+        "conditioning": "10",
+        "sampler": "11",
+        "output": "15",
+    }
+    shared = root / "_shared" / "workflows" / "workflow-overlay.json"
+    shared.write_text(json.dumps({"roles": roles, "graph": graph}), encoding="utf-8")
+    (directory / "negative_prompt.txt").write_text("негатив", encoding="utf-8")
+    profile = load_overlay_profile("overlay/profile_1", root)
+    assert dict(profile.workflow_roles or {}) == roles
+    assert "9" not in profile.workflow
+    item = plan_overlay(profile, "run").items[0]
+    built = build_overlay_workflow(profile, item, seed=7)
+    assert "9" not in built
+    assert built["8"]["inputs"]["text"] == item.prompt
+    assert overlay_builder(profile)(item, 2)["11"]["inputs"]["seed"] != item.seed
+
+
+def test_overlay_profile_companion_roles_and_broken_roles(tmp_path: Any) -> None:
+    from tests.unit.generator.helpers import OVERLAY_GRAPH, make_overlay_profile
+
+    from content_factory.services.generator.overlay_plan import build_overlay_workflow
+    from content_factory.services.generator.overlay_profiles import load_overlay_profile
+
+    root = tmp_path / "profiles"
+    directory = make_overlay_profile(root)
+    mapping = {
+        "5": "51",
+        "8": "81",
+        "9": "91",
+        "10": "101",
+        "11": "111",
+        "15": "151",
+    }
+    graph = {mapping[key]: value for key, value in OVERLAY_GRAPH.items()}
+    roles = {
+        "video_latent": "51",
+        "prompt": "81",
+        "conditioning": "101",
+        "sampler": "111",
+        "output": "151",
+    }
+    shared = root / "_shared" / "workflows" / "workflow-overlay.json"
+    shared.write_text(json.dumps(graph), encoding="utf-8")
+    companion = directory / "workflow_roles.json"
+    companion.write_text(json.dumps(roles), encoding="utf-8")
+    profile = load_overlay_profile("overlay/profile_1", root)
+    assert dict(profile.workflow_roles or {}) == roles
+    item = SimpleNamespace(frames=89, prompt="сцена", filename="x.mp4")
+    built = build_overlay_workflow(profile, item, 5)
+    assert built["51"]["inputs"]["length"] == 89
+    assert built["111"]["inputs"]["seed"] == 5
+
+    companion.write_text("{broken", encoding="utf-8")
+    with pytest.raises(ProfileError, match="роли overlay"):
+        load_overlay_profile("overlay/profile_1", root)
+
+
+def test_overlay_profile_missing_required_role_node_raises(tmp_path: Any) -> None:
+    from tests.unit.generator.helpers import OVERLAY_GRAPH, make_overlay_profile
+
+    from content_factory.services.generator.overlay_profiles import load_overlay_profile
+
+    root = tmp_path / "profiles"
+    make_overlay_profile(root)
+    graph = {key: value for key, value in OVERLAY_GRAPH.items() if key != "11"}
+    shared = root / "_shared" / "workflows" / "workflow-overlay.json"
+    shared.write_text(json.dumps(graph), encoding="utf-8")
+    with pytest.raises(ProfileError, match="sampler"):
+        load_overlay_profile("overlay/profile_1", root)

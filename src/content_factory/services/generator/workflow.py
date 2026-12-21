@@ -67,7 +67,7 @@ def build_workflow(
         {"width": profile.width, "height": profile.height, "length": item.frames},
     )
     audio_node = role_map.get("audio_latent")
-    if audio_node is not None:
+    if audio_node is not None and audio_node in graph:
         _update(
             graph,
             audio_node,
@@ -76,7 +76,7 @@ def build_workflow(
     _update(graph, role_map["prompt"], {"text": prompt})
     negative = profile.negative_prompt
     negative_node = role_map.get("negative")
-    if negative and negative_node is not None:
+    if negative and negative_node is not None and negative_node in graph:
         _update(graph, negative_node, {"text": negative})
     sampler: dict[str, Any] = {"seed": item.seed if seed is None else seed}
     if profile.cfg is not None:
