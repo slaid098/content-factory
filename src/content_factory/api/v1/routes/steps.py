@@ -416,6 +416,7 @@ def post_step_run(
     """Start a manual run of one recipe step without touching its guard."""
     profile_id = _profile_id(category, name)
     step_id = _step(step)
+    _context(settings)
     try:
         return run_step(
             settings.data_dir,

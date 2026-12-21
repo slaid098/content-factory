@@ -15,7 +15,7 @@ from tests.unit.common.profile_helpers import add_profile, add_recipe_profile
 
 from content_factory.api.app import create_app
 from content_factory.config.settings import get_settings
-from content_factory.constants import DB_DIR, DB_FILENAME
+from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
 from content_factory.db.errors import OperationalError
 from content_factory.db.steps import get_settings as read_step_settings
@@ -469,6 +469,28 @@ def test_run_endpoint_maps_storage_and_config_errors_to_500(
 
     assert response.status_code == 500
     assert response.json() == {"detail": "step run failed"}
+
+
+def test_run_with_broken_runtime_config_returns_500_without_starter(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_recipe_profile(data_dir)
+    config = data_dir / CONFIG_DIR / CONFIG_FILENAME
+    config.parent.mkdir(parents=True)
+    config.write_text("generator: [\n", encoding="utf-8")
+    calls: list[object] = []
+    monkeypatch.setattr(
+        steps_routes,
+        "start_tick_deployment",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+
+    response = _post(_client(), f"{_PREFIX}/dating/profile_1/llm_step/run")
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "steps unavailable"}
+    assert calls == []
 
 
 def test_long_recipe_step_id_does_not_break_list_or_profile_controls(data_dir: Path) -> None:
