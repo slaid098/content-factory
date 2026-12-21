@@ -163,6 +163,7 @@ class ProfileInfo:
     multi_channel: bool = False
     language_title: str = ""
     canonical_id: str = ""
+    recipe_outputs: tuple[ContentType, ...] = ()
 
     @property
     def public_id(self) -> str:
@@ -170,9 +171,14 @@ class ProfileInfo:
         return self.canonical_id or self.id
 
     @property
+    def ordered_outputs(self) -> tuple[ContentType, ...]:
+        """Return deterministic content types of the profile recipe."""
+        return self.recipe_outputs or (content_type_of(self.profile_type),)
+
+    @property
     def outputs(self) -> frozenset[ContentType]:
-        """Return the single content type of the profile."""
-        return frozenset({content_type_of(self.profile_type)})
+        """Return the content types the profile can produce."""
+        return frozenset(self.ordered_outputs)
 
 
 def content_type_of(profile_type: ProfileType) -> ContentType:

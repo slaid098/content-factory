@@ -5,10 +5,10 @@ producer and content type to know what a profile can produce, while the
 generator builds the layers themselves. Both must reject the same broken
 recipe, so the check lives next to the producer and QA registries it consults.
 
-A recipe never has an implicit default: ``generation`` and ``programmatic``
-profiles require an explicit ``production`` block, and ``uniqueization``
-profiles must not have one. The producer allowlist is fixed by the profile
-type and method pair.
+A legacy generation video profile without a ``production`` block keeps
+:data:`DEFAULT_RECIPE`; programmatic profiles require an explicit non-empty
+``production`` block, and ``uniqueization`` profiles must not have one. The
+producer allowlist is fixed by the profile type and method pair.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from typing import Any
 
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.content.delivery import ContentType
-from content_factory.schemas.generator.pipeline import Layer, artifact_kind
+from content_factory.schemas.generator.pipeline import ArtifactKind, Layer, artifact_kind
 from content_factory.schemas.profiles.checks import EXECUTABLE_CHECK_STAGES, ProfileCheck
 from content_factory.schemas.profiles.recipe import ProfileRecipe
 from content_factory.schemas.profiles.registry import (
@@ -48,6 +48,17 @@ _PRODUCERS: Mapping[tuple[ProfileType, ProductionMethod], frozenset[str]] = {
 _ENGINE_KEYS = frozenset(
     {"effects", "filter_graph", "opacity", "params", "ranges", "recipe_version", "seed"}
 )
+
+DEFAULT_RECIPE: tuple[Layer, ...] = (
+    Layer(
+        name=registry.VAST_PRODUCER,
+        producer=registry.VAST_PRODUCER,
+        inputs=(),
+        output=ArtifactKind.VIDEO,
+        checks=("clef", "mp4"),
+    ),
+)
+"""Legacy video recipe kept for a generation profile without ``production``."""
 
 
 def _validate_declared_checks(checks: tuple[ProfileCheck, ...], label: str) -> None:
@@ -119,13 +130,14 @@ def read_recipe(
     """Validate the identity and the ``production`` block of a profile.
 
     A ``uniqueization`` profile has no ``production`` block: its copy is made
-    by the external engine and the pipeline declares the ``uniq`` block.
-    Every other method requires a non-empty list. Every step is checked
-    against the process registries before a batch is planned: the producer is
-    allowed for the type and method pair, it supports the step type, and every
-    QA check exists and fits that type. The registry relies on the same call,
-    so a broken recipe never reaches either the refill decision or the
-    generator.
+    by the external engine and the pipeline declares the ``uniq`` block. A
+    legacy generation video profile without the block uses
+    :data:`DEFAULT_RECIPE`; other methods require a non-empty list. Every step
+    is checked against the process registries before a batch is planned: the
+    producer is allowed for the type and method pair, it supports the step
+    type, and every QA check exists and fits that type. The registry relies on
+    the same call, so a broken recipe never reaches either the refill decision
+    or the generator.
 
     Args:
         data: Parsed ``profile.yaml``.
@@ -145,6 +157,7 @@ def read_recipe(
     """
     identity = read_profile_identity(data, name)
     _reject_engine_keys(data, name, "профиля")
+    _reject_mixed_recipe(data, name)
     checks = read_profile_checks(data, name, directory=directory)
     _validate_declared_checks(checks, name)
     _validate_uniq_llm_checks(checks, identity, name)
@@ -154,9 +167,6 @@ def read_recipe(
                 f"в uniq-профиле {name} production запрещён: уникализация — отдельный method"
             )
         return ProfileRecipe(layers=(), profile_type=identity.profile_type, method=identity.method)
-    raw = data.get("production")
-    if not isinstance(raw, list) or not raw:
-        raise ProfileError(f"в профиле {name} production должен быть непустым списком")
     allowed_producers = _PRODUCERS.get((identity.profile_type, identity.method))
     if allowed_producers is None:
         raise ProfileError(
@@ -164,6 +174,17 @@ def read_recipe(
             f"{identity.method.value} не поддержано"
         )
     expected_type = content_type_of(identity.profile_type)
+    if "production" not in data:
+        if registry.VAST_PRODUCER in allowed_producers and expected_type is ContentType.VIDEO:
+            return ProfileRecipe(
+                layers=DEFAULT_RECIPE,
+                profile_type=identity.profile_type,
+                method=identity.method,
+            )
+        raise ProfileError(f"в профиле {name} production должен быть непустым списком")
+    raw = data["production"]
+    if not isinstance(raw, list) or not raw:
+        raise ProfileError(f"в профиле {name} production должен быть непустым списком")
     allowed_qa = qa.available_checks()
     layers: list[Layer] = []
     seen: set[str] = set()
@@ -249,6 +270,20 @@ def _custom_producer_allowed(producer: str) -> bool:
         registry.UNIQ_PRODUCER,
     }
     return producer not in builtins and producer in registry.available()
+
+
+def _reject_mixed_recipe(data: Mapping[str, Any], name: str) -> None:
+    """Reject a profile that declares legacy production and recipe variants."""
+    if "production" not in data:
+        return
+    recipe = data.get("recipe")
+    if not isinstance(recipe, Mapping):
+        return
+    variants = recipe.get("variants")
+    if isinstance(variants, Mapping) and variants:
+        raise ProfileError(
+            f"в профиле {name} нельзя одновременно задавать production и recipe.variants"
+        )
 
 
 def _reject_engine_keys(data: Mapping[str, Any], name: str, place: str) -> None:
@@ -360,4 +395,4 @@ def filter_recipe(
     return kept
 
 
-__all__ = ["ProfileRecipe", "filter_recipe", "read_recipe"]
+__all__ = ["DEFAULT_RECIPE", "ProfileRecipe", "filter_recipe", "read_recipe"]
