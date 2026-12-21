@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import math
 import re
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
+from PIL import Image
 
 from content_factory.config.settings import GeneratorSettings, load_generator_settings
 from content_factory.exceptions.cubes import CubePermanentError
@@ -350,18 +352,19 @@ def _render_template(template: str, inputs: Mapping[str, Any]) -> str:
     return _PLACEHOLDER_RE.sub(replace, template)
 
 
-def _image_mime(data: bytes, path: Path) -> str | None:
-    """Detect PNG/JPEG type by magic bytes with a suffix fallback."""
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+def _image_mime(data: bytes) -> str | None:
+    """Decode PNG/JPEG with Pillow and return the MIME type of its actual format."""
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            image_format = image.format
+            if image_format not in {"PNG", "JPEG"}:
+                return None
+            image.load()
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+    if image_format == "PNG":
         return "image/png"
-    if data.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    suffix = path.suffix.lower()
-    if suffix == ".png":
-        return "image/png"
-    if suffix in {".jpg", ".jpeg"}:
-        return "image/jpeg"
-    return None
+    return "image/jpeg"
 
 
 def _image_data_url(raw_path: object) -> str:
@@ -380,7 +383,7 @@ def _image_data_url(raw_path: object) -> str:
         raise _InputError("не удалось прочитать изображение") from ex
     if not data:
         raise _InputError("файл изображения пуст")
-    mime = _image_mime(data, path)
+    mime = _image_mime(data)
     if mime is None:
         raise _InputError("поддерживаются только PNG и JPEG")
     encoded = base64.b64encode(data).decode("ascii")

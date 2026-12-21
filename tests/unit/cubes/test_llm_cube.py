@@ -293,6 +293,17 @@ def test_image_input_sends_image_url_with_data_url(tmp_path: Path) -> None:
     assert jpeg_outcome.status is CubeOutcomeStatus.OK
     jpeg_url = transport.payloads[1]["messages"][0]["content"][1]["image_url"]["url"]
     assert jpeg_url.startswith("data:image/jpeg;base64,")
+    mislabeled = _image(tmp_path / "actual_png.jpg", fmt="PNG")
+    mislabeled_outcome = _outcome(
+        cube.run(
+            [CubeItem(key="c", inputs={"image": str(mislabeled), "prompt": "Опиши"})],
+            {"image_input": "image"},
+            context=_CONTEXT,
+        )
+    )
+    assert mislabeled_outcome.status is CubeOutcomeStatus.OK
+    mislabeled_url = transport.payloads[2]["messages"][0]["content"][1]["image_url"]["url"]
+    assert mislabeled_url.startswith("data:image/png;base64,")
 
 
 def test_without_image_input_no_image_is_sent(tmp_path: Path) -> None:
@@ -316,6 +327,9 @@ def test_without_image_input_no_image_is_sent(tmp_path: Path) -> None:
         "unsupported",
         "empty",
         "directory",
+        "broken_png",
+        "broken_jpeg",
+        "truncated_png",
     ],
 )
 def test_bad_image_input_fails_item(tmp_path: Path, setup: str) -> None:
@@ -330,6 +344,19 @@ def test_bad_image_input_fails_item(tmp_path: Path, setup: str) -> None:
         image_value = str(path)
     elif setup == "directory":
         image_value = str(tmp_path)
+    elif setup == "broken_png":
+        path = tmp_path / "bad.png"
+        path.write_bytes(b"definitely-not-png")
+        image_value = str(path)
+    elif setup == "broken_jpeg":
+        path = tmp_path / "bad.jpg"
+        path.write_bytes(b"definitely-not-jpeg")
+        image_value = str(path)
+    elif setup == "truncated_png":
+        full = _image(tmp_path / "full.png").read_bytes()
+        path = tmp_path / "truncated.png"
+        path.write_bytes(full[: len(full) // 2])
+        image_value = str(path)
     transport = _FakeTransport(["ok"])
     outcome = _outcome(
         LlmCube(settings=_settings(), transport=transport).run(
