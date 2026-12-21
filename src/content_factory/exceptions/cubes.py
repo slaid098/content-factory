@@ -15,3 +15,19 @@ class CubeTransientError(CubeError):
 
 class CubePermanentError(CubeError):
     """A cube batch or item failed for a reason a retry cannot fix."""
+
+
+class InputPathError(ValueError):
+    """An item file path is missing, malformed or escapes allowed roots."""
+
+
+class ToolUnavailableError(Exception):
+    """An external tool cannot start or did not finish in time."""
+
+
+class MediaReadError(Exception):
+    """An external tool reported unreadable or malformed media."""
+
+
+class StyleError(ValueError):
+    """The data style or its template values cannot be rendered."""

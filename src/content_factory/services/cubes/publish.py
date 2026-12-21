@@ -1,0 +1,426 @@
+"""Local publish cube: copies a media and sidecar pair into stock atomically."""
+
+from __future__ import annotations
+
+import contextlib
+import filecmp
+import json
+import os
+import re
+import shutil
+import tempfile
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from loguru import logger
+
+from content_factory.constants import CONTENT_DIR, DB_DIR, LANGUAGE_CODE_RE, NICHE_CODE_RE
+from content_factory.exceptions.cubes import CubePermanentError
+from content_factory.schemas.cubes.contract import (
+    CubeContext,
+    CubeItem,
+    CubeOutcome,
+    CubeOutcomeStatus,
+    CubePassport,
+    CubeResult,
+    WorkType,
+)
+from content_factory.schemas.cubes.publish import PublishCubeConfig
+from content_factory.services.cubes._local import InputPathError, resolve_input_path
+from content_factory.services.cubes._shared import _ArtifactError, validate_filename
+from content_factory.services.cubes.cube_support import _outcome
+from content_factory.services.cubes.validation import _is_json_value, run_local_batch
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows has no fcntl
+    fcntl = None  # type: ignore[assignment]
+
+_FILE_MODE = 0o644
+_LOCK_MODE = 0o600
+_PUBLISH_LOCK_NAME = "publish.lock"
+_CONFIG_KEYS = frozenset({"type", "niche", "language", "profile_id"})
+_CANONICAL_PROFILE_RE = re.compile(r"profile_([1-9]\d*)")
+_VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".mkv"})
+_PHOTO_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+
+
+def _is_safe_profile_id(profile_id: str) -> bool:
+    """Return whether an id is canonical or a safe ``category/name`` pair."""
+    if _CANONICAL_PROFILE_RE.fullmatch(profile_id) is not None:
+        return True
+    if Path(profile_id).is_absolute() or "\\" in profile_id:
+        return False
+    parts = profile_id.split("/")
+    return len(parts) == 2 and all(part not in {"", ".", ".."} for part in parts)
+
+
+class _PublishItemError(ValueError):
+    """One publish item violates a stock or sidecar rule."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Placed:
+    """Result of placing one file into the destination directory."""
+
+    stat: os.stat_result
+    created: bool
+
+
+def _parse_config(config: Mapping[str, Any]) -> PublishCubeConfig:
+    """Validate the stock address and type before item processing."""
+    if not isinstance(config, Mapping):
+        raise CubePermanentError("config кубика publish должен быть словарём")
+    unknown = sorted(str(key) for key in config if key not in _CONFIG_KEYS)
+    if unknown:
+        raise CubePermanentError(f"config кубика publish: неизвестные ключи {', '.join(unknown)}")
+    kind = config.get("type")
+    if kind not in {"video", "photo"}:
+        raise CubePermanentError("config.type кубика publish должен быть video или photo")
+    niche = config.get("niche")
+    if not isinstance(niche, str) or NICHE_CODE_RE.fullmatch(niche) is None:
+        raise CubePermanentError("config.niche кубика publish недопустим")
+    language = config.get("language")
+    if not isinstance(language, str) or LANGUAGE_CODE_RE.fullmatch(language) is None:
+        raise CubePermanentError("config.language кубика publish недопустим")
+    raw_profile = config.get("profile_id")
+    if raw_profile is not None and (
+        not isinstance(raw_profile, str) or not raw_profile or not _is_safe_profile_id(raw_profile)
+    ):
+        raise CubePermanentError("config.profile_id кубика publish небезопасен")
+    return PublishCubeConfig(
+        type=kind,
+        niche=niche,
+        language=language,
+        profile_id=raw_profile,
+    )
+
+
+def _reject_json_constant(value: str) -> Any:
+    """Reject non-standard JSON constants such as NaN and Infinity."""
+    raise ValueError(f"недопустимая константа JSON: {value}")
+
+
+def _read_sidecar(path: Path) -> Mapping[str, Any]:
+    """Read a sidecar JSON object, rejecting corrupt or non-object files."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as ex:
+        raise _PublishItemError("не удалось прочитать sidecar") from ex
+    try:
+        payload: Any = json.loads(raw, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError) as ex:
+        raise _PublishItemError("sidecar не является корректным JSON") from ex
+    if not isinstance(payload, dict):
+        raise _PublishItemError("sidecar должен быть JSON-объектом")
+    return payload
+
+
+def _validate_sidecar(payload: Mapping[str, Any], config: PublishCubeConfig) -> None:
+    """Check the sidecar type, language and photo text against config."""
+    if "meta" in payload:
+        meta = payload.get("meta")
+        if not isinstance(meta, Mapping) or not _is_json_value(meta):
+            raise _PublishItemError("поле meta sidecar должно быть JSON-объектом")
+    if config.type == "video":
+        if payload.get("type") != "video":
+            raise _PublishItemError("sidecar видео должен иметь type=video")
+        language = payload.get("language")
+        if not isinstance(language, str) or not language.strip() or language != config.language:
+            raise _PublishItemError("язык sidecar не совпадает с config.language")
+        return
+    text = payload.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise _PublishItemError("photo-сайдкар должен содержать непустой text")
+    if "type" in payload and payload.get("type") != "photo":
+        raise _PublishItemError("тип sidecar не совпадает с config.type=photo")
+    if "language" in payload and payload.get("language") != config.language:
+        raise _PublishItemError("язык sidecar не совпадает с config.language")
+
+
+def _item_paths(
+    item: CubeItem,
+    context: CubeContext,
+) -> tuple[Path, Path]:
+    """Resolve the media and sidecar pair and prove they sit together."""
+    try:
+        media = resolve_input_path(item.inputs.get("media"), context)
+        sidecar = resolve_input_path(item.inputs.get("sidecar"), context, label="sidecar")
+    except InputPathError as ex:
+        raise _PublishItemError(str(ex)) from ex
+    if not media.is_file():
+        raise _PublishItemError("файл медиа не найден")
+    if not media.suffix:
+        raise _PublishItemError("у медиа нет расширения")
+    if not sidecar.is_file():
+        raise _PublishItemError("файл sidecar не найден")
+    if sidecar.suffix.lower() != ".json":
+        raise _PublishItemError("sidecar должен иметь расширение .json")
+    if sidecar.parent != media.parent or sidecar.stem != media.stem:
+        raise _PublishItemError("sidecar должен лежать рядом с медиа и иметь тот же stem")
+    try:
+        validate_filename(media.name)
+    except _ArtifactError as ex:
+        raise _PublishItemError(str(ex)) from ex
+    return media, sidecar
+
+
+def _destination(
+    context: CubeContext,
+    config: PublishCubeConfig,
+    media_name: str,
+) -> tuple[Path, Path]:
+    """Build and validate the stock destination pair inside content root."""
+    try:
+        data_root = context.data_dir.resolve(strict=False)
+        content_path = data_root / CONTENT_DIR
+        stock_root = content_path.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as ex:
+        raise _PublishItemError(f"не удалось разрешить корень стока: {ex}") from ex
+    if stock_root != content_path:
+        raise _PublishItemError("каталог стока перенаправлен симлинком")
+    expected_dir = stock_root / config.niche / config.language
+    try:
+        resolved_dir = expected_dir.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as ex:
+        raise _PublishItemError(f"не удалось разрешить путь стока: {ex}") from ex
+    if resolved_dir != expected_dir:
+        raise _PublishItemError("каталог публикации перенаправлен симлинком")
+    destination = resolved_dir / media_name
+    sidecar_destination = destination.with_suffix(".json")
+    if destination.parent != resolved_dir or sidecar_destination.parent != resolved_dir:
+        raise _PublishItemError("файлы публикации должны лежать прямо в каталоге стока")
+    if destination.is_symlink() or sidecar_destination.is_symlink():
+        raise _PublishItemError("файл назначения в стоке является симлинком")
+    return destination, sidecar_destination
+
+
+@contextlib.contextmanager
+def _publish_lock(context: CubeContext) -> Iterator[None]:
+    """Serialize pair publication for one data dir with an exclusive flock."""
+    db_dir = context.data_dir / DB_DIR
+    try:
+        db_dir.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(
+            db_dir / _PUBLISH_LOCK_NAME,
+            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC,
+            _LOCK_MODE,
+        )
+    except OSError as ex:
+        raise _PublishItemError(f"не удалось открыть lock-файл публикации: {ex}") from ex
+    try:
+        if fcntl is None:  # pragma: no cover - Windows has no fcntl
+            raise _PublishItemError("межпроцессные блокировки требуют fcntl")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        except OSError as ex:
+            raise _PublishItemError(f"не удалось заблокировать публикацию: {ex}") from ex
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _place(source: Path, destination: Path) -> _Placed:
+    """Copy one file atomically with mode 0644 or accept its identical twin."""
+    descriptor = -1
+    temp: Path | None = None
+    try:
+        if destination.is_symlink():
+            raise _PublishItemError("файл назначения в стоке является симлинком")
+        if destination.exists():
+            return _existing(source, destination)
+        descriptor, temp_name = tempfile.mkstemp(
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+        )
+        temp = Path(temp_name)
+        with os.fdopen(descriptor, "wb") as writer:
+            descriptor = -1
+            with source.open("rb") as reader:
+                shutil.copyfileobj(reader, writer)
+            os.fchmod(writer.fileno(), _FILE_MODE)
+        try:
+            os.link(temp, destination)
+        except FileExistsError:
+            return _existing(source, destination)
+        except OSError:
+            return _copy_exclusive(temp, source, destination)
+        try:
+            stat = destination.stat()
+        except OSError as ex:
+            with contextlib.suppress(OSError):
+                destination.unlink(missing_ok=True)
+            raise _PublishItemError("не удалось проверить созданный файл стока") from ex
+        return _Placed(stat, True)
+    except _PublishItemError:
+        raise
+    except OSError as ex:
+        raise _PublishItemError("не удалось записать файл в сток") from ex
+    finally:
+        if descriptor >= 0:
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+        if temp is not None:
+            with contextlib.suppress(OSError):
+                temp.unlink(missing_ok=True)
+
+
+def _existing(source: Path, destination: Path) -> _Placed:
+    """Accept an existing destination only when its bytes match *source*."""
+    try:
+        if destination.is_symlink():
+            raise _PublishItemError("файл назначения в стоке является симлинком")
+        if not destination.is_file():
+            raise _PublishItemError("место назначения в стоке занято не файлом")
+        same = filecmp.cmp(source, destination, shallow=False)
+        stat = destination.stat()
+    except _PublishItemError:
+        raise
+    except OSError as ex:
+        raise _PublishItemError("не удалось проверить существующий файл стока") from ex
+    if not same:
+        raise _PublishItemError(f"файл в стоке отличается по содержимому: {destination.name}")
+    return _Placed(stat, False)
+
+
+def _copy_exclusive(temp: Path, source: Path, destination: Path) -> _Placed:
+    """Place *temp* at a new *destination* when hard links are unsupported."""
+    try:
+        writer = destination.open("xb")
+    except FileExistsError:
+        return _existing(source, destination)
+    except OSError as ex:
+        raise _PublishItemError("не удалось создать файл стока") from ex
+    created: os.stat_result | None = None
+    completed = False
+    try:
+        created = os.fstat(writer.fileno())
+        os.fchmod(writer.fileno(), _FILE_MODE)
+        with writer, temp.open("rb") as reader:
+            shutil.copyfileobj(reader, writer)
+        completed = True
+        return _Placed(created, True)
+    except OSError as ex:
+        raise _PublishItemError("не удалось скопировать файл в сток") from ex
+    finally:
+        with contextlib.suppress(OSError):
+            writer.close()
+        if not completed:
+            if created is not None:
+                _remove_if_same(destination, created)
+            else:
+                with contextlib.suppress(OSError):
+                    destination.unlink(missing_ok=True)
+
+
+def _remove_if_same(path: Path, expected: os.stat_result) -> None:
+    """Remove a created destination only while it is still our inode."""
+    try:
+        current = path.stat()
+    except OSError:
+        return
+    if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as ex:
+        logger.bind(path=str(path), error=ex, error_type=type(ex).__name__).warning(
+            "Не удалось откатить созданный файл стока {}",
+            path,
+        )
+
+
+def _publish_pair(
+    source_media: Path,
+    source_sidecar: Path,
+    destination_media: Path,
+    destination_sidecar: Path,
+) -> None:
+    """Place the pair atomically with rollback of a newly created first file."""
+    created: list[tuple[Path, os.stat_result]] = []
+    try:
+        for source, destination in (
+            (source_sidecar, destination_sidecar),
+            (source_media, destination_media),
+        ):
+            placed = _place(source, destination)
+            if placed.created:
+                created.append((destination, placed.stat))
+    except BaseException:
+        for path, stat in reversed(created):
+            _remove_if_same(path, stat)
+        raise
+
+
+_PASSPORT = CubePassport(
+    name="publish",
+    work_type=WorkType.LOCAL,
+    description="Публикация пары медиа и JSON-сайдкара в сток с сохранением правил выдачи.",
+)
+
+
+class PublishCube:
+    """Local cube that publishes one media+sidecar pair per item into stock."""
+
+    @property
+    def passport(self) -> CubePassport:
+        """Passport of the local publish cube."""
+        return _PASSPORT
+
+    def run(
+        self,
+        items: Sequence[CubeItem],
+        config: Mapping[str, Any],
+        *,
+        context: CubeContext,
+    ) -> CubeResult:
+        """Validate config, then publish every media+sidecar pair."""
+        return run_local_batch(items, config, _parse_config, self._publish_item, context)
+
+    def _publish_item(
+        self,
+        item: CubeItem,
+        config: PublishCubeConfig,
+        context: CubeContext,
+    ) -> CubeOutcome:
+        """Validate one item and publish its pair into the stock directory."""
+        try:
+            media, sidecar = _item_paths(item, context)
+            if media.with_suffix(".json") != sidecar:
+                raise _PublishItemError("имя sidecar должно совпадать с именем медиа")
+            allowed = _VIDEO_SUFFIXES if config.type == "video" else _PHOTO_SUFFIXES
+            if media.suffix.lower() not in allowed:
+                raise _PublishItemError(
+                    f"расширение медиа {media.suffix.lower()} не соответствует type={config.type}"
+                )
+            if config.type == "photo" and config.profile_id is None:
+                raise _PublishItemError("фото без профиля публиковать запрещено")
+            payload = _read_sidecar(sidecar)
+            _validate_sidecar(payload, config)
+            destination_media, destination_sidecar = _destination(context, config, media.name)
+            destination_media.parent.mkdir(parents=True, exist_ok=True)
+            with _publish_lock(context):
+                destination_media, destination_sidecar = _destination(context, config, media.name)
+                _publish_pair(media, sidecar, destination_media, destination_sidecar)
+        except _PublishItemError as ex:
+            return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
+        except OSError as ex:
+            return _outcome(
+                item,
+                CubeOutcomeStatus.FAILED,
+                reason=f"ошибка записи публикации: {type(ex).__name__}",
+            )
+        return _outcome(
+            item,
+            CubeOutcomeStatus.OK,
+            outputs={
+                "media": str(destination_media),
+                "sidecar": str(destination_sidecar),
+            },
+        )
+
+
+__all__ = ["PublishCube"]
