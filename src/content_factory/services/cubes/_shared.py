@@ -14,7 +14,9 @@ from content_factory.schemas.generator.server import ServerConnection
 
 _OWN_LABEL = "content-factory-generator"
 _RETRYABLE_STATUSES = frozenset({408, 425, 429})
-_STATUS_RE = re.compile(r"(?:http|код|code|статус|status)\D{0,16}(\d{3})", re.IGNORECASE)
+_PREFIX_STATUS_RE = re.compile(
+    r"^\s*(?:comfyui\s*:\s*)?(?:ошибка\s+)?http\s+(\d{3})\b", re.IGNORECASE
+)
 _SERVER_KEYS = ("server", "server_ref")
 _SERVER_REF_KEYS = (
     "contract_id",
@@ -291,16 +293,29 @@ def resolve_destination(work_dir: Path, relative: str) -> Path:
     return candidate
 
 
+def _error_status(error: BaseException) -> int | None:
+    """Return an explicit or message-prefix HTTP status of *error*, if any."""
+    for raw in (
+        getattr(error, "status_code", None),
+        getattr(getattr(error, "response", None), "status_code", None),
+    ):
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return raw
+    match = _PREFIX_STATUS_RE.search(str(error))
+    return int(match.group(1)) if match is not None else None
+
+
 def is_permanent_comfy_error(error: BaseException) -> bool:
-    """Return whether a ComfyUI failure is permanent (4xx / bad address)."""
-    status = getattr(error, "status_code", None)
-    if status is None:
-        response = getattr(error, "response", None)
-        status = getattr(response, "status_code", None)
-    if isinstance(status, int) and not isinstance(status, bool):
+    """Return whether a ComfyUI failure is permanent (4xx / bad address).
+
+    An explicit HTTP status wins over response-body markers: 5xx and
+    retryable 408/425/429 stay transient even when the body says ``forbidden``.
+    """
+    status = _error_status(error)
+    if status is not None:
         return 400 <= status < 500 and status not in _RETRYABLE_STATUSES
     message = str(error).lower()
-    if any(
+    return any(
         marker in message
         for marker in (
             "отверг workflow",
@@ -311,14 +326,7 @@ def is_permanent_comfy_error(error: BaseException) -> bool:
             "unauthorized",
             "forbidden",
         )
-    ):
-        return True
-    match = _STATUS_RE.search(message)
-    if match is not None:
-        code = int(match.group(1))
-        if 400 <= code < 500 and code not in _RETRYABLE_STATUSES:
-            return True
-    return False
+    )
 
 
 def is_retryable_comfy_error(error: BaseException) -> bool:

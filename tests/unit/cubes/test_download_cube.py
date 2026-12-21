@@ -253,6 +253,17 @@ def test_download_4xx_is_failed(tmp_path: Path) -> None:
     assert result.outcomes[0].status is CubeOutcomeStatus.FAILED
 
 
+def test_download_retryable_http_status_beats_body_markers(tmp_path: Path) -> None:
+    config = {"outputs": {"video": "out.mp4"}}
+    for status in (429, 500, 503):
+        client = _Client(
+            ComfyError(f"ComfyUI: ошибка HTTP {status} на этапе скачивание: forbidden")
+        )
+        result = DownloadCube(transport=client).run([_item()], config, context=_context(tmp_path))
+        assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
+        assert not (tmp_path / "work" / "out.mp4").exists()
+
+
 def test_existing_target_is_preserved_until_successful_replace(tmp_path: Path) -> None:
     destination = tmp_path / "work" / "out.mp4"
     destination.parent.mkdir(parents=True)

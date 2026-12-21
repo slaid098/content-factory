@@ -244,6 +244,33 @@ def test_4xx_history_fails_without_retry(tmp_path: Path) -> None:
     assert len(client.submitted) == 1
 
 
+@pytest.mark.parametrize("status", [408, 425, 429, 500, 502, 503])
+@pytest.mark.parametrize("body", ["forbidden", "permission denied", "unauthorized"])
+def test_retryable_http_status_beats_body_markers(tmp_path: Path, status: int, body: str) -> None:
+    client = _Client(
+        submit_errors=[ComfyError(f"ComfyUI: ошибка HTTP {status} на этапе submit: {body}")]
+    )
+
+    result = ComfyCube(transport=client, attempts=1).run(
+        [_item()], _config(_stage("1", "out")), context=_context(tmp_path)
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
+
+
+def test_explicit_response_status_beats_body_marker(tmp_path: Path) -> None:
+    class _StatusError(Exception):
+        status_code = 503
+
+    client = _Client(submit_errors=[_StatusError("permission denied")])
+
+    result = ComfyCube(transport=client, attempts=1).run(
+        [_item()], _config(_stage("1", "out")), context=_context(tmp_path)
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
+
+
 def test_5xx_submit_retries_bounded_attempts_then_returns_retry(tmp_path: Path) -> None:
     failures = [ComfyError("ComfyUI: ошибка HTTP 503") for _ in range(3)]
     client = _Client(submit_errors=failures)

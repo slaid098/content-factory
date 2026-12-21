@@ -612,20 +612,24 @@ class ServerCube:
                 if str(instance.get("id") or "") == ref.contract_id:
                     return self._check_instance_label(ref, instance)
             return "lost", None, f"сервер {ref.contract_id} не найден в аккаунте"
-        return "ok", None, ""
+        return (
+            "foreign",
+            None,
+            f"провайдер не подтвердил владение сервером {ref.contract_id}",
+        )
 
     def _check_instance_label(
         self,
         ref: _ServerRef,
         instance: Mapping[str, Any],
     ) -> tuple[str, Mapping[str, Any] | None, str]:
-        """Reject an instance with any foreign label; own or unlabeled is kept."""
+        """Accept only an instance whose label exactly matches our own."""
         label = instance.get("label")
-        if label is not None and str(label) != _OWN_LABEL:
+        if str(label or "") != _OWN_LABEL:
             return (
                 "foreign",
                 None,
-                f"сервер {ref.contract_id} принадлежит чужому label {label!r}",
+                f"сервер {ref.contract_id} имеет чужой или пустой label {label!r}",
             )
         if ref.label is not None and ref.label != _OWN_LABEL:
             return (

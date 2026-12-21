@@ -125,7 +125,7 @@ class _Provider:
 
 
 def _instance(
-    contract_id: str = "c1", *, label: str = "content-factory-generator"
+    contract_id: str = "c1", *, label: str | None = "content-factory-generator"
 ) -> dict[str, Any]:
     return {
         "id": contract_id,
@@ -293,6 +293,70 @@ def test_adopt_foreign_label_is_failed_without_renting(tmp_path: Path) -> None:
     assert result.outcomes[0].status is CubeOutcomeStatus.FAILED
     assert "label" in (result.outcomes[0].reason or "")
     assert provider.created == []
+
+
+@pytest.mark.parametrize(
+    "instance",
+    [
+        _instance("c1", label=None),
+        {key: value for key, value in _instance("c1").items() if key != "label"},
+        _instance("c1", label=""),
+    ],
+)
+def test_adopt_unlabeled_server_is_failed_without_probe_or_teardown(
+    tmp_path: Path, instance: dict[str, Any]
+) -> None:
+    provider = _Provider(instances={"c1": instance})
+    probes: list[Any] = []
+
+    def healthy(connection: Any) -> bool:
+        probes.append(connection)
+        return True
+
+    items = [
+        CubeItem(
+            key="a",
+            inputs={"server": {"contract_id": "c1", "ip": "1.2.3.4", "port": 40000}},
+        )
+    ]
+
+    result = _cube(tmp_path, provider, _Journal(), healthy=healthy).run(
+        items, _CONFIG, context=_context(tmp_path)
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.FAILED
+    assert "label" in (result.outcomes[0].reason or "")
+    assert probes == []
+    assert provider.created == []
+    assert provider.destroyed == []
+
+
+def test_adopt_fails_closed_when_provider_cannot_confirm_ownership(tmp_path: Path) -> None:
+    probes: list[Any] = []
+
+    def healthy(connection: Any) -> bool:
+        probes.append(connection)
+        return True
+
+    cube = ServerCube(
+        _settings(tmp_path),
+        provider=object(),
+        journal=_Journal(),
+        healthy=healthy,
+        sleep=lambda seconds: None,
+    )
+    items = [
+        CubeItem(
+            key="a",
+            inputs={"server": {"contract_id": "c1", "ip": "1.2.3.4", "port": 40000}},
+        )
+    ]
+
+    result = cube.run(items, _CONFIG, context=_context(tmp_path))
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.FAILED
+    assert "владение" in (result.outcomes[0].reason or "")
+    assert probes == []
 
 
 def test_adopt_unhealthy_server_returns_retry(tmp_path: Path) -> None:
