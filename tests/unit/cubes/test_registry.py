@@ -34,14 +34,25 @@ class _FakeCube:
 
 
 def test_builtins_are_available_in_sorted_order() -> None:
-    """Process registry starts with clef, llm, patch and prompts builtins."""
-    assert available() == ("clef", "llm", "patch", "prompts")
+    """Process registry starts with all built-in cubes."""
+    assert available() == (
+        "clef",
+        "comfy",
+        "download",
+        "llm",
+        "patch",
+        "prompts",
+        "server",
+    )
     assert resolve("prompts").passport.work_type is WorkType.LOCAL
     assert resolve("patch").passport.name == "patch"
     assert resolve("clef").passport.name == "clef"
     assert resolve("clef").passport.work_type is WorkType.LLM
     assert resolve("llm").passport.name == "llm"
     assert resolve("llm").passport.work_type is WorkType.LLM
+    assert resolve("server").passport.work_type is WorkType.GENERATE
+    assert resolve("comfy").passport.work_type is WorkType.GENERATE
+    assert resolve("download").passport.work_type is WorkType.GENERATE
 
 
 def test_local_registry_injection_register_replace_and_resolve() -> None:
@@ -93,6 +104,14 @@ def test_global_register_and_reset_restore_builtins() -> None:
     assert "extra" in available()
     assert default_registry().resolve("extra").passport.name == "extra"
     reset()
-    assert available() == ("clef", "llm", "patch", "prompts")
+    assert available() == (
+        "clef",
+        "comfy",
+        "download",
+        "llm",
+        "patch",
+        "prompts",
+        "server",
+    )
     with pytest.raises(CubeError):
         resolve("extra")

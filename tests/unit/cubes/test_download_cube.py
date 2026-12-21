@@ -1,0 +1,315 @@
+"""Hermetic tests of the download cube."""
+
+from __future__ import annotations
+
+import stat
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from content_factory.exceptions.cubes import CubePermanentError
+from content_factory.exceptions.generator import ComfyError
+from content_factory.schemas.cubes.contract import (
+    CubeContext,
+    CubeItem,
+    CubeOutcomeStatus,
+)
+from content_factory.services.cubes import download as download_module
+from content_factory.services.cubes.download import DownloadCube
+
+_SERVER = {"contract_id": "c1", "ip": "1.2.3.4", "port": 40000}
+
+
+def _context(tmp_path: Path) -> CubeContext:
+    return CubeContext(data_dir=tmp_path / "data", work_dir=tmp_path / "work")
+
+
+def _artifact(**overrides: Any) -> dict[str, Any]:
+    value = {
+        "filename": "out.mp4",
+        "subfolder": "",
+        "type": "output",
+        "server": dict(_SERVER),
+    }
+    value.update(overrides)
+    return value
+
+
+def _item(
+    key: str = "a",
+    *,
+    outputs: dict[str, Any] | None = None,
+    server: dict[str, Any] | None = None,
+) -> CubeItem:
+    inputs: dict[str, Any] = {
+        "outputs": outputs if outputs is not None else {"video": _artifact()},
+    }
+    if server is not None:
+        inputs["server"] = server
+    return CubeItem(key=key, inputs=inputs)
+
+
+class _Client:
+    def __init__(self, *responses: Any) -> None:
+        self.responses = list(responses)
+        self.downloads: list[Any] = []
+        self.closed = False
+
+    def download(self, output: Any) -> bytes:
+        self.downloads.append(output)
+        if not self.responses:
+            return b"video-bytes"
+        value = self.responses.pop(0)
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_download_writes_atomic_file_mode_0644_and_returns_absolute_path(
+    tmp_path: Path,
+) -> None:
+    client = _Client(b"video-bytes")
+    config = {"outputs": {"video": "nested/dir/video.mp4"}}
+
+    result = DownloadCube(transport=client).run([_item()], config, context=_context(tmp_path))
+
+    outcome = result.outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.OK
+    expected = (tmp_path / "work" / "nested" / "dir" / "video.mp4").resolve()
+    assert outcome.outputs == {"files": {"video": str(expected)}}
+    assert expected.is_file()
+    assert expected.read_bytes() == b"video-bytes"
+    assert stat.S_IMODE(expected.stat().st_mode) == 0o644
+    assert expected.is_relative_to((tmp_path / "work").resolve())
+    assert len(client.downloads) == 1
+    output = client.downloads[0]
+    assert (output.filename, output.subfolder, output.folder_type) == ("out.mp4", "", "output")
+    assert not [path for path in expected.parent.iterdir() if path.name.endswith(".tmp")]
+
+
+def test_download_uses_top_level_server_reference_when_output_has_none(tmp_path: Path) -> None:
+    artifact = {
+        "filename": "out.mp4",
+        "subfolder": "sub",
+        "type": "output",
+    }
+    client = _Client(b"data")
+    result = DownloadCube(transport=client).run(
+        [_item(outputs={"video": artifact}, server=dict(_SERVER))],
+        {"outputs": {"video": "video.mp4"}},
+        context=_context(tmp_path),
+    )
+    assert result.outcomes[0].status is CubeOutcomeStatus.OK
+    assert client.downloads[0].subfolder == "sub"
+
+
+@pytest.mark.parametrize(
+    "destination",
+    [
+        "",
+        "   ",
+        "/etc/passwd",
+        "../outside.mp4",
+        "a/../../outside.mp4",
+        "a/./b.mp4",
+        "..",
+        ".",
+        "a\\b.mp4",
+        "a\x00b.mp4",
+        "a//b.mp4",
+        "a/",
+    ],
+)
+def test_unsafe_config_destination_is_permanent_without_download(
+    tmp_path: Path,
+    destination: str,
+) -> None:
+    client = _Client(b"data")
+    with pytest.raises(CubePermanentError):
+        DownloadCube(transport=client).run(
+            [_item()],
+            {"outputs": {"video": destination}},
+            context=_context(tmp_path),
+        )
+    assert client.downloads == []
+
+
+def test_empty_config_outputs_and_unknown_keys_are_permanent(tmp_path: Path) -> None:
+    client = _Client(b"data")
+    with pytest.raises(CubePermanentError):
+        DownloadCube(transport=client).run([_item()], {"outputs": {}}, context=_context(tmp_path))
+    with pytest.raises(CubePermanentError):
+        DownloadCube(transport=client).run(
+            [_item()], {"outputs": {"video": "a.mp4"}, "extra": 1}, context=_context(tmp_path)
+        )
+    assert client.downloads == []
+
+
+def test_duplicate_destination_mapping_is_permanent(tmp_path: Path) -> None:
+    client = _Client(b"data")
+    config = {"outputs": {"a": "same.mp4", "b": "same.mp4"}}
+    artifacts = {"a": _artifact(), "b": _artifact()}
+    with pytest.raises(CubePermanentError):
+        DownloadCube(transport=client).run(
+            [_item(outputs=artifacts)], config, context=_context(tmp_path)
+        )
+    assert client.downloads == []
+
+
+def test_symlink_escape_is_permanent(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    outside = tmp_path / "outside"
+    work.mkdir()
+    outside.mkdir()
+    (work / "link").symlink_to(outside, target_is_directory=True)
+    client = _Client(b"data")
+    with pytest.raises(CubePermanentError):
+        DownloadCube(transport=client).run(
+            [_item()],
+            {"outputs": {"video": "link/out.mp4"}},
+            context=_context(tmp_path),
+        )
+    assert client.downloads == []
+    assert not (outside / "out.mp4").exists()
+
+
+@pytest.mark.parametrize(
+    "artifact",
+    [
+        _artifact(filename="../evil.mp4"),
+        _artifact(filename="a/b.mp4"),
+        _artifact(filename="a\\b.mp4"),
+        _artifact(filename=".."),
+        _artifact(filename="."),
+        _artifact(filename="a\x00b"),
+        _artifact(filename=""),
+        _artifact(subfolder="../evil"),
+        _artifact(subfolder="/abs"),
+        _artifact(subfolder="a/../b"),
+        _artifact(subfolder="a\\b"),
+        _artifact(subfolder="a\x00b"),
+        _artifact(type="input"),
+        _artifact(type="temp"),
+        _artifact(type=""),
+        {
+            "filename": "out.mp4",
+            "subfolder": "",
+            "type": "output",
+            "server": {"contract_id": "c1", "port": 40000},
+        },
+        {
+            "filename": "out.mp4",
+            "subfolder": "",
+            "type": "output",
+            "server": {"contract_id": "c1", "ip": "1.2.3.4"},
+        },
+    ],
+)
+def test_invalid_server_link_fails_without_request(
+    tmp_path: Path,
+    artifact: dict[str, Any],
+) -> None:
+    client = _Client(b"data")
+    result = DownloadCube(transport=client).run(
+        [_item(outputs={"video": artifact})],
+        {"outputs": {"video": "out.mp4"}},
+        context=_context(tmp_path),
+    )
+    assert result.outcomes[0].status is CubeOutcomeStatus.FAILED
+    assert result.outcomes[0].reason
+    assert client.downloads == []
+    assert not (tmp_path / "work" / "out.mp4").exists()
+
+
+def test_missing_declared_output_is_failed_without_request(tmp_path: Path) -> None:
+    client = _Client(b"data")
+    result = DownloadCube(transport=client).run(
+        [_item(outputs={"other": _artifact()})],
+        {"outputs": {"video": "out.mp4"}},
+        context=_context(tmp_path),
+    )
+    assert result.outcomes[0].status is CubeOutcomeStatus.FAILED
+    assert client.downloads == []
+
+
+def test_empty_download_and_network_error_are_retry(tmp_path: Path) -> None:
+    client = _Client(b"", TimeoutError("slow"), OSError("network"))
+    config = {"outputs": {"video": "out.mp4"}}
+    for _ in range(3):
+        result = DownloadCube(transport=client).run([_item()], config, context=_context(tmp_path))
+        assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
+        assert not (tmp_path / "work" / "out.mp4").exists()
+
+
+def test_download_4xx_is_failed(tmp_path: Path) -> None:
+    client = _Client(ComfyError("ComfyUI: ошибка HTTP 403 на этапе скачивание"))
+    result = DownloadCube(transport=client).run(
+        [_item()], {"outputs": {"video": "out.mp4"}}, context=_context(tmp_path)
+    )
+    assert result.outcomes[0].status is CubeOutcomeStatus.FAILED
+
+
+def test_existing_target_is_preserved_until_successful_replace(tmp_path: Path) -> None:
+    destination = tmp_path / "work" / "out.mp4"
+    destination.parent.mkdir(parents=True)
+    destination.write_bytes(b"old")
+    config = {"outputs": {"video": "out.mp4"}}
+
+    failed = _Client(TimeoutError("slow"))
+    retry_result = DownloadCube(transport=failed).run([_item()], config, context=_context(tmp_path))
+    assert retry_result.outcomes[0].status is CubeOutcomeStatus.RETRY
+    assert destination.read_bytes() == b"old"
+    assert list(destination.parent.iterdir()) == [destination]
+
+    ok_result = DownloadCube(transport=_Client(b"new")).run(
+        [_item()], config, context=_context(tmp_path)
+    )
+    assert ok_result.outcomes[0].status is CubeOutcomeStatus.OK
+    assert destination.read_bytes() == b"new"
+
+
+def test_replace_failure_cleans_temp_and_preserves_existing_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    destination = tmp_path / "work" / "out.mp4"
+    destination.parent.mkdir(parents=True)
+    destination.write_bytes(b"old")
+
+    def broken_replace(src: Any, dst: Any) -> None:
+        del src, dst
+        raise OSError("rename failed")
+
+    monkeypatch.setattr(download_module.os, "replace", broken_replace)
+
+    result = DownloadCube(transport=_Client(b"new")).run(
+        [_item()], {"outputs": {"video": "out.mp4"}}, context=_context(tmp_path)
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.FAILED
+    assert destination.read_bytes() == b"old"
+    assert list(destination.parent.iterdir()) == [destination]
+
+
+def test_mixed_contract_ids_raise_permanent_error(tmp_path: Path) -> None:
+    other = {**_artifact(), "server": {"contract_id": "c2", "ip": "1.2.3.4", "port": 40000}}
+    items = [_item("a"), _item("b", outputs={"video": other})]
+    client = _Client(b"data")
+    with pytest.raises(CubePermanentError):
+        DownloadCube(transport=client).run(
+            items, {"outputs": {"video": "out.mp4"}}, context=_context(tmp_path)
+        )
+    assert client.downloads == []
+
+
+def test_empty_items_return_empty_without_requests(tmp_path: Path) -> None:
+    client = _Client(b"data")
+    result = DownloadCube(transport=client).run(
+        [], {"outputs": {"video": "out.mp4"}}, context=_context(tmp_path)
+    )
+    assert result.outcomes == ()
+    assert client.downloads == []

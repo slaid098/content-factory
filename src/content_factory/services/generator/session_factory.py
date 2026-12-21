@@ -12,12 +12,17 @@ from content_factory.schemas.generator.server import RentProfile
 from content_factory.services.generator.vast import VastSession
 
 
+def server_journal(data_root: Path) -> ServerJournal:
+    """Build the journal of generator servers for one data directory."""
+    return ServerJournal(data_root / DB_DIR / DB_FILENAME)
+
+
 def _production_sessions(
     data_root: Path,
     run_id: str,
 ) -> Callable[[RentProfile, GeneratorSettings], VastSession]:
     """Build the rental factory that journals every Vast.ai server."""
-    journal = ServerJournal(data_root / DB_DIR / DB_FILENAME)
+    journal = server_journal(data_root)
 
     def create(profile: RentProfile, settings: GeneratorSettings) -> VastSession:
         return VastSession(profile, settings, journal=journal, run_id=run_id)
@@ -25,4 +30,4 @@ def _production_sessions(
     return create
 
 
-__all__ = ["_production_sessions"]
+__all__ = ["_production_sessions", "server_journal"]
