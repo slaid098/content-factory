@@ -667,6 +667,41 @@ describe("profile detail", () => {
     expect(pipeline?.querySelectorAll("input, select, textarea")).toHaveLength(0);
   });
 
+  it("renders step-declared check parameters and refusal reasons without top-level checks", () => {
+    const { view, elements } = setup();
+    view.open(
+      detail({
+        recipe: recipePayload({
+          checks: [
+            recipeCheck({
+              id: "image_check",
+              name: "image_check",
+              params: { width: 1080, height: 1080, formats: ["png", "jpeg"], min_bytes: 1000 },
+              rules: [
+                "формат изображения не входит в png, jpeg",
+                "файл меньше 1000 байт",
+                "ширина изображения не совпадает с 1080",
+                "высота изображения не совпадает с 1080",
+              ],
+            }),
+          ],
+        }),
+      }),
+      prompts(),
+    );
+    elements.tabButtons[2]?.click();
+    const pipeline = elements.panes.pipeline;
+    expect(pipeline?.textContent).toContain("Проверки");
+    expect(pipeline?.textContent).toContain("image_check");
+    expect(pipeline?.textContent).toContain(
+      "параметры: width=1080, height=1080, formats=png, jpeg, min_bytes=1000",
+    );
+    expect(pipeline?.textContent).toContain("ширина изображения не совпадает с 1080");
+    expect(pipeline?.textContent).toContain("высота изображения не совпадает с 1080");
+    expect(pipeline?.textContent).toContain("формат изображения не входит в png, jpeg");
+    expect(pipeline?.textContent).not.toContain("Проверок нет");
+  });
+
   it("keeps legacy detail free of recipe sections and shows recipe empty states", () => {
     const { view, elements, toast } = setup();
     view.open(detail(), prompts());

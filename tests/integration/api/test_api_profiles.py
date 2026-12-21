@@ -1352,6 +1352,76 @@ def test_get_detail_exposes_read_only_recipe_variants_and_checks(data_dir: Path)
     assert _TOKEN not in response.text
 
 
+def test_get_detail_recipe_reads_checks_from_recipe_steps(data_dir: Path) -> None:
+    add_recipe_profile(
+        data_dir,
+        variants={
+            "main": {
+                "type": "video",
+                "steps": [
+                    {"id": "llm_step", "cube": "llm"},
+                    {
+                        "id": "image_check",
+                        "cube": "check",
+                        "config": {
+                            "kind": "image",
+                            "image": {
+                                "width": 1080,
+                                "height": 1080,
+                                "formats": ["png", "jpeg"],
+                                "min_bytes": 1000,
+                            },
+                        },
+                    },
+                    {
+                        "id": "judge_step",
+                        "cube": "llm",
+                        "config": {
+                            "role": "judge",
+                            "model": "judge-model",
+                            "prompt": "СЕКРЕТ ПРОМПТА ШАГА",
+                            "verdict": {
+                                "scores": {"hook": {"max": 10, "floor": 6}},
+                                "pass_score": 8,
+                            },
+                        },
+                    },
+                ],
+            }
+        },
+    )
+
+    response = _get(_client(), f"{_PREFIX}/dating/profile_1")
+
+    assert response.status_code == 200
+    checks = {check["id"]: check for check in response.json()["recipe"]["checks"]}
+    assert list(checks) == ["image_check", "judge_step"]
+    image = checks["image_check"]
+    assert image["name"] == "image_check"
+    assert image["kind"] == "deterministic"
+    assert image["stage"] == "final"
+    assert image["params"] == {
+        "width": 1080,
+        "height": 1080,
+        "formats": ["png", "jpeg"],
+        "min_bytes": 1000,
+    }
+    assert any("ширина изображения не совпадает с 1080" in rule for rule in image["rules"])
+    assert any("высота изображения не совпадает с 1080" in rule for rule in image["rules"])
+    assert any("формат изображения не входит в png, jpeg" in rule for rule in image["rules"])
+    assert any("файл меньше 1000 байт" in rule for rule in image["rules"])
+    judge = checks["judge_step"]
+    assert judge["kind"] == "llm"
+    assert judge["model"] == "judge-model"
+    assert judge["thresholds"] == {"hook": 10}
+    assert judge["floors"] == {"hook": 6}
+    assert judge["pass_score"] == 8
+    assert any("проходной балл ≥ 8" in rule for rule in judge["rules"])
+    dumped = json.dumps(response.json()["recipe"], ensure_ascii=False)
+    assert "СЕКРЕТ ПРОМПТА ШАГА" not in dumped
+    assert "prompt" not in {key for check in checks.values() for key in check["params"]}
+
+
 def test_get_detail_recipe_without_checks_is_empty_and_recipe_without_legacy_keys(
     data_dir: Path,
 ) -> None:

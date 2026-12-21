@@ -611,6 +611,9 @@ function formatUnknown(value: unknown): string {
   if (value === null || value === undefined) {
     return "—";
   }
+  if (Array.isArray(value)) {
+    return value.map((item) => formatUnknown(item)).join(", ");
+  }
   try {
     return JSON.stringify(value) ?? String(value);
   } catch {
