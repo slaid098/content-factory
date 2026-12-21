@@ -185,6 +185,7 @@ recipe:
           inputs:
             media: dating_ltx_voice.mp4
             audio: audio/track.mp3
+            text: "Голос"
           config:
             output: dating_ltx_voice_mix.mp4
             style: {"$file": "overlay_style.json"}

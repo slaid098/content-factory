@@ -193,6 +193,7 @@ def _validate_variant_audio_inputs(
             continue
         if explicit_inputs:
             _canonicalize_audio_inputs(variant, explicit_inputs, profile_dir, base)
+            continue
         if external_audio:
             continue
         _require_audio_dir(variant, data, profile_dir)

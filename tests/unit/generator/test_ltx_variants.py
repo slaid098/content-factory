@@ -255,8 +255,7 @@ def test_voice_audio_input_is_canonicalized_and_runs_overlay_in_other_work_dir(
 
     work = tmp_path / "other-work"
     work.mkdir()
-    media = work / "dating_ltx_voice.mp4"
-    media.write_bytes(b"video")
+    (work / "dating_ltx_voice.mp4").write_bytes(b"video")
     ctx = CubeContext(data_dir=tmp_path, work_dir=work)
     ffmpeg = _Ffmpeg()
     cube = OverlayCube(
@@ -270,13 +269,28 @@ def test_voice_audio_input_is_canonicalized_and_runs_overlay_in_other_work_dir(
         ffmpeg=ffmpeg,
         font_loader=lambda source, size: ImageFont.load_default(size=max(1, int(size))),
     )
-    item = CubeItem(
-        key="a",
-        inputs={"media": str(media), "audio": mix.inputs["audio"], "text": "подпись"},
-    )
+    item = CubeItem(key="a", inputs=mix.inputs)
     outcome = cube.run([item], mix.config, context=ctx).outcomes[0]
     assert outcome.status.value == "ok", outcome.reason
     assert any(str(expected_audio) in command for command in ffmpeg.commands)
+
+
+def test_voice_explicit_audio_outside_audio_dir(tmp_path: Path) -> None:
+    root, target = _copy_profile(tmp_path)
+    assets = target / "assets"
+    assets.mkdir()
+    track = assets / "voice.mp3"
+    (target / "audio" / "track.mp3").rename(track)
+    (target / "audio").rmdir()
+    yaml_path = target / "profile.yaml"
+    text = yaml_path.read_text(encoding="utf-8").replace(
+        "audio: audio/track.mp3", "audio: assets/voice.mp3"
+    )
+    yaml_path.write_text(text, encoding="utf-8")
+    variants = {variant.id: variant for variant in load_profile("dating/ltx", root).variants}
+    mix = {step.id: step for step in variants["voice"].steps}["mix"]
+    assert mix.inputs["audio"] == str(track.resolve())
+    assert plan_variants(tuple(variants.values()))
 
 
 def test_voice_external_step_audio_does_not_require_audio_dir(tmp_path: Path) -> None:
