@@ -1,17 +1,8 @@
 {
-  "questions": [
-    {
-      "id": "sharp",
-      "prompt": "Is the image sharp and free of blur?",
-      "weight": 1,
-      "min_score": 0.6
-    },
-    {
-      "id": "anatomy",
-      "prompt": "Are there no visible anatomy defects?",
-      "weight": 1,
-      "min_score": 0.7
-    }
-  ],
-  "reject_at": 0.6
+  "questions": {
+    "sharp": {"type": "noul", "instructions": "Is the image sharp and free of blur?"},
+    "anatomy": {"type": "noul", "instructions": "Are there no visible anatomy defects?"}
+  },
+  "thresholds": {"sharp": 0.7, "anatomy": 0.7},
+  "frames": 1
 }

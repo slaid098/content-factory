@@ -10,20 +10,22 @@ import zipfile
 from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
+import httpx
 import pytest
 import yaml
 from fastapi.testclient import TestClient
 from PIL import Image
-from tests.unit.common.delivery_helpers import touch_photo
 from tests.unit.common.profile_helpers import seed_catalog
 
 from content_factory.api.app import create_app
-from content_factory.config.settings import get_settings
+from content_factory.config.settings import GeneratorSettings, get_settings
 from content_factory.constants import DB_DIR, DB_FILENAME
 from content_factory.db import production_items as queue
+from content_factory.db.item_queries import list_journal
 from content_factory.flows.generate_tick import flow as gen_module
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.cubes.contract import (
@@ -35,10 +37,23 @@ from content_factory.schemas.cubes.contract import (
     WorkType,
 )
 from content_factory.schemas.steps.settings import StepMode, StepSettings, StepState
-from content_factory.services.cubes import CheckCube, PublishCube, SidecarCube
+from content_factory.schemas.stock.layout import ContentType
+from content_factory.services.cubes import (
+    CheckCube,
+    ClefCube,
+    ComfyCube,
+    DownloadCube,
+    LlmCube,
+    PublishCube,
+    ServerCube,
+    SidecarCube,
+    plan_variants,
+    read_variants,
+)
 from content_factory.services.profiles.registry import index_profile
 from content_factory.services.steps import service as step_service
 from content_factory.services.steps.generate_tick import run_generate_tick
+from content_factory.services.stock import stock_files
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "h3_square"
 _ENCODE_GRAPH = _FIXTURES / "h3_encode_graph.json"
@@ -64,10 +79,12 @@ _GEN = _load_module("_h3_generate_tick", "test_generate_tick.py")
 def _flow_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
     monkeypatch.setenv("CONTENT_FACTORY_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("CONTENT_FACTORY_OUTPUT_DIR", str(tmp_path / "out"))
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-    monkeypatch.delenv("VAST_API_KEY", raising=False)
-    monkeypatch.delenv("TITLES_MODEL", raising=False)
+    monkeypatch.setenv("CONTENT_FACTORY_DELIVERY_TOKEN", "delivery-secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://llm.test/v1")
+    monkeypatch.setenv("VAST_API_KEY", "test-vast-key")
+    monkeypatch.setenv("TITLES_MODEL", "writer-model")
+    monkeypatch.setenv("GENERATOR_JUDGE_MODEL", "judge-model")
     get_settings.cache_clear()
     monkeypatch.setattr(step_service, "_send_trip_alert", lambda _connection, _text, now: now)
     monkeypatch.setattr(step_service, "save_alert_time", lambda *_args, **_kwargs: None)
@@ -143,16 +160,55 @@ _STEP_CUBES = {
     "sidecar": "sidecar",
     "publish": "publish",
 }
-_STEP_OUTPUTS = {
-    "server": {"server": "server-ref"},
-    "comfy": {"comfy": "comfy-ref"},
-    "download": {"photo": "work/dating/profile_1/item-1/photo.png"},
-    "clef": {"ok": True},
-    "signature": {"text": "caption"},
-    "check": {"ok": True},
-    "sidecar": {"sidecar": "work/dating/profile_1/item-1/sidecar.json"},
-    "publish": {"ok": True},
-}
+_PHOTO_NAME = "dating_profile_1_post_h3sq.png"
+
+
+def _media_path(data_dir: Path) -> Path:
+    return data_dir / "work" / "dating" / "profile_1" / _PHOTO_NAME
+
+
+def _published_photo(data_dir: Path) -> Path:
+    return data_dir / "content" / "dating" / "ru" / _PHOTO_NAME
+
+
+def _step_outputs(data_dir: Path, step: str) -> dict[str, Any]:
+    media = _media_path(data_dir)
+    published = _published_photo(data_dir)
+    outputs = {
+        "server": {"server": dict(_GEN._SERVER)},
+        "comfy": {
+            "comfy": "comfy-ref",
+            "outputs": {
+                "photo": {
+                    "filename": "h3split_01_sq_00001_.png",
+                    "subfolder": "",
+                    "type": "output",
+                }
+            },
+        },
+        "download": {"files": {"photo": str(media)}},
+        "clef": {"scores": {"sharp": 0.1, "anatomy": 0.1}, "verdict": True},
+        "signature": {
+            "text": json.dumps({"text": "caption"}),
+            "data": {"text": "caption"},
+            "model": "writer-model",
+        },
+        "check": {
+            "media": str(media),
+            "kind": "image",
+            "width": 1080,
+            "height": 1080,
+            "bytes": media.stat().st_size if media.is_file() else 1,
+        },
+        "sidecar": {"sidecar": str(media.with_suffix(".json"))},
+        "publish": {
+            "media": str(published),
+            "sidecar": str(published.with_suffix(".json")),
+        },
+    }
+    return dict(outputs[step])
+
+
 _WORK_MODULE = {
     WorkType.GENERATE: gen_module,
     WorkType.LLM: _TICK.llm_module,
@@ -170,8 +226,62 @@ def _ok_cube(name: str, outputs: Mapping[str, Any] | None = None) -> Any:
     return _TICK._FakeCube(name, _CUBE_TYPES[name], handler)
 
 
+class _ClefTransport:
+    def __init__(self, answers: list[Any]) -> None:
+        self._answers = answers
+        self.calls: list[dict[str, Any]] = []
+
+    def scores(self, png: bytes, questions: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        self.calls.append({"png": png, "questions": questions})
+        index = min(len(self.calls) - 1, len(self._answers) - 1)
+        answer = self._answers[index]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+class _LlmTransport:
+    def __init__(self, answers: list[Any]) -> None:
+        self._answers = answers
+        self.payloads: list[dict[str, Any]] = []
+
+    def complete(self, payload: dict[str, Any]) -> str:
+        self.payloads.append(payload)
+        index = min(len(self.payloads) - 1, len(self._answers) - 1)
+        answer = self._answers[index]
+        if isinstance(answer, Exception):
+            raise answer
+        return str(answer)
+
+
+def _llm_settings(**overrides: Any) -> GeneratorSettings:
+    values: dict[str, Any] = {
+        "OPENAI_BASE_URL": "http://llm.test/v1",
+        "OPENAI_API_KEY": "fake-openai-key",
+        "model": "writer-model",
+        "judge_model": "judge-model",
+        "clef_model": "clef-model",
+    }
+    values.update(overrides)
+    return GeneratorSettings(**values)
+
+
+def _clef_cube(transport: Any, **overrides: Any) -> Any:
+    return ClefCube(settings=_llm_settings(**overrides), transport=transport)
+
+
+def _llm_cube(transport: Any, **overrides: Any) -> Any:
+    return LlmCube(settings=_llm_settings(**overrides), transport=transport)
+
+
 def _full_registry(*overrides: Any) -> Any:
     cubes = {name: _ok_cube(name) for name in _CUBE_TYPES}
+    clef_config = yaml.safe_load((_FIXTURES / "h3_clef_questions.json").read_text(encoding="utf-8"))
+    cubes["clef"] = _clef_cube(_ClefTransport([dict.fromkeys(clef_config["questions"], 0.1)]))
+    cubes["llm"] = _llm_cube(_LlmTransport([json.dumps({"text": "caption"})]))
+    cubes["check"] = CheckCube()
+    cubes["sidecar"] = SidecarCube()
+    cubes["publish"] = PublishCube()
     for cube in overrides:
         cubes[cube.passport.name] = cube
     return _TICK._registry(*cubes.values())
@@ -187,7 +297,7 @@ def _run_step(
     overrides: tuple[Any, ...] = (),
 ) -> str:
     cube_name = _STEP_CUBES[step]
-    overrides = overrides or (_ok_cube(cube_name, _STEP_OUTPUTS[step]),)
+    overrides = overrides or (_ok_cube(cube_name, _step_outputs(data_dir, step)),)
     registry = _full_registry(*overrides)
     work_type = _CUBE_TYPES[cube_name]
     module = _WORK_MODULE[work_type]
@@ -209,9 +319,9 @@ def _seed_to_step(
             "server",
             "comfy",
             "download",
+            "check",
             "clef",
             "signature",
-            "check",
             "sidecar",
             "publish",
         ):
@@ -255,7 +365,7 @@ def _seed_to_step(
                 step_id=step,
                 owner="seed",
                 now=_NOW,
-                outputs=_STEP_OUTPUTS[step],
+                outputs=_step_outputs(data_dir, step),
             )
         connection.commit()
     finally:
@@ -292,7 +402,44 @@ def _record(
     return handler, calls
 
 
-def test_h3_square_fixtures_are_small_clean_data() -> None:
+class _SpyCube:
+    """Record calls and delegate to a real cube without changing its result."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.calls: list[tuple[tuple[CubeItem, ...], Mapping[str, Any], CubeContext]] = []
+
+    @property
+    def passport(self) -> Any:
+        return self._inner.passport
+
+    def run(
+        self,
+        items: Any,
+        config: Mapping[str, Any],
+        *,
+        context: CubeContext,
+    ) -> CubeResult:
+        batch = tuple(items)
+        self.calls.append((batch, dict(config), context))
+        return self._inner.run(batch, config, context=context)
+
+
+def _recipe_generate_registry(
+    data_dir: Path,
+    provider: Any,
+    journal: Any,
+    comfy: Any,
+) -> Any:
+    registry = _GEN._registry(data_dir, provider, journal, comfy)
+    for name in ("clef", "llm", "check", "sidecar", "publish"):
+        registry.register(name, lambda name=name: _full_registry_cube(name))
+    return registry
+
+
+def test_h3_square_fixtures_are_small_clean_data(
+    tmp_path: Path,
+) -> None:
     files = sorted(path for path in _FIXTURES.rglob("*") if path.is_file())
     assert files
     for path in files:
@@ -322,11 +469,126 @@ def test_h3_square_fixtures_are_small_clean_data() -> None:
     assert sample["4"]["inputs"]["seed"] == 60001
     assert sample["4"]["inputs"]["steps"] == 6
     assert sample["4"]["inputs"]["cfg"] == 1.0
-    assert sample["7"]["inputs"]["width"] == 1080
-    assert sample["7"]["inputs"]["height"] == 1080
-    assert sample["7"]["inputs"]["foreground_width"] == 608
-    assert sample["7"]["inputs"]["x"] == 236
-    assert sample["7"]["inputs"]["darken"] == "#D9D9D9"
+    assert sample["8"]["inputs"]["width"] == 1080
+    assert sample["8"]["inputs"]["height"] == 1080
+    assert sample["8"]["inputs"]["foreground_width"] == 608
+    assert sample["8"]["inputs"]["x"] == 236
+    assert sample["8"]["inputs"]["darken"] == "#D9D9D9"
+    classes = {node["class_type"] for node in sample.values()}
+    assert {
+        "UNETLoader",
+        "ConditioningLoader",
+        "VAELoader",
+        "LoadLatent",
+        "KSampler",
+        "VAEDecode",
+        "SaveImage",
+        "ImageComposite",
+    } <= classes
+    for node_id, node in sample.items():
+        for value in node["inputs"].values():
+            if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str):
+                assert value[0] in sample, (node_id, value)
+    edges: dict[str, set[str]] = {node_id: set() for node_id in sample}
+    for node_id, node in sample.items():
+        for value in node["inputs"].values():
+            if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str):
+                edges[node_id].add(value[0])
+
+    def visit(node: str, path: set[str]) -> None:
+        assert node not in path, f"cycle in graph at {node}"
+        for target in edges[node]:
+            visit(target, path | {node})
+
+    for node_id in sample:
+        visit(node_id, set())
+    assert sample["4"]["inputs"]["latent_image"] == ["5", 0]
+    assert sample["6"]["inputs"]["samples"] == ["4", 0]
+    assert sample["8"]["inputs"]["image"] == ["6", 0]
+    assert sample["8"]["inputs"]["filename_prefix"] == "h3split_01_sq"
+
+    variants = read_variants(profile, _FIXTURES)
+    plans = plan_variants(variants)
+    assert [variant.id for variant in variants] == ["photo"]
+    assert variants[0].type == "photo"
+    planned = plans[0].steps
+    assert [step.id for step in planned] == [
+        "server",
+        "comfy",
+        "download",
+        "check",
+        "clef",
+        "signature",
+        "sidecar",
+        "publish",
+    ]
+    steps_by_id = {step.id: step for step in planned}
+    assert steps_by_id["clef"].inputs["kind"] == "image"
+    sample = json.loads((_FIXTURES / "h3_sample_graph.json").read_text(encoding="utf-8"))
+    declared = steps_by_id["comfy"].config["stages"][0]["outputs"]["photo"]
+    assert declared == "8"
+    assert sample[declared]["class_type"] in {"ImageComposite", "SaveImage"}
+    assert sample[declared]["inputs"]["filename_prefix"] == "h3split_01_sq"
+    assert sample["7"]["class_type"] == "SaveImage"
+    assert sample["7"]["inputs"]["images"] == ["6", 0]
+
+    context = CubeContext(data_dir=_FIXTURES, work_dir=_FIXTURES)
+    generator_settings = _GEN._settings(tmp_path)
+    provider = _GEN._Provider()
+    fake_comfy = _GEN._FakeComfy()
+    journal = _GEN.ServerJournal(tmp_path / DB_DIR / DB_FILENAME)
+    real_cubes = {
+        "server": ServerCube(
+            generator_settings,
+            provider=provider,
+            journal=journal,
+            transport=fake_comfy,
+            sleep=lambda _seconds: None,
+        ),
+        "comfy": ComfyCube(
+            generator_settings,
+            provider=provider,
+            journal=journal,
+            transport=fake_comfy,
+            sleep=lambda _seconds: None,
+        ),
+        "download": DownloadCube(
+            generator_settings,
+            provider=provider,
+            journal=journal,
+            transport=fake_comfy,
+        ),
+        "check": CheckCube(),
+        "clef": _clef_cube(
+            _ClefTransport(
+                [
+                    dict.fromkeys(
+                        json.loads(
+                            (_FIXTURES / "h3_clef_questions.json").read_text(encoding="utf-8")
+                        )["questions"],
+                        0.1,
+                    )
+                ]
+            )
+        ),
+        "llm": _llm_cube(_LlmTransport([json.dumps({"text": "caption"})])),
+        "sidecar": SidecarCube(),
+        "publish": PublishCube(),
+    }
+    for step in planned:
+        result = real_cubes[step.cube].run([], step.config, context=context)
+        assert result.outcomes == ()
+
+    source_root = Path(__file__).resolve().parents[3] / "src" / "content_factory"
+    for source in source_root.rglob("*.py"):
+        text = source.read_text(encoding="utf-8")
+        for constant in (
+            "minimax_h3",
+            "h3split_01_sq",
+            "h3_clef_questions",
+            "dating_profile_1_post_h3sq",
+        ):
+            assert constant not in text, (source, constant)
 
 
 def test_manual_skip_vs_manual_pass_for_generation_step(
@@ -335,8 +597,6 @@ def test_manual_skip_vs_manual_pass_for_generation_step(
 ) -> None:
     profile_id = _setup_recipe(data_dir)
     _enqueue(data_dir, step_id="server")
-    handler, calls = _record()
-    cube = _TICK._FakeCube("server", WorkType.GENERATE, handler)
     provider = _GEN._Provider()
     comfy = _GEN._FakeComfy()
     journal = _GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME)
@@ -352,7 +612,9 @@ def test_manual_skip_vs_manual_pass_for_generation_step(
         max_idle_ticks=6,
     )
     _TICK._persist_settings(data_dir, manual)
-    sentinel = StepState(2, 4, "2026-11-23T10:00:00+00:00", None, None, _NOW_TEXT, "old")
+    sentinel = StepState(
+        2, 4, "2026-11-22T08:00:00+00:00", None, None, "2026-11-22T08:00:00+00:00", "old"
+    )
     _TICK._persist_state(data_dir, "server", sentinel)
 
     def run_tick(scheduled: bool) -> Any:
@@ -365,7 +627,7 @@ def test_manual_skip_vs_manual_pass_for_generation_step(
                 scheduled=scheduled,
                 profile=profile_id,
                 step="server",
-                registry=_full_registry(cube),
+                registry=_recipe_generate_registry(data_dir, provider, journal, comfy),
                 now=_NOW,
                 tracker=_GEN.PassServerTracker(
                     provider=provider, journal=journal, sleep=lambda _s: None
@@ -377,21 +639,142 @@ def test_manual_skip_vs_manual_pass_for_generation_step(
     skipped_report = run_tick(True)
     assert skipped_report.code() == "idle"
     assert skipped_report.results[0].outcome.value == "skipped"
-    assert calls == []
     assert provider.searches == 0
     assert provider.created == []
+    assert provider.destroyed == []
     assert comfy.submitted == []
     assert _TICK._read_settings(data_dir, "server") == manual
-    assert _TICK._read_state(data_dir, "server") == sentinel
+    skipped_state = _TICK._read_state(data_dir, "server")
+    assert skipped_state is not None
+    assert skipped_state.last_tick_at == _NOW_TEXT
+    assert (
+        skipped_state.error_streak,
+        skipped_state.idle_ticks,
+        skipped_state.last_success_at,
+        skipped_state.last_progress_at,
+        skipped_state.tripped_at,
+        skipped_state.trip_reason,
+    ) == (
+        sentinel.error_streak,
+        sentinel.idle_ticks,
+        sentinel.last_success_at,
+        sentinel.last_progress_at,
+        sentinel.tripped_at,
+        sentinel.trip_reason,
+    )
     assert len(_items(data_dir, "queued")) == 1
+    assert _items(data_dir, "done") == []
 
     passed_report = run_tick(False)
     assert passed_report.code() == "done"
-    assert len(calls) == 1
+    assert _TICK._read_settings(data_dir, "server") == manual
+    assert _TICK._read_state(data_dir, "server") == skipped_state
+    assert len(provider.created) == 1
+    assert provider.destroyed == ["c1"]
+    assert comfy.submitted == []
+    done = _items(data_dir, "done")
+    assert len(done) == 1
+    assert done[0].step_id == "server"
+    assert done[0].outputs["server"]["contract_id"] == "c1"
+    assert [item.step_id for item in _items(data_dir, "queued")] == ["comfy"]
+    assert [item.step_id for item in _items(data_dir)] == ["comfy", "server"]
+
+
+def test_manual_generation_endpoint_runs_one_pass_without_mutating_state(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile_id = _setup_recipe(data_dir)
+    _enqueue(data_dir, step_id="server")
+    _enqueue(data_dir, step_id="clef")
+    manual = StepSettings(
+        profile_id=profile_id,
+        step="server",
+        mode=StepMode.MANUAL,
+        target=0,
+        refill_at=0,
+        limit=5,
+        max_errors=3,
+        max_idle_ticks=6,
+    )
+    _TICK._persist_settings(data_dir, manual)
+    sentinel = StepState(1, 2, "2026-11-22T08:00:00+00:00", None, None, None, "manual-old")
+    _TICK._persist_state(data_dir, "server", sentinel)
+    connection = _TICK._connection(data_dir)
+    try:
+        claimed = queue.claim(
+            connection,
+            profile_id=profile_id,
+            owner="other-worker",
+            now=_NOW,
+            limit=5,
+            variant_id="photo",
+            step_id="clef",
+        )
+        other = [item for item in claimed if item.step_id == "clef"]
+        assert len(other) == 1
+        connection.commit()
+    finally:
+        connection.close()
+
+    provider = _GEN._Provider()
+    comfy = _GEN._FakeComfy()
+    journal = _GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME)
+
+    reports: list[Any] = []
+
+    def fake_run(deployment: str, *, parameters: dict[str, Any], timeout: int) -> Any:
+        assert deployment == "generate_tick/generate_tick"
+        assert parameters["scheduled_tick"] is False
+        assert parameters["profile"] == profile_id
+        assert parameters["step"] == "server"
+        assert timeout == 0
+        connection = _TICK._connection(data_dir)
+        try:
+            reports.append(
+                run_generate_tick(
+                    connection,
+                    data_dir=data_dir,
+                    config=_CONFIG,
+                    scheduled=False,
+                    profile=profile_id,
+                    step="server",
+                    registry=_recipe_generate_registry(data_dir, provider, journal, comfy),
+                    now=_NOW,
+                    tracker=_GEN.PassServerTracker(
+                        provider=provider, journal=journal, sleep=lambda _s: None
+                    ),
+                )
+            )
+        finally:
+            connection.close()
+        return SimpleNamespace(id="flow-1")
+
+    import content_factory.api.v1.routes.steps as steps_routes
+
+    monkeypatch.setattr(steps_routes, "start_tick_deployment", fake_run)
+    client = TestClient(create_app())
+    response = client.post(
+        "/api/v1/production/steps/dating/profile_1/server/run",
+        headers={"Authorization": "Bearer delivery-secret"},
+    )
+    assert response.status_code == 202, response.text
+    assert response.json() == {
+        "profile_id": "profile_1",
+        "step": "server",
+        "status": "started",
+        "flow_run_id": "flow-1",
+    }
+    assert len(reports) == 1 and reports[0].code() == "done"
+    assert len(provider.created) == 1
+    assert provider.destroyed == ["c1"]
+    assert comfy.submitted == []
     assert _TICK._read_settings(data_dir, "server") == manual
     assert _TICK._read_state(data_dir, "server") == sentinel
-    assert provider.searches == 0
-    assert len(_items(data_dir, "done")) == 1
+    assert [item.step_id for item in _items(data_dir, "queued")] == ["comfy"]
+    assert [(item.step_id, item.lease_owner) for item in _items(data_dir, "running")] == [
+        ("clef", "other-worker")
+    ]
 
 
 def test_server_crash_resume_adopts_prompt_and_verified_destroy(
@@ -451,12 +834,16 @@ def test_server_crash_resume_adopts_prompt_and_verified_destroy(
         "label": "content-factory-generator",
         "start_date": 1_700_000_000.0,
     }
-    provider = _GEN._Provider(instances={"c1": live})
+    live_foreign = dict(live, id="c2", label="other-project", public_ipaddr="5.6.7.8")
+    events: list[str] = []
+    provider = _LifecycleProvider(
+        _GEN._Provider(instances={"c1": live, "c2": live_foreign}), events
+    )
     comfy = _GEN._FakeComfy(
         histories={
             "p1": {
                 "outputs": {
-                    "7": {
+                    "8": {
                         "images": [
                             {
                                 "filename": "h3split_01_sq_00001_.png",
@@ -469,13 +856,25 @@ def test_server_crash_resume_adopts_prompt_and_verified_destroy(
             }
         },
         auto_history=False,
-        queue_payload={
-            "queue_running": [["1", "p1", sample_graph, {}, ["7"]]],
-            "queue_pending": [],
-        },
+        queue_payload={"queue_running": [], "queue_pending": []},
         payload=b"png-bytes",
+        history_all_payload={
+            "p1": {
+                "prompt": [0, "p1", sample_graph, {}, ["8"]],
+                "outputs": {
+                    "8": {
+                        "images": [
+                            {
+                                "filename": "h3split_01_sq_00001_.png",
+                                "subfolder": "",
+                                "type": "output",
+                            }
+                        ]
+                    }
+                },
+            }
+        },
     )
-    events: list[str] = []
     journal = _LifecycleJournal(_GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME), events)
     registry = _GEN._registry(data_dir, provider, journal, comfy)
     for name in ("clef", "llm", "check", "sidecar", "publish"):
@@ -501,8 +900,10 @@ def test_server_crash_resume_adopts_prompt_and_verified_destroy(
     assert report.code() == "done", [(item.step_id, item.reason) for item in failed]
     assert comfy.submitted == []
     assert provider.created == []
+    assert comfy.stats_calls >= 1
     assert provider.destroyed == ["c1"]
-    assert provider.instances == {}
+    assert "c2" in provider.instances
+    assert "c1" not in provider.instances
     assert _GEN._journal_by_contract(data_dir, "c1").status == "destroyed"
     done = _items(data_dir, "done")
     comfy_done = [item for item in done if item.step_id == "comfy"]
@@ -510,7 +911,438 @@ def test_server_crash_resume_adopts_prompt_and_verified_destroy(
     assert comfy_done[0].outputs["outputs"]["photo"]["filename"] == "h3split_01_sq_00001_.png"
     assert [item.step_id for item in _items(data_dir, "queued")] == ["download"]
     assert [item.step_id for item in _items(data_dir, "failed")] == []
-    assert "destroying" in events and "destroyed" in events
+    assert events == ["ready", "destroying", "destroy_verified", "destroyed"]
+
+
+def _seed_done_step(
+    data_dir: Path,
+    step: str,
+    outputs: Mapping[str, Any],
+    *,
+    state: Mapping[str, Any] | None = None,
+) -> None:
+    connection = _TICK._connection(data_dir)
+    try:
+        queue.enqueue(
+            connection,
+            profile_id="dating/profile_1",
+            variant_id="photo",
+            item_key="item-1",
+            step_id=step,
+            inputs={},
+            state=dict(state if state is not None else {"server": dict(_GEN._SERVER)}),
+            now=_NOW,
+        )
+        claimed = queue.claim(
+            connection,
+            profile_id="dating/profile_1",
+            owner="seed",
+            now=_NOW,
+            limit=1,
+            variant_id="photo",
+            step_id=step,
+        )
+        assert len(claimed) == 1
+        assert queue.mark_ok(
+            connection,
+            profile_id="dating/profile_1",
+            variant_id="photo",
+            item_key="item-1",
+            step_id=step,
+            owner="seed",
+            now=_NOW,
+            outputs=dict(outputs),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _comfy_done_outputs(filename: str = "h3split_01_sq_00001_.png") -> dict[str, Any]:
+    return {"outputs": {"photo": {"filename": filename, "subfolder": "", "type": "output"}}}
+
+
+def _seed_adopted_comfy(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    queue_running: bool,
+    stats_fail_after: int | None = None,
+    outputs_node: str = "8",
+) -> tuple[str, Any, Any, list[str], Any, Any]:
+    profile_id = _setup_recipe(data_dir)
+    sample_graph = json.loads(_SAMPLE_GRAPH.read_text(encoding="utf-8"))
+    _seed_done_step(data_dir, "server", {"server": dict(_GEN._SERVER)})
+    _enqueue(
+        data_dir,
+        step_id="comfy",
+        inputs={"server": dict(_GEN._SERVER)},
+        state={"server": dict(_GEN._SERVER)},
+    )
+    _GEN._seed_journal(data_dir, status="ready")
+    live = {
+        "id": "c1",
+        "public_ipaddr": "1.2.3.4",
+        "ports": {"8188/tcp": [{"HostPort": "40000"}]},
+        "gpu_name": "L40S",
+        "image_uuid": "img",
+        "label": "content-factory-generator",
+        "start_date": 1_700_000_000.0,
+    }
+    live_foreign = dict(live, id="c2", label="other-project", public_ipaddr="5.6.7.8")
+    events: list[str] = []
+    provider = _LifecycleProvider(
+        _GEN._Provider(instances={"c1": live, "c2": live_foreign}), events
+    )
+    history = {
+        "outputs": {
+            outputs_node: {
+                "images": [
+                    {
+                        "filename": "h3split_01_sq_00001_.png",
+                        "subfolder": "",
+                        "type": "output",
+                    }
+                ]
+            }
+        }
+    }
+    queue_payload = {
+        "queue_running": [["1", "p1", sample_graph, {}, ["8"]]] if queue_running else [],
+        "queue_pending": [],
+    }
+    comfy = _GEN._FakeComfy(
+        histories={"p1": history},
+        auto_history=False,
+        queue_payload=queue_payload,
+        history_all_payload={}
+        if queue_running
+        else {"p1": {"prompt": [0, "p1", sample_graph, {}, ["8"]], "outputs": history["outputs"]}},
+        payload=b"\x89PNG\r\n\x1a\ncomplete",
+        stats_fail_after=stats_fail_after,
+    )
+    journal = _LifecycleJournal(_GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME), events)
+    registry = _GEN._registry(data_dir, provider, journal, comfy)
+    registry.register("clef", lambda: _full_registry_cube("clef"))
+    registry.register("llm", lambda: _full_registry_cube("llm"))
+    registry.register("check", lambda: _full_registry_cube("check"))
+    registry.register("sidecar", lambda: _full_registry_cube("sidecar"))
+    registry.register("publish", lambda: _full_registry_cube("publish"))
+    return profile_id, provider, comfy, events, journal, registry
+
+
+def _full_registry_cube(name: str) -> Any:
+    cubes = {cube_name: _ok_cube(cube_name) for cube_name in _CUBE_TYPES}
+    if name == "clef":
+        config = yaml.safe_load((_FIXTURES / "h3_clef_questions.json").read_text(encoding="utf-8"))
+        cubes[name] = _clef_cube(_ClefTransport([dict.fromkeys(config["questions"], 0.1)]))
+    elif name == "llm":
+        cubes[name] = _llm_cube(_LlmTransport([json.dumps({"text": "caption"})]))
+    elif name == "check":
+        cubes[name] = CheckCube()
+    elif name == "sidecar":
+        cubes[name] = SidecarCube()
+    elif name == "publish":
+        cubes[name] = PublishCube()
+    return cubes[name]
+
+
+def test_crash_resume_adopts_active_queue_prompt_only(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile_id, provider, comfy, events, journal, registry = _seed_adopted_comfy(
+        data_dir, monkeypatch, queue_running=True
+    )
+    tracker = _GEN.PassServerTracker(provider=provider, journal=journal, sleep=lambda _s: None)
+    connection = _TICK._connection(data_dir)
+    try:
+        report = run_generate_tick(
+            connection,
+            data_dir=data_dir,
+            config=_CONFIG,
+            scheduled=True,
+            profile=profile_id,
+            step="comfy",
+            registry=registry,
+            now=_NOW,
+            tracker=tracker,
+        )
+    finally:
+        connection.close()
+    assert report.code() == "done"
+    assert comfy.stats_calls >= 1
+    assert comfy.submitted == []
+    assert provider.created == []
+    assert provider.destroyed == ["c1"]
+    assert "c2" in provider.instances and "c1" not in provider.instances
+    assert events == ["ready", "destroying", "destroy_verified", "destroyed"]
+    done = [item for item in _items(data_dir, "done") if item.step_id == "comfy"]
+    assert len(done) == 1
+
+
+def test_adoption_health_failure_retries_without_rental_or_submit(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile_id, provider, comfy, events, journal, registry = _seed_adopted_comfy(
+        data_dir, monkeypatch, queue_running=True, stats_fail_after=0
+    )
+    tracker = _GEN.PassServerTracker(provider=provider, journal=journal, sleep=lambda _s: None)
+    connection = _TICK._connection(data_dir)
+    try:
+        report = run_generate_tick(
+            connection,
+            data_dir=data_dir,
+            config=_CONFIG,
+            scheduled=True,
+            profile=profile_id,
+            step="comfy",
+            registry=registry,
+            now=_NOW,
+            tracker=tracker,
+        )
+    finally:
+        connection.close()
+    assert report.code() in {"partial", "retry", "failed"}, [
+        (item.step_id, item.status, item.reason) for item in _items(data_dir)
+    ]
+    assert comfy.stats_calls >= 1, [
+        (item.step_id, item.status, item.reason) for item in _items(data_dir)
+    ]
+    assert comfy.submitted == []
+    assert provider.created == []
+    queued = [item for item in _items(data_dir, "queued") if item.step_id == "comfy"]
+    assert len(queued) == 1 and queued[0].reason
+    assert "attempt" not in queued[0].state
+    assert _items(data_dir, "failed") == []
+    assert "destroy_verified" in events
+
+
+def test_adoption_failure_still_verified_destroys_in_finally(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile_id, provider, comfy, events, journal, registry = _seed_adopted_comfy(
+        data_dir, monkeypatch, queue_running=True, outputs_node="1"
+    )
+    tracker = _GEN.PassServerTracker(provider=provider, journal=journal, sleep=lambda _s: None)
+    connection = _TICK._connection(data_dir)
+    try:
+        report = run_generate_tick(
+            connection,
+            data_dir=data_dir,
+            config=_CONFIG,
+            scheduled=True,
+            profile=profile_id,
+            step="comfy",
+            registry=registry,
+            now=_NOW,
+            tracker=tracker,
+        )
+    finally:
+        connection.close()
+    assert report.code() in {"partial", "retry", "failed"}, [
+        (item.step_id, item.status, item.reason) for item in _items(data_dir)
+    ]
+    assert comfy.submitted == []
+    assert provider.created == []
+    assert provider.destroyed == ["c1"]
+    assert "c2" in provider.instances and "c1" not in provider.instances
+    assert events == ["ready", "destroying", "destroy_verified", "destroyed"]
+    assert _GEN._journal_by_contract(data_dir, "c1").status == "destroyed"
+
+
+def test_download_after_adoption_is_atomic(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile_id = _setup_recipe(data_dir)
+    _seed_done_step(data_dir, "server", {"server": dict(_GEN._SERVER)})
+    _seed_done_step(data_dir, "comfy", _comfy_done_outputs())
+    _enqueue(
+        data_dir,
+        step_id="download",
+        inputs={"outputs": _comfy_done_outputs()["outputs"]},
+        state={"server": dict(_GEN._SERVER)},
+    )
+    _GEN._seed_journal(data_dir, status="ready")
+    live = {
+        "id": "c1",
+        "public_ipaddr": "1.2.3.4",
+        "ports": {"8188/tcp": [{"HostPort": "40000"}]},
+        "gpu_name": "L40S",
+        "image_uuid": "img",
+        "label": "content-factory-generator",
+        "start_date": 1_700_000_000.0,
+    }
+    events: list[str] = []
+    provider = _LifecycleProvider(_GEN._Provider(instances={"c1": live}), events)
+    payload = b"\x89PNG\r\n\x1a\ncomplete"
+    comfy = _GEN._FakeComfy(auto_history=False, payload=payload)
+    journal = _LifecycleJournal(_GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME), events)
+    registry = _GEN._registry(data_dir, provider, journal, comfy)
+    for name in ("clef", "llm", "check", "sidecar", "publish"):
+        registry.register(name, lambda name=name: _full_registry_cube(name))
+    tracker = _GEN.PassServerTracker(provider=provider, journal=journal, sleep=lambda _s: None)
+    connection = _TICK._connection(data_dir)
+    try:
+        report = run_generate_tick(
+            connection,
+            data_dir=data_dir,
+            config=_CONFIG,
+            scheduled=True,
+            profile=profile_id,
+            step="download",
+            registry=registry,
+            now=_NOW,
+            tracker=tracker,
+        )
+    finally:
+        connection.close()
+    assert report.code() == "done"
+    done = [item for item in _items(data_dir, "done") if item.step_id == "download"]
+    assert len(done) == 1
+    downloaded = Path(done[0].outputs["files"]["photo"])
+    assert downloaded.is_file()
+    assert downloaded.read_bytes() == payload
+    leftovers = [
+        path
+        for path in downloaded.parent.iterdir()
+        if path.name != downloaded.name and "tmp" in path.name
+    ]
+    assert leftovers == []
+    assert len(comfy.downloads) == 1
+    assert provider.destroyed == ["c1"]
+    assert events == ["ready", "destroying", "destroy_verified", "destroyed"]
+
+
+def test_transient_retry_at_comfy_boundary(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del monkeypatch
+    profile_id = _setup_recipe(data_dir)
+    _seed_done_step(data_dir, "server", {"server": dict(_GEN._SERVER)})
+    _enqueue(data_dir, step_id="comfy", inputs={"server": dict(_GEN._SERVER)})
+    live = {
+        "id": "c1",
+        "public_ipaddr": "1.2.3.4",
+        "ports": {"8188/tcp": [{"HostPort": "40000"}]},
+        "gpu_name": "L40S",
+        "image_uuid": "img",
+        "label": "content-factory-generator",
+        "start_date": 1_700_000_000.0,
+    }
+    provider = _GEN._Provider(instances={"c1": live})
+    _GEN._seed_journal(data_dir, status="ready")
+    comfy = _GEN._FakeComfy(
+        submit_errors=[
+            _GEN.ComfyError("ComfyUI: ошибка HTTP 503"),
+            _GEN.ComfyError("ComfyUI: ошибка HTTP 503"),
+            _GEN.ComfyError("ComfyUI: ошибка HTTP 503"),
+        ],
+        auto_history=False,
+        payload=b"\x89PNG\r\n\x1a\ncomplete",
+    )
+    journal = _GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME)
+    registry = _GEN._registry(data_dir, provider, journal, comfy)
+    for name in ("clef", "llm", "check", "sidecar", "publish"):
+        registry.register(name, lambda name=name: _full_registry_cube(name))
+    connection = _TICK._connection(data_dir)
+    try:
+        first = run_generate_tick(
+            connection,
+            data_dir=data_dir,
+            config=_CONFIG,
+            scheduled=True,
+            profile=profile_id,
+            step="comfy",
+            registry=registry,
+            now=_NOW,
+            tracker=_GEN.PassServerTracker(
+                provider=provider, journal=journal, sleep=lambda _s: None
+            ),
+        )
+    finally:
+        connection.close()
+    assert first.code() in {"partial", "retry", "failed"}
+    assert comfy.submitted == []
+    queued = [item for item in _items(data_dir, "queued") if item.step_id == "comfy"]
+    assert len(queued) == 1 and queued[0].reason
+    assert "attempt" not in queued[0].state
+    assert _items(data_dir, "failed") == []
+    assert provider.destroyed == ["c1"]
+
+    live2 = dict(live, id="c2", public_ipaddr="5.6.7.8")
+    provider.instances["c2"] = live2
+    provider.instances.pop("c1", None)
+    _GEN._seed_journal(data_dir, server_id="s2", contract_id="c2", status="ready")
+    server_link = {"contract_id": "c2", "ip": "5.6.7.8", "port": 40000}
+    connection = _TICK._connection(data_dir)
+    try:
+        connection.execute(
+            "UPDATE production_items SET inputs = ?, state = ? "
+            "WHERE profile_id = ? AND variant_id = ? AND item_key = ? AND step_id = ?",
+            (
+                json.dumps({"server": server_link}),
+                json.dumps({"server": server_link}),
+                profile_id,
+                "photo",
+                "item-1",
+                "comfy",
+            ),
+        )
+        connection.execute(
+            "UPDATE production_items SET outputs = ? "
+            "WHERE profile_id = ? AND variant_id = ? AND item_key = ? AND step_id = ?",
+            (
+                json.dumps({"server": server_link}),
+                profile_id,
+                "photo",
+                "item-1",
+                "server",
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    comfy.histories["p1"] = {
+        "outputs": {
+            "8": {
+                "images": [
+                    {
+                        "filename": "h3split_01_sq_00001_.png",
+                        "subfolder": "",
+                        "type": "output",
+                    }
+                ]
+            }
+        }
+    }
+    connection = _TICK._connection(data_dir)
+    try:
+        second = run_generate_tick(
+            connection,
+            data_dir=data_dir,
+            config=_CONFIG,
+            scheduled=True,
+            profile=profile_id,
+            step="comfy",
+            registry=registry,
+            now=_NOW,
+            tracker=_GEN.PassServerTracker(
+                provider=provider, journal=journal, sleep=lambda _s: None
+            ),
+        )
+    finally:
+        connection.close()
+    assert second.code() == "done"
+    assert len(comfy.submitted) == 1
+    assert len([item for item in _items(data_dir) if item.step_id == "comfy"]) == 1
+    assert _items(data_dir, "failed") == []
+    assert [item.step_id for item in _items(data_dir, "queued")] == ["download"]
 
 
 class _LifecycleJournal:
@@ -551,12 +1383,19 @@ class _LifecycleProvider:
         self._events.append("create")
         return self._inner.create_instance(config)
 
+    def destroy_instance(self, contract_id: str) -> bool:
+        destroyed = self._inner.destroy_instance(contract_id)
+        if destroyed and contract_id not in self._inner.instances:
+            self._events.append("destroy_verified")
+        return destroyed
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
 
 def test_h3_recipe_server_lifecycle_journal_order(
     data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     profile_id = _setup_recipe(data_dir)
     _enqueue(data_dir, step_id="server")
@@ -585,7 +1424,15 @@ def test_h3_recipe_server_lifecycle_journal_order(
         connection.close()
 
     assert report.code() == "done"
-    assert events == ["renting", "create", "bind", "ready", "destroying", "destroyed"]
+    assert events == [
+        "renting",
+        "create",
+        "bind",
+        "ready",
+        "destroying",
+        "destroy_verified",
+        "destroyed",
+    ]
     assert provider.created and provider.created[0]["label"] == "content-factory-generator"
     assert provider.destroyed == ["c1"]
     assert provider.instances == {}
@@ -598,6 +1445,7 @@ def test_h3_recipe_server_lifecycle_journal_order(
 
 def test_h3_recipe_destroy_failure_keeps_server_destroying(
     data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     profile_id = _setup_recipe(data_dir)
     _enqueue(data_dir, step_id="server")
@@ -627,6 +1475,7 @@ def test_h3_recipe_destroy_failure_keeps_server_destroying(
 
     assert report.code() == "done"
     assert events[:5] == ["renting", "create", "bind", "ready", "destroying"]
+    assert "destroy_verified" not in events
     assert "destroyed" not in events
     row = _GEN._journal_by_contract(data_dir, "c1")
     assert row.status == "destroying"
@@ -641,71 +1490,84 @@ def test_clef_reject_stops_chain_before_llm_and_publish(
 ) -> None:
     profile_id = _setup_recipe(data_dir)
     _seed_to_step(data_dir, profile_id, "clef", monkeypatch)
-    reject_handler, reject_calls = _record(CubeOutcomeStatus.REJECTED, "clef: anatomy too low")
-    rejected = _TICK._FakeCube("clef", WorkType.LLM, reject_handler)
-    llm_handler, llm_calls = _record()
-    llm = _TICK._FakeCube("llm", WorkType.LLM, llm_handler)
-    local_handler, local_calls = _record()
-    local = _TICK._FakeCube("check", WorkType.LOCAL, local_handler)
+    media = _media_path(data_dir)
+    media.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (1080, 1080), (1, 2, 3)).save(media, format="PNG")
+    clef_transport = _ClefTransport([{"sharp": 0.9, "anatomy": 0.1}])
+    rejected = _clef_cube(clef_transport)
+    llm_transport = _LlmTransport([json.dumps({"text": "should not run"})])
+    llm = _llm_cube(llm_transport)
+    local = _SpyCube(CheckCube())
+    sidecar_cube = _SpyCube(SidecarCube())
+    publish_cube = _SpyCube(PublishCube())
 
     code = _run_step(
         data_dir,
         profile_id,
         "clef",
         monkeypatch,
-        overrides=(rejected, llm, local),
+        overrides=(rejected, llm, local, sidecar_cube, publish_cube),
     )
-    assert code in {"partial", "rejected"}
-    assert len(reject_calls) == 1
-    assert llm_calls == []
+    assert code in {"partial", "rejected"}, [
+        (item.step_id, item.status, item.reason) for item in _items(data_dir)
+    ]
+    assert len(clef_transport.calls) == 1
+    assert llm_transport.payloads == []
     items = _items(data_dir, "rejected")
     assert len(items) == 1
-    assert items[0].reason and "anatomy" in items[0].reason
-    later_steps = {"clef", "signature", "check", "sidecar", "publish"}
+    assert items[0].reason and "sharp" in items[0].reason and "0.7" in items[0].reason
+    connection = _TICK._connection(data_dir)
+    try:
+        journal = list_journal(connection, profile_id, step_id="clef", limit=20)
+    finally:
+        connection.close()
+    assert any(
+        entry.event == "rejected" and entry.reason and "sharp" in entry.reason for entry in journal
+    )
+    later_steps = {"clef", "signature", "sidecar", "publish"}
     assert [item for item in _items(data_dir, "done") if item.step_id in later_steps] == []
-    assert len(_items(data_dir)) == 4
-    assert not list((data_dir / "content").rglob("*")) if (data_dir / "content").exists() else True
+    assert len(_items(data_dir)) == 5
+    assert local.calls == []
+    assert sidecar_cube.calls == []
+    assert publish_cube.calls == []
+    assert not (data_dir / "content").exists() or not list((data_dir / "content").rglob("*"))
+    assert not media.with_suffix(".json").exists()
 
     assert _run_step(
         data_dir,
         profile_id,
         "signature",
         monkeypatch,
-        overrides=(llm, local),
+        overrides=(llm, local, sidecar_cube, publish_cube),
     ) in {"idle", "done"}
-    assert llm_calls == []
-    assert local_calls == []
+    assert llm_transport.payloads == []
+    assert local.calls == []
+    assert sidecar_cube.calls == []
+    assert publish_cube.calls == []
+    assert not list((data_dir / "work").rglob("*sidecar*"))
+    assert [item.step_id for item in _items(data_dir, "queued")] == []
 
 
+@pytest.mark.parametrize(
+    "first_answer",
+    [
+        httpx.ReadTimeout("timeout"),
+        "not json",
+        json.dumps({"wrong": 1}),
+    ],
+)
 def test_transient_retry_keeps_item_queued_then_succeeds_without_duplicates(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
+    first_answer: Any,
 ) -> None:
     profile_id = _setup_recipe(data_dir)
     _seed_to_step(data_dir, profile_id, "signature", monkeypatch)
-    calls: list[str] = []
-    attempts = {"n": 0}
-
-    def handler(
-        items: tuple[CubeItem, ...], config: Mapping[str, Any], context: CubeContext
-    ) -> CubeResult:
-        calls.append("call")
-        attempts["n"] += 1
-        if attempts["n"] == 1:
-            return CubeResult(
-                outcomes=tuple(
-                    CubeOutcome(key=item.key, status=CubeOutcomeStatus.RETRY, reason="upstream 503")
-                    for item in items
-                )
-            )
-        return CubeResult(
-            outcomes=tuple(
-                CubeOutcome(key=item.key, status=CubeOutcomeStatus.OK, outputs={"text": "caption"})
-                for item in items
-            )
-        )
-
-    cube = _TICK._FakeCube("llm", WorkType.LLM, handler)
+    media = _media_path(data_dir)
+    media.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (1080, 1080), (1, 2, 3)).save(media, format="PNG")
+    transport = _LlmTransport([first_answer, json.dumps({"text": "caption"})])
+    cube = _llm_cube(transport)
     first = _run_step(
         data_dir,
         profile_id,
@@ -716,10 +1578,9 @@ def test_transient_retry_keeps_item_queued_then_succeeds_without_duplicates(
     assert first == "retry"
     queued = _items(data_dir, "queued")
     assert len(queued) == 1
-    assert queued[0].reason and "503" in queued[0].reason
+    assert queued[0].reason
+    assert "attempt" not in queued[0].state
     assert _items(data_dir, "failed") == []
-    assert len(_items(data_dir)) == 5
-
     second = _run_step(
         data_dir,
         profile_id,
@@ -728,108 +1589,151 @@ def test_transient_retry_keeps_item_queued_then_succeeds_without_duplicates(
         overrides=(cube,),
     )
     assert second == "done"
-    assert len(calls) == 2
-    assert len(_items(data_dir, "done")) == 5
+    done = [item for item in _items(data_dir, "done") if item.step_id == "signature"]
+    assert len(done) == 1
+    assert done[0].outputs["data"] == {"text": "caption"}
+    assert len(transport.payloads) == 2
+    assert [item.step_id for item in _items(data_dir, "queued")] == ["sidecar"]
     assert _items(data_dir, "failed") == []
-    all_items = _items(data_dir)
-    assert len(all_items) == 6
-    assert [item.step_id for item in all_items].count("signature") == 1
-    assert [item.step_id for item in _items(data_dir, "queued")] == ["check"]
+    assert len([item for item in _items(data_dir) if item.step_id == "signature"]) == 1
+    assert len(list(media.parent.iterdir())) == 1
+
+
+def test_transient_retry_at_clef_boundary(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile_id = _setup_recipe(data_dir)
+    _seed_to_step(data_dir, profile_id, "clef", monkeypatch)
+    media = _media_path(data_dir)
+    media.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (1080, 1080), (1, 2, 3)).save(media, format="PNG")
+    transport = _ClefTransport([httpx.ReadTimeout("timeout"), {"sharp": 0.1, "anatomy": 0.2}])
+    cube = _clef_cube(transport)
+    first = _run_step(data_dir, profile_id, "clef", monkeypatch, overrides=(cube,))
+    assert first == "retry"
+    queued = [item for item in _items(data_dir, "queued") if item.step_id == "clef"]
+    assert len(queued) == 1 and queued[0].reason
+    assert "attempt" not in queued[0].state
+    assert _items(data_dir, "failed") == []
+    second = _run_step(data_dir, profile_id, "clef", monkeypatch, overrides=(cube,))
+    assert second == "done"
+    assert len(transport.calls) == 2
+    assert len([item for item in _items(data_dir) if item.step_id == "clef"]) == 1
+    assert [item.step_id for item in _items(data_dir, "queued")] == ["signature"]
+    assert _items(data_dir, "failed") == []
 
 
 def test_check_sidecar_publish_and_photo_delivery(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    profile = yaml.safe_load((_FIXTURES / "profile.yaml").read_text(encoding="utf-8"))
-    steps = {step["id"]: step for step in profile["recipe"]["variants"]["photo"]["steps"]}
-    _setup_recipe(data_dir)
-    work = data_dir / "work" / "h3"
-    work.mkdir(parents=True)
-    photo = work / "dating_profile_1_post_h3sq.png"
+    profile_id = _setup_recipe(data_dir)
+    _seed_to_step(data_dir, profile_id, "check", monkeypatch)
+    photo = _media_path(data_dir)
+    photo.parent.mkdir(parents=True, exist_ok=True)
     Image.new("RGB", (1080, 1080), (10, 20, 30)).save(photo, format="PNG")
-    context = CubeContext(data_dir=data_dir, work_dir=work)
+    registry = _full_registry()
 
-    checked = (
-        CheckCube()
-        .run(
-            [CubeItem(key="item-1", inputs={"media": str(photo)})],
-            steps["check"]["config"],
-            context=context,
+    def run_local(step: str) -> str:
+        monkeypatch.setattr(_TICK.local_module, "default_registry", lambda: registry)
+        monkeypatch.setattr(_TICK.llm_module, "default_registry", lambda: registry)
+        if _CUBE_TYPES[_STEP_CUBES[step]] is WorkType.LLM:
+            return str(
+                _TICK.llm_module.llm_tick.fn(scheduled_tick=True, profile=profile_id, step=step)
+            )
+        return str(
+            _TICK.local_module.local_tick.fn(scheduled_tick=True, profile=profile_id, step=step)
         )
-        .outcomes[0]
-    )
-    assert checked.status is CubeOutcomeStatus.OK
-    assert checked.outputs["width"] == 1080 and checked.outputs["height"] == 1080
 
-    small = work / "small.png"
-    Image.new("RGB", (100, 100), (10, 20, 30)).save(small, format="PNG")
-    wrong = (
-        CheckCube()
-        .run(
-            [CubeItem(key="item-1", inputs={"media": str(small)})],
-            steps["check"]["config"],
-            context=context,
-        )
-        .outcomes[0]
-    )
-    assert wrong.status is CubeOutcomeStatus.REJECTED
-    assert wrong.reason and "1080" in wrong.reason
-
-    sidecar_cube = (
-        SidecarCube()
-        .run(
-            [
-                CubeItem(
-                    key="item-1",
-                    inputs={
-                        "media": str(photo),
-                        "payload": {
-                            "type": "photo",
-                            "language": "ru",
-                            "text": "caption",
-                        },
-                    },
-                )
-            ],
-            steps["sidecar"]["config"],
-            context=context,
-        )
-        .outcomes[0]
-    )
-    assert sidecar_cube.status is CubeOutcomeStatus.OK
-    sidecar = Path(sidecar_cube.outputs["sidecar"])
+    assert run_local("check") == "done"
+    assert [item.step_id for item in _items(data_dir, "queued")] == ["clef"]
+    assert run_local("clef") == "done"
+    assert [item.step_id for item in _items(data_dir, "queued")] == ["signature"]
+    assert run_local("signature") == "done"
+    sidecar = photo.with_suffix(".json")
+    assert not sidecar.exists()
+    assert [item.step_id for item in _items(data_dir, "queued")] == ["sidecar"]
+    assert run_local("sidecar") == "done"
     assert json.loads(sidecar.read_text(encoding="utf-8")) == {
         "type": "photo",
         "language": "ru",
         "text": "caption",
     }
-
-    publish_config = dict(steps["publish"]["config"])
-    item = CubeItem(key="item-1", inputs={"media": str(photo), "sidecar": str(sidecar)})
-    published = PublishCube().run([item], publish_config, context=context).outcomes[0]
-    assert published.status is CubeOutcomeStatus.OK
-    destination = data_dir / "content" / "dating" / "ru" / "dating_profile_1_post_h3sq.png"
+    assert [item.step_id for item in _items(data_dir, "queued")] == ["publish"]
+    assert run_local("publish") == "done"
+    destination = _published_photo(data_dir)
     destination_sidecar = destination.with_suffix(".json")
-    assert destination.is_file() and destination_sidecar.is_file()
+    assert destination.read_bytes() == photo.read_bytes()
+    assert json.loads(destination_sidecar.read_text(encoding="utf-8")) == {
+        "type": "photo",
+        "language": "ru",
+        "text": "caption",
+    }
+    assert [item.step_id for item in _items(data_dir, "done")][:2] == [
+        "publish",
+        "sidecar",
+    ]
+    assert not [path for path in destination.parent.iterdir() if "tmp" in path.name]
 
-    again = PublishCube().run([item], publish_config, context=context).outcomes[0]
-    assert again.status is CubeOutcomeStatus.OK
-    assert again.outputs == published.outputs
-
-    original_bytes = destination_sidecar.read_bytes()
+    steps = {
+        step["id"]: step
+        for step in yaml.safe_load((_FIXTURES / "profile.yaml").read_text(encoding="utf-8"))[
+            "recipe"
+        ]["variants"]["photo"]["steps"]
+    }
+    context = CubeContext(data_dir=data_dir, work_dir=photo.parent)
+    item = CubeItem(key="item-1", inputs={"media": str(photo), "sidecar": str(sidecar)})
+    published = PublishCube().run([item], steps["publish"]["config"], context=context).outcomes[0]
+    assert published.status is CubeOutcomeStatus.OK
+    original_sidecar = destination_sidecar.read_bytes()
     sidecar.write_text(
         json.dumps({"type": "photo", "language": "ru", "text": "other"}),
         encoding="utf-8",
     )
-    collision = PublishCube().run([item], publish_config, context=context).outcomes[0]
+    collision = PublishCube().run([item], steps["publish"]["config"], context=context).outcomes[0]
     assert collision.status is CubeOutcomeStatus.FAILED
-    assert destination_sidecar.read_bytes() == original_bytes
+    assert destination_sidecar.read_bytes() == original_sidecar
+    sidecar.write_text(
+        json.dumps({"type": "photo", "language": "ru", "text": "caption"}),
+        encoding="utf-8",
+    )
+
+    stray = destination.parent / "stray.txt"
+    stray.write_bytes(b"not registered")
+    orphan = destination.parent / "orphan.json"
+    orphan.write_text(json.dumps({"text": "orphan"}), encoding="utf-8")
+    unknown = destination.parent / "unknown.bin"
+    unknown.write_bytes(b"unknown")
+    other_language = data_dir / "content" / "dating" / "en" / "dating_profile_1_post_001.jpg"
+    other_language.parent.mkdir(parents=True, exist_ok=True)
+    other_language.write_bytes(b"other-photo")
+    other_language.with_suffix(".json").write_text(
+        json.dumps({"type": "photo", "language": "en", "text": "other"}),
+        encoding="utf-8",
+    )
+    listed = stock_files(
+        data_dir / "content", data_dir / "profiles", content_type=ContentType.PHOTO
+    )
+    assert sorted(
+        (entry.niche, entry.language, entry.path.name, entry.profile_id) for entry in listed
+    ) == sorted(
+        [
+            ("dating", "ru", destination.name, "dating/profile_1"),
+            ("dating", "en", other_language.name, "dating/profile_1"),
+        ]
+    )
+    matching = [
+        entry
+        for entry in listed
+        if entry.profile_id == "dating/profile_1"
+        and entry.language == "ru"
+        and entry.niche == "dating"
+    ]
+    assert [entry.path for entry in matching] == [destination]
+    assert all(entry.path not in {stray, orphan, unknown} for entry in listed)
 
     seed_catalog(data_dir, themes=(), languages=("ru",), targets={"ru": 150})
-    destination.write_bytes(photo.read_bytes())
-    touch_photo(destination, photo.read_bytes(), text="caption")
-    monkeypatch.setenv("CONTENT_FACTORY_DELIVERY_TOKEN", "delivery-secret")
     get_settings.cache_clear()
     client = TestClient(create_app())
     headers = {"Authorization": "Bearer delivery-secret"}
@@ -856,7 +1760,6 @@ def test_check_sidecar_publish_and_photo_delivery(
     general_photo.with_suffix(".json").write_text(
         json.dumps({"text": "Текст поста"}, ensure_ascii=False), encoding="utf-8"
     )
-    touch_photo(general_photo, b"photo", text="Текст поста")
     rejected = client.post(
         "/api/v1/content/deliveries",
         json={"count": 1, "request_id": str(uuid4()), "language": "ru", "type": "photo"},

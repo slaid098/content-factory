@@ -28,7 +28,7 @@
       "model": ["1", 0],
       "positive": ["2", 0],
       "negative": ["2", 0],
-      "latent_image": ["6", 0]
+      "latent_image": ["5", 0]
     }
   },
   "5": {
@@ -38,13 +38,20 @@
     }
   },
   "6": {
-    "class_type": "SaveImage",
+    "class_type": "VAEDecode",
     "inputs": {
-      "images": ["4", 0],
-      "filename_prefix": "h3split_01"
+      "samples": ["4", 0],
+      "vae": ["3", 0]
     }
   },
   "7": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": ["6", 0],
+      "filename_prefix": "h3split_01"
+    }
+  },
+  "8": {
     "class_type": "ImageComposite",
     "inputs": {
       "width": 1080,

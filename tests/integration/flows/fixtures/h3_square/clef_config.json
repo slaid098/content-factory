@@ -1,8 +1,0 @@
-{
-  "questions": {
-    "sharp": {"prompt": "Is the image sharp and free of blur?"},
-    "anatomy": {"prompt": "Are there no visible anatomy defects?"}
-  },
-  "thresholds": {"sharp": 0.7, "anatomy": 0.7},
-  "frames": 1
-}

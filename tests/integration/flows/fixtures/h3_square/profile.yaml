@@ -25,28 +25,18 @@ recipe:
             stages:
               - graph: {"$file": "h3_sample_graph.json"}
                 outputs:
-                  photo: "7"
+                  photo: "8"
         - id: download
           cube: download
           inputs:
             outputs: {"$step": "comfy", "output": "outputs"}
           config:
             outputs:
-              photo: photo.png
-        - id: clef
-          cube: clef
-          inputs:
-            media: {"$step": "download", "output": "photo"}
-          config: {"$file": "h3_clef_questions.json"}
-        - id: signature
-          cube: llm
-          inputs:
-            media: {"$step": "download", "output": "photo"}
-          config: {"$file": "llm_signature_config.json"}
+              photo: dating_profile_1_post_h3sq.png
         - id: check
           cube: check
           inputs:
-            media: {"$step": "download", "output": "photo"}
+            media: dating_profile_1_post_h3sq.png
           config:
             kind: image
             image:
@@ -54,11 +44,22 @@ recipe:
               height: 1080
               formats: [png, jpeg]
               min_bytes: 1
+        - id: clef
+          cube: clef
+          inputs:
+            kind: image
+            media: {"$step": "check", "output": "media"}
+          config: {"$file": "h3_clef_questions.json"}
+        - id: signature
+          cube: llm
+          inputs:
+            media: {"$step": "check", "output": "media"}
+          config: {"$file": "llm_signature_config.json"}
         - id: sidecar
           cube: sidecar
           inputs:
-            media: {"$step": "download", "output": "photo"}
-            text: {"$step": "signature", "output": "text"}
+            media: {"$step": "check", "output": "media"}
+            payload: {"$step": "signature", "output": "data"}
           config:
             fields:
               type: photo
@@ -66,7 +67,7 @@ recipe:
         - id: publish
           cube: publish
           inputs:
-            media: {"$step": "download", "output": "photo"}
+            media: {"$step": "check", "output": "media"}
             sidecar: {"$step": "sidecar", "output": "sidecar"}
           config:
             type: photo
