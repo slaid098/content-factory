@@ -12,6 +12,7 @@ from content_factory.schemas.steps.settings import (
     StepSettings,
     TickOutcome,
     TripVerdict,
+    step_value,
 )
 from content_factory.services.steps import record_tick
 
@@ -46,13 +47,14 @@ def record(
     """Record one tick and log a trip with its profile, step and reason."""
     verdict = record_tick(connection, settings, outcome, now=now, error=error)
     if verdict.reason is not None:
+        step_id = step_value(settings.step)
         logger.bind(
             profile_id=settings.profile_id,
-            step=settings.step.value,
+            step=step_id,
             reason=verdict.reason,
         ).warning(
             "Шаг {} профиля {} остановлен: {}",
-            settings.step.value,
+            step_id,
             settings.profile_id,
             verdict.reason,
         )

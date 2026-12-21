@@ -1,30 +1,35 @@
 """Step settings, state and tick outcomes of production steps.
 
-A step is one scheduled production loop, such as ``generation``. Every
-profile owns a pair ``(profile_id, step)`` with its mode, goals and guard
-limits. The guard reads the counters of the state and decides when a step
-must stop; the schemas here are the shared vocabulary of the database, the
-service and the API.
+A step is one scheduled production loop, such as ``generation`` or a recipe
+step id such as ``render``. Every profile owns a pair ``(profile_id, step)``
+with its mode, goals and guard limits. The guard reads the counters of the
+state and decides when a step must stop; the schemas here are the shared
+vocabulary of the database, the service and the API.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 
 from content_factory.schemas.config.runtime import GeneratorConfig
+from content_factory.schemas.cubes.contract import WorkType
 from content_factory.schemas.profiles.registry import PipelineBlock
 
 DEFAULT_LIMIT = 1
 DEFAULT_QUEUE_LIMIT = 5
 DEFAULT_MAX_ERRORS = 3
 DEFAULT_MAX_IDLE_TICKS = 6
+MAX_STEP_ID_LENGTH = 64
+
+STEP_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
 
 class StepName(StrEnum):
-    """Production steps with their own settings and guard.
+    """Legacy production steps with their own settings and guard.
 
-    A new step is added here together with its flow.
+    Recipe steps use their own stable ids declared in ``profile.yaml``.
     """
 
     GENERATION = "generation"
@@ -35,6 +40,7 @@ class StepName(StrEnum):
 
 
 _QUEUE_STEPS = frozenset({StepName.TEXT, StepName.ASSEMBLY})
+_LEGACY_VALUES = frozenset(step.value for step in StepName)
 
 _STEP_BLOCKS = {
     StepName.GENERATION: PipelineBlock.GENERATION,
@@ -45,13 +51,61 @@ _STEP_BLOCKS = {
 }
 
 
+def step_value(step: str | StepName) -> str:
+    """Return the stored string id of a legacy or recipe step."""
+    if isinstance(step, StepName):
+        return step.value
+    return str(step)
+
+
+def normalize_step(step: str | StepName) -> str | StepName:
+    """Keep legacy names as :class:`StepName` and recipe ids as plain strings."""
+    if isinstance(step, StepName):
+        return step
+    value = str(step)
+    if value in _LEGACY_VALUES:
+        return StepName(value)
+    return value
+
+
+def is_safe_step_id(step: object) -> bool:
+    """Return whether *step* is a safe non-empty slug with a bounded length."""
+    if not isinstance(step, str):
+        return False
+    value = step.value if isinstance(step, StepName) else step
+    return len(value) <= MAX_STEP_ID_LENGTH and STEP_ID_RE.fullmatch(value) is not None
+
+
+def require_step_id(step: object) -> str:
+    """Validate a step id before it reaches SQL or a path.
+
+    Args:
+        step: Legacy step name or dynamic recipe step id.
+
+    Returns:
+        The string id to store in the ``step`` column.
+
+    Raises:
+        ValueError: The id is empty, unsafe or too long.
+    """
+    value = step.value if isinstance(step, StepName) else step
+    if not isinstance(value, str) or len(value) > MAX_STEP_ID_LENGTH:
+        raise ValueError(f"недопустимый id шага: {value!r}")
+    if STEP_ID_RE.fullmatch(value) is None:
+        raise ValueError(
+            f"недопустимый id шага {value!r}: допустимы [a-z0-9][a-z0-9_-]*, "
+            f"не длиннее {MAX_STEP_ID_LENGTH}"
+        )
+    return value
+
+
 def block_of(step: StepName) -> PipelineBlock:
-    """Return the pipeline block a production step belongs to."""
+    """Return the pipeline block a legacy production step belongs to."""
     return _STEP_BLOCKS[step]
 
 
 def is_applicable(step: StepName, pipeline: tuple[PipelineBlock, ...]) -> bool:
-    """Return whether the profile pipeline declares the block of a step."""
+    """Return whether the profile pipeline declares the block of a legacy step."""
     return block_of(step) in pipeline
 
 
@@ -83,11 +137,12 @@ class StepSettings:
     stored for the compatibility of old rows. The uniq step is complete at
     ``stock >= target`` only, so its ``refill_at`` never takes part in the
     decision. A typed profile has exactly one goal pair, whichever content
-    type it produces.
+    type it produces. Recipe steps carry their own id and start with a zero
+    goal; the legacy steps keep their string names and values.
     """
 
     profile_id: str
-    step: StepName
+    step: str | StepName
     mode: StepMode
     target: int
     refill_at: int
@@ -135,27 +190,62 @@ EMPTY_STATE = StepState(0, 0, None, None, None, None, None)
 
 def default_settings(
     profile_id: str,
-    step: StepName,
+    step: str | StepName,
     config: GeneratorConfig,
+    work_type: WorkType | str | None = None,
 ) -> StepSettings:
     """Return the settings of a profile without a stored row.
 
-    Generation, uniq and uniq QC start paused. Text and assembly are local
-    queue ticks: they start automatically and take a small batch. Generation
-    follows the global generator goal and threshold. The uniq step starts with
-    its own zero goal and threshold: a paid render never inherits the
-    generation goal and must be enabled for a profile with an explicit
-    positive target. The QC gate is local to a profile and has no goal of its
-    own; its mode only decides whether a scheduled tick checks the queue. The
-    guard limits are the project defaults.
+    A recipe step defaults by the work type of its cube: ``generate`` starts
+    paused with a single-item limit, while ``llm`` and ``local`` start
+    automatically with a small queue batch. Recipe goals and thresholds start
+    at zero. Legacy steps keep their historical defaults: generation follows
+    the global generator goal and starts paused, text and assembly are local
+    queue ticks that start automatically, and the uniq steps start with their
+    own zero goal.
 
     Args:
         profile_id: Profile identifier such as ``dating/profile_2``.
-        step: Production step the settings belong to.
-        config: Global generator goal and refill threshold.
+        step: Legacy step name or dynamic recipe step id.
+        config: Global generator goal and refill threshold for legacy steps.
+        work_type: Work type of the cube for a recipe step; omitted for legacy
+            steps.
+
+    Returns:
+        Effective default settings of the pair.
     """
-    queued = step in _QUEUE_STEPS
-    gated = step in (StepName.UNIQ, StepName.UNIQ_QC)
+    if work_type is not None:
+        step_id = require_step_id(step)
+        kind = WorkType(work_type)
+        generated = kind is WorkType.GENERATE
+        return StepSettings(
+            profile_id=profile_id,
+            step=step_id,
+            mode=StepMode.MANUAL if generated else StepMode.AUTO,
+            target=0,
+            refill_at=0,
+            limit=DEFAULT_LIMIT if generated else DEFAULT_QUEUE_LIMIT,
+            max_errors=DEFAULT_MAX_ERRORS,
+            max_idle_ticks=DEFAULT_MAX_IDLE_TICKS,
+        )
+    step = normalize_step(step)
+    value = step_value(step)
+    if value not in _LEGACY_VALUES:
+        # A dynamic id without a work type can only be a conservative
+        # read-only-style default: paused with a single-item budget.
+        return StepSettings(
+            profile_id=profile_id,
+            step=step,
+            mode=StepMode.MANUAL,
+            target=0,
+            refill_at=0,
+            limit=DEFAULT_LIMIT,
+            max_errors=DEFAULT_MAX_ERRORS,
+            max_idle_ticks=DEFAULT_MAX_IDLE_TICKS,
+        )
+    legacy = StepName(value)
+    queued = legacy in _QUEUE_STEPS
+    gated = legacy in (StepName.UNIQ, StepName.UNIQ_QC)
     return StepSettings(
         profile_id=profile_id,
         step=step,
@@ -174,6 +264,8 @@ __all__ = [
     "DEFAULT_MAX_IDLE_TICKS",
     "DEFAULT_QUEUE_LIMIT",
     "EMPTY_STATE",
+    "MAX_STEP_ID_LENGTH",
+    "STEP_ID_RE",
     "StepMode",
     "StepName",
     "StepSettings",
@@ -183,4 +275,8 @@ __all__ = [
     "block_of",
     "default_settings",
     "is_applicable",
+    "is_safe_step_id",
+    "normalize_step",
+    "require_step_id",
+    "step_value",
 ]

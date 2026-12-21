@@ -78,6 +78,44 @@ def add_profile(
     return directory
 
 
+def add_recipe_profile(
+    data_dir: Path,
+    category: str = "dating",
+    name: str = "profile_1",
+    *,
+    variants: dict[str, Any] | None = None,
+) -> Path:
+    """Create a recipe-only profile with ``recipe.variants`` and no production."""
+    directory = data_dir / PROFILES_DIR / category / name
+    directory.mkdir(parents=True, exist_ok=True)
+    data: dict[str, Any] = {
+        "profile_type": "shorts",
+        "method": "generation",
+        "pipeline": ["generation", "assembly"],
+        "language": "ru",
+        "niche": category,
+        "recipe": {
+            "variants": variants
+            if variants is not None
+            else {
+                "main": {
+                    "type": "video",
+                    "steps": [
+                        {"id": "llm_step", "cube": "llm"},
+                        {"id": "local_step", "cube": "prompts"},
+                    ],
+                }
+            }
+        },
+    }
+    (directory / "profile.yaml").write_text(
+        yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    index_profile(data_dir, f"{category}/{name}")
+    return directory
+
+
 def make_typed_profile(
     data_dir: Path,
     category: str = "dating",

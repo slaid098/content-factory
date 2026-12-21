@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,9 +13,9 @@ from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.cubes.contract import CubePassport, WorkType
 from content_factory.schemas.cubes.recipe import PlannedStep, RecipePlan, RecipeStep, RecipeVariant
+from content_factory.schemas.steps.settings import MAX_STEP_ID_LENGTH, STEP_ID_RE
 from content_factory.services.cubes.registry import CubeRegistry, default_registry
 
-_SAFE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
 _VARIANT_KEYS = frozenset({"type", "steps"})
 _STEP_KEYS = frozenset({"id", "cube", "inputs", "config"})
 _STEP_MARKER_KEYS = frozenset({"$step", "output"})
@@ -231,7 +230,7 @@ def _read_raw_variants(raw_variants: Mapping[Any, Any]) -> tuple[_RawVariant, ..
     """Check the structure and ids of every variant before marker resolution."""
     variants: list[_RawVariant] = []
     for variant_key, raw_variant in raw_variants.items():
-        if not isinstance(variant_key, str) or _SAFE_NAME_RE.fullmatch(variant_key) is None:
+        if not isinstance(variant_key, str) or STEP_ID_RE.fullmatch(variant_key) is None:
             raise ProfileError(
                 f"вариант {variant_key!r}: недопустимый id, допустимы [a-z0-9][a-z0-9_-]*"
             )
@@ -281,10 +280,17 @@ def _read_raw_step(raw_step: object, index: int, variant_id: str) -> _RawStep:
     if extra:
         raise ProfileError(f"шаг {index} варианта {variant_id!r}: лишние ключи {', '.join(extra)}")
     step_id = raw_step.get("id")
-    if not isinstance(step_id, str) or _SAFE_NAME_RE.fullmatch(step_id) is None:
-        raise ProfileError(f"шаг {index} варианта {variant_id!r}: недопустимый id {step_id!r}")
+    if (
+        not isinstance(step_id, str)
+        or STEP_ID_RE.fullmatch(step_id) is None
+        or len(step_id) > MAX_STEP_ID_LENGTH
+    ):
+        raise ProfileError(
+            f"шаг {index} варианта {variant_id!r}: недопустимый id {step_id!r} "
+            f"(не длиннее {MAX_STEP_ID_LENGTH})"
+        )
     cube = raw_step.get("cube")
-    if not isinstance(cube, str) or _SAFE_NAME_RE.fullmatch(cube) is None:
+    if not isinstance(cube, str) or STEP_ID_RE.fullmatch(cube) is None:
         raise ProfileError(
             f"шаг {step_id!r} варианта {variant_id!r}: недопустимое имя кубика {cube!r}"
         )
@@ -418,7 +424,7 @@ def _resolve_step(marker: Mapping[Any, Any], *, scope: _ResolveScope) -> dict[st
     if extra:
         raise ProfileError(f"{label}: лишние ключи в маркере $step: {', '.join(extra)}")
     reference = marker.get("$step")
-    if not isinstance(reference, str) or _SAFE_NAME_RE.fullmatch(reference) is None:
+    if not isinstance(reference, str) or STEP_ID_RE.fullmatch(reference) is None:
         raise ProfileError(f"{label}: $step должен ссылаться на id шага: {reference!r}")
     if "output" in marker:
         output = marker["output"]

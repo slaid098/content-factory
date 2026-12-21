@@ -517,6 +517,8 @@ def test_prefect_declares_all_deployments() -> None:
         "profiles_describe",
         "generator_recovery",
         "content-factory-incidents-prune",
+        "llm_tick",
+        "local_tick",
     ]
 
 

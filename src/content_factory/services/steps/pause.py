@@ -24,45 +24,67 @@ from content_factory.db.steps import get_state, reset_state, upsert_settings, up
 from content_factory.exceptions.errors import ProfileStorageError, ProfileValidationError
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
+from content_factory.schemas.cubes.contract import WorkType
 from content_factory.schemas.database.port import Connection
-from content_factory.schemas.profiles.registry import PipelineBlock, ProfileInfo
+from content_factory.schemas.profiles.registry import ProfileInfo
 from content_factory.schemas.steps.api import StepView
+from content_factory.schemas.steps.catalog import StepTarget
 from content_factory.schemas.steps.settings import (
     StepMode,
     StepName,
     StepSettings,
     StepState,
     is_applicable,
+    normalize_step,
+    require_step_id,
 )
+from content_factory.services.cubes import CubeRegistry
 from content_factory.services.profiles import get_profile
+from content_factory.services.steps.catalog import (
+    find_binding,
+    profile_step_bindings,
+)
 from content_factory.utils.storage import log_storage_failure
+
+_StepId = str | StepName
+
+
+def _step_for_context(step: _StepId, work_type: WorkType | None) -> _StepId:
+    """Keep recipe step ids as plain strings and normalize legacy names."""
+    if work_type is not None:
+        return require_step_id(step)
+    return normalize_step(step)
 
 
 def pause(
     connection: Connection,
     profile_id: str,
-    step: StepName,
+    step: _StepId,
     reason: str,
     *,
     config: GeneratorConfig,
     now: datetime,
+    work_type: WorkType | None = None,
 ) -> StepSettings:
     """Pause one profile and step with an observable reason.
 
     Args:
         connection: Open connection to the operational database.
         profile_id: Profile identifier such as ``dating/profile_2``.
-        step: Production step to pause.
+        step: Legacy production step or dynamic recipe step id.
         reason: Why the step cannot continue automatically.
         config: Global generator goal and threshold for a missing row.
         now: Moment of the pause.
+        work_type: Cube work type for the default of a recipe step.
 
     Returns:
         The effective settings after the pause.
     """
     from content_factory.services.steps.service import _notify_trip
 
-    current = read_settings(connection, profile_id, step, config)
+    step = _step_for_context(step, work_type)
+    step_id = require_step_id(step)
+    current = read_settings(connection, profile_id, step, config, work_type)
     updated = replace(current, mode=StepMode.MANUAL)
     state = get_state(connection, profile_id, step)
     moment = now.isoformat()
@@ -77,9 +99,9 @@ def pause(
     connection.commit()
     logger.bind(
         profile_id=profile_id,
-        step=step.value,
+        step=step_id,
         reason=reason,
-    ).warning("Шаг {} профиля {} поставлен на паузу: {}", step.value, profile_id, reason)
+    ).warning("Шаг {} профиля {} поставлен на паузу: {}", step_id, profile_id, reason)
     _notify_trip(connection, current, reason, now)
     return updated
 
@@ -87,32 +109,33 @@ def pause(
 def pause_step(
     data_dir: Path,
     profile_id: str,
-    step: StepName,
+    step: _StepId,
     reason: str,
     *,
     config: GeneratorConfig,
     now: datetime | None = None,
+    cubes: CubeRegistry | None = None,
 ) -> StepView:
     """Validate the profile, pause its step and return the effective view.
 
     Args:
         data_dir: Root of the runtime data directory, usually ``app_data``.
         profile_id: Profile identifier such as ``dating/profile_2``.
-        step: Production step to pause.
+        step: Legacy production step or dynamic recipe step id.
         reason: Why the step cannot continue automatically.
         config: Global generator goal and threshold for a missing row.
         now: Moment of the pause; defaults to UTC now.
+        cubes: Optional cube registry for recipe validation.
 
     Returns:
         The effective settings and the current guard state.
 
     Raises:
-        ProfileError: The profile is missing or malformed.
+        ProfileError: The profile is missing or malformed, or the step does
+            not belong to it.
     """
     moment = now or datetime.now(UTC)
-    profile = get_profile(data_dir, profile_id)
-    if not is_applicable(step, profile.pipeline):
-        raise ProfileError(f"шаг {step.value!r} не входит в pipeline профиля {profile_id}")
+    target = _require_applicable(data_dir, profile_id, step, cubes=cubes)
     try:
         connection = connect(data_dir / DB_DIR / DB_FILENAME)
     except (OSError, DatabaseError) as ex:
@@ -121,30 +144,32 @@ def pause_step(
     try:
         updated = pause(
             connection,
-            profile.id,
-            step,
+            target.profile.id,
+            target.step,
             reason,
             config=config,
             now=moment,
+            work_type=target.work_type,
         )
-        state = get_state(connection, profile.id, step)
+        state = get_state(connection, target.profile.id, target.step)
     except DatabaseError as ex:
         log_storage_failure(ex, "остановить", subject="настройки шага")
         raise ProfileStorageError("не удалось остановить шаг") from ex
     finally:
         connection.close()
-    return _view(updated, state, profile.public_id)
+    return _view(updated, state, target.profile.public_id)
 
 
 def set_mode(
     connection: Connection,
     profile_id: str,
-    step: StepName,
+    step: _StepId,
     mode: StepMode,
     *,
     config: GeneratorConfig,
     now: datetime,
     target: int | None = None,
+    work_type: WorkType | None = None,
 ) -> StepSettings:
     """Switch the mode of one profile and step and keep its other settings.
 
@@ -156,11 +181,12 @@ def set_mode(
     Args:
         connection: Open connection to the operational database.
         profile_id: Profile identifier such as ``dating/profile_2``.
-        step: Production step whose mode changes.
+        step: Legacy production step or dynamic recipe step id.
         mode: New mode.
         config: Global generator goal and threshold for a missing row.
         now: Moment of the change.
         target: New goal; ``None`` keeps the stored one.
+        work_type: Cube work type for the default of a recipe step.
 
     Returns:
         The effective settings after the change.
@@ -169,7 +195,9 @@ def set_mode(
         ProfileValidationError: The uniq step would enter ``auto`` with a zero
             target.
     """
-    current = read_settings(connection, profile_id, step, config)
+    step = _step_for_context(step, work_type)
+    require_step_id(step)
+    current = read_settings(connection, profile_id, step, config, work_type)
     updated = replace(
         current,
         mode=mode,
@@ -181,37 +209,46 @@ def set_mode(
     return updated
 
 
-def require_auto_target(step: StepName, settings: StepSettings) -> None:
+def require_auto_target(step: _StepId, settings: StepSettings) -> None:
     """Reject the automatic mode of a uniq step without a positive target."""
-    if step is StepName.UNIQ and settings.mode is StepMode.AUTO and settings.target <= 0:
+    if (
+        isinstance(step, StepName)
+        and step is StepName.UNIQ
+        and settings.mode is StepMode.AUTO
+        and settings.target <= 0
+    ):
         raise ProfileValidationError("шаг uniq нельзя перевести в auto без цели больше нуля")
 
 
 def reset(
     connection: Connection,
     profile_id: str,
-    step: StepName,
+    step: _StepId,
     *,
     config: GeneratorConfig,
     now: datetime,
+    work_type: WorkType | None = None,
 ) -> StepSettings:
     """Clear the guard counters and restore the default mode of the step.
 
     Generation returns to ``auto``. The uniq canary returns to ``manual``:
     reset is the documented rollback after a trip and must not restart a paid
-    external render by itself.
+    external render by itself. A recipe step returns to ``auto`` as well.
 
     Args:
         connection: Open connection to the operational database.
         profile_id: Profile identifier such as ``dating/profile_2``.
-        step: Production step to reset.
+        step: Legacy production step or dynamic recipe step id.
         config: Global generator goal and threshold for a missing row.
         now: Moment of the change.
+        work_type: Cube work type for the default of a recipe step.
 
     Returns:
         The effective settings after the reset; the state is empty.
     """
-    current = read_settings(connection, profile_id, step, config)
+    step = _step_for_context(step, work_type)
+    require_step_id(step)
+    current = read_settings(connection, profile_id, step, config, work_type)
     updated = replace(current, mode=reset_mode(step))
     upsert_settings(connection, updated, now.isoformat())
     reset_state(connection, profile_id, step)
@@ -219,13 +256,13 @@ def reset(
     return updated
 
 
-def reset_mode(step: StepName) -> StepMode:
+def reset_mode(step: _StepId) -> StepMode:
     """Return the mode a reset restores for one step.
 
     The paid uniq render and its independent QC gate stay ``manual``: a reset
     is a rollback after a trip and must not restart external work by itself.
     """
-    if step in (StepName.UNIQ, StepName.UNIQ_QC):
+    if isinstance(step, StepName) and step in (StepName.UNIQ, StepName.UNIQ_QC):
         return StepMode.MANUAL
     return StepMode.AUTO
 
@@ -233,37 +270,40 @@ def reset_mode(step: StepName) -> StepMode:
 def update_step_mode(
     data_dir: Path,
     profile_id: str,
-    step: StepName,
+    step: _StepId,
     mode: StepMode,
     *,
     config: GeneratorConfig,
     target: int | None = None,
     now: datetime | None = None,
+    cubes: CubeRegistry | None = None,
 ) -> StepView:
     """Validate the profile, switch its mode and return the effective view.
 
     Args:
         data_dir: Root of the runtime data directory, usually ``app_data``.
         profile_id: Profile identifier such as ``dating/profile_2``.
-        step: Production step whose mode changes.
+        step: Legacy production step or dynamic recipe step id.
         mode: New mode.
         config: Global generator goal and threshold for a missing row.
         target: New goal; ``None`` keeps the stored one. Both values are
             written through the read-then-replace path, so the guard limits
             and the threshold of the row survive.
         now: Moment of the change; defaults to UTC now.
+        cubes: Optional cube registry for recipe validation.
 
     Returns:
         The effective settings and the current guard state.
 
     Raises:
-        ProfileError: The profile is missing or malformed.
+        ProfileError: The profile is missing or malformed, or the step does
+            not belong to it.
         ProfileValidationError: The uniq step would enter ``auto`` with a zero
             target.
         ProfileStorageError: The settings cannot be written.
     """
     moment = now or datetime.now(UTC)
-    profile = _require_applicable(data_dir, profile_id, step)
+    target_step = _require_applicable(data_dir, profile_id, step, cubes=cubes)
     try:
         connection = connect(data_dir / DB_DIR / DB_FILENAME)
     except (OSError, DatabaseError) as ex:
@@ -272,20 +312,21 @@ def update_step_mode(
     try:
         updated = set_mode(
             connection,
-            profile.id,
-            step,
+            target_step.profile.id,
+            target_step.step,
             mode,
             config=config,
             now=moment,
             target=target,
+            work_type=target_step.work_type,
         )
-        state = get_state(connection, profile.id, step)
+        state = get_state(connection, target_step.profile.id, target_step.step)
     except DatabaseError as ex:
         log_storage_failure(ex, "сохранить", subject="настройки шагов")
         raise ProfileStorageError("не удалось сохранить настройки шага") from ex
     finally:
         connection.close()
-    return _view(updated, state, profile.public_id)
+    return _view(updated, state, target_step.profile.public_id)
 
 
 def update_profile_mode(
@@ -296,6 +337,7 @@ def update_profile_mode(
     config: GeneratorConfig,
     target: int | None = None,
     now: datetime | None = None,
+    cubes: CubeRegistry | None = None,
 ) -> tuple[StepView, ...]:
     """Switch every pipeline step of one profile in one transaction.
 
@@ -313,6 +355,7 @@ def update_profile_mode(
         config: Global generator goal and threshold for a missing row.
         target: New uniq goal; ``None`` keeps the stored one.
         now: Moment of the change; defaults to UTC now.
+        cubes: Optional cube registry for recipe validation.
 
     Returns:
         Effective settings and guard state of every pipeline step.
@@ -325,7 +368,7 @@ def update_profile_mode(
     """
     moment = now or datetime.now(UTC)
     profile = get_profile(data_dir, profile_id)
-    steps = _pipeline_steps(profile.pipeline)
+    targets = _pipeline_steps(profile, cubes=cubes)
     try:
         connection = connect(data_dir / DB_DIR / DB_FILENAME)
     except (OSError, DatabaseError) as ex:
@@ -333,22 +376,17 @@ def update_profile_mode(
         raise ProfileStorageError("не удалось сохранить режим профиля") from ex
     try:
         current_settings = {
-            step: read_settings(connection, profile.id, step, config) for step in steps
-        }
-        updated_settings = {
-            step: replace(
-                current,
-                mode=mode,
-                target=(target if target is not None and step is StepName.UNIQ else current.target),
+            item.step: read_settings(
+                connection,
+                profile.id,
+                item.step,
+                config,
+                item.work_type,
             )
-            for step, current in current_settings.items()
+            for item in targets
         }
-        for step, updated in updated_settings.items():
-            require_auto_target(step, updated)
-        views: list[StepView] = []
-        for step, updated in updated_settings.items():
-            upsert_settings(connection, updated, moment.isoformat())
-            views.append(_view(updated, get_state(connection, profile.id, step), profile.public_id))
+        updated_settings = _mode_changes(targets, current_settings, mode, target)
+        views = _write_profile_modes(connection, profile, targets, updated_settings, moment)
         connection.commit()
     except DatabaseError as ex:
         with contextlib.suppress(DatabaseError):
@@ -360,22 +398,108 @@ def update_profile_mode(
     return tuple(views)
 
 
-def _pipeline_steps(pipeline: tuple[PipelineBlock, ...]) -> tuple[StepName, ...]:
-    """Return every production step the pipeline declares."""
-    return tuple(step for step in StepName if is_applicable(step, pipeline))
+def _mode_changes(
+    targets: tuple[StepTarget, ...],
+    current_settings: dict[_StepId, StepSettings],
+    mode: StepMode,
+    target: int | None,
+) -> dict[_StepId, StepSettings]:
+    """Apply the new mode and optional uniq target to every pipeline step."""
+    updated = {
+        item.step: replace(
+            current_settings[item.step],
+            mode=mode,
+            target=(
+                target
+                if target is not None
+                and isinstance(item.step, StepName)
+                and item.step is StepName.UNIQ
+                else current_settings[item.step].target
+            ),
+        )
+        for item in targets
+    }
+    for item in targets:
+        require_auto_target(item.step, updated[item.step])
+    return updated
 
 
-def _require_applicable(data_dir: Path, profile_id: str, step: StepName) -> ProfileInfo:
-    """Validate the profile and step and return the resolved profile.
+def _write_profile_modes(
+    connection: Connection,
+    profile: ProfileInfo,
+    targets: tuple[StepTarget, ...],
+    updated_settings: dict[_StepId, StepSettings],
+    moment: datetime,
+) -> list[StepView]:
+    """Persist updated step settings and build their views."""
+    views: list[StepView] = []
+    for item in targets:
+        updated = updated_settings[item.step]
+        upsert_settings(connection, updated, moment.isoformat())
+        views.append(
+            _view(
+                updated,
+                get_state(connection, profile.id, item.step),
+                profile.public_id,
+            )
+        )
+    return views
+
+
+def _pipeline_steps(
+    profile: ProfileInfo,
+    *,
+    cubes: CubeRegistry | None = None,
+) -> tuple[StepTarget, ...]:
+    """Return every production step the profile declares."""
+    bindings = profile_step_bindings(profile, cubes=cubes)
+    if bindings:
+        return tuple(
+            StepTarget(
+                profile=profile,
+                step=binding.id,
+                work_type=binding.work_type,
+                recipe=True,
+            )
+            for binding in bindings
+        )
+    return tuple(
+        StepTarget(profile=profile, step=step, work_type=None)
+        for step in StepName
+        if is_applicable(step, profile.pipeline)
+    )
+
+
+def _require_applicable(
+    data_dir: Path,
+    profile_id: str,
+    step: _StepId,
+    *,
+    cubes: CubeRegistry | None = None,
+) -> StepTarget:
+    """Validate the profile and step and return the resolved target.
 
     Raises:
-        ProfileError: The profile is missing or malformed, or its pipeline
-            has no block for the step.
+        ProfileError: The profile is missing or malformed, or the step does
+            not belong to the profile recipe or legacy pipeline.
     """
+    step_id = require_step_id(step)
     profile = get_profile(data_dir, profile_id)
-    if not is_applicable(step, profile.pipeline):
-        raise ProfileError(f"шаг {step.value!r} не входит в pipeline профиля {profile_id}")
-    return profile
+    bindings = profile_step_bindings(profile, cubes=cubes)
+    if bindings:
+        binding = find_binding(bindings, step_id)
+        if binding is None:
+            raise ProfileError(f"шаг {step_id!r} не входит в рецепт профиля {profile_id}")
+        return StepTarget(
+            profile=profile,
+            step=binding.id,
+            work_type=binding.work_type,
+            recipe=True,
+        )
+    normalized = normalize_step(step)
+    if not isinstance(normalized, StepName) or not is_applicable(normalized, profile.pipeline):
+        raise ProfileError(f"шаг {step_id!r} не входит в pipeline профиля {profile_id}")
+    return StepTarget(profile=profile, step=normalized, work_type=None)
 
 
 def _view(
@@ -400,6 +524,7 @@ def _view(
 
 
 __all__ = [
+    "StepTarget",
     "pause",
     "pause_step",
     "require_auto_target",

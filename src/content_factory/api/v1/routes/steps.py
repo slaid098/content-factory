@@ -18,17 +18,26 @@ from content_factory.config.settings import Settings
 from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME
 from content_factory.exceptions.errors import (
     ConfigError,
+    DatabaseError,
     ProfileStorageError,
     ProfileValidationError,
+    StepRunError,
 )
 from content_factory.exceptions.generator import ProfileError
+from content_factory.flows.step_run.flow import start_tick_deployment
 from content_factory.schemas.config.runtime import GeneratorConfig
-from content_factory.schemas.steps.api import StepModeRequest, StepsResponse, StepView
-from content_factory.schemas.steps.settings import StepName
+from content_factory.schemas.steps.api import (
+    StepModeRequest,
+    StepRunResponse,
+    StepsResponse,
+    StepView,
+)
+from content_factory.schemas.steps.settings import require_step_id
 from content_factory.services.steps import (
     list_step_views,
     reset_profile,
     reset_step,
+    run_step,
     update_profile_mode,
     update_step_mode,
 )
@@ -156,18 +165,19 @@ def post_profile_reset_by_id(
 )
 def put_step_mode_by_id(
     profile_id: Annotated[str, PathParam(min_length=1, max_length=201)],
-    step: StepName,
+    step: str,
     payload: StepModeRequest,
     settings: Annotated[Settings, Depends(require_delivery_token)],
 ) -> StepView:
     """Switch one step by canonical flat id or legacy alias."""
     require_safe_profile_id(profile_id)
+    step_id = _step(step)
     global_config = _context(settings)
     try:
         return update_step_mode(
             settings.data_dir,
             profile_id,
-            step,
+            step_id,
             payload.mode,
             config=global_config,
             target=payload.target,
@@ -198,14 +208,15 @@ def put_step_mode_by_id(
 )
 def post_step_reset_by_id(
     profile_id: Annotated[str, PathParam(min_length=1, max_length=201)],
-    step: StepName,
+    step: str,
     settings: Annotated[Settings, Depends(require_delivery_token)],
 ) -> StepView:
     """Clear one guard and restore its default by canonical id or legacy alias."""
     require_safe_profile_id(profile_id)
+    step_id = _step(step)
     global_config = _context(settings)
     try:
-        return reset_step(settings.data_dir, profile_id, step, config=global_config)
+        return reset_step(settings.data_dir, profile_id, step_id, config=global_config)
     except ProfileError as ex:
         raise _missing_profile(ex, profile_id) from ex
     except ProfileStorageError as ex:
@@ -314,7 +325,7 @@ def post_profile_reset(
 def put_step_mode(
     category: Annotated[str, PathParam(min_length=1, max_length=100)],
     name: Annotated[str, PathParam(min_length=1, max_length=100)],
-    step: StepName,
+    step: str,
     payload: StepModeRequest,
     settings: Annotated[Settings, Depends(require_delivery_token)],
 ) -> StepView:
@@ -324,12 +335,13 @@ def put_step_mode(
     enter ``auto`` only when its effective target is positive.
     """
     profile_id = _profile_id(category, name)
+    step_id = _step(step)
     global_config = _context(settings)
     try:
         return update_step_mode(
             settings.data_dir,
             profile_id,
-            step,
+            step_id,
             payload.mode,
             config=global_config,
             target=payload.target,
@@ -361,14 +373,15 @@ def put_step_mode(
 def post_step_reset(
     category: Annotated[str, PathParam(min_length=1, max_length=100)],
     name: Annotated[str, PathParam(min_length=1, max_length=100)],
-    step: StepName,
+    step: str,
     settings: Annotated[Settings, Depends(require_delivery_token)],
 ) -> StepView:
     """Clear the guard counters and restore the default mode of the step."""
     profile_id = _profile_id(category, name)
+    step_id = _step(step)
     global_config = _context(settings)
     try:
-        return reset_step(settings.data_dir, profile_id, step, config=global_config)
+        return reset_step(settings.data_dir, profile_id, step_id, config=global_config)
     except ProfileError as ex:
         raise _missing_profile(ex, profile_id) from ex
     except ProfileStorageError as ex:
@@ -376,6 +389,70 @@ def post_step_reset(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="step reset failed",
+        ) from ex
+
+
+@steps_router.post(
+    "/production/steps/{category}/{name}/{step}/run",
+    response_model=StepRunResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {
+            "description": "Unsafe id, missing profile or unknown recipe step"
+        },
+        status.HTTP_503_SERVICE_UNAVAILABLE: {
+            "description": "Delivery is disabled or the tick cannot be started"
+        },
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The run cannot be started"},
+    },
+)
+def post_step_run(
+    category: Annotated[str, PathParam(min_length=1, max_length=100)],
+    name: Annotated[str, PathParam(min_length=1, max_length=100)],
+    step: str,
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> StepRunResponse:
+    """Start a manual run of one recipe step without touching its guard."""
+    profile_id = _profile_id(category, name)
+    step_id = _step(step)
+    _context(settings)
+    try:
+        return run_step(
+            settings.data_dir,
+            profile_id,
+            step_id,
+            starter=start_tick_deployment,
+        )
+    except StepRunError as ex:
+        logger.bind(
+            profile_id=profile_id,
+            step=step_id,
+            error=ex,
+            error_type=type(ex).__name__,
+        ).error("Ручной запуск шага недоступен")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="step run unavailable",
+        ) from ex
+    except ProfileError as ex:
+        raise _missing_profile(ex, profile_id) from ex
+    except (DatabaseError, OSError, ConfigError) as ex:
+        log_storage_failure(ex, "запустить", subject="шаг")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="step run failed",
+        ) from ex
+
+
+def _step(step: str) -> str:
+    """Validate a dynamic step path segment and return its stored id."""
+    try:
+        return require_step_id(step)
+    except ValueError as ex:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(ex),
         ) from ex
 
 

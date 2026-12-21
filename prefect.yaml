@@ -281,3 +281,32 @@ deployments:
         timezone: UTC
         active: true
     concurrency_limit: 1
+
+  - name: llm_tick
+    description: "Тик LLM-шагов рецептов: clef, llm и другие кубики work_type llm"
+    entrypoint: src/content_factory/flows/llm_tick/flow.py:llm_tick
+    work_pool:
+      name: content-factory
+    # Шаг рецепта по умолчанию auto с limit 5; расписание запускает один
+    # ограниченный проход по каждому профилю и пишет исход в guard. Ручной
+    # запуск с фильтрами profile и step работает и в manual.
+    schedules:
+      - slug: every-10-minutes
+        cron: "*/10 * * * *"
+        timezone: UTC
+        active: true
+    concurrency_limit: 1
+
+  - name: local_tick
+    description: "Тик локальных шагов рецептов: prompts, patch и другие кубики work_type local"
+    entrypoint: src/content_factory/flows/local_tick/flow.py:local_tick
+    work_pool:
+      name: content-factory
+    # Локальные шаги дешёвые и по умолчанию auto с limit 5. Тик один за раз,
+    # ручной запуск с фильтрами profile и step не меняет guard.
+    schedules:
+      - slug: every-10-minutes
+        cron: "*/10 * * * *"
+        timezone: UTC
+        active: true
+    concurrency_limit: 1
