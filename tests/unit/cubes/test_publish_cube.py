@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -175,6 +176,9 @@ def test_general_photo_without_profile_is_failed_without_writes(tmp_path: Path) 
         ({"title": "Нет типа и языка"}, "type=video"),
         ({"type": "photo", "language": "ru"}, "type=video"),
         ({"type": "video", "language": "ru", "meta": {"x": float("nan")}}, "JSON"),
+        ({"type": "video", "language": "ru", "meta": "not-an-object"}, "meta"),
+        ({"type": "video", "language": "ru", "meta": ["list"]}, "meta"),
+        ({"type": "video", "language": "ru", "meta": 5}, "meta"),
     ],
 )
 def test_invalid_video_sidecar_is_failed(
@@ -307,6 +311,129 @@ def test_unsafe_media_filename_and_symlink_escape_are_failed(tmp_path: Path) -> 
     outcome = _run(context, media, sidecar, config)
     assert outcome.status is CubeOutcomeStatus.FAILED
     assert list(outside.iterdir()) == []
+
+
+def test_symlink_to_another_niche_is_failed_without_writes(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    config = {"type": "video", "niche": "general", "language": "ru"}
+    content = context.data_dir / "content"
+    dating_ru = content / "dating" / "ru"
+    dating_ru.mkdir(parents=True)
+    (content / "general").symlink_to(content / "dating", target_is_directory=True)
+    media, sidecar = _pair(context)
+
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert "симлинк" in str(outcome.reason)
+    assert list(dating_ru.iterdir()) == []
+
+
+@pytest.mark.parametrize("linked_name", ["clip.mp4", "clip.json"])
+def test_symlink_existing_destination_file_is_failed(
+    tmp_path: Path,
+    linked_name: str,
+) -> None:
+    context = _context(tmp_path)
+    config = {"type": "video", "niche": "general", "language": "ru"}
+    destination_dir = context.data_dir / "content" / "general" / "ru"
+    destination_dir.mkdir(parents=True)
+    victim = tmp_path / "victim.bin"
+    victim.write_bytes(b"victim")
+    (destination_dir / linked_name).symlink_to(victim)
+    media, sidecar = _pair(context)
+
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert "симлинк" in str(outcome.reason)
+    assert victim.read_bytes() == b"victim"
+    assert list(destination_dir.iterdir()) == [destination_dir / linked_name]
+
+
+@pytest.mark.parametrize(
+    ("same_sidecar", "same_media"),
+    [(True, False), (False, True)],
+)
+def test_concurrent_publish_keeps_complete_winner_pair(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    same_sidecar: bool,
+    same_media: bool,
+) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    work_a = tmp_path / "work_a"
+    work_a.mkdir()
+    work_b = tmp_path / "work_b"
+    work_b.mkdir()
+    context_a = CubeContext(data_dir=data, work_dir=work_a)
+    context_b = CubeContext(data_dir=data, work_dir=work_b)
+    media_a_bytes = b"media A"
+    media_b_bytes = media_a_bytes if same_media else b"media B"
+    payload_a = {
+        "type": "video",
+        "language": "ru",
+        "title": "same" if same_sidecar else "A",
+    }
+    payload_b = {
+        "type": "video",
+        "language": "ru",
+        "title": "same" if same_sidecar else "B",
+    }
+    media_a, sidecar_a = _pair(context_a, media=media_a_bytes, sidecar=payload_a)
+    media_b, sidecar_b = _pair(context_b, media=media_b_bytes, sidecar=payload_b)
+    config = {"type": "video", "niche": "general", "language": "ru"}
+
+    active = 0
+    max_active = 0
+    guard = threading.Lock()
+    pause = threading.Event()
+    original_pair = publish_module._publish_pair
+
+    def tracking_pair(*args: Any, **kwargs: Any) -> Any:
+        nonlocal active, max_active
+        with guard:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            pause.wait(0.1)
+            return original_pair(*args, **kwargs)
+        finally:
+            with guard:
+                active -= 1
+
+    monkeypatch.setattr(publish_module, "_publish_pair", tracking_pair)
+    barrier = threading.Barrier(2)
+    results: list[Any] = [None, None]
+
+    def worker(index: int, context: CubeContext, media: Path, sidecar: Path) -> None:
+        barrier.wait()
+        results[index] = _run(context, media, sidecar, config)
+
+    threads = [
+        threading.Thread(target=worker, args=(0, context_a, media_a, sidecar_a)),
+        threading.Thread(target=worker, args=(1, context_b, media_b, sidecar_b)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert all(not thread.is_alive() for thread in threads)
+
+    assert max_active == 1
+    statuses = sorted(outcome.status for outcome in results)
+    assert statuses == [CubeOutcomeStatus.FAILED, CubeOutcomeStatus.OK]
+    destination = data / "content" / "general" / "ru"
+    assert sorted(path.name for path in destination.iterdir()) == ["clip.json", "clip.mp4"]
+    winner_index = next(
+        index for index, outcome in enumerate(results) if outcome.status is CubeOutcomeStatus.OK
+    )
+    expected_media = media_a_bytes if winner_index == 0 else media_b_bytes
+    expected_title = "same" if same_sidecar else ("A" if winner_index == 0 else "B")
+    assert (destination / "clip.mp4").read_bytes() == expected_media
+    published = json.loads((destination / "clip.json").read_text(encoding="utf-8"))
+    assert published["title"] == expected_title
 
 
 def test_identical_existing_pair_is_idempotent(tmp_path: Path) -> None:

@@ -128,6 +128,10 @@ def test_payload_can_come_from_config_fields_and_inputs(tmp_path: Path) -> None:
         {"type": "photo", "language": "ru", "text": ""},
         {"type": "photo", "language": "ru", "text": 5},
         {"type": "video", "language": "ru", "meta": {"x": float("nan")}},
+        {"type": "video", "language": "ru", "meta": "not-an-object"},
+        {"type": "video", "language": "ru", "meta": ["list"]},
+        {"type": "video", "language": "ru", "meta": 5},
+        {"type": "video", "language": "ru", "meta": None},
         {"type": "video", "language": "ru", "bad": {1, 2}},
     ],
 )

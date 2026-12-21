@@ -56,7 +56,8 @@ from content_factory.services.cubes.validation import validate_unique_items
 
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg"})
 _VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".mkv"})
-_OUTPUT_SUFFIXES = _IMAGE_SUFFIXES | _VIDEO_SUFFIXES
+_OUTPUT_VIDEO_SUFFIXES = frozenset({".mp4"})
+_OUTPUT_SUFFIXES = _IMAGE_SUFFIXES | _OUTPUT_VIDEO_SUFFIXES
 _SYSTEM_FONT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _CONFIG_KEYS = frozenset({"output", "style", "audio_input"})
 _FILE_MODE = 0o644
@@ -85,7 +86,7 @@ def _parse_config(
     except _ArtifactError as ex:
         raise CubePermanentError(f"config.output: {ex}") from ex
     if output_path.suffix.lower() not in _OUTPUT_SUFFIXES:
-        raise CubePermanentError("config.output должен иметь расширение png, jpeg, mp4 и подобное")
+        raise CubePermanentError("config.output должен иметь расширение png, jpg, jpeg или mp4")
     style = config.get("style")
     if not isinstance(style, Mapping):
         raise CubePermanentError("config.style кубика overlay должен быть словарём")
@@ -503,11 +504,11 @@ class OverlayCube:
         context: CubeContext,
     ) -> CubeOutcome:
         """Probe a video, render a layer and composite it through ffmpeg."""
-        if output_path.suffix.lower() not in _VIDEO_SUFFIXES:
+        if output_path.suffix.lower() not in _OUTPUT_VIDEO_SUFFIXES:
             return _outcome(
                 item,
                 CubeOutcomeStatus.FAILED,
-                reason="для видео output должен быть видеофайлом",
+                reason="для видео output должен быть файлом .mp4",
             )
         values = self._values(item, context)
         if values is None:

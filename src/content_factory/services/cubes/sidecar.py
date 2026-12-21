@@ -83,6 +83,10 @@ def _validate_payload(payload: Mapping[str, Any]) -> None:
     language = payload.get("language")
     if not isinstance(language, str) or not language.strip():
         raise ValueError("обязательное поле language должно быть непустой строкой")
+    if "meta" in payload:
+        meta = payload.get("meta")
+        if not isinstance(meta, Mapping) or not _is_json_value(meta):
+            raise ValueError("поле meta должно быть JSON-объектом")
     if kind == "photo":
         text = payload.get("text")
         if not isinstance(text, str) or not text.strip():

@@ -9,14 +9,14 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from loguru import logger
 
-from content_factory.constants import CONTENT_DIR, LANGUAGE_CODE_RE, NICHE_CODE_RE
+from content_factory.constants import CONTENT_DIR, DB_DIR, LANGUAGE_CODE_RE, NICHE_CODE_RE
 from content_factory.exceptions.cubes import CubePermanentError
 from content_factory.schemas.cubes.contract import (
     CubeContext,
@@ -31,9 +31,16 @@ from content_factory.schemas.cubes.publish import PublishCubeConfig
 from content_factory.services.cubes._local import InputPathError, resolve_input_path
 from content_factory.services.cubes._shared import _ArtifactError, validate_filename
 from content_factory.services.cubes.cube_support import _outcome
-from content_factory.services.cubes.validation import run_local_batch
+from content_factory.services.cubes.validation import _is_json_value, run_local_batch
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows has no fcntl
+    fcntl = None  # type: ignore[assignment]
 
 _FILE_MODE = 0o644
+_LOCK_MODE = 0o600
+_PUBLISH_LOCK_NAME = "publish.lock"
 _CONFIG_KEYS = frozenset({"type", "niche", "language", "profile_id"})
 _CANONICAL_PROFILE_RE = re.compile(r"profile_([1-9]\d*)")
 _VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".mkv"})
@@ -113,6 +120,10 @@ def _read_sidecar(path: Path) -> Mapping[str, Any]:
 
 def _validate_sidecar(payload: Mapping[str, Any], config: PublishCubeConfig) -> None:
     """Check the sidecar type, language and photo text against config."""
+    if "meta" in payload:
+        meta = payload.get("meta")
+        if not isinstance(meta, Mapping) or not _is_json_value(meta):
+            raise _PublishItemError("поле meta sidecar должно быть JSON-объектом")
     if config.type == "video":
         if payload.get("type") != "video":
             raise _PublishItemError("sidecar видео должен иметь type=video")
@@ -163,23 +174,52 @@ def _destination(
 ) -> tuple[Path, Path]:
     """Build and validate the stock destination pair inside content root."""
     try:
-        stock_root = (context.data_dir / CONTENT_DIR).resolve(strict=False)
+        data_root = context.data_dir.resolve(strict=False)
+        content_path = data_root / CONTENT_DIR
+        stock_root = content_path.resolve(strict=False)
     except (OSError, RuntimeError, ValueError) as ex:
         raise _PublishItemError(f"не удалось разрешить корень стока: {ex}") from ex
-    directory = stock_root / config.niche / config.language
+    if stock_root != content_path:
+        raise _PublishItemError("каталог стока перенаправлен симлинком")
+    expected_dir = stock_root / config.niche / config.language
     try:
-        resolved_dir = directory.resolve(strict=False)
-        destination = (resolved_dir / media_name).resolve(strict=False)
-        sidecar_destination = destination.with_suffix(".json").resolve(strict=False)
+        resolved_dir = expected_dir.resolve(strict=False)
     except (OSError, RuntimeError, ValueError) as ex:
         raise _PublishItemError(f"не удалось разрешить путь стока: {ex}") from ex
-    if (
-        not resolved_dir.is_relative_to(stock_root)
-        or not destination.is_relative_to(stock_root)
-        or not sidecar_destination.is_relative_to(stock_root)
-    ):
-        raise _PublishItemError("путь публикации выходит за корень стока")
+    if resolved_dir != expected_dir:
+        raise _PublishItemError("каталог публикации перенаправлен симлинком")
+    destination = resolved_dir / media_name
+    sidecar_destination = destination.with_suffix(".json")
+    if destination.parent != resolved_dir or sidecar_destination.parent != resolved_dir:
+        raise _PublishItemError("файлы публикации должны лежать прямо в каталоге стока")
+    if destination.is_symlink() or sidecar_destination.is_symlink():
+        raise _PublishItemError("файл назначения в стоке является симлинком")
     return destination, sidecar_destination
+
+
+@contextlib.contextmanager
+def _publish_lock(context: CubeContext) -> Iterator[None]:
+    """Serialize pair publication for one data dir with an exclusive flock."""
+    db_dir = context.data_dir / DB_DIR
+    try:
+        db_dir.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(
+            db_dir / _PUBLISH_LOCK_NAME,
+            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC,
+            _LOCK_MODE,
+        )
+    except OSError as ex:
+        raise _PublishItemError(f"не удалось открыть lock-файл публикации: {ex}") from ex
+    try:
+        if fcntl is None:  # pragma: no cover - Windows has no fcntl
+            raise _PublishItemError("межпроцессные блокировки требуют fcntl")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        except OSError as ex:
+            raise _PublishItemError(f"не удалось заблокировать публикацию: {ex}") from ex
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def _place(source: Path, destination: Path) -> _Placed:
@@ -187,7 +227,9 @@ def _place(source: Path, destination: Path) -> _Placed:
     descriptor = -1
     temp: Path | None = None
     try:
-        if destination.exists() or destination.is_symlink():
+        if destination.is_symlink():
+            raise _PublishItemError("файл назначения в стоке является симлинком")
+        if destination.exists():
             return _existing(source, destination)
         descriptor, temp_name = tempfile.mkstemp(
             dir=destination.parent,
@@ -229,6 +271,8 @@ def _place(source: Path, destination: Path) -> _Placed:
 def _existing(source: Path, destination: Path) -> _Placed:
     """Accept an existing destination only when its bytes match *source*."""
     try:
+        if destination.is_symlink():
+            raise _PublishItemError("файл назначения в стоке является симлинком")
         if not destination.is_file():
             raise _PublishItemError("место назначения в стоке занято не файлом")
         same = filecmp.cmp(source, destination, shallow=False)
@@ -358,7 +402,9 @@ class PublishCube:
             _validate_sidecar(payload, config)
             destination_media, destination_sidecar = _destination(context, config, media.name)
             destination_media.parent.mkdir(parents=True, exist_ok=True)
-            _publish_pair(media, sidecar, destination_media, destination_sidecar)
+            with _publish_lock(context):
+                destination_media, destination_sidecar = _destination(context, config, media.name)
+                _publish_pair(media, sidecar, destination_media, destination_sidecar)
         except _PublishItemError as ex:
             return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
         except OSError as ex:
