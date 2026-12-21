@@ -263,7 +263,7 @@ def test_server_tracker_pending_session_is_destroyed_on_finally() -> None:
     assert tracker.rent_allowed("dating/profile_1") is False
 
 
-def test_server_tracker_candidates_are_profile_scoped_and_rent_blocked() -> None:
+def test_server_tracker_candidates_are_global_per_pass_and_rent_blocked() -> None:
     tracker = PassServerTracker()
     tracker.set_candidate(
         {"contract_id": "c1"},
@@ -272,13 +272,15 @@ def test_server_tracker_candidates_are_profile_scoped_and_rent_blocked() -> None
     )
 
     assert tracker.rent_allowed("dating/profile_1") is False
-    assert tracker.rent_allowed("dating/profile_2") is True
+    assert tracker.rent_allowed("dating/profile_2") is False
     assert tracker.take_candidate(profile="dating/profile_2") is None
     entry = tracker.take_candidate(profile="dating/profile_1")
     assert entry is not None
     assert entry.server_id == "row-1"
-    assert tracker.rent_allowed("dating/profile_1") is True
-    assert tracker.take_candidate(profile="dating/profile_1") is None
+    tracker.record_link(entry.link, server_id="row-1")
+    assert tracker.rent_allowed("dating/profile_2") is False
+    tracker.set_candidate({"contract_id": "c2"}, profile="dating/profile_2")
+    assert tracker.take_candidate(profile="dating/profile_2") is None
 
 
 def test_server_tracker_lost_marks_journal_lost_blocks_rent_and_forgets() -> None:

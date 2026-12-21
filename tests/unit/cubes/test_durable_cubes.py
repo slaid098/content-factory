@@ -741,3 +741,54 @@ def test_download_invalid_config_stays_permanent_even_in_durable_mode(tmp_path: 
             context=_context(tmp_path, state=_Port()),
         )
     assert client.downloads == []
+
+
+def test_comfy_ignores_stale_graphless_queue_prompt_and_submits_own(tmp_path: Path) -> None:
+    port = _Port()
+    client = _ComfyClient(
+        queue_payloads=[{"queue_running": [["1", "stale"]], "queue_pending": []}],
+        history_map={"p1": _history()},
+    )
+
+    result = ComfyCube(transport=client).run(
+        [_comfy_item(state=_intent_state())],
+        _comfy_config(),
+        context=_context(tmp_path, state=port),
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.OK
+    assert len(client.submitted) == 1
+    assert port.state["comfy"]["stages"]["1"]["prompt_id"] == "p1"
+
+
+@pytest.mark.parametrize(
+    "outputs",
+    [
+        {"1": {"gifs": [{"filename": "stale.mp4", "subfolder": "", "type": "output"}]}},
+        {"9": {"gifs": [{"filename": "other.mp4", "subfolder": "", "type": "output"}]}},
+    ],
+)
+def test_comfy_ignores_stale_graphless_history_prompt_and_submits_own(
+    tmp_path: Path,
+    outputs: dict[str, Any],
+) -> None:
+    port = _Port()
+    client = _ComfyClient(
+        provide_history=False,
+        queue_payloads=[{"queue_running": [], "queue_pending": []}],
+        history_all_payloads=[
+            {"stale": {"outputs": outputs}},
+            {"p1": {"outputs": _history()["outputs"]}},
+        ],
+    )
+
+    result = ComfyCube(transport=client).run(
+        [_comfy_item(state=_intent_state())],
+        _comfy_config(),
+        context=_context(tmp_path, state=port),
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.OK
+    assert len(client.submitted) == 1
+    assert result.outcomes[0].outputs["outputs"]["video"]["filename"] == "out.mp4"
+    assert port.state["comfy"]["stages"]["1"]["prompt_id"] == "p1"

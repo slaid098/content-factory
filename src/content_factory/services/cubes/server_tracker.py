@@ -97,14 +97,19 @@ class PassServerTracker:
         """Return the tracked entry of *contract_id* when present."""
         return self._servers.get(contract_id)
 
+    def _pass_occupied(self) -> bool:
+        """Return whether the pass already holds, rents or forbids a server."""
+        return (
+            self._rent_blocked
+            or self._rented_once
+            or self._current is not None
+            or bool(self._servers)
+        )
+
     def rent_allowed(self, profile: str | None = None) -> bool:
         """Return whether a new server may still be rented in this pass."""
-        if self._rent_blocked or self._rented_once:
-            return False
-        return not any(
-            _profile_matches(candidate_profile, profile)
-            for _candidate, candidate_profile in self._candidates
-        )
+        del profile
+        return not self._pass_occupied() and not self._candidates
 
     def block_rent(self) -> None:
         """Forbid a new rental in this pass after a failed adoption."""
@@ -147,7 +152,9 @@ class PassServerTracker:
         self._candidates.append((entry, profile))
 
     def take_candidate(self, *, profile: str | None = None) -> TrackedServer | None:
-        """Return and clear the journal adoption candidate matching *profile*."""
+        """Return and clear one candidate only while the pass has no server."""
+        if self._pass_occupied():
+            return None
         for index, (candidate, candidate_profile) in enumerate(self._candidates):
             if not _profile_matches(candidate_profile, profile):
                 continue
@@ -364,8 +371,11 @@ class PassServerTracker:
             )
             return
         owner = _adopted_owner(provider, contract_id)
-        if owner is not None and owner[0] != "ok":
-            status, reason = owner
+        if owner is None or owner[0] != "ok":
+            status, reason = owner or (
+                "foreign",
+                f"владение сервером {contract_id} не подтверждено",
+            )
             if status == "lost":
                 _journal_destroyed(journal, server_id)
                 logger.bind(contract_id=contract_id).info(
@@ -461,13 +471,8 @@ def _profile_matches(candidate: str | None, wanted: str | None) -> bool:
     return candidate.endswith(f"/{wanted}") or wanted.endswith(f"/{candidate}")
 
 
-def _adopted_owner(provider: Any, contract_id: str) -> tuple[str, str] | None:
-    """Check the provider-confirmed owner label before destroying adopted server."""
-    if not (
-        callable(getattr(provider, "show_instance", None))
-        or callable(getattr(provider, "list_instances", None))
-    ):
-        return None
+def _adopted_owner(provider: Any, contract_id: str) -> tuple[str, str]:
+    """Fail closed unless the provider confirms our exact own server label."""
     from content_factory.services.cubes._shared import _ServerRef
     from content_factory.services.cubes.ownership import check_owner
 

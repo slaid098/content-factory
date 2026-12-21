@@ -467,7 +467,7 @@ class ComfyCube:
 
     def _stage_attempt(self, run: _StageRun, last_reason: str) -> tuple[_StageOutcome | None, str]:
         """Perform one durable submit/wait/extract attempt of a stage."""
-        prompt_id, adopted_unknown, last_reason, outcome = self._ensure_prompt(run, last_reason)
+        prompt_id, last_reason, outcome = self._ensure_prompt(run, last_reason)
         if outcome is not None:
             return outcome, last_reason
         if prompt_id is None:
@@ -479,25 +479,7 @@ class ComfyCube:
             return self._reset_outcome(run, "след prompt отсутствует", last_reason)
         if history is None:
             return None, last_reason
-        return self._finish_attempt(run, history, prompt_id, adopted_unknown, last_reason)
-
-    def _finish_attempt(
-        self,
-        run: _StageRun,
-        history: Mapping[str, Any],
-        prompt_id: str,
-        adopted_unknown: bool,
-        last_reason: str,
-    ) -> tuple[_StageOutcome | None, str]:
-        """Validate outputs of one attempt and reset a foreign prompt."""
-        outcome, last_reason, reset = self._extract_stage(
-            run, history, prompt_id, adopted_unknown, last_reason
-        )
-        if outcome is not None:
-            return outcome, last_reason
-        if reset:
-            return self._reset_outcome(run, "чужой prompt сброшен", last_reason)
-        return None, last_reason
+        return self._extract_stage(run, history, prompt_id, last_reason)
 
     def _reset_outcome(
         self, run: _StageRun, event: str, last_reason: str
@@ -526,40 +508,32 @@ class ComfyCube:
 
     def _ensure_prompt(
         self, run: _StageRun, last_reason: str
-    ) -> tuple[str | None, bool, str, _StageOutcome | None]:
-        """Return a recorded, adopted or freshly submitted prompt id."""
+    ) -> tuple[str | None, str, _StageOutcome | None]:
+        """Return a recorded, confirmed or freshly submitted prompt id."""
         prompt_raw = run.record.get("prompt_id")
         if isinstance(prompt_raw, str) and prompt_raw.strip():
-            return prompt_raw.strip(), False, last_reason, None
+            return prompt_raw.strip(), last_reason, None
         found = discover_prompt(run.client, run.stage, run.stage_fp, run.ref.contract_id, run.taken)
         status, value = found[0], found[1]
         if status == "permanent":
             reason = f"стадия {run.index}: проверка сервера ComfyUI: {value}"
             return (
                 None,
-                False,
                 last_reason,
                 _StageOutcome(CubeOutcomeStatus.FAILED, reason=reason),
             )
         if status == "transient":
-            return (
-                None,
-                False,
-                f"стадия {run.index}: проверка сервера ComfyUI: {value}",
-                None,
-            )
+            return None, f"стадия {run.index}: проверка сервера ComfyUI: {value}", None
         if status == "found" and isinstance(value, str):
-            adopted_unknown = bool(found[2]) if len(found) > 2 else False
-            return self._adopt_prompt(run, value, adopted_unknown, last_reason)
+            return self._adopt_prompt(run, value, last_reason)
         return self._submit_stage_prompt(run, last_reason)
 
     def _adopt_prompt(
         self,
         run: _StageRun,
         prompt_id: str,
-        adopted_unknown: bool,
         last_reason: str,
-    ) -> tuple[str | None, bool, str, _StageOutcome | None]:
+    ) -> tuple[str | None, str, _StageOutcome | None]:
         """Persist an adopted prompt id before waiting for its history."""
         run.taken.add(prompt_id)
         run.record.update(status="submitted", prompt_id=prompt_id)
@@ -570,17 +544,12 @@ class ComfyCube:
             {"stage": run.index, "prompt_id": prompt_id, "adopted": True},
         )
         if error is not None:
-            return (
-                None,
-                False,
-                last_reason,
-                _StageOutcome(CubeOutcomeStatus.RETRY, reason=error),
-            )
-        return prompt_id, adopted_unknown, last_reason, None
+            return None, last_reason, _StageOutcome(CubeOutcomeStatus.RETRY, reason=error)
+        return prompt_id, last_reason, None
 
     def _submit_stage_prompt(
         self, run: _StageRun, last_reason: str
-    ) -> tuple[str | None, bool, str, _StageOutcome | None]:
+    ) -> tuple[str | None, str, _StageOutcome | None]:
         """Submit the stage graph and persist its accepted prompt id."""
         try:
             submitted = run.client.submit(copy.deepcopy(dict(run.stage.graph)))
@@ -589,18 +558,12 @@ class ComfyCube:
             if is_permanent_comfy_error(ex):
                 return (
                     None,
-                    False,
                     last_reason,
                     _StageOutcome(CubeOutcomeStatus.FAILED, reason=reason),
                 )
-            return None, False, reason, None
+            return None, reason, None
         if not isinstance(submitted, str) or not submitted.strip():
-            return (
-                None,
-                False,
-                f"стадия {run.index}: ComfyUI не вернул prompt_id",
-                None,
-            )
+            return None, f"стадия {run.index}: ComfyUI не вернул prompt_id", None
         prompt_id = submitted.strip()
         run.taken.add(prompt_id)
         run.record.update(status="submitted", prompt_id=prompt_id)
@@ -611,13 +574,8 @@ class ComfyCube:
             {"stage": run.index, "prompt_id": prompt_id},
         )
         if error is not None:
-            return (
-                None,
-                False,
-                last_reason,
-                _StageOutcome(CubeOutcomeStatus.RETRY, reason=error),
-            )
-        return prompt_id, False, last_reason, None
+            return None, last_reason, _StageOutcome(CubeOutcomeStatus.RETRY, reason=error)
+        return prompt_id, last_reason, None
 
     def _wait_stage(
         self, run: _StageRun, prompt_id: str, last_reason: str
@@ -710,21 +668,14 @@ class ComfyCube:
         run: _StageRun,
         history: Mapping[str, Any],
         prompt_id: str,
-        adopted_unknown: bool,
         last_reason: str,
-    ) -> tuple[_StageOutcome | None, str, bool]:
-        """Validate stage outputs and persist completion or an adoption reset."""
+    ) -> tuple[_StageOutcome | None, str]:
+        """Validate stage outputs and persist completion."""
         try:
             outputs = self._extract_outputs(history, run.stage)
         except _StageTransient as ex:
             reason = f"стадия {run.index}: {ex}"
-            if adopted_unknown:
-                return None, reason, True
-            return (
-                _StageOutcome(CubeOutcomeStatus.RETRY, reason=reason),
-                reason,
-                False,
-            )
+            return _StageOutcome(CubeOutcomeStatus.RETRY, reason=reason), reason
         saved_outputs = {name: dict(artifact) for name, artifact in outputs.items()}
         run.record.update(status="completed", outputs=saved_outputs, prompt_id=prompt_id)
         run.bucket.update(status="completed", stage=run.index, prompt_id=prompt_id)
@@ -738,13 +689,8 @@ class ComfyCube:
             },
         )
         if error is not None:
-            outcome = _StageOutcome(CubeOutcomeStatus.RETRY, reason=error)
-            return outcome, last_reason, False
-        return (
-            _StageOutcome(CubeOutcomeStatus.OK, outputs=outputs),
-            last_reason,
-            False,
-        )
+            return _StageOutcome(CubeOutcomeStatus.RETRY, reason=error), last_reason
+        return _StageOutcome(CubeOutcomeStatus.OK, outputs=outputs), last_reason
 
     def _reset_stage_prompt(self, run: _StageRun, event: str) -> str | None:
         """Drop a stale prompt id and persist the stage back to submit intent."""

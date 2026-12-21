@@ -356,20 +356,15 @@ def queue_candidate(
         if isinstance(raw, Sequence) and not isinstance(raw, str | bytes):
             entries.extend(raw)
     expected = stage_fingerprint(stage, contract_id)
-    weak: list[str] = []
     for entry in entries:
         prompt_id = entry_prompt_id(entry)
         if prompt_id is None or prompt_id in taken:
             continue
         graph = entry_graph(entry)
         if graph is None:
-            if prompt_id not in weak:
-                weak.append(prompt_id)
             continue
         if graph_fingerprint(graph, stage, contract_id) == expected:
             return prompt_id, True
-    if len(weak) == 1:
-        return weak[0], False
     return None
 
 
@@ -383,22 +378,15 @@ def history_candidate(
     """Return a completed prompt id from a full history payload."""
     if not isinstance(payload, Mapping):
         return None
-    weak: list[str] = []
     for raw_id, entry in payload.items():
         prompt_id = str(raw_id).strip()
         if not prompt_id or prompt_id in taken or not isinstance(entry, Mapping):
             continue
-        if "outputs" not in entry and "prompt" not in entry:
-            continue
         graph = entry_graph(entry)
         if graph is None:
-            if "outputs" in entry and prompt_id not in weak:
-                weak.append(prompt_id)
             continue
         if graph_fingerprint(graph, stage, contract_id) == stage_fp:
             return prompt_id, True
-    if len(weak) == 1:
-        return weak[0], False
     return None
 
 

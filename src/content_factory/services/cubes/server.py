@@ -352,12 +352,12 @@ class ServerCube:
         journal = self._journal if self._journal is not None else self._make_journal(context)
         if adopt is not None:
             return self._run_adopt(items, profile, journal, adopt, context)
-        candidate = self._take_candidate(context, profile.name)
-        if candidate is not None:
-            return self._run_adopt(items, profile, journal, candidate, context)
         pass_ref = current_server_ref(context)
         if pass_ref is not None:
             return self._run_adopt(items, profile, journal, pass_ref, context)
+        candidate = self._take_candidate(context, profile.name)
+        if candidate is not None:
+            return self._run_adopt(items, profile, journal, candidate, context)
         if not self._rent_allowed(context, profile.name):
             return _outcomes(
                 items,
