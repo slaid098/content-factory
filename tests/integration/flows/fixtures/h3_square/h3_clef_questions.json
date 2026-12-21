@@ -1,0 +1,8 @@
+{
+  "questions": {
+    "sharp": {"type": "noul", "instructions": "Is the image sharp and free of blur?"},
+    "anatomy": {"type": "noul", "instructions": "Are there no visible anatomy defects?"}
+  },
+  "thresholds": {"sharp": 0.7, "anatomy": 0.7},
+  "frames": 1
+}

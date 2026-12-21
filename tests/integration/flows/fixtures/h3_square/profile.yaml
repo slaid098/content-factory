@@ -1,0 +1,76 @@
+name: h3_square
+profile_type: posts
+method: programmatic
+pipeline: [generation, text, assembly]
+language: ru
+niche: dating
+recipe:
+  variants:
+    photo:
+      type: photo
+      steps:
+        - id: server
+          cube: server
+          config:
+            profile:
+              name: dating/profile_1
+              gpu: L40S
+              image: img
+              max_cost: 1.0
+        - id: comfy
+          cube: comfy
+          inputs:
+            server: {"$step": "server", "output": "server"}
+          config:
+            stages:
+              - graph: {"$file": "h3_sample_graph.json"}
+                outputs:
+                  photo: "9"
+        - id: download
+          cube: download
+          inputs:
+            outputs: {"$step": "comfy", "output": "outputs"}
+          config:
+            outputs:
+              photo: dating_profile_1_post_h3sq.png
+        - id: check
+          cube: check
+          inputs:
+            media: dating_profile_1_post_h3sq.png
+          config:
+            kind: image
+            image:
+              width: 1080
+              height: 1080
+              formats: [png, jpeg]
+              min_bytes: 1
+        - id: clef
+          cube: clef
+          inputs:
+            kind: image
+            media: {"$step": "check", "output": "media"}
+          config: {"$file": "h3_clef_questions.json"}
+        - id: signature
+          cube: llm
+          inputs:
+            media: {"$step": "check", "output": "media"}
+          config: {"$file": "llm_signature_config.json"}
+        - id: sidecar
+          cube: sidecar
+          inputs:
+            media: {"$step": "check", "output": "media"}
+            payload: {"$step": "signature", "output": "data"}
+          config:
+            fields:
+              type: photo
+              language: ru
+        - id: publish
+          cube: publish
+          inputs:
+            media: {"$step": "check", "output": "media"}
+            sidecar: {"$step": "sidecar", "output": "sidecar"}
+          config:
+            type: photo
+            niche: dating
+            language: ru
+            profile_id: dating/profile_1

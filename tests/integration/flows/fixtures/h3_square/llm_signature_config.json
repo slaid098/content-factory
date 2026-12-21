@@ -1,0 +1,8 @@
+{
+  "role": "generate",
+  "temperature": 0,
+  "schema": {"$file": "llm_signature.json"},
+  "system": "You write short captions for square photo posts. Reply with JSON {\"text\": \"...\"} only.",
+  "prompt": "Write one caption from the attached H3 square image.",
+  "image_input": "media"
+}
