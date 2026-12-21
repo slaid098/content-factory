@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import queue
 import threading
 import time
@@ -9,12 +10,13 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-import httpx
+import httpx as httpx
 from loguru import logger
 
 from content_factory.config.settings import GeneratorSettings
 from content_factory.exceptions.generator import JournalError, RentError
 from content_factory.schemas.generator.server import RentProfile, ServerConnection, ServerInfo
+from content_factory.services.generator.health import _healthy as _healthy
 from content_factory.services.generator.vast_cli import (
     VastProvider,
     _already_gone,
@@ -36,7 +38,6 @@ _POLL_SECONDS = 5.0
 _POOL_TICK_SECONDS = 0.05
 _GONE_GRACE_SECONDS = 60.0
 _RUNNING_NO_PORT_SECONDS = 300.0
-HEALTH_TIMEOUT = 10.0
 _VERIFIED_PASSES: tuple[bool | None, ...] = (True, False, None)
 
 
@@ -70,6 +71,7 @@ class VastSession:
         run_id: str | None = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        healthy: Callable[[ServerConnection], bool] | None = None,
     ) -> None:
         """Store the profile, journal and timings; no network call happens here."""
         self._profile = profile
@@ -79,6 +81,7 @@ class VastSession:
         self._run_id = run_id
         self._sleep = sleep
         self._clock = clock
+        self._healthy = healthy
         self._lock = threading.Lock()
         self._contract_id: str | None = None
         self._contracts: set[str] = set()
@@ -545,7 +548,7 @@ class VastSession:
             lambda: self._journal.ready(server_id, connection, cost),
         )
 
-    def _mark_destroying(self, contract_id: str) -> None:
+    def _mark_destroying(self, contract_id: str, error: str | None = None) -> None:
         """Mark a tracked contract as being destroyed in the journal."""
         server_id = self._server_id(contract_id)
         if server_id is None:
@@ -553,7 +556,7 @@ class VastSession:
         self._journal_call(
             "начало уничтожения",
             contract_id,
-            lambda: self._journal.destroying(server_id),
+            lambda: self._journal.destroying(server_id, error),
         )
 
     def _mark_destroyed(self, contract_id: str) -> None:
@@ -570,7 +573,14 @@ class VastSession:
     def _destroy_one(self, provider: VastProvider, contract_id: str) -> None:
         """Destroy one tracked contract and journal its verified teardown."""
         self._mark_destroying(contract_id)
-        destroy_verified(provider, contract_id)
+        try:
+            if "sleep" in inspect.signature(destroy_verified).parameters:
+                destroy_verified(provider, contract_id, sleep=self._sleep)
+            else:
+                destroy_verified(provider, contract_id)
+        except RentError as ex:
+            self._mark_destroying(contract_id, str(ex))
+            raise
         self._mark_destroyed(contract_id)
         self._untrack(contract_id)
 
@@ -707,7 +717,7 @@ class VastSession:
         deadline = self._clock() + self._settings.comfy_health_timeout
         while self._clock() < deadline:
             _raise_if_cancelled(stop)
-            if _healthy(connection):
+            if (self._healthy or _healthy)(connection):
                 return connection
             _raise_if_cancelled(stop)
             self._sleep(_POLL_SECONDS)
@@ -968,19 +978,6 @@ def _offers(
     except _VastTransient as ex:
         logger.bind(error=str(ex)).warning(f"Поиск офферов временно недоступен: {ex}")
         return []
-
-
-def _healthy(connection: ServerConnection) -> bool:
-    """Return whether ComfyUI answers its health endpoint."""
-    try:
-        response = httpx.get(
-            f"{connection.url()}/system_stats",
-            timeout=httpx.Timeout(HEALTH_TIMEOUT),
-        )
-        response.raise_for_status()
-    except httpx.HTTPError:
-        return False
-    return True
 
 
 def _token(settings: GeneratorSettings) -> str:

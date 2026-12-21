@@ -7,14 +7,20 @@ from collections.abc import Callable, Mapping
 from content_factory.exceptions.cubes import CubeError
 from content_factory.schemas.cubes.contract import Cube
 from content_factory.services.cubes.clef import ClefCube
+from content_factory.services.cubes.comfy import ComfyCube
+from content_factory.services.cubes.download import DownloadCube
 from content_factory.services.cubes.llm import LlmCube
 from content_factory.services.cubes.patch import PatchCube
 from content_factory.services.cubes.prompts import PromptsCube
+from content_factory.services.cubes.server import ServerCube
 
 _PROMPTS_CUBE = "prompts"
 _PATCH_CUBE = "patch"
 _CLEF_CUBE = "clef"
 _LLM_CUBE = "llm"
+_SERVER_CUBE = "server"
+_COMFY_CUBE = "comfy"
+_DOWNLOAD_CUBE = "download"
 
 _CubeFactory = Callable[[], Cube]
 
@@ -39,11 +45,29 @@ def _llm() -> Cube:
     return LlmCube()
 
 
+def _server() -> Cube:
+    """Build the generator server rental cube."""
+    return ServerCube()
+
+
+def _comfy() -> Cube:
+    """Build the generator ComfyUI graph stages cube."""
+    return ComfyCube()
+
+
+def _download() -> Cube:
+    """Build the generator output download cube."""
+    return DownloadCube()
+
+
 _BUILTINS: Mapping[str, _CubeFactory] = {
     _PROMPTS_CUBE: _prompts,
     _PATCH_CUBE: _patch,
     _CLEF_CUBE: _clef,
     _LLM_CUBE: _llm,
+    _SERVER_CUBE: _server,
+    _COMFY_CUBE: _comfy,
+    _DOWNLOAD_CUBE: _download,
 }
 
 

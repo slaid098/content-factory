@@ -1,0 +1,692 @@
+"""Hermetic tests of the server rental and adoption cube."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from content_factory.config.settings import GeneratorSettings
+from content_factory.exceptions.cubes import CubePermanentError
+from content_factory.exceptions.generator import RentError
+from content_factory.schemas.cubes.contract import (
+    CubeContext,
+    CubeItem,
+    CubeOutcomeStatus,
+)
+from content_factory.services.cubes.server import ServerCube
+from content_factory.services.generator import vast
+from content_factory.services.generator.vast_cli import (
+    _VastFatal,
+    _VastInsufficientBalance,
+    _VastTransient,
+)
+
+_CONFIG = {
+    "profile": {
+        "name": "dating/profile_1",
+        "gpu": "L40S",
+        "image": "ghcr.io/example/comfy:1",
+        "max_cost": 1.0,
+    },
+    "rent": {"disk_space": 80},
+}
+
+
+def _settings(tmp_path: Path, **overrides: Any) -> GeneratorSettings:
+    values: dict[str, Any] = {
+        "output_dir": tmp_path / "generated",
+        "vast_api_token": "token",
+        "server_ready_timeout": 60,
+        "comfy_health_timeout": 10,
+        "rent_pool_size": 1,
+    }
+    values.update(overrides)
+    return GeneratorSettings(**values)
+
+
+def _context(tmp_path: Path) -> CubeContext:
+    return CubeContext(data_dir=tmp_path / "data", work_dir=tmp_path / "work")
+
+
+class _Journal:
+    def __init__(self, events: list[str] | None = None) -> None:
+        self.events = events if events is not None else []
+        self.lost_contracts: list[str] = []
+
+    def start(self, **kwargs: Any) -> str:
+        del kwargs
+        self.events.append("renting")
+        return "j1"
+
+    def bind(self, server_id: str, contract_id: str) -> None:
+        self.events.append(f"bind:{server_id}:{contract_id}")
+
+    def ready(self, server_id: str, connection: Any, cost: float | None) -> None:
+        del connection, cost
+        self.events.append(f"ready:{server_id}")
+
+    def destroying(self, server_id: str, error: str | None = None) -> None:
+        self.events.append(f"destroying:{server_id}:{error}")
+
+    def destroyed(self, server_id: str) -> None:
+        self.events.append(f"destroyed:{server_id}")
+
+    def lost(self, server_id: str, error: str | None = None) -> None:
+        del error
+        self.events.append(f"lost:{server_id}")
+
+    def lost_by_contract(self, contract_id: str, error: str | None = None) -> None:
+        del error
+        self.lost_contracts.append(contract_id)
+        self.events.append(f"lost_by_contract:{contract_id}")
+
+
+class _ScopedJournal:
+    def __init__(self, row: Any) -> None:
+        self.row = row
+        self.lost_ids: list[str] = []
+
+    def lost(self, server_id: str, error: str | None = None) -> None:
+        del error
+        self.lost_ids.append(server_id)
+
+    def get_by_contract(self, contract_id: str) -> Any:
+        return self.row if contract_id == "c1" else None
+
+
+class _Provider:
+    def __init__(
+        self,
+        events: list[str] | None = None,
+        *,
+        offers: list[dict[str, Any]] | None = None,
+        instances: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        self.events = events if events is not None else []
+        self.offers = offers if offers is not None else [{"id": "o1", "dph_total": 0.25}]
+        self.instances = dict(instances or {})
+        self.created: list[dict[str, Any]] = []
+        self.destroyed: list[str] = []
+        self.destroy_error: Exception | None = None
+        self.list_error: Exception | None = None
+        self.show_error: Exception | None = None
+
+    def search_offers(self, query: dict[str, Any]) -> list[dict[str, Any]]:
+        del query
+        return [dict(offer) for offer in self.offers]
+
+    def create_instance(self, config: dict[str, Any]) -> str:
+        self.events.append("create")
+        self.created.append(dict(config))
+        contract_id = f"c{len(self.created)}"
+        self.instances[contract_id] = _instance(contract_id)
+        return contract_id
+
+    def show_instance(self, contract_id: str) -> dict[str, Any]:
+        if self.show_error is not None:
+            raise self.show_error
+        instance = self.instances.get(str(contract_id))
+        if instance is None:
+            raise RentError(f"Instance {contract_id} not found")
+        return dict(instance)
+
+    def list_instances(self) -> list[dict[str, Any]]:
+        if self.list_error is not None:
+            raise self.list_error
+        return [dict(item) for item in self.instances.values()]
+
+    def destroy_instance(self, contract_id: str) -> bool:
+        if self.destroy_error is not None:
+            raise self.destroy_error
+        self.destroyed.append(str(contract_id))
+        self.instances.pop(str(contract_id), None)
+        return True
+
+
+def _instance(
+    contract_id: str = "c1", *, label: str | None = "content-factory-generator"
+) -> dict[str, Any]:
+    return {
+        "id": contract_id,
+        "public_ipaddr": "1.2.3.4",
+        "ports": {"8188/tcp": [{"HostPort": "40000"}]},
+        "gpu_name": "L40S",
+        "image_uuid": "ghcr.io/example/comfy:1",
+        "label": label,
+        "start_date": 10.0,
+    }
+
+
+def _cube(
+    tmp_path: Path,
+    provider: _Provider,
+    journal: _Journal,
+    *,
+    healthy: Any = None,
+    settings: GeneratorSettings | None = None,
+) -> ServerCube:
+    return ServerCube(
+        settings or _settings(tmp_path),
+        provider=provider,
+        journal=journal,
+        healthy=healthy or (lambda connection: True),
+        sleep=lambda seconds: None,
+    )
+
+
+def test_rental_journals_renting_before_create_binds_and_marks_ready_last(
+    tmp_path: Path,
+) -> None:
+    events: list[str] = []
+    provider = _Provider(events)
+    journal = _Journal(events)
+    items = [CubeItem(key="a"), CubeItem(key="b")]
+
+    result = _cube(tmp_path, provider, journal).run(items, _CONFIG, context=_context(tmp_path))
+
+    assert [outcome.status for outcome in result.outcomes] == [CubeOutcomeStatus.OK] * 2
+    assert events == [
+        "renting",
+        "create",
+        "bind:j1:c1",
+        "ready:j1",
+    ]
+    assert len(provider.created) == 1
+    assert provider.created[0]["label"] == "content-factory-generator"
+    assert provider.destroyed == []
+    links = [dict(outcome.outputs["server"]) for outcome in result.outcomes]
+    assert (
+        links[0]
+        == links[1]
+        == {
+            "contract_id": "c1",
+            "ip": "1.2.3.4",
+            "port": 40000,
+            "gpu": "L40S",
+            "image": "ghcr.io/example/comfy:1",
+        }
+    )
+
+
+def test_rent_always_uses_one_server_even_with_a_larger_pool_setting(tmp_path: Path) -> None:
+    provider = _Provider(offers=[{"id": "o1"}, {"id": "o2"}])
+    journal = _Journal()
+    items = [CubeItem(key=f"k{index}") for index in range(3)]
+
+    result = _cube(
+        tmp_path,
+        provider,
+        journal,
+        settings=_settings(tmp_path, rent_pool_size=4),
+    ).run(items, _CONFIG, context=_context(tmp_path))
+
+    assert all(outcome.status is CubeOutcomeStatus.OK for outcome in result.outcomes)
+    assert len(provider.created) == 1
+
+
+def test_reap_stale_only_touches_own_label_instances(tmp_path: Path) -> None:
+    own = _instance("old-own", label="content-factory-generator")
+    own["start_date"] = 1.0
+    foreign = _instance("old-foreign", label="partner")
+    foreign["start_date"] = 1.0
+    fresh = _instance("fresh-own", label="content-factory-generator")
+    fresh["start_date"] = 9_999_999_999.0
+    provider = _Provider(instances={"old-own": own, "old-foreign": foreign, "fresh-own": fresh})
+    provider.offers = []
+
+    result = _cube(tmp_path, provider, _Journal()).run(
+        [CubeItem(key="a")], _CONFIG, context=_context(tmp_path)
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
+    assert provider.destroyed == ["old-own"]
+    assert set(provider.instances) == {"old-foreign", "fresh-own"}
+
+
+def test_adopt_live_own_server_reuses_it_without_renting(tmp_path: Path) -> None:
+    provider = _Provider(instances={"c1": _instance("c1")})
+    journal = _Journal()
+    probes: list[Any] = []
+
+    def healthy(connection: Any) -> bool:
+        probes.append(connection)
+        return True
+
+    items = [
+        CubeItem(
+            key="a",
+            inputs={
+                "server": {
+                    "contract_id": "c1",
+                    "ip": "1.2.3.4",
+                    "port": 40000,
+                }
+            },
+        )
+    ]
+
+    result = _cube(tmp_path, provider, journal, healthy=healthy).run(
+        items, _CONFIG, context=_context(tmp_path)
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.OK
+    assert provider.created == []
+    assert len(probes) == 1
+    assert probes[0].contract_id == "c1"
+    assert result.outcomes[0].outputs["server"]["contract_id"] == "c1"
+    assert result.outcomes[0].outputs["server"]["ip"] == "1.2.3.4"
+    assert result.outcomes[0].outputs["server"]["port"] == 40000
+    assert result.outcomes[0].outputs["server"]["gpu"] == "L40S"
+    assert result.outcomes[0].outputs["server"]["image"] == "ghcr.io/example/comfy:1"
+
+
+def test_adopt_lost_server_marks_journal_lost_and_returns_retry(tmp_path: Path) -> None:
+    provider = _Provider(instances={})
+    journal = _Journal()
+    items = [
+        CubeItem(
+            key="a",
+            inputs={"server": {"contract_id": "c1", "ip": "1.2.3.4", "port": 40000}},
+        )
+    ]
+
+    result = _cube(tmp_path, provider, journal).run(items, _CONFIG, context=_context(tmp_path))
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
+    assert journal.lost_contracts == ["c1"]
+    assert not any(event.startswith("lost:") for event in journal.events)
+    assert provider.created == []
+    assert provider.destroyed == []
+
+
+def test_adopt_lost_marks_only_row_bound_to_contract_id(tmp_path: Path) -> None:
+    provider = _Provider(instances={})
+    journal = _ScopedJournal(SimpleNamespace(id="row-own", contract_id="c1"))
+    items = [
+        CubeItem(
+            key="a",
+            inputs={
+                "server": {
+                    "contract_id": "c1",
+                    "ip": "1.2.3.4",
+                    "port": 40000,
+                    "server_id": "victim-row",
+                }
+            },
+        )
+    ]
+
+    result = _cube(tmp_path, provider, journal).run(items, _CONFIG, context=_context(tmp_path))
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
+    assert journal.lost_ids == ["row-own"]
+
+
+def test_adopt_lost_skips_row_with_mismatched_contract_id(tmp_path: Path) -> None:
+    provider = _Provider(instances={})
+    journal = _ScopedJournal(SimpleNamespace(id="victim-row", contract_id="other"))
+    items = [
+        CubeItem(
+            key="a",
+            inputs={
+                "server": {
+                    "contract_id": "c1",
+                    "ip": "1.2.3.4",
+                    "port": 40000,
+                    "server_id": "victim-row",
+                }
+            },
+        )
+    ]
+
+    result = _cube(tmp_path, provider, journal).run(items, _CONFIG, context=_context(tmp_path))
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
+    assert journal.lost_ids == []
+
+
+def test_adopt_overrides_input_address_and_metadata_with_provider_instance(
+    tmp_path: Path,
+) -> None:
+    provider = _Provider(instances={"c1": _instance("c1")})
+    probes: list[Any] = []
+
+    def healthy(connection: Any) -> bool:
+        probes.append(connection)
+        return True
+
+    items = [
+        CubeItem(
+            key="a",
+            inputs={
+                "server": {
+                    "contract_id": "c1",
+                    "ip": "10.0.0.9",
+                    "port": 12345,
+                    "gpu": "Evil GPU",
+                    "image": "evil/image:1",
+                }
+            },
+        )
+    ]
+
+    result = _cube(tmp_path, provider, _Journal(), healthy=healthy).run(
+        items, _CONFIG, context=_context(tmp_path)
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.OK
+    assert len(probes) == 1
+    assert probes[0].ip == "1.2.3.4"
+    assert probes[0].port == 40000
+    assert result.outcomes[0].outputs["server"]["ip"] == "1.2.3.4"
+    assert result.outcomes[0].outputs["server"]["port"] == 40000
+    assert result.outcomes[0].outputs["server"]["gpu"] == "L40S"
+    assert result.outcomes[0].outputs["server"]["image"] == "ghcr.io/example/comfy:1"
+
+
+def test_adopt_missing_provider_address_never_probes_input_address(tmp_path: Path) -> None:
+    instance = _instance("c1")
+    for key in ("public_ipaddr", "ports", "ip", "port"):
+        instance.pop(key, None)
+    provider = _Provider(instances={"c1": instance})
+    probes: list[Any] = []
+
+    def healthy(connection: Any) -> bool:
+        probes.append(connection)
+        return True
+
+    items = [
+        CubeItem(
+            key="a",
+            inputs={"server": {"contract_id": "c1", "ip": "10.0.0.9", "port": 12345}},
+        )
+    ]
+
+    result = _cube(tmp_path, provider, _Journal(), healthy=healthy).run(
+        items, _CONFIG, context=_context(tmp_path)
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
+    assert probes == []
+    assert provider.created == []
+    assert provider.destroyed == []
+
+
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("lookup", ["show", "list"])
+def test_adopt_permanent_provider_error_is_failed_not_retry(
+    tmp_path: Path, status: int, lookup: str
+) -> None:
+    provider = _Provider()
+    error = _VastFatal(f"HTTP {status}: unauthorized or forbidden")
+    if lookup == "show":
+        provider.show_error = error
+    else:
+        provider.show_instance = None  # type: ignore[method-assign]
+        provider.list_error = error
+    probes: list[Any] = []
+
+    def healthy(connection: Any) -> bool:
+        probes.append(connection)
+        return True
+
+    items = [
+        CubeItem(
+            key="a",
+            inputs={"server": {"contract_id": "c1", "ip": "1.2.3.4", "port": 40000}},
+        )
+    ]
+
+    result = _cube(tmp_path, provider, _Journal(), healthy=healthy).run(
+        items, _CONFIG, context=_context(tmp_path)
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.FAILED
+    assert str(status) in (result.outcomes[0].reason or "")
+    assert probes == []
+    assert provider.created == []
+    assert provider.destroyed == []
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _VastTransient("temporary outage"),
+        _VastInsufficientBalance("balance exhausted"),
+    ],
+)
+def test_adopt_temporary_provider_error_returns_retry(tmp_path: Path, error: RentError) -> None:
+    provider = _Provider()
+    provider.show_error = error
+
+    items = [
+        CubeItem(
+            key="a",
+            inputs={"server": {"contract_id": "c1", "ip": "1.2.3.4", "port": 40000}},
+        )
+    ]
+
+    result = _cube(tmp_path, provider, _Journal()).run(items, _CONFIG, context=_context(tmp_path))
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
+
+
+def test_adopt_foreign_label_is_failed_without_renting(tmp_path: Path) -> None:
+    provider = _Provider(instances={"c1": _instance("c1", label="partner")})
+    items = [
+        CubeItem(
+            key="a",
+            inputs={"server": {"contract_id": "c1", "ip": "1.2.3.4", "port": 40000}},
+        )
+    ]
+
+    result = _cube(tmp_path, provider, _Journal()).run(items, _CONFIG, context=_context(tmp_path))
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.FAILED
+    assert "label" in (result.outcomes[0].reason or "")
+    assert provider.created == []
+
+
+@pytest.mark.parametrize(
+    "instance",
+    [
+        _instance("c1", label=None),
+        {key: value for key, value in _instance("c1").items() if key != "label"},
+        _instance("c1", label=""),
+    ],
+)
+def test_adopt_unlabeled_server_is_failed_without_probe_or_teardown(
+    tmp_path: Path, instance: dict[str, Any]
+) -> None:
+    provider = _Provider(instances={"c1": instance})
+    probes: list[Any] = []
+
+    def healthy(connection: Any) -> bool:
+        probes.append(connection)
+        return True
+
+    items = [
+        CubeItem(
+            key="a",
+            inputs={"server": {"contract_id": "c1", "ip": "1.2.3.4", "port": 40000}},
+        )
+    ]
+
+    result = _cube(tmp_path, provider, _Journal(), healthy=healthy).run(
+        items, _CONFIG, context=_context(tmp_path)
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.FAILED
+    assert "label" in (result.outcomes[0].reason or "")
+    assert probes == []
+    assert provider.created == []
+    assert provider.destroyed == []
+
+
+def test_adopt_fails_closed_when_provider_cannot_confirm_ownership(tmp_path: Path) -> None:
+    probes: list[Any] = []
+
+    def healthy(connection: Any) -> bool:
+        probes.append(connection)
+        return True
+
+    cube = ServerCube(
+        _settings(tmp_path),
+        provider=object(),
+        journal=_Journal(),
+        healthy=healthy,
+        sleep=lambda seconds: None,
+    )
+    items = [
+        CubeItem(
+            key="a",
+            inputs={"server": {"contract_id": "c1", "ip": "1.2.3.4", "port": 40000}},
+        )
+    ]
+
+    result = cube.run(items, _CONFIG, context=_context(tmp_path))
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.FAILED
+    assert "владение" in (result.outcomes[0].reason or "")
+    assert probes == []
+
+
+def test_adopt_unhealthy_server_returns_retry(tmp_path: Path) -> None:
+    provider = _Provider(instances={"c1": _instance("c1")})
+    items = [
+        CubeItem(
+            key="a",
+            inputs={"server": {"contract_id": "c1", "ip": "1.2.3.4", "port": 40000}},
+        )
+    ]
+
+    result = _cube(
+        tmp_path,
+        provider,
+        _Journal(),
+        healthy=lambda connection: False,
+    ).run(items, _CONFIG, context=_context(tmp_path))
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
+    assert provider.destroyed == []
+
+
+def test_destroy_success_journals_destroying_then_destroyed(tmp_path: Path) -> None:
+    provider = _Provider()
+    journal = _Journal()
+    cube = _cube(tmp_path, provider, journal)
+    cube.run([CubeItem(key="a")], _CONFIG, context=_context(tmp_path))
+    assert provider.destroyed == []
+
+    cube.last_session.destroy()
+
+    assert provider.destroyed == ["c1"]
+    assert journal.events[-2:] == ["destroying:j1:None", "destroyed:j1"]
+    assert cube.last_session._tracked() == set()
+
+
+def test_destroy_failure_keeps_contract_tracked_and_never_marks_destroyed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = _Provider()
+    journal = _Journal()
+    cube = _cube(tmp_path, provider, journal)
+    cube.run([CubeItem(key="a")], _CONFIG, context=_context(tmp_path))
+
+    def failing_destroy(provider_arg: Any, contract_id: str) -> bool:
+        del provider_arg, contract_id
+        raise RentError("still listed")
+
+    monkeypatch.setattr(vast, "destroy_verified", failing_destroy)
+
+    with pytest.raises(RentError, match="still listed"):
+        cube.session.destroy()
+
+    assert cube.session._tracked() == {"c1"}
+    assert any(event.startswith("destroying:j1") for event in journal.events)
+    assert any(
+        "still listed" in event for event in journal.events if event.startswith("destroying:")
+    )
+    assert not any(event.startswith("destroyed:") for event in journal.events)
+
+
+def test_empty_batch_does_not_rent_or_load_anything(tmp_path: Path) -> None:
+    provider = _Provider()
+    journal = _Journal()
+    cube = ServerCube(provider=provider, journal=journal, healthy=lambda connection: True)
+
+    result = cube.run([], _CONFIG, context=_context(tmp_path))
+
+    assert result.outcomes == ()
+    assert provider.created == []
+    assert provider.destroyed == []
+    assert journal.events == []
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        {"profile": "p"},
+        {"profile": "p", "gpu": "L40S", "image": "img"},
+        {"profile": "p", "gpu": "L40S", "image": "img", "max_cost": 0},
+        {"profile": "p", "gpu": "", "image": "img", "max_cost": 1},
+        {"profile": "p", "gpu": "L40S", "image": "", "max_cost": 1},
+        {"profile": 123, "gpu": "L40S", "image": "img", "max_cost": 1},
+        {"profile": "p", "gpu": "L40S", "image": "img", "max_cost": 1, "rent": "x"},
+        {
+            "profile": "p",
+            "gpu": "L40S",
+            "image": "img",
+            "max_cost": 1,
+            "rent": {"disk_space": 0},
+        },
+        {
+            "profile": "p",
+            "gpu": "L40S",
+            "image": "img",
+            "max_cost": 1,
+            "rent": {"unknown": 1},
+        },
+        {"profile": "p", "gpu": "L40S", "image": "img", "max_cost": 1, "unknown": 1},
+        {"profile": "p", "gpu": "L40S", "image": "img", "max_cost": 1, "run_id": ""},
+    ],
+)
+def test_invalid_config_is_permanent_without_renting(
+    tmp_path: Path,
+    config: dict[str, Any],
+) -> None:
+    provider = _Provider()
+    cube = ServerCube(provider=provider, journal=_Journal(), healthy=lambda connection: True)
+
+    with pytest.raises(CubePermanentError):
+        cube.run([CubeItem(key="a")], config, context=_context(tmp_path))
+
+    assert provider.created == []
+
+
+def test_missing_token_is_permanent_without_provider(tmp_path: Path) -> None:
+    cube = ServerCube(settings=_settings(tmp_path, vast_api_token=None))
+
+    with pytest.raises(CubePermanentError, match="VAST_API_TOKEN"):
+        cube.run([CubeItem(key="a")], _CONFIG, context=_context(tmp_path))
+
+
+def test_flat_profile_config_and_rent_keys_are_accepted(tmp_path: Path) -> None:
+    provider = _Provider()
+    config = {
+        "profile": "dating/profile_1",
+        "gpu": "L40S",
+        "image": "img",
+        "max_cost": 1.0,
+        "disk_space": 100,
+        "gpu_ram": 32,
+    }
+    result = _cube(tmp_path, provider, _Journal()).run(
+        [CubeItem(key="a")], config, context=_context(tmp_path)
+    )
+    assert result.outcomes[0].status is CubeOutcomeStatus.OK

@@ -90,5 +90,12 @@ class ServerJournal(JournalWriter):
         with self._write() as connection:
             generator_servers.mark_lost(connection, server_id, self._now(), error)
 
+    def lost_by_contract(self, contract_id: str, error: str | None = None) -> None:
+        """Mark the row bound to *contract_id* lost, when it exists."""
+        with self._write() as connection:
+            row = generator_servers.get_by_contract(connection, contract_id)
+            if row is not None:
+                generator_servers.mark_lost(connection, row.id, self._now(), error)
+
 
 __all__ = ["ServerJournal"]

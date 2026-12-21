@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from loguru import logger
 
@@ -307,10 +308,114 @@ def tick(
     )
 
 
+_PERMANENT_RENT_MARKERS = (
+    "unauthorized",
+    "forbidden",
+    "permission denied",
+    "invalid api key",
+    "invalid token",
+    "неверный токен",
+    "нет доступа",
+    "http 401",
+    "http 403",
+)
+
+
+def build_comfy_client(connection: Any) -> Any:
+    """Build the production ComfyUI client of *connection*."""
+    from content_factory.services.generator.comfy_client import ComfyClient
+
+    return ComfyClient(connection)
+
+
+def make_output_file(filename: str, subfolder: str, folder_type: str) -> Any:
+    """Build the ComfyUI output reference of the generator capsule."""
+    from content_factory.services.generator.comfy_client import _OutputFile
+
+    return _OutputFile(filename=filename, subfolder=subfolder, folder_type=folder_type)
+
+
+def open_server_journal(data_dir: Path) -> Any:
+    """Build the production server journal under *data_dir*."""
+    from content_factory.services.generator.session_factory import server_journal
+
+    return server_journal(data_dir)
+
+
+def build_vast_provider(token: str) -> Any:
+    """Build the production Vast.ai provider for *token*."""
+    from content_factory.services.generator.vast_cli import VastProvider
+
+    return VastProvider(token)
+
+
+def build_vast_session(
+    profile: Any,
+    settings: Any,
+    *,
+    provider: Any,
+    journal: Any,
+    run_id: str | None,
+    sleep: Any,
+    clock: Any,
+    healthy: Any,
+) -> Any:
+    """Build the production rental session with injected ports."""
+    from content_factory.services.generator.vast import VastSession
+
+    return VastSession(
+        profile,
+        settings,
+        provider=provider,
+        journal=journal,
+        run_id=run_id,
+        sleep=sleep,
+        clock=clock,
+        healthy=healthy,
+    )
+
+
+def check_vast_health(connection: Any) -> bool:
+    """Check the default Vast.ai ComfyUI health endpoint."""
+    from content_factory.services.generator.vast import _healthy
+
+    return bool(_healthy(connection))
+
+
+def parse_vast_connection(contract_id: str, instance: Any) -> Any:
+    """Build a server connection from one Vast.ai instance payload."""
+    from content_factory.services.generator.vast import connection_from_instance
+
+    return connection_from_instance(contract_id, instance)
+
+
+def is_permanent_vast_rent_error(error: Exception) -> bool:
+    """Return whether *error* is an unrecoverable Vast.ai rental refusal."""
+    from content_factory.services.generator.vast_cli import (
+        _VastFatal,
+        _VastInsufficientBalance,
+    )
+
+    if isinstance(error, _VastInsufficientBalance):
+        return False
+    if isinstance(error, _VastFatal):
+        return True
+    message = str(error).lower()
+    return any(marker in message for marker in _PERMANENT_RENT_MARKERS)
+
+
 __all__ = [
     "PlannedItem",
     "ScriptProducer",
+    "build_comfy_client",
+    "build_vast_provider",
+    "build_vast_session",
+    "check_vast_health",
     "generate_batch",
+    "is_permanent_vast_rent_error",
+    "make_output_file",
+    "open_server_journal",
+    "parse_vast_connection",
     "planned_item",
     "read_profile_cursor",
     "resume_unfinished",
