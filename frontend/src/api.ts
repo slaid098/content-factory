@@ -141,9 +141,7 @@ export interface ProductionItem {
   itemKey: string;
   stepId: string;
   status: string;
-  inputs: Record<string, unknown>;
   outputs: Record<string, unknown>;
-  state: Record<string, unknown>;
   reason: string | null;
   error: string | null;
   createdAt: string;
@@ -163,7 +161,6 @@ export interface ProductionJournalEntry {
   stepId: string;
   event: string;
   reason: string | null;
-  data: Record<string, unknown>;
   createdAt: string;
 }
 
@@ -695,9 +692,7 @@ function parseProductionItem(body: JsonObject): ProductionItem {
     itemKey: textValue(body.item_key),
     stepId: textValue(body.step_id),
     status: textValue(body.status),
-    inputs: objectOf(body.inputs),
     outputs: objectOf(body.outputs),
-    state: objectOf(body.state),
     reason: textValue(body.reason) || null,
     error: textValue(body.error) || null,
     createdAt: textValue(body.created_at),
@@ -714,7 +709,6 @@ function parseJournalEntry(body: JsonObject): ProductionJournalEntry {
     stepId: textValue(body.step_id),
     event: textValue(body.event),
     reason: textValue(body.reason) || null,
-    data: objectOf(body.data),
     createdAt: textValue(body.created_at),
   };
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from pathlib import Path
@@ -715,6 +716,85 @@ def test_items_return_newest_rows_with_statuses_reasons_outputs_and_limit(
     assert limited.status_code == 200
     assert [item["item_key"] for item in limited.json()["items"]] == ["second"]
     assert _queue_counts(data_dir) == before
+
+
+def test_items_and_journal_strip_prompt_and_media_outputs(data_dir: Path) -> None:
+    add_recipe_profile(data_dir)
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        assert item_queue.enqueue(
+            connection,
+            profile_id="dating/profile_1",
+            variant_id="main",
+            item_key="secret",
+            step_id="llm_step",
+            inputs={"prompt": "ВХОДНОЙ ПРОМПТ"},
+            now=_T0,
+        )
+        connection.commit()
+        assert item_queue.claim(
+            connection,
+            profile_id="dating/profile_1",
+            owner="worker-1",
+            now=_T0 + timedelta(seconds=1),
+            limit=1,
+        )
+        connection.commit()
+        assert item_queue.mark_ok(
+            connection,
+            profile_id="dating/profile_1",
+            variant_id="main",
+            item_key="secret",
+            step_id="llm_step",
+            owner="worker-1",
+            now=_T0 + timedelta(seconds=2),
+            outputs={
+                "prompt": "СГЕНЕРИРОВАННЫЙ ПРОМПТ",
+                "text": "ТЕКСТ ОТВЕТА МОДЕЛИ",
+                "media": "/tmp/image.png",
+                "base64": "AAAA",
+                "model": "judge-model",
+                "score": 0.9,
+                "clip": {
+                    "path": "001.mp4",
+                    "meta": {"tags": ["готово"], "prompt": "ВЛОЖЕННЫЙ ПРОМПТ"},
+                },
+                "nested": {"prompt": "ЕЩЁ ПРОМПТ", "count": 2},
+            },
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    client = _client()
+
+    items = client.get(_queue_url("dating", "profile_1", "items"), headers=_headers())
+    journal = client.get(_queue_url("dating", "profile_1", "journal"), headers=_headers())
+
+    assert items.status_code == 200
+    item = items.json()["items"][0]
+    assert "inputs" not in item
+    assert "state" not in item
+    assert item["outputs"] == {
+        "model": "judge-model",
+        "score": 0.9,
+        "clip": {"path": "001.mp4", "meta": {"tags": ["готово"]}},
+        "nested": {"count": 2},
+    }
+    assert journal.status_code == 200
+    entries = journal.json()["entries"]
+    assert entries
+    assert all("data" not in entry for entry in entries)
+    dumped = json.dumps({"items": items.json(), "journal": journal.json()}, ensure_ascii=False)
+    for secret in (
+        "ВХОДНОЙ ПРОМПТ",
+        "СГЕНЕРИРОВАННЫЙ ПРОМПТ",
+        "ТЕКСТ ОТВЕТА МОДЕЛИ",
+        "/tmp/image.png",
+        "AAAA",
+        "ВЛОЖЕННЫЙ ПРОМПТ",
+        "ЕЩЁ ПРОМПТ",
+    ):
+        assert secret not in dumped
 
 
 def test_journal_returns_newest_events_with_limit_and_unicode_reasons(data_dir: Path) -> None:

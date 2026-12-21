@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -21,19 +22,42 @@ from content_factory.services.profiles.prompt_store import load_profile_checks
 from content_factory.services.profiles.registry import _read_yaml
 from content_factory.utils.profile_checks import read_profile_checks
 
-_PROMPT_PARAM_KEYS = frozenset(
-    {"prompt", "prompts", "rubric", "questions", "criteria_prompts", "prompt_template"}
-)
 _CONTRACT_CHECK_ALIASES = {"mp4": "check_video", "image": "check_image"}
+_SAFE_CHECK_PARAM_NUMBERS = frozenset(
+    {
+        "width",
+        "height",
+        "frames",
+        "attempts",
+        "timeout_seconds",
+        "timeout",
+        "expected_seconds",
+        "pass_score",
+    }
+)
+_SAFE_CHECK_PARAM_BOOLS = frozenset({"expect_audio", "audio"})
 
 
 def _safe_check_params(params: Mapping[str, object]) -> dict[str, Any]:
-    """Drop prompt-like keys and keep only secret-free parameters for display."""
-    return {
-        str(key): value
-        for key, value in params.items()
-        if str(key).strip().lower() not in _PROMPT_PARAM_KEYS
-    }
+    """Keep only typed, non-text check parameters safe for display.
+
+    Free-form strings and nested mappings may hold prompt bodies or rules,
+    so only allowlisted scalar parameters with validated types are exposed.
+    """
+    safe: dict[str, Any] = {}
+    for key, value in params.items():
+        name = str(key).strip()
+        if name in _SAFE_CHECK_PARAM_BOOLS and isinstance(value, bool):
+            safe[name] = value
+            continue
+        if (
+            name in _SAFE_CHECK_PARAM_NUMBERS
+            and not isinstance(value, bool)
+            and isinstance(value, int | float)
+            and math.isfinite(float(value))
+        ):
+            safe[name] = value
+    return safe
 
 
 def _recipe_check_rules(check: ProfileCheck) -> tuple[str, ...]:

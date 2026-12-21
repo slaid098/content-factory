@@ -92,7 +92,7 @@ async function statusError(response: Response): Promise<ApiError> {
   }
   if (response.status === 503) {
     const detail = await errorDetail(response);
-    return new ApiError(detail || MESSAGES.disabled, 503, detail);
+    return new ApiError(MESSAGES.disabled, 503, detail);
   }
   const detail = await errorDetail(response);
   if (response.status === 404) {

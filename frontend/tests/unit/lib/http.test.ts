@@ -56,7 +56,7 @@ describe("http helpers", () => {
     await expect(requestJson("/api")).rejects.toMatchObject({
       status: 503,
       detail: "step run unavailable",
-      message: "step run unavailable",
+      message: MESSAGES.disabled,
     });
 
     vi.stubGlobal(

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from content_factory.constants import DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect_readonly
@@ -21,6 +23,86 @@ from content_factory.services.profiles import get_profile
 if TYPE_CHECKING:
     from content_factory.db.item_store import JournalEntry, ProductionItem
 
+_DROP = object()
+_DENIED_OUTPUT_TOKENS = frozenset(
+    {
+        "prompt",
+        "prompts",
+        "text",
+        "content",
+        "contents",
+        "media",
+        "image",
+        "images",
+        "video",
+        "videos",
+        "audio",
+        "base64",
+        "blob",
+        "binary",
+        "data",
+        "raw",
+        "response",
+        "answer",
+        "completion",
+        "message",
+        "rules",
+        "instruction",
+        "instructions",
+        "template",
+        "rubric",
+        "question",
+        "questions",
+        "criteria",
+        "document",
+        "body",
+    }
+)
+_SAFE_OUTPUT_STRING_KEYS = frozenset(
+    {"path", "kind", "model", "name", "id", "key", "file", "filename", "codec", "format"}
+)
+_SAFE_OUTPUT_LIST_KEYS = frozenset({"tags", "labels", "names"})
+
+
+def _is_safe_output_key(key: str) -> bool:
+    """Return whether an output key cannot carry prompt or media content."""
+    normalized = re.sub(r"[^a-z0-9]+", "_", key.strip().lower()).strip("_")
+    if not normalized:
+        return False
+    return set(normalized.split("_")).isdisjoint(_DENIED_OUTPUT_TOKENS)
+
+
+def _safe_output_value(key: str, value: Any) -> Any:
+    """Project one nested output value, dropping content-bearing strings."""
+    if isinstance(value, Mapping):
+        projected: dict[str, Any] = {}
+        for raw_key, item in value.items():
+            name = str(raw_key)
+            if not _is_safe_output_key(name):
+                continue
+            safe = _safe_output_value(name, item)
+            if safe is not _DROP:
+                projected[name] = safe
+        return projected
+    if isinstance(value, list | tuple):
+        items: list[Any] = []
+        for item in value:
+            safe = _safe_output_value(key, item)
+            if safe is not _DROP:
+                items.append(safe)
+        return items
+    if isinstance(value, str):
+        return value if key in _SAFE_OUTPUT_STRING_KEYS or key in _SAFE_OUTPUT_LIST_KEYS else _DROP
+    if value is None or isinstance(value, bool | int | float):
+        return value
+    return _DROP
+
+
+def _safe_outputs(outputs: Mapping[str, Any]) -> dict[str, Any]:
+    """Return outputs without prompt bodies, media content or input echoes."""
+    projected = _safe_output_value("", outputs)
+    return projected if isinstance(projected, dict) else {}
+
 
 def _item_view(row: ProductionItem) -> ProductionItemView:
     """Project one queue row into its read-only API view."""
@@ -30,9 +112,7 @@ def _item_view(row: ProductionItem) -> ProductionItemView:
         item_key=row.item_key,
         step_id=row.step_id,
         status=row.status,
-        inputs=dict(row.inputs),
-        outputs=dict(row.outputs),
-        state=dict(row.state),
+        outputs=_safe_outputs(row.outputs),
         reason=row.reason,
         error=row.error,
         created_at=row.created_at,
@@ -50,7 +130,6 @@ def _journal_view(row: JournalEntry) -> ProductionJournalEntryView:
         step_id=row.step_id,
         event=row.event,
         reason=row.reason,
-        data=dict(row.data),
         created_at=row.created_at,
     )
 

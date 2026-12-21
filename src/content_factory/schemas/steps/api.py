@@ -78,9 +78,7 @@ class ProductionItemView(BaseModel):
     item_key: str
     step_id: str
     status: str
-    inputs: dict[str, Any] = Field(default_factory=dict)
     outputs: dict[str, Any] = Field(default_factory=dict)
-    state: dict[str, Any] = Field(default_factory=dict)
     reason: str | None = None
     error: str | None = None
     created_at: str
@@ -108,7 +106,6 @@ class ProductionJournalEntryView(BaseModel):
     step_id: str
     event: str
     reason: str | None = None
-    data: dict[str, Any] = Field(default_factory=dict)
     created_at: str
 
 

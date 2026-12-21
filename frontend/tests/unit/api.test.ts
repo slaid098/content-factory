@@ -406,9 +406,7 @@ describe("API client normalization", () => {
             item_key: "second",
             step_id: "llm_step",
             status: "rejected",
-            inputs: { source: "second" },
             outputs: { nested: { tags: ["готово"] } },
-            state: { attempt: 2 },
             reason: "Плохой кадр",
             error: null,
             created_at: "2026-12-15T19:30:05Z",
@@ -428,7 +426,6 @@ describe("API client normalization", () => {
             step_id: "llm_step",
             event: "rejected",
             reason: "Плохой кадр",
-            data: { score: 0.2 },
             created_at: "2026-12-15T19:32:00Z",
           },
         ],
@@ -455,9 +452,7 @@ describe("API client normalization", () => {
           itemKey: "second",
           stepId: "llm_step",
           status: "rejected",
-          inputs: { source: "second" },
           outputs: { nested: { tags: ["готово"] } },
-          state: { attempt: 2 },
           reason: "Плохой кадр",
           error: null,
           createdAt: "2026-12-15T19:30:05Z",
@@ -473,7 +468,6 @@ describe("API client normalization", () => {
       stepId: "llm_step",
       event: "rejected",
       reason: "Плохой кадр",
-      data: { score: 0.2 },
     });
 
     const started = await runProfileStep("dating/profile_1", "llm_step");

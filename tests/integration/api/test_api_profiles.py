@@ -1283,7 +1283,15 @@ def test_get_detail_exposes_read_only_recipe_variants_and_checks(data_dir: Path)
                 "prompt": "СЕКРЕТНЫЙ ПРОМПТ НЕ ДОЛЖЕН УТЕЧЬ",
                 "rubric": "СЕКРЕТНАЯ РУБРИКА",
                 "questions": {"hook": "ТЕКСТ ВОПРОСА"},
-                "params": {"attempts": 2, "prompt": "ПАРАМ ПРОМПТ"},
+                "params": {
+                    "attempts": 2,
+                    "prompt": "ПАРАМ ПРОМПТ",
+                    "system_prompt": "СИСТЕМНЫЙ ПРОМПТ",
+                    "rules": "СЕКРЕТНЫЕ ПРАВИЛА",
+                    "template": "ШАБЛОН ПРОМПТА",
+                    "nested": {"prompt": "ВЛОЖЕННЫЙ ПРОМПТ"},
+                    "free_text": "СВОБОДНЫЙ ТЕКСТ",
+                },
             },
         ],
     )
@@ -1335,6 +1343,11 @@ def test_get_detail_exposes_read_only_recipe_variants_and_checks(data_dir: Path)
     assert "СЕКРЕТНАЯ РУБРИКА" not in dumped
     assert "ТЕКСТ ВОПРОСА" not in dumped
     assert "ПАРАМ ПРОМПТ" not in dumped
+    assert "СИСТЕМНЫЙ ПРОМПТ" not in dumped
+    assert "СЕКРЕТНЫЕ ПРАВИЛА" not in dumped
+    assert "ШАБЛОН ПРОМПТА" not in dumped
+    assert "ВЛОЖЕННЫЙ ПРОМПТ" not in dumped
+    assert "СВОБОДНЫЙ ТЕКСТ" not in dumped
     assert str(data_dir) not in response.text
     assert _TOKEN not in response.text
 
