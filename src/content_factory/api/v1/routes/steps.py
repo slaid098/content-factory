@@ -432,7 +432,7 @@ def post_step_run(
         ).error("Ручной запуск шага недоступен")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(ex) or "step run unavailable",
+            detail="step run unavailable",
         ) from ex
     except ProfileError as ex:
         raise _missing_profile(ex, profile_id) from ex

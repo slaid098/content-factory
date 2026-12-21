@@ -78,7 +78,7 @@ def run_step(
             error=ex,
             error_type=type(ex).__name__,
         ).error("Не удалось запустить ручной тик шага {} профиля {}", binding.id, profile.id)
-        raise StepRunError(str(ex)) from ex
+        raise StepRunError("step run unavailable") from ex
     return StepRunResponse(
         profile_id=profile.public_id,
         step=binding.id,

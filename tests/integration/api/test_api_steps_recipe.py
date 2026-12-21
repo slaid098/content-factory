@@ -256,14 +256,14 @@ def test_run_starter_failure_returns_503_json(
     add_recipe_profile(data_dir)
 
     def failing(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError("prefect unavailable")
+        raise RuntimeError("http://prefect.internal/api?token=secret")
 
     monkeypatch.setattr(steps_routes, "start_tick_deployment", failing)
 
     response = _post(_client(), f"{_PREFIX}/dating/profile_1/llm_step/run")
 
     assert response.status_code == 503
-    assert response.json() == {"detail": "prefect unavailable"}
+    assert response.json() == {"detail": "step run unavailable"}
 
 
 @pytest.mark.parametrize(
