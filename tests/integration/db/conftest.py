@@ -43,6 +43,8 @@ ALL_TABLES = (
     "generator_items",
     "generator_texts",
     "generator_prompts",
+    "production_item_journal",
+    "production_items",
     "supplier_sessions",
     "supplier_queries",
     "supplier_cycle_queries",

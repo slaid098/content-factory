@@ -434,6 +434,21 @@ check_id = "dead_module"
 path = "src/content_factory/db/migrations/0033_profile_multi_channel.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
 
+# Миграция 0034 подключается по строке из MIGRATION_MODULES, как остальные
+# миграции: прямой импорт модуля не требуется.
+[[tool.audit.ignore]]
+check_id = "dead_module"
+path = "src/content_factory/db/migrations/0034_production_items.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
+# runner.py — сервисный адаптер между очередью production_items и контрактом
+# кубиков: он вызывает db.production_items в транзакциях шага. ORM-моделей и
+# обхода слоя здесь нет; путь services/cubes/runner.py закреплён issue #342.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/cubes/runner.py"
+reason = "адаптер очереди шага: db.production_items через db-порт, ORM-моделей нет (#342)"
+
 # Producer теневого прогона — адаптер внешнего движка, как и UniqProducer:
 # источники и публикация идут через db-порт (connection/sources), ORM-моделей
 # в капсуле нет. Вынести доступ в отдельный repository ради проверки значило
