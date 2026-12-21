@@ -8,6 +8,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from content_factory.schemas.steps.settings import StepMode, StepName, is_safe_step_id
 
+ITEMS_DEFAULT_LIMIT = 50
+ITEMS_MAX_LIMIT = 200
+JOURNAL_DEFAULT_LIMIT = 100
+JOURNAL_MAX_LIMIT = 500
+
 
 class StepView(BaseModel):
     """One profile and step with its effective settings and guard state."""
@@ -117,6 +122,10 @@ class ProductionJournalResponse(BaseModel):
 
 
 __all__ = [
+    "ITEMS_DEFAULT_LIMIT",
+    "ITEMS_MAX_LIMIT",
+    "JOURNAL_DEFAULT_LIMIT",
+    "JOURNAL_MAX_LIMIT",
     "ProductionItemView",
     "ProductionItemsResponse",
     "ProductionJournalEntryView",

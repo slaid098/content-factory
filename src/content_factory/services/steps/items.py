@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from content_factory.constants import DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect_readonly
 from content_factory.db.item_queries import list_items, list_journal
-from content_factory.db.item_store import JournalEntry, ProductionItem
 from content_factory.schemas.steps.api import (
+    ITEMS_DEFAULT_LIMIT,
+    JOURNAL_DEFAULT_LIMIT,
     ProductionItemsResponse,
     ProductionItemView,
     ProductionJournalEntryView,
@@ -16,10 +18,8 @@ from content_factory.schemas.steps.api import (
 )
 from content_factory.services.profiles import get_profile
 
-ITEMS_DEFAULT_LIMIT = 50
-ITEMS_MAX_LIMIT = 200
-JOURNAL_DEFAULT_LIMIT = 100
-JOURNAL_MAX_LIMIT = 500
+if TYPE_CHECKING:
+    from content_factory.db.item_store import JournalEntry, ProductionItem
 
 
 def _item_view(row: ProductionItem) -> ProductionItemView:
@@ -122,10 +122,6 @@ def list_profile_journal(
 
 
 __all__ = [
-    "ITEMS_DEFAULT_LIMIT",
-    "ITEMS_MAX_LIMIT",
-    "JOURNAL_DEFAULT_LIMIT",
-    "JOURNAL_MAX_LIMIT",
     "list_profile_items",
     "list_profile_journal",
 ]

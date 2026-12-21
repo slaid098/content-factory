@@ -27,6 +27,10 @@ from content_factory.exceptions.generator import ProfileError
 from content_factory.flows.step_run.flow import start_tick_deployment
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.steps.api import (
+    ITEMS_DEFAULT_LIMIT,
+    ITEMS_MAX_LIMIT,
+    JOURNAL_DEFAULT_LIMIT,
+    JOURNAL_MAX_LIMIT,
     ProductionItemsResponse,
     ProductionJournalResponse,
     StepModeRequest,
@@ -36,20 +40,14 @@ from content_factory.schemas.steps.api import (
 )
 from content_factory.schemas.steps.settings import require_step_id
 from content_factory.services.steps import (
+    list_profile_items,
+    list_profile_journal,
     list_step_views,
     reset_profile,
     reset_step,
     run_step,
     update_profile_mode,
     update_step_mode,
-)
-from content_factory.services.steps.items import (
-    ITEMS_DEFAULT_LIMIT,
-    ITEMS_MAX_LIMIT,
-    JOURNAL_DEFAULT_LIMIT,
-    JOURNAL_MAX_LIMIT,
-    list_profile_items,
-    list_profile_journal,
 )
 from content_factory.utils.storage import log_storage_failure
 
