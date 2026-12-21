@@ -468,6 +468,37 @@ def test_default_extractor_maps_ffprobe_errors(
     assert source.status is CubeOutcomeStatus.REJECTED
 
 
+def test_default_extractor_restricts_protocols_and_format(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"x")
+    calls: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        calls.append(command)
+        if command[0] == "ffprobe":
+            payload = json.dumps({"format": {"duration": "5.0"}})
+            return subprocess.CompletedProcess(command, 0, stdout=payload, stderr="")
+        return subprocess.CompletedProcess(command, 0, stdout=b"png", stderr=b"")
+
+    monkeypatch.setattr(clef_module.subprocess, "run", fake_run)
+    extractor = clef_module._FfmpegExtractor()
+    assert extractor.probe(video, timeout=30.0) == 5.0
+    assert extractor.frame_png(video, 1.0, timeout=30.0) == b"png"
+    assert len(calls) == 2
+    probe_command, frame_command = calls
+    for command in (probe_command, frame_command):
+        input_index = command.index("-i") if command[0] == "ffmpeg" else command.index(str(video))
+        assert command[command.index("-protocol_whitelist") + 1] == "file"
+        assert command.index("-protocol_whitelist") < input_index
+        assert command[command.index("-f") + 1] == "mp4"
+        assert command.index("-f") < input_index
+        assert command[-1] == str(video) or command[input_index + 1] == str(video)
+    assert frame_command[1] == "-nostdin"
+    assert frame_command.index("-nostdin") < frame_command.index("-i")
+
+
 def test_http_payload_and_response_parsing(tmp_path: Path) -> None:
     png = _image(tmp_path / "image.png")
     seen: dict[str, Any] = {}
