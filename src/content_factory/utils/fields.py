@@ -24,4 +24,11 @@ def positive_int(value: object) -> int | None:
     return number if number is not None and number > 0 else None
 
 
-__all__ = ["optional_int", "optional_text", "positive_int"]
+def require_text(value: object, label: str) -> str:
+    """Return *value* when it is a non-blank string, else raise ``ValueError``."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} должен быть непустой строкой")
+    return value
+
+
+__all__ = ["optional_int", "optional_text", "positive_int", "require_text"]
