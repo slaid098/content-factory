@@ -310,3 +310,18 @@ deployments:
         timezone: UTC
         active: true
     concurrency_limit: 1
+
+  - name: generate_tick
+    description: "Тик GPU-шагов рецептов: server, comfy, download кубики work_type generate"
+    entrypoint: src/content_factory/flows/generate_tick/flow.py:generate_tick
+    work_pool:
+      name: content-factory
+    # GPU-шаг дорогой и по умолчанию manual; тик один за раз и идёт под
+    # общим GENERATOR_LOCK. Ручной запуск с фильтрами profile и step
+    # работает и в manual, не меняя guard.
+    schedules:
+      - slug: every-10-minutes
+        cron: "*/10 * * * *"
+        timezone: UTC
+        active: true
+    concurrency_limit: 1

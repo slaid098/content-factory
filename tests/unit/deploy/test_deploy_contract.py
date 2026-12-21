@@ -519,6 +519,7 @@ def test_prefect_declares_all_deployments() -> None:
         "content-factory-incidents-prune",
         "llm_tick",
         "local_tick",
+        "generate_tick",
     ]
 
 
@@ -668,3 +669,24 @@ def test_prefect_incidents_prune_deployment_contract() -> None:
 
     module = importlib.import_module("content_factory.flows.incidents.flow")
     assert callable(module.content_factory_incidents_prune)
+
+
+def test_prefect_generate_tick_deployment_contract() -> None:
+    deployment = _deployment("generate_tick")
+
+    assert deployment["entrypoint"] == (
+        "src/content_factory/flows/generate_tick/flow.py:generate_tick"
+    )
+    assert deployment["work_pool"]["name"] == "content-factory"
+    assert deployment["concurrency_limit"] == 1
+    assert deployment["schedules"] == [
+        {
+            "slug": "every-10-minutes",
+            "cron": "*/10 * * * *",
+            "timezone": "UTC",
+            "active": True,
+        }
+    ]
+
+    module = importlib.import_module("content_factory.flows.generate_tick.flow")
+    assert callable(module.generate_tick)

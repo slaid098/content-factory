@@ -233,7 +233,7 @@ def _prepare_items(
             if applied:
                 failed += 1
             continue
-        cube_items.append(CubeItem(key=row.item_key, inputs=inputs))
+        cube_items.append(CubeItem(key=row.item_key, inputs=inputs, state=row.state))
         by_key[row.item_key] = row
     return cube_items, by_key, failed
 
@@ -462,6 +462,66 @@ def run_step_pass(
     )
     if not claimed:
         return StepPassReport(released=released)
+    bound = _bind_state(context, connection, claimed, owner=lease_owner, now=now)
+    try:
+        return _run_claimed(
+            connection,
+            claimed=claimed,
+            spec=spec,
+            index=index,
+            step=step,
+            next_step=next_step,
+            cube=cube,
+            config=config,
+            context=context,
+            lease_owner=lease_owner,
+            now=now,
+            released=released,
+        )
+    finally:
+        if bound:
+            _release_state(context)
+
+
+def _bind_state(
+    context: CubeContext,
+    connection: Connection,
+    claimed: Sequence[queue.ProductionItem],
+    *,
+    owner: str,
+    now: datetime,
+) -> bool:
+    """Bind the durable item-state port to the claimed rows of this pass."""
+    bind = getattr(context.state, "bind", None)
+    if not callable(bind):
+        return False
+    bind(connection, claimed, owner=owner, now=now)
+    return True
+
+
+def _release_state(context: CubeContext) -> None:
+    """Release the durable item-state port after the cube batch finishes."""
+    release = getattr(context.state, "release", None)
+    if callable(release):
+        release()
+
+
+def _run_claimed(
+    connection: Connection,
+    *,
+    claimed: Sequence[queue.ProductionItem],
+    spec: _VariantSpec,
+    index: int,
+    step: RecipeStep,
+    next_step: RecipeStep | None,
+    cube: Cube,
+    config: Mapping[str, Any],
+    context: CubeContext,
+    lease_owner: str,
+    now: datetime,
+    released: int,
+) -> StepPassReport:
+    """Prepare and execute one claimed batch, returning its counters."""
     cube_items, by_key, failed = _prepare_items(
         connection,
         claimed=claimed,
@@ -519,6 +579,14 @@ def _apply_ok(
                 final=True,
             ),
         )
+    current = queue.get_item(
+        connection,
+        profile_id=row.profile_id,
+        variant_id=row.variant_id,
+        item_key=row.item_key,
+        step_id=row.step_id,
+    )
+    carried_state = row.state if current is None else current.state
     return _transition(
         connection,
         lambda: queue.advance(
@@ -532,7 +600,7 @@ def _apply_ok(
             outputs=outputs,
             next_step_id=next_step.id,
             next_inputs=row.inputs,
-            next_state=row.state,
+            next_state=carried_state,
         ),
     )
 

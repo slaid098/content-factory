@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
+import json
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -28,10 +30,20 @@ from content_factory.services.cubes._shared import (
     is_finite_number,
     is_permanent_comfy_error,
     parse_artifact,
+    parse_server_ref,
     resolve_client,
 )
+from content_factory.services.cubes.adoption import adopt_server
 from content_factory.services.cubes.cube_support import _outcome
 from content_factory.services.cubes.generator_ports import default_comfy_client
+from content_factory.services.cubes.state import (
+    block_rent,
+    checkpoint,
+    clear_server_state,
+    load_state,
+    mark_server_lost,
+    server_gone,
+)
 from content_factory.services.cubes.validation import validate_unique_items
 
 _ATTEMPTS = 3
@@ -216,6 +228,8 @@ class ComfyCube:
         self,
         settings: GeneratorSettings | None = None,
         *,
+        provider: Any = None,
+        journal: Any = None,
         client_factory: Callable[[ServerConnection], Any] | None = None,
         transport: Any = None,
         client: Any = None,
@@ -230,6 +244,8 @@ class ComfyCube:
     ) -> None:
         """Store optional ComfyUI ports and timing settings for tests."""
         self._settings = settings
+        self._provider = provider
+        self._journal = journal
         self._client_factory = client_factory
         self._transport = transport
         self._client = client
@@ -270,7 +286,6 @@ class ComfyCube:
         context: CubeContext,
     ) -> CubeResult:
         """Validate config/server inputs and run every item through all stages."""
-        del context
         validate_unique_items(items)
         if not isinstance(config, Mapping):
             raise CubePermanentError("config кубика comfy должен быть словарём")
@@ -286,11 +301,42 @@ class ComfyCube:
                     for item, _ref, error in plans
                 )
             )
+        if context.servers is not None:
+            adopted = adopt_server(
+                context,
+                chosen,
+                provider=self._provider,
+                journal=self._journal,
+                health=self._probe_ref_health,
+                settings=self._settings,
+            )
+            if not adopted.ok:
+                if adopted.status == "lost":
+                    self._drop_lost_state(context, plans, adopted.reason)
+                status = (
+                    CubeOutcomeStatus.FAILED
+                    if adopted.status == "failed"
+                    else CubeOutcomeStatus.RETRY
+                )
+                reason = adopted.reason or "сервер недоступен"
+                return CubeResult(
+                    outcomes=tuple(
+                        _outcome(
+                            item,
+                            CubeOutcomeStatus.FAILED if error is not None else status,
+                            reason=error if error is not None else reason,
+                        )
+                        for item, _ref, error in plans
+                    )
+                )
+            if adopted.link is not None:
+                with contextlib.suppress(_ArtifactError):
+                    chosen = parse_server_ref(adopted.link) or chosen
         try:
             connection = chosen.connection()
         except _ArtifactError as ex:
             raise CubePermanentError(str(ex)) from ex
-        return self._execute(plans, stages, connection, options)
+        return self._execute(plans, stages, connection, options, context)
 
     def _plan_inputs(
         self,
@@ -301,7 +347,7 @@ class ComfyCube:
         contracts: set[str] = set()
         for item in items:
             try:
-                ref = extract_server_ref(item.inputs)
+                ref = self._server_ref(item)
             except _ArtifactError as ex:
                 plans.append((item, None, str(ex)))
                 continue
@@ -320,12 +366,78 @@ class ComfyCube:
             raise CubePermanentError(f"в батче смешаны разные server.contract_id: {listed}")
         return plans, next((ref for _item, ref, _err in plans if ref is not None), None)
 
+    def _server_ref(self, item: CubeItem) -> _ServerRef | None:
+        """Read the server link from item inputs first, then durable state."""
+        raw_state = getattr(item, "state", None)
+        merged_inputs: dict[str, Any] = dict(item.inputs)
+        if isinstance(raw_state, Mapping) and raw_state:
+            merged_inputs.setdefault("state", raw_state)
+        return extract_server_ref(merged_inputs)
+
+    def _probe_ref_health(self, ref: _ServerRef) -> bool:
+        """Check ``/system_stats`` of a persisted server link once."""
+        try:
+            connection = ref.connection()
+        except _ArtifactError:
+            return False
+        client: Any = None
+        owned = False
+        try:
+            client, owned = resolve_client(
+                self._transport,
+                self._client,
+                self._client_factory,
+                connection,
+                marker="system_stats",
+                default_factory=default_comfy_client,
+            )
+            stats = getattr(client, "system_stats", None)
+            if not callable(stats):
+                return True
+            result = stats()
+        except Exception:  # noqa: BLE001 — any health error fails the probe
+            return False
+        finally:
+            if owned and client is not None:
+                close = getattr(client, "close", None)
+                if callable(close):
+                    with contextlib.suppress(Exception):
+                        close()
+        return result is not None and result is not False
+
+    def _drop_lost_state(
+        self,
+        context: CubeContext,
+        plans: Sequence[tuple[CubeItem, _ServerRef | None, str | None]],
+        reason: str,
+    ) -> None:
+        """Clear a lost server link and leave a retry marker in item state."""
+        for item, _ref, _error in plans:
+            state = load_state(item)
+            clear_server_state(state)
+            bucket = state.get("comfy")
+            if not isinstance(bucket, dict):
+                bucket = {}
+                state["comfy"] = bucket
+            bucket["server_lost"] = True
+            try:
+                self._save_state(
+                    context,
+                    item,
+                    state,
+                    "сервер потерян",
+                    {"server_lost": True, "reason": reason},
+                )
+            except Exception:  # noqa: BLE001 — loss outcome stays retry
+                continue
+
     def _execute(
         self,
         plans: Sequence[tuple[CubeItem, _ServerRef | None, str | None]],
         stages: Sequence[_Stage],
         connection: ServerConnection,
         options: _Options,
+        context: CubeContext,
     ) -> CubeResult:
         """Run planned items through the resolved ComfyUI transport."""
         client: Any = None
@@ -356,13 +468,16 @@ class ComfyCube:
                     )
                 )
             collected: list[CubeOutcome] = []
+            taken: set[str] = set()
+            for item, _ref, _error in plans:
+                taken.update(_state_prompts(item))
             for item, ref, error in plans:
                 if ref is None:
                     collected.append(
                         _outcome(item, CubeOutcomeStatus.FAILED, reason=error or "нет сервера")
                     )
                     continue
-                collected.append(self._run_item(item, stages, ref, client, options))
+                collected.append(self._run_item(item, stages, ref, client, options, context, taken))
             return CubeResult(outcomes=tuple(collected))
         finally:
             if owned and client is not None:
@@ -378,12 +493,29 @@ class ComfyCube:
         ref: _ServerRef,
         client: Any,
         options: _Options,
+        context: CubeContext,
+        taken: set[str] | None = None,
     ) -> CubeOutcome:
         """Run every stage of one item in declaration order."""
         server_link = ref.link(full=False)
+        durable = context.state is not None
+        item_state = load_state(item)
         outputs: dict[str, Any] = {}
         for index, stage in enumerate(stages, start=1):
-            outcome = self._run_stage(client, stage, index, options)
+            if durable:
+                outcome = self._run_stage_durable(
+                    item,
+                    client,
+                    stage,
+                    index,
+                    options,
+                    context,
+                    ref,
+                    item_state,
+                    taken if taken is not None else set(),
+                )
+            else:
+                outcome = self._run_stage(client, stage, index, options)
             if outcome.status is not CubeOutcomeStatus.OK:
                 return _outcome(item, outcome.status, reason=outcome.reason)
             for name, artifact in outcome.outputs.items():
@@ -437,6 +569,461 @@ class ComfyCube:
             reason=f"{last_reason} (исчерпаны {options.attempts} попытки)",
         )
 
+    def _run_stage_durable(
+        self,
+        item: CubeItem,
+        client: Any,
+        stage: _Stage,
+        index: int,
+        options: _Options,
+        context: CubeContext,
+        ref: _ServerRef,
+        state: dict[str, Any],
+        taken: set[str],
+    ) -> _StageOutcome:
+        """Run one stage with durable intent, prompt adoption and resume."""
+        bucket, stages, record = self._stage_record(state, ref, stage, index)
+        if record.get("status") == "completed" and isinstance(record.get("outputs"), Mapping):
+            saved = {
+                str(name): {str(k): v for k, v in artifact.items()}
+                for name, artifact in record["outputs"].items()
+                if isinstance(artifact, Mapping)
+            }
+            if saved:
+                return _StageOutcome(CubeOutcomeStatus.OK, outputs=saved)
+        stage_fp = str(record["fingerprint"])
+        if record.get("status") != "intent" and record.get("status") != "submitted":
+            record["status"] = "intent"
+        if not record.get("persisted"):
+            record["persisted"] = True
+            error = self._save_state(
+                context,
+                item,
+                state,
+                f"намерение стадии {index}",
+                {
+                    "stage": index,
+                    "intent": "submit",
+                    "fingerprint": stage_fp,
+                    "contract_id": ref.contract_id,
+                },
+            )
+            if error is not None:
+                return _StageOutcome(CubeOutcomeStatus.RETRY, reason=error)
+        last_reason = "нет попыток"
+        for _attempt in range(1, options.attempts + 1):
+            prompt_raw = record.get("prompt_id")
+            prompt_id = (
+                prompt_raw.strip() if isinstance(prompt_raw, str) and prompt_raw.strip() else None
+            )
+            adopted_unknown = False
+            if prompt_id is None:
+                found = self._discover_prompt(
+                    client, stage, index, stage_fp, ref.contract_id, taken
+                )
+                status, value = found[0], found[1]
+                if status == "permanent":
+                    return _StageOutcome(
+                        CubeOutcomeStatus.FAILED,
+                        reason=f"стадия {index}: проверка сервера ComfyUI: {value}",
+                    )
+                if status == "transient":
+                    last_reason = f"стадия {index}: проверка сервера ComfyUI: {value}"
+                    continue
+                if status == "found" and isinstance(value, str):
+                    adopted_unknown = bool(found[2]) if len(found) > 2 else False
+                    prompt_id = value
+                    taken.add(prompt_id)
+                    record.update(status="submitted", prompt_id=prompt_id)
+                    bucket.update(status="submitted", prompt_id=prompt_id, stage=index)
+                    error = self._save_state(
+                        context,
+                        item,
+                        state,
+                        f"стадия {index}: prompt подхвачен",
+                        {"stage": index, "prompt_id": prompt_id, "adopted": True},
+                    )
+                    if error is not None:
+                        return _StageOutcome(CubeOutcomeStatus.RETRY, reason=error)
+                else:
+                    try:
+                        submitted = client.submit(copy.deepcopy(dict(stage.graph)))
+                    except Exception as ex:  # noqa: BLE001 — classify transport failures
+                        reason = f"стадия {index}: постановка workflow: {type(ex).__name__}: {ex}"
+                        if is_permanent_comfy_error(ex):
+                            return _StageOutcome(CubeOutcomeStatus.FAILED, reason=reason)
+                        last_reason = reason
+                        continue
+                    if not isinstance(submitted, str) or not submitted.strip():
+                        last_reason = f"стадия {index}: ComfyUI не вернул prompt_id"
+                        continue
+                    prompt_id = submitted.strip()
+                    taken.add(prompt_id)
+                    record.update(status="submitted", prompt_id=prompt_id)
+                    bucket.update(status="submitted", prompt_id=prompt_id, stage=index)
+                    error = self._save_state(
+                        context,
+                        item,
+                        state,
+                        f"стадия {index}: prompt принят",
+                        {"stage": index, "prompt_id": prompt_id},
+                    )
+                    if error is not None:
+                        return _StageOutcome(CubeOutcomeStatus.RETRY, reason=error)
+            try:
+                history = self._wait_history(client, prompt_id, options)
+            except _StageTimeout as ex:
+                trace = self._prompt_trace(client, prompt_id)
+                if trace == "permanent":
+                    return _StageOutcome(
+                        CubeOutcomeStatus.FAILED,
+                        reason=f"стадия {index}: проверка prompt: {ex}",
+                    )
+                if trace == "absent":
+                    record.pop("prompt_id", None)
+                    record["status"] = "intent"
+                    bucket.update(status="intent")
+                    bucket.pop("prompt_id", None)
+                    error = self._save_state(
+                        context,
+                        item,
+                        state,
+                        f"стадия {index}: след prompt отсутствует",
+                        {"stage": index, "intent": "submit", "fingerprint": stage_fp},
+                    )
+                    if error is not None:
+                        return _StageOutcome(CubeOutcomeStatus.RETRY, reason=error)
+                    continue
+                return _StageOutcome(CubeOutcomeStatus.RETRY, reason=f"стадия {index}: {ex}")
+            except _StageHealth as ex:
+                return self._health_outcome(context, item, ref, state, index, str(ex))
+            except _StagePermanent as ex:
+                return _StageOutcome(CubeOutcomeStatus.FAILED, reason=f"стадия {index}: {ex}")
+            except _StageTransient as ex:
+                last_reason = f"стадия {index}: {ex}"
+                trace = self._prompt_trace(client, prompt_id)
+                if trace == "permanent":
+                    return _StageOutcome(
+                        CubeOutcomeStatus.FAILED,
+                        reason=f"стадия {index}: проверка prompt: {last_reason}",
+                    )
+                if trace == "transient":
+                    return _StageOutcome(CubeOutcomeStatus.RETRY, reason=last_reason)
+                if trace == "present":
+                    continue
+                if trace == "absent":
+                    record.pop("prompt_id", None)
+                    record["status"] = "intent"
+                    bucket.update(status="intent")
+                    bucket.pop("prompt_id", None)
+                    error = self._save_state(
+                        context,
+                        item,
+                        state,
+                        f"стадия {index}: след prompt отсутствует",
+                        {"stage": index, "intent": "submit", "fingerprint": stage_fp},
+                    )
+                    if error is not None:
+                        return _StageOutcome(CubeOutcomeStatus.RETRY, reason=error)
+                    continue
+                return _StageOutcome(CubeOutcomeStatus.RETRY, reason=last_reason)
+            try:
+                outputs = self._extract_outputs(history, stage)
+            except _StageTransient as ex:
+                last_reason = f"стадия {index}: {ex}"
+                if adopted_unknown:
+                    record.pop("prompt_id", None)
+                    record["status"] = "intent"
+                    bucket.update(status="intent")
+                    bucket.pop("prompt_id", None)
+                    error = self._save_state(
+                        context,
+                        item,
+                        state,
+                        f"стадия {index}: чужой prompt сброшен",
+                        {"stage": index, "intent": "submit", "fingerprint": stage_fp},
+                    )
+                    if error is not None:
+                        return _StageOutcome(CubeOutcomeStatus.RETRY, reason=error)
+                    continue
+                return _StageOutcome(CubeOutcomeStatus.RETRY, reason=last_reason)
+            saved_outputs = {name: dict(artifact) for name, artifact in outputs.items()}
+            record.update(
+                status="completed",
+                outputs=saved_outputs,
+                prompt_id=prompt_id,
+            )
+            bucket.update(status="completed", stage=index, prompt_id=prompt_id)
+            error = self._save_state(
+                context,
+                item,
+                state,
+                f"стадия {index} завершена",
+                {"stage": index, "status": "completed", "prompt_id": prompt_id},
+            )
+            if error is not None:
+                return _StageOutcome(CubeOutcomeStatus.RETRY, reason=error)
+            return _StageOutcome(CubeOutcomeStatus.OK, outputs=outputs)
+        return _StageOutcome(
+            CubeOutcomeStatus.RETRY,
+            reason=f"{last_reason} (исчерпаны {options.attempts} попытки)",
+        )
+
+    def _stage_record(
+        self,
+        state: dict[str, Any],
+        ref: _ServerRef,
+        stage: _Stage,
+        index: int,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Return the comfy bucket, stages map and current stage record."""
+        bucket = state.get("comfy")
+        if not isinstance(bucket, dict):
+            bucket = {}
+            state["comfy"] = bucket
+        bucket["contract_id"] = ref.contract_id
+        stages = bucket.get("stages")
+        if not isinstance(stages, dict):
+            stages = {}
+            bucket["stages"] = stages
+        fingerprint = self._stage_fingerprint(stage, ref.contract_id)
+        key = str(index)
+        record = stages.get(key)
+        if not isinstance(record, dict) or record.get("fingerprint") != fingerprint:
+            record = {"fingerprint": fingerprint, "status": "intent", "stage": index}
+            stages[key] = record
+        return bucket, stages, record
+
+    def _stage_fingerprint(self, stage: _Stage, contract_id: str) -> str:
+        """Hash the stage graph, declared outputs and server contract."""
+        payload = {
+            "contract_id": contract_id,
+            "graph": stage.graph,
+            "outputs": [list(item) for item in stage.outputs],
+        }
+        text = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def _graph_fingerprint(self, graph: object, stage: _Stage, contract_id: str) -> str:
+        """Hash an observed server graph against the declared outputs."""
+        payload = {
+            "contract_id": contract_id,
+            "graph": graph,
+            "outputs": [list(item) for item in stage.outputs],
+        }
+        text = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def _save_state(
+        self,
+        context: CubeContext,
+        item: CubeItem,
+        state: Mapping[str, Any],
+        reason: str,
+        data: Mapping[str, Any],
+    ) -> str | None:
+        """Persist durable state through the optional port; return an error."""
+        port = context.state
+        if port is None:
+            return None
+        method = getattr(port, "checkpoint", None)
+        try:
+            if callable(method):
+                result = method(
+                    item.key,
+                    state,
+                    reason=reason,
+                    event="state",
+                    data=dict(data),
+                )
+            elif callable(port):
+                result = port(item.key, state, reason=reason, event="state", data=dict(data))
+            else:
+                result = checkpoint(context, item.key, state, reason=reason, data=data)
+        except Exception as ex:  # noqa: BLE001 — checkpoint failure must not submit
+            return f"не удалось сохранить состояние стадии: {type(ex).__name__}: {ex}"
+        if result is False:
+            return "состояние элемента не сохранено: аренда элемента потеряна"
+        return None
+
+    def _discover_prompt(
+        self,
+        client: Any,
+        stage: _Stage,
+        index: int,
+        stage_fp: str,
+        contract_id: str,
+        taken: set[str],
+    ) -> tuple[str, str | None, bool | None]:
+        """Look for an own in-flight or completed prompt without submitting."""
+        del index
+        queue_fn = getattr(client, "queue", None)
+        history_fn = getattr(client, "history_all", None)
+        if not callable(queue_fn) and not callable(history_fn):
+            return "none", None, False
+        errors: list[tuple[bool, str]] = []
+        if callable(queue_fn):
+            try:
+                payload = queue_fn()
+            except Exception as ex:  # noqa: BLE001 — classify queue lookup
+                permanent = is_permanent_comfy_error(ex)
+                if permanent:
+                    return "permanent", f"{type(ex).__name__}: {ex}", None
+                errors.append((False, f"{type(ex).__name__}: {ex}"))
+            else:
+                found = self._queue_candidate(payload, stage, contract_id, taken)
+                if found is not None:
+                    prompt_id, matched = found
+                    return "found", prompt_id, not matched
+        if callable(history_fn):
+            try:
+                history_payload = history_fn()
+            except Exception as ex:  # noqa: BLE001 — classify history lookup
+                if is_permanent_comfy_error(ex):
+                    return "permanent", f"{type(ex).__name__}: {ex}", None
+                errors.append((False, f"{type(ex).__name__}: {ex}"))
+            else:
+                found = self._history_candidate(
+                    history_payload, stage, contract_id, stage_fp, taken
+                )
+                if found is not None:
+                    prompt_id, matched = found
+                    return "found", prompt_id, not matched
+        if errors:
+            return "transient", errors[-1][1], None
+        return "none", None, False
+
+    def _queue_candidate(
+        self,
+        payload: object,
+        stage: _Stage,
+        contract_id: str,
+        taken: set[str],
+    ) -> tuple[str, bool] | None:
+        """Return a prompt id from a ComfyUI queue payload and graph match."""
+        if not isinstance(payload, Mapping):
+            return None
+        entries: list[object] = []
+        for key in ("queue_running", "queue_pending"):
+            raw = payload.get(key)
+            if isinstance(raw, Sequence) and not isinstance(raw, str | bytes):
+                entries.extend(raw)
+        expected = self._stage_fingerprint(stage, contract_id)
+        weak: list[str] = []
+        for entry in entries:
+            prompt_id = _entry_prompt_id(entry)
+            if prompt_id is None or prompt_id in taken:
+                continue
+            graph = _entry_graph(entry)
+            if graph is None:
+                if prompt_id not in weak:
+                    weak.append(prompt_id)
+                continue
+            if self._graph_fingerprint(graph, stage, contract_id) == expected:
+                return prompt_id, True
+        if len(weak) == 1:
+            return weak[0], False
+        return None
+
+    def _history_candidate(
+        self,
+        payload: object,
+        stage: _Stage,
+        contract_id: str,
+        stage_fp: str,
+        taken: set[str],
+    ) -> tuple[str, bool] | None:
+        """Return a completed prompt id from a full history payload."""
+        if not isinstance(payload, Mapping):
+            return None
+        weak: list[str] = []
+        for raw_id, entry in payload.items():
+            prompt_id = str(raw_id).strip()
+            if not prompt_id or prompt_id in taken or not isinstance(entry, Mapping):
+                continue
+            if "outputs" not in entry and "prompt" not in entry:
+                continue
+            graph = _entry_graph(entry)
+            if graph is None:
+                if "outputs" in entry and prompt_id not in weak:
+                    weak.append(prompt_id)
+                continue
+            if self._graph_fingerprint(graph, stage, contract_id) == stage_fp:
+                return prompt_id, True
+        if len(weak) == 1:
+            return weak[0], False
+        return None
+
+    def _prompt_trace(self, client: Any, prompt_id: str) -> str:
+        """Classify whether a known prompt still has a server trace."""
+        queue_fn = getattr(client, "queue", None)
+        history_fn = getattr(client, "history_all", None)
+        checked = False
+        if callable(queue_fn):
+            try:
+                payload = queue_fn()
+            except Exception as ex:  # noqa: BLE001 — classify queue lookup
+                if is_permanent_comfy_error(ex):
+                    return "permanent"
+                return "transient"
+            checked = True
+            if isinstance(payload, Mapping):
+                for key in ("queue_running", "queue_pending"):
+                    raw = payload.get(key)
+                    if isinstance(raw, Sequence) and not isinstance(raw, str | bytes):
+                        for entry in raw:
+                            if _entry_prompt_id(entry) == prompt_id:
+                                return "present"
+        if callable(history_fn):
+            try:
+                payload = history_fn()
+            except Exception as ex:  # noqa: BLE001 — classify history lookup
+                if is_permanent_comfy_error(ex):
+                    return "permanent"
+                return "transient"
+            checked = True
+            if isinstance(payload, Mapping) and prompt_id in payload:
+                return "present"
+        elif callable(getattr(client, "history", None)):
+            try:
+                entry = client.history(prompt_id)
+            except Exception as ex:  # noqa: BLE001 — classify history lookup
+                if is_permanent_comfy_error(ex):
+                    return "permanent"
+                return "transient"
+            checked = True
+            if entry:
+                return "present"
+        return "absent" if checked else "unknown"
+
+    def _health_outcome(
+        self,
+        context: CubeContext,
+        item: CubeItem,
+        ref: _ServerRef,
+        state: dict[str, Any],
+        index: int,
+        detail: str,
+    ) -> _StageOutcome:
+        """Map a health failure to retry and mark a vanished server lost."""
+        reason = f"стадия {index}: {detail}"
+        block_rent(context)
+        if server_gone(context, ref.contract_id):
+            reason = f"стадия {index}: сервер {ref.contract_id} потерян: {detail}"
+            mark_server_lost(context, ref.contract_id, reason)
+            clear_server_state(state)
+            bucket = state.get("comfy")
+            if isinstance(bucket, dict):
+                bucket["server_lost"] = True
+            self._save_state(
+                context,
+                item,
+                state,
+                f"стадия {index}: сервер потерян",
+                {"stage": index, "server_lost": True, "contract_id": ref.contract_id},
+            )
+        return _StageOutcome(CubeOutcomeStatus.RETRY, reason=reason)
+
     def _wait_history(
         self,
         client: Any,
@@ -458,7 +1045,7 @@ class ComfyCube:
                 else:
                     health_failures = 0
             try:
-                history = client.history(prompt_id)
+                history = _read_history(client, prompt_id)
             except Exception as ex:  # noqa: BLE001 — classify transport failures
                 if is_permanent_comfy_error(ex):
                     raise _StagePermanent(f"постоянная ошибка ComfyUI: {ex}") from ex
@@ -533,6 +1120,99 @@ class ComfyCube:
                 raise _StageTransient(f"битая ссылка на выход {name!r}")
             return first
         raise _StageTransient(f"нет файла объявленного выхода {name!r}")
+
+
+def _state_prompts(item: CubeItem) -> set[str]:
+    """Return prompt ids already recorded in the durable state of *item*."""
+    raw_state = getattr(item, "state", None)
+    result: set[str] = set()
+    if not isinstance(raw_state, Mapping):
+        return result
+    bucket = raw_state.get("comfy")
+    if not isinstance(bucket, Mapping):
+        return result
+    stages = bucket.get("stages")
+    if not isinstance(stages, Mapping):
+        return result
+    for record in stages.values():
+        if isinstance(record, Mapping):
+            prompt_id = record.get("prompt_id")
+            if isinstance(prompt_id, str) and prompt_id.strip():
+                result.add(prompt_id.strip())
+    return result
+
+
+def _read_history(client: Any, prompt_id: str) -> object | None:
+    """Read one prompt history via ``history`` or the full history payload."""
+    history_fn = getattr(client, "history", None)
+    if callable(history_fn):
+        result: object | None = history_fn(prompt_id)
+        return result
+    all_fn = getattr(client, "history_all", None)
+    if callable(all_fn):
+        payload = all_fn()
+        if isinstance(payload, Mapping):
+            return payload.get(prompt_id)
+    return None
+
+
+def _graph_like(value: object) -> Mapping[str, Any] | None:
+    """Return *value* when it looks like a ComfyUI API graph mapping."""
+    if not isinstance(value, Mapping) or not value:
+        return None
+    for node in value.values():
+        if isinstance(node, Mapping) and "class_type" in node:
+            return value
+    return value if all(isinstance(key, str) for key in value) else None
+
+
+def _entry_prompt_id(entry: object) -> str | None:
+    """Extract a prompt id from a ComfyUI queue item or mapping."""
+    if isinstance(entry, Mapping):
+        raw = entry.get("prompt_id", entry.get("id"))
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        prompt = entry.get("prompt")
+        if (
+            isinstance(prompt, Sequence)
+            and not isinstance(prompt, str | bytes)
+            and len(prompt) > 1
+            and isinstance(prompt[1], str)
+            and prompt[1].strip()
+        ):
+            return prompt[1].strip()
+        return None
+    if isinstance(entry, Sequence) and not isinstance(entry, str | bytes):
+        if len(entry) > 1 and isinstance(entry[1], str) and entry[1].strip():
+            return entry[1].strip()
+        for value in entry:
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
+
+
+def _entry_graph(entry: object) -> object | None:
+    """Extract an API graph from a ComfyUI queue/history entry if present."""
+    if isinstance(entry, Mapping):
+        raw = entry.get("prompt", entry.get("graph"))
+        if isinstance(raw, Mapping):
+            return _graph_like(raw)
+        if (
+            isinstance(raw, Sequence)
+            and not isinstance(raw, str | bytes)
+            and len(raw) > 2
+            and isinstance(raw[2], Mapping)
+        ):
+            return _graph_like(raw[2])
+        return None
+    if (
+        isinstance(entry, Sequence)
+        and not isinstance(entry, str | bytes)
+        and len(entry) > 2
+        and isinstance(entry[2], Mapping)
+    ):
+        return _graph_like(entry[2])
+    return None
 
 
 _PASSPORT = CubePassport(

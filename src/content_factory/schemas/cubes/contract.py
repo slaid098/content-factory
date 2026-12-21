@@ -35,12 +35,17 @@ class CubePassport(BaseModel):
 
 
 class CubeItem(BaseModel):
-    """One input item of a cube batch."""
+    """One input item of a cube batch.
+
+    ``state`` is the durable per-item checkpoint carried from the queue row;
+    cubes read and update it through the optional state port of the context.
+    """
 
     model_config = ConfigDict(frozen=True)
 
     key: str
     inputs: Mapping[str, Any] = Field(default_factory=dict)
+    state: Mapping[str, Any] = Field(default_factory=dict)
 
 
 class CubeOutcomeStatus(StrEnum):
@@ -81,12 +86,19 @@ class CubeResult(BaseModel):
 
 
 class CubeContext(BaseModel):
-    """Directories available to cubes that work with files."""
+    """Execution context available to a cube batch.
+
+    ``state`` is an optional durable item-state port and ``servers`` an
+    optional per-pass server tracker; both stay ``None`` outside the GPU
+    worker so pure cubes and tests keep the plain directory contract.
+    """
 
     model_config = ConfigDict(frozen=True)
 
     data_dir: Path
     work_dir: Path
+    state: Any = None
+    servers: Any = None
 
 
 class Cube(Protocol):

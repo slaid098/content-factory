@@ -1,0 +1,308 @@
+"""Durable state checkpointing shared by generator cubes.
+
+The GPU worker puts an optional :class:`ItemStatePort` and a per-pass server
+tracker into :class:`~content_factory.schemas.cubes.contract.CubeContext`.
+Cubes use the helpers here to write an intent before an external call and to
+register a server they rent or adopt. Without those ports the cubes stay
+stateless for direct tests and non-GPU recipes.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from content_factory.db import production_items as queue
+from content_factory.db.item_store import EVENT_STATE
+from content_factory.exceptions.cubes import CubeTransientError
+from content_factory.schemas.cubes.contract import CubeContext, CubeItem
+from content_factory.schemas.database.port import Connection
+from content_factory.services.cubes._shared import (
+    _ServerRef,
+    extract_server_ref,
+    parse_server_ref,
+)
+
+STATE_SAVE_EVENT = EVENT_STATE
+DEFAULT_REASON = "сохранение состояния элемента"
+
+
+@dataclass(slots=True)
+class ItemStatePort:
+    """Checkpoint durable state of the currently claimed batch of one pass."""
+
+    _connection: Connection | None = None
+    _rows: dict[str, queue.ProductionItem] = field(default_factory=dict)
+    _owner: str = ""
+    _now: datetime | None = None
+
+    def bind(
+        self,
+        connection: Connection,
+        rows: Sequence[queue.ProductionItem],
+        *,
+        owner: str,
+        now: datetime,
+    ) -> None:
+        """Bind the port to the claimed rows of the cube batch."""
+        self._connection = connection
+        self._rows = {row.item_key: row for row in rows}
+        self._owner = owner
+        self._now = now
+
+    def release(self) -> None:
+        """Drop the binding after the cube batch finishes."""
+        self._connection = None
+        self._rows = {}
+        self._owner = ""
+        self._now = None
+
+    def checkpoint(
+        self,
+        item_key: str,
+        state: Mapping[str, Any],
+        *,
+        reason: str = DEFAULT_REASON,
+        event: str = STATE_SAVE_EVENT,
+        data: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Persist *state* of one claimed item and commit it immediately."""
+        row = self._rows.get(item_key)
+        connection = self._connection
+        now = self._now
+        if row is None or connection is None or now is None:
+            return False
+        payload = {"state": copy.deepcopy(dict(state))}
+        if data is not None:
+            payload.update(dict(data))
+        try:
+            changed = queue.update_state(
+                connection,
+                profile_id=row.profile_id,
+                variant_id=row.variant_id,
+                item_key=row.item_key,
+                step_id=row.step_id,
+                owner=self._owner,
+                now=now,
+                state=state,
+                reason=reason or DEFAULT_REASON,
+                event=event,
+                data=payload,
+            )
+            if changed:
+                connection.commit()
+            else:
+                connection.rollback()
+        except Exception as ex:  # noqa: BLE001 — DB errors are transient for the item
+            with contextlib.suppress(Exception):
+                connection.rollback()
+            raise CubeTransientError(
+                f"не удалось сохранить состояние элемента {item_key!r}: {ex}"
+            ) from ex
+        return bool(changed)
+
+
+def load_state(item: CubeItem) -> dict[str, Any]:
+    """Return a mutable detached copy of the durable state of *item*."""
+    state = getattr(item, "state", None)
+    if isinstance(state, Mapping):
+        return copy.deepcopy({str(key): value for key, value in state.items()})
+    return {}
+
+
+def checkpoint(
+    context: CubeContext,
+    item_key: str,
+    state: Mapping[str, Any],
+    *,
+    reason: str,
+    event: str = STATE_SAVE_EVENT,
+    data: Mapping[str, Any] | None = None,
+) -> bool:
+    """Persist *state* for one item through the optional context port."""
+    port = context.state
+    if port is None:
+        return True
+    method = getattr(port, "checkpoint", None)
+    if callable(method):
+        result = method(
+            item_key,
+            state,
+            reason=reason,
+            event=event,
+            data=None if data is None else dict(data),
+        )
+    elif callable(port):
+        result = port(item_key, state, reason=reason, event=event, data=data)
+    else:
+        return False
+    return result is not False
+
+
+def item_server_ref(item: CubeItem) -> _ServerRef | None:
+    """Read a server reference from item inputs first, then from its state."""
+    ref = extract_server_ref(item.inputs)
+    if ref is not None:
+        return ref
+    state = getattr(item, "state", None)
+    if isinstance(state, Mapping):
+        return extract_server_ref(state)
+    return None
+
+
+def current_server_ref(context: CubeContext) -> _ServerRef | None:
+    """Return the pass server registered in the context tracker, if any."""
+    tracker = context.servers
+    if tracker is None:
+        return None
+    current = getattr(tracker, "current_ref", None)
+    if not callable(current):
+        return None
+    try:
+        raw = current()
+    except Exception:  # noqa: BLE001 — tracking is best-effort for pure cubes
+        return None
+    if raw is None:
+        return None
+    if isinstance(raw, _ServerRef):
+        return raw
+    try:
+        return parse_server_ref(raw)
+    except Exception:  # noqa: BLE001 — a broken tracker link behaves as absent
+        return None
+
+
+def record_server(
+    context: CubeContext,
+    ref: _ServerRef | Mapping[str, Any],
+    *,
+    provider: Any = None,
+    journal: Any = None,
+    session: Any = None,
+    adopted: bool = True,
+    server_id: str | None = None,
+    link: Mapping[str, Any] | None = None,
+    primary: bool = True,
+    validated: bool = True,
+) -> None:
+    """Register a rented or adopted server in the per-pass tracker."""
+    tracker = context.servers
+    if tracker is None:
+        return
+    configure = getattr(tracker, "configure", None)
+    if callable(configure):
+        with contextlib.suppress(Exception):
+            configure(provider=provider, journal=journal)
+    method = getattr(tracker, "record_link", None)
+    if not callable(method):
+        return
+    payload = dict(link) if link is not None else None
+    if payload is None:
+        parsed = ref if isinstance(ref, _ServerRef) else parse_server_ref(ref)
+        if parsed is None:
+            return
+        payload = parsed.link(full=True)
+        if server_id is not None:
+            payload["server_id"] = server_id
+    method(
+        payload,
+        provider=provider,
+        journal=journal,
+        session=session,
+        adopted=adopted,
+        server_id=server_id,
+        primary=primary,
+        validated=validated,
+    )
+
+
+def record_session(context: CubeContext, session: Any) -> None:
+    """Register a rental session before it opens so a failed open is torn down."""
+    tracker = context.servers
+    if tracker is None or session is None:
+        return
+    method = getattr(tracker, "record_session", None)
+    if callable(method):
+        method(session)
+
+
+def block_rent(context: CubeContext) -> None:
+    """Forbid another server rental during the current pass."""
+    tracker = context.servers
+    if tracker is None:
+        return
+    method = getattr(tracker, "block_rent", None)
+    if callable(method):
+        method()
+
+
+def forget_server(context: CubeContext, contract_id: str) -> None:
+    """Drop a lost server from the pass tracker so it is not reused."""
+    tracker = context.servers
+    if tracker is None:
+        return
+    method = getattr(tracker, "forget", None)
+    if callable(method):
+        method(contract_id)
+
+
+def server_gone(context: CubeContext, contract_id: str) -> bool:
+    """Return whether the tracker proves the instance is already absent."""
+    tracker = context.servers
+    if tracker is None:
+        return False
+    method = getattr(tracker, "is_gone", None)
+    if not callable(method):
+        return False
+    try:
+        return bool(method(contract_id))
+    except Exception:  # noqa: BLE001 — provider check failure is not proof of loss
+        return False
+
+
+def mark_server_lost(context: CubeContext, contract_id: str, reason: str) -> bool:
+    """Mark a lost server in the journal and drop it from the pass tracker."""
+    tracker = context.servers
+    if tracker is None:
+        return False
+    method = getattr(tracker, "mark_lost", None)
+    if not callable(method):
+        return False
+    try:
+        changed = bool(method(contract_id, reason))
+    except Exception:  # noqa: BLE001 — journal failure must not lose retry outcome
+        changed = False
+    forget_server(context, contract_id)
+    return changed
+
+
+def clear_server_state(state: dict[str, Any]) -> dict[str, Any]:
+    """Remove own server links from an item state copy after loss."""
+    for key in ("server", "server_ref"):
+        state.pop(key, None)
+    if "contract_id" in state:
+        for key in ("contract_id", "ip", "port", "gpu", "image", "server_id", "label"):
+            state.pop(key, None)
+    return state
+
+
+__all__ = [
+    "DEFAULT_REASON",
+    "STATE_SAVE_EVENT",
+    "ItemStatePort",
+    "checkpoint",
+    "block_rent",
+    "clear_server_state",
+    "current_server_ref",
+    "forget_server",
+    "item_server_ref",
+    "load_state",
+    "mark_server_lost",
+    "record_server",
+    "record_session",
+    "server_gone",
+]

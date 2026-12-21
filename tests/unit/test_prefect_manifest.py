@@ -164,7 +164,7 @@ def test_text_and_assembly_deployments_pass_an_explicit_lane() -> None:
 
 @pytest.mark.parametrize(
     ("name", "flow_name"),
-    [("llm_tick", "llm_tick"), ("local_tick", "local_tick")],
+    [("llm_tick", "llm_tick"), ("local_tick", "local_tick"), ("generate_tick", "generate_tick")],
 )
 def test_recipe_tick_deployments_are_scheduled(name: str, flow_name: str) -> None:
     deployment = _deployment(name)

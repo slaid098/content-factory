@@ -1,0 +1,201 @@
+"""GPU generate tick: generic queue passes under one rental and lock contract.
+
+The tick reuses :func:`run_recipe_tick` for profiles, filters, guard and
+resilience, adding the durable item-state port, the per-pass server tracker and
+teardown of every server opened or adopted during the pass.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from loguru import logger
+
+from content_factory.db import generator_runs, generator_servers
+from content_factory.schemas.config.runtime import GeneratorConfig
+from content_factory.schemas.cubes.contract import CubeContext, WorkType
+from content_factory.schemas.database.port import Connection
+from content_factory.schemas.profiles.registry import ProfileInfo
+from content_factory.schemas.steps.tick import RecipeTickReport
+from content_factory.services.cubes import CubeRegistry
+from content_factory.services.cubes.adoption import (
+    resolve_default_journal,
+    resolve_default_provider,
+)
+from content_factory.services.cubes.server_tracker import PassServerTracker
+from content_factory.services.cubes.state import ItemStatePort
+from content_factory.services.generator import GENERATOR_LABEL
+from content_factory.services.steps.recipe_tick import run_recipe_tick
+
+_ADOPTABLE = frozenset({generator_servers.RENTING, generator_servers.READY})
+
+
+def run_generate_tick(
+    connection: Connection,
+    *,
+    data_dir: Path,
+    config: GeneratorConfig,
+    scheduled: bool,
+    profile: str | None = None,
+    step: str | None = None,
+    registry: CubeRegistry | None = None,
+    now: datetime | None = None,
+    tracker: PassServerTracker | None = None,
+    state_port: ItemStatePort | None = None,
+) -> RecipeTickReport:
+    """Run one GPU generate pass with durable state and verified teardown.
+
+    Args:
+        connection: Open connection to the operational database.
+        data_dir: Root of the runtime data directory.
+        config: Global generator settings for default lookup compatibility.
+        scheduled: Whether the tick was started by a Prefect schedule.
+        profile: Optional safe profile filter.
+        step: Optional recipe step id filter.
+        registry: Cube registry; the process registry when omitted.
+        now: Moment of the tick; defaults to UTC now.
+        tracker: Optional per-pass server tracker for tests.
+        state_port: Optional durable item-state port for tests.
+
+    Returns:
+        Per-step outcomes and the aggregate flow result code.
+    """
+    moment = now or datetime.now(UTC)
+    servers = tracker if tracker is not None else PassServerTracker()
+    port = state_port if state_port is not None else ItemStatePort()
+    try:
+        _configure_defaults(data_dir, servers)
+        _seed_candidate(connection, servers, profile)
+        factory = _context_factory(data_dir, port, servers)
+        return run_recipe_tick(
+            connection,
+            data_dir=data_dir,
+            work_type=WorkType.GENERATE,
+            config=config,
+            scheduled=scheduled,
+            profile=profile,
+            step=step,
+            registry=registry,
+            now=moment,
+            context_factory=factory,
+        )
+    finally:
+        servers.destroy_all()
+
+
+def _configure_defaults(data_dir: Path, tracker: PassServerTracker) -> None:
+    """Fill missing pass-level provider and journal ports from the environment."""
+    if tracker.journal_for("") is None:
+        journal = resolve_default_journal(data_dir)
+        if journal is not None:
+            tracker.configure(journal=journal)
+    if tracker.provider_for("") is None:
+        provider = resolve_default_provider()
+        if provider is not None:
+            tracker.configure(provider=provider)
+
+
+def _context_factory(
+    data_dir: Path,
+    state_port: ItemStatePort,
+    tracker: PassServerTracker,
+) -> Callable[[ProfileInfo], CubeContext]:
+    """Build the per-profile cube context factory sharing one pass state."""
+
+    def build(profile: ProfileInfo) -> CubeContext:
+        work_dir = data_dir / "work" / profile.category / profile.name
+        try:
+            work_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as ex:
+            logger.bind(path=str(work_dir), error=ex, error_type=type(ex).__name__).warning(
+                "Не удалось создать рабочий каталог шага {}: {}", work_dir, ex
+            )
+        return CubeContext(
+            data_dir=data_dir,
+            work_dir=work_dir,
+            state=state_port,
+            servers=tracker,
+        )
+
+    return build
+
+
+def _seed_candidate(
+    connection: Connection,
+    tracker: PassServerTracker,
+    profile_filter: str | None,
+) -> None:
+    """Offer unfinished journal rows of this worker for adoption or cleanup."""
+    try:
+        rows = generator_servers.list_unfinished(connection)
+        reserved = {run.run_id for run in generator_runs.list_unfinished_runs(connection)}
+    except Exception as ex:  # noqa: BLE001 — journal lookup must not stop the tick
+        logger.bind(error=ex, error_type=type(ex).__name__).warning(
+            "Не удалось прочитать журнал серверов для подхвата: {}", ex
+        )
+        return
+    own = [
+        row
+        for row in rows
+        if row.contract_id is not None
+        and row.run_id in (tracker.run_id(), None)
+        and row.run_id not in reserved
+        and _profile_fits(row.profile, profile_filter)
+    ]
+    for row in own:
+        if row.status != generator_servers.DESTROYING:
+            continue
+        link = _row_link(row)
+        tracker.track_teardown(
+            link,
+            provider=tracker.provider_for(row.contract_id or ""),
+            journal=tracker.journal_for(row.contract_id or ""),
+            server_id=row.id,
+        )
+        logger.bind(
+            contract_id=row.contract_id,
+            row_id=row.id,
+            status=row.status,
+        ).info("Тик генерации: повтор разрушения сервера прошлого прохода")
+    adoptable = [row for row in own if row.status in _ADOPTABLE]
+    for row in adoptable:
+        tracker.set_candidate(
+            _row_link(row),
+            provider=tracker.provider_for(row.contract_id or ""),
+            journal=tracker.journal_for(row.contract_id or ""),
+            server_id=row.id,
+            profile=row.profile,
+        )
+        logger.bind(
+            contract_id=row.contract_id,
+            row_id=row.id,
+            status=row.status,
+        ).info("Тик генерации: найден сервер прошлого прохода для подхвата")
+
+
+def _profile_fits(candidate: str | None, wanted: str | None) -> bool:
+    """Return whether a journal profile fits the optional tick filter."""
+    if wanted is None or candidate is None:
+        return True
+    return (
+        candidate == wanted or candidate.endswith(f"/{wanted}") or wanted.endswith(f"/{candidate}")
+    )
+
+
+def _row_link(row: generator_servers.GeneratorServerRow) -> dict[str, Any]:
+    """Convert one journal row into a safe server adoption link."""
+    return {
+        "contract_id": row.contract_id,
+        "ip": row.ip or "",
+        "port": row.port,
+        "gpu": row.gpu or "",
+        "image": row.image or "",
+        "server_id": row.id,
+        "label": GENERATOR_LABEL,
+    }
+
+
+__all__ = ["run_generate_tick"]
