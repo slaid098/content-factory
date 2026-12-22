@@ -10,91 +10,35 @@ recipe:
     silent:
       type: video
       steps:
-        - id: server
-          cube: server
+        - id: claim
+          cube: claim
           config:
-            profile:
-              name: dating/ltx
-              gpu: L40S
-              image: img
-              max_cost: 1.0
-        - id: patch
-          cube: patch
-          inputs:
-            document: {"$file": "ltx_silent.json"}
-          config:
-            unpack: graph
-            rules:
-              - path: ["@video_latent", "inputs", "width"]
-                op: fixed
-                value: 704
-              - path: ["@video_latent", "inputs", "height"]
-                op: fixed
-                value: 1280
-              - path: ["@video_latent", "inputs", "length"]
-                op: fixed
-                value: 97
-              - path: ["@audio_latent", "inputs", "frames_number"]
-                op: fixed
-                value: 97
-              - path: ["@audio_latent", "inputs", "frame_rate"]
-                op: fixed
-                value: 25
-              - path: ["@prompt", "inputs", "text"]
-                op: fixed
-                value: "Сцена для silent-ролика"
-              - path: ["@negative", "inputs", "text"]
-                op: fixed
-                value: "размытие, текст"
-              - path: ["@conditioning", "inputs", "frame_rate"]
-                op: fixed
-                value: 25
-              - path: ["@sampler", "inputs", "seed"]
-                op: seed
-              - path: ["@sampler", "inputs", "cfg"]
-                op: fixed
-                value: 3.0
-              - path: ["@output", "inputs", "frame_rate"]
-                op: fixed
-                value: 25
-              - path: ["@output", "inputs", "filename_prefix"]
-                op: fixed
-                value: dating_ltx_silent
-        - id: comfy
-          cube: comfy
-          inputs:
-            server: {"$step": "server", "output": "server"}
-            graph: {"$step": "patch", "output": "document"}
-          config:
-            stages:
-              - graph_input: graph
-                outputs:
-                  video: "15"
-        - id: download
-          cube: download
-          inputs:
-            outputs: {"$step": "comfy", "output": "outputs"}
-          config:
-            outputs:
-              video: dating_ltx_silent.mp4
+            supplier: ltx
+            variant: silent
         - id: check
           cube: check
           inputs:
-            media: dating_ltx_silent.mp4
+            media: {"$step": "claim", "output": "media"}
           config:
             kind: video
             video:
               min_bytes: 1
               audio: forbidden
+        - id: materialize
+          cube: overlay
+          inputs:
+            media: {"$step": "check", "output": "media"}
+          config:
+            output: dating_ltx_silent.mp4
         - id: signature
           cube: llm
           inputs:
-            media: {"$step": "check", "output": "media"}
+            media: {"$step": "materialize", "output": "media"}
           config: {"$file": "llm_signature_config.json"}
         - id: sidecar
           cube: sidecar
           inputs:
-            media: {"$step": "check", "output": "media"}
+            media: {"$step": "materialize", "output": "media"}
             payload: {"$step": "signature", "output": "data"}
           config:
             fields:
@@ -104,7 +48,7 @@ recipe:
         - id: publish
           cube: publish
           inputs:
-            media: {"$step": "check", "output": "media"}
+            media: {"$step": "materialize", "output": "media"}
             sidecar: {"$step": "sidecar", "output": "sidecar"}
           config:
             type: video
@@ -114,77 +58,15 @@ recipe:
     voice:
       type: video
       steps:
-        - id: server
-          cube: server
+        - id: claim
+          cube: claim
           config:
-            profile:
-              name: dating/ltx
-              gpu: L40S
-              image: img
-              max_cost: 1.0
-        - id: patch
-          cube: patch
-          inputs:
-            document: {"$file": "ltx_voice.json"}
-          config:
-            unpack: graph
-            rules:
-              - path: ["@video_latent", "inputs", "width"]
-                op: fixed
-                value: 704
-              - path: ["@video_latent", "inputs", "height"]
-                op: fixed
-                value: 1280
-              - path: ["@video_latent", "inputs", "length"]
-                op: fixed
-                value: 97
-              - path: ["@audio_latent", "inputs", "frames_number"]
-                op: fixed
-                value: 97
-              - path: ["@audio_latent", "inputs", "frame_rate"]
-                op: fixed
-                value: 25
-              - path: ["@prompt", "inputs", "text"]
-                op: fixed
-                value: "Сцена для voice-ролика"
-              - path: ["@negative", "inputs", "text"]
-                op: fixed
-                value: "размытие, текст"
-              - path: ["@conditioning", "inputs", "frame_rate"]
-                op: fixed
-                value: 25
-              - path: ["@sampler", "inputs", "seed"]
-                op: seed
-              - path: ["@sampler", "inputs", "cfg"]
-                op: fixed
-                value: 3.0
-              - path: ["@output", "inputs", "frame_rate"]
-                op: fixed
-                value: 25
-              - path: ["@output", "inputs", "filename_prefix"]
-                op: fixed
-                value: dating_ltx_voice
-        - id: comfy
-          cube: comfy
-          inputs:
-            server: {"$step": "server", "output": "server"}
-            graph: {"$step": "patch", "output": "document"}
-          config:
-            stages:
-              - graph_input: graph
-                outputs:
-                  video: "15"
-        - id: download
-          cube: download
-          inputs:
-            outputs: {"$step": "comfy", "output": "outputs"}
-          config:
-            outputs:
-              video: dating_ltx_voice.mp4
+            supplier: ltx
+            variant: voice
         - id: mix
           cube: overlay
           inputs:
-            media: dating_ltx_voice.mp4
+            media: {"$step": "claim", "output": "media"}
             audio: audio/track.mp3
             text: "Голос"
           config:

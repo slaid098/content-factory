@@ -9,34 +9,15 @@ recipe:
     photo:
       type: photo
       steps:
-        - id: server
-          cube: server
+        - id: claim
+          cube: claim
           config:
-            profile:
-              name: dating/profile_1
-              gpu: L40S
-              image: img
-              max_cost: 1.0
-        - id: comfy
-          cube: comfy
-          inputs:
-            server: {"$step": "server", "output": "server"}
-          config:
-            stages:
-              - graph: {"$file": "h3_sample_graph.json"}
-                outputs:
-                  photo: "9"
-        - id: download
-          cube: download
-          inputs:
-            outputs: {"$step": "comfy", "output": "outputs"}
-          config:
-            outputs:
-              photo: dating_profile_1_post_h3sq.png
+            supplier: h3_square
+            variant: photo
         - id: check
           cube: check
           inputs:
-            media: dating_profile_1_post_h3sq.png
+            media: {"$step": "claim", "output": "media"}
           config:
             kind: image
             image:
@@ -44,21 +25,27 @@ recipe:
               height: 1080
               formats: [png, jpeg]
               min_bytes: 1
+        - id: materialize
+          cube: overlay
+          inputs:
+            media: {"$step": "check", "output": "media"}
+          config:
+            output: dating_profile_1_post_h3sq.png
         - id: clef
           cube: clef
           inputs:
             kind: image
-            media: {"$step": "check", "output": "media"}
+            media: {"$step": "materialize", "output": "media"}
           config: {"$file": "h3_clef_questions.json"}
         - id: signature
           cube: llm
           inputs:
-            media: {"$step": "check", "output": "media"}
+            media: {"$step": "materialize", "output": "media"}
           config: {"$file": "llm_signature_config.json"}
         - id: sidecar
           cube: sidecar
           inputs:
-            media: {"$step": "check", "output": "media"}
+            media: {"$step": "materialize", "output": "media"}
             payload: {"$step": "signature", "output": "data"}
           config:
             fields:
@@ -67,7 +54,7 @@ recipe:
         - id: publish
           cube: publish
           inputs:
-            media: {"$step": "check", "output": "media"}
+            media: {"$step": "materialize", "output": "media"}
             sidecar: {"$step": "sidecar", "output": "sidecar"}
           config:
             type: photo

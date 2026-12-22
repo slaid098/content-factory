@@ -27,7 +27,10 @@ from content_factory.api.app import create_app
 from content_factory.config.settings import GeneratorSettings, get_settings
 from content_factory.constants import DB_DIR, DB_FILENAME
 from content_factory.db import production_items as queue
-from content_factory.db.item_queries import list_journal
+from content_factory.db import raw_pool as raw_pool_db
+from content_factory.db.item_queries import list_items, list_journal
+from content_factory.db.steps import get_settings as read_step_settings
+from content_factory.db.steps import get_state, upsert_state
 from content_factory.flows.generate_tick import flow as gen_module
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.cubes.contract import (
@@ -42,28 +45,40 @@ from content_factory.schemas.steps.settings import StepMode, StepSettings, StepS
 from content_factory.schemas.stock.layout import ContentType
 from content_factory.services.cubes import (
     CheckCube,
+    ClaimCube,
     ClefCube,
     ComfyCube,
     DownloadCube,
     LlmCube,
+    OverlayCube,
     PublishCube,
     ServerCube,
     SidecarCube,
+    StashCube,
     plan_variants,
     read_variants,
 )
+from content_factory.services.cubes.runner import EnqueueItem, enqueue_items
 from content_factory.services.profiles.registry import index_profile
 from content_factory.services.steps import service as step_service
 from content_factory.services.steps.generate_tick import run_generate_tick
+from content_factory.services.steps.supplier_tick import run_supplier_tick
 from content_factory.services.stock import stock_files
+from content_factory.services.suppliers import get_supplier
+from content_factory.services.suppliers.registry import supplier_owner_id
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "h3_square"
+_SUPPLIER_ID = "h3_square"
+_SUPPLIER_OWNER = supplier_owner_id(_SUPPLIER_ID)
+_SUPPLIER_DIR = _FIXTURES / "suppliers" / _SUPPLIER_ID
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-_ENCODE_GRAPH = _FIXTURES / "h3_encode_graph.json"
-_SAMPLE_GRAPH = _FIXTURES / "h3_sample_graph.json"
+_ENCODE_GRAPH = _SUPPLIER_DIR / "h3_encode_graph.json"
+_SAMPLE_GRAPH = _SUPPLIER_DIR / "h3_sample_graph.json"
 _NOW = datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
 _NOW_TEXT = _NOW.isoformat()
 _CONFIG = GeneratorConfig(target=20, refill_at=2)
+_PROFILE_STEP_IDS = ("claim", "check", "materialize", "clef", "signature", "sidecar", "publish")
+_SUPPLIER_STEP_IDS = ("server", "comfy", "download", "stash")
 
 
 def _load_module(name: str, filename: str) -> Any:
@@ -128,10 +143,21 @@ def _setup_recipe(data_dir: Path) -> str:
     profile_dir = data_dir / "profiles" / "dating" / "profile_1"
     profile_dir.mkdir(parents=True, exist_ok=True)
     for path in _FIXTURES.iterdir():
-        shutil.copy2(path, profile_dir / path.name)
+        if path.name == "suppliers":
+            continue
+        if path.is_dir():
+            shutil.copytree(path, profile_dir / path.name)
+        else:
+            shutil.copy2(path, profile_dir / path.name)
+    supplier_dir = data_dir / "suppliers" / _SUPPLIER_ID
+    supplier_dir.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(_SUPPLIER_DIR, supplier_dir)
+    get_supplier(data_dir, _SUPPLIER_ID)
     index_profile(data_dir, "dating/profile_1")
-    for step in _STEP_CUBES:
+    for step in _PROFILE_STEP_IDS:
         _TICK._persist_settings(data_dir, _TICK._settings(step))
+    for step in _SUPPLIER_STEP_IDS:
+        _TICK._persist_settings(data_dir, _TICK._settings(step, profile_id=_SUPPLIER_OWNER))
     return "dating/profile_1"
 
 
@@ -167,10 +193,90 @@ def _items(data_dir: Path, status: str | None = None) -> list[queue.ProductionIt
     return _TICK._items(data_dir, status)
 
 
+def _enqueue_supplier(
+    data_dir: Path,
+    *,
+    step_id: str | None = None,
+    key: str = "item-1",
+    inputs: Mapping[str, Any] | None = None,
+    state: Mapping[str, Any] | None = None,
+) -> None:
+    connection = _TICK._connection(data_dir)
+    try:
+        if step_id is not None:
+            queue.enqueue(
+                connection,
+                profile_id=_SUPPLIER_OWNER,
+                variant_id="photo",
+                item_key=key,
+                step_id=step_id,
+                inputs=dict(inputs or {}),
+                state=dict(state) if state is not None else None,
+                now=_NOW,
+            )
+            connection.commit()
+            return
+        supplier = get_supplier(data_dir, _SUPPLIER_ID)
+        enqueue_items(
+            connection,
+            _SUPPLIER_OWNER,
+            list(supplier.variants.values()),
+            [
+                EnqueueItem(
+                    item_key=key,
+                    inputs=dict(inputs or {}),
+                    state=dict(state or {}),
+                )
+            ],
+            _NOW,
+        )
+    finally:
+        connection.close()
+
+
+def _supplier_items(
+    data_dir: Path,
+    status: str | None = None,
+) -> list[queue.ProductionItem]:
+    connection = _TICK._connection(data_dir)
+    try:
+        return list_items(connection, _SUPPLIER_OWNER, status=status)
+    finally:
+        connection.close()
+
+
+def _read_supplier_settings(data_dir: Path, step: str) -> StepSettings:
+    connection = _TICK._connection(data_dir)
+    try:
+        return read_step_settings(connection, _SUPPLIER_OWNER, step, _CONFIG, WorkType.GENERATE)
+    finally:
+        connection.close()
+
+
+def _persist_supplier_state(data_dir: Path, step: str, state: StepState) -> None:
+    connection = _TICK._connection(data_dir)
+    try:
+        upsert_state(connection, _SUPPLIER_OWNER, step, state, _NOW_TEXT)
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _read_supplier_state(data_dir: Path, step: str) -> StepState:
+    connection = _TICK._connection(data_dir)
+    try:
+        return get_state(connection, _SUPPLIER_OWNER, step)
+    finally:
+        connection.close()
+
+
 _CUBE_TYPES = {
     "server": WorkType.GENERATE,
     "comfy": WorkType.GENERATE,
     "download": WorkType.GENERATE,
+    "claim": WorkType.LOCAL,
+    "stash": WorkType.LOCAL,
+    "overlay": WorkType.LOCAL,
     "clef": WorkType.LLM,
     "llm": WorkType.LLM,
     "check": WorkType.LOCAL,
@@ -181,9 +287,12 @@ _STEP_CUBES = {
     "server": "server",
     "comfy": "comfy",
     "download": "download",
+    "claim": "claim",
+    "stash": "stash",
     "clef": "clef",
     "signature": "llm",
     "check": "check",
+    "materialize": "overlay",
     "sidecar": "sidecar",
     "publish": "publish",
 }
@@ -201,6 +310,7 @@ def _published_photo(data_dir: Path) -> Path:
 def _step_outputs(data_dir: Path, step: str) -> dict[str, Any]:
     media = _media_path(data_dir)
     published = _published_photo(data_dir)
+    raw_id = hashlib.sha256(f"{_SUPPLIER_ID}:photo:item-1".encode()).hexdigest()
     outputs = {
         "server": {"server": dict(_GEN._SERVER)},
         "comfy": {
@@ -214,6 +324,23 @@ def _step_outputs(data_dir: Path, step: str) -> dict[str, Any]:
             },
         },
         "download": {"files": {"photo": str(media)}},
+        "claim": {
+            "raw_id": raw_id,
+            "supplier_id": _SUPPLIER_ID,
+            "variant_id": "photo",
+            "type": "photo",
+            "path": f"raw/{_SUPPLIER_ID}/photo/{raw_id}.png",
+            "media": str(media),
+            "claim_index": 1,
+        },
+        "stash": {
+            "raw_id": raw_id,
+            "supplier_id": _SUPPLIER_ID,
+            "variant_id": "photo",
+            "type": "photo",
+            "path": f"raw/{_SUPPLIER_ID}/photo/{raw_id}.png",
+            "media": str(media),
+        },
         "clef": {"scores": {"sharp": 0.1, "anatomy": 0.1}, "verdict": True},
         "signature": {
             "text": json.dumps({"text": "caption"}),
@@ -227,6 +354,7 @@ def _step_outputs(data_dir: Path, step: str) -> dict[str, Any]:
             "height": 1080,
             "bytes": media.stat().st_size if media.is_file() else 1,
         },
+        "materialize": {"media": str(media), "kind": "image"},
         "sidecar": {"sidecar": str(media.with_suffix(".json"))},
         "publish": {
             "media": str(published),
@@ -306,9 +434,12 @@ def _full_registry(*overrides: Any) -> Any:
     clef_config = yaml.safe_load((_FIXTURES / "h3_clef_questions.json").read_text(encoding="utf-8"))
     cubes["clef"] = _clef_cube(_ClefTransport([dict.fromkeys(clef_config["questions"], 0.1)]))
     cubes["llm"] = _llm_cube(_LlmTransport([json.dumps({"text": "caption"})]))
+    cubes["claim"] = ClaimCube()
+    cubes["stash"] = StashCube()
     cubes["check"] = CheckCube()
     cubes["sidecar"] = SidecarCube()
     cubes["publish"] = PublishCube()
+    cubes["overlay"] = OverlayCube()
     for cube in overrides:
         cubes[cube.passport.name] = cube
     return _TICK._registry(*cubes.values())
@@ -342,16 +473,7 @@ def _seed_to_step(
     del profile_id, monkeypatch
     connection = _TICK._connection(data_dir)
     try:
-        for step in (
-            "server",
-            "comfy",
-            "download",
-            "check",
-            "clef",
-            "signature",
-            "sidecar",
-            "publish",
-        ):
+        for step in _PROFILE_STEP_IDS:
             if step == target:
                 queue.enqueue(
                     connection,
@@ -360,7 +482,6 @@ def _seed_to_step(
                     item_key="item-1",
                     step_id=target,
                     inputs={},
-                    state={"server": dict(_GEN._SERVER)},
                     now=_NOW,
                 )
                 break
@@ -372,7 +493,6 @@ def _seed_to_step(
                 step_id=step,
                 inputs={},
                 now=_NOW,
-                state={"server": dict(_GEN._SERVER)},
             )
             claimed = queue.claim(
                 connection,
@@ -459,7 +579,7 @@ def _recipe_generate_registry(
     comfy: Any,
 ) -> Any:
     registry = _GEN._registry(data_dir, provider, journal, comfy)
-    for name in ("clef", "llm", "check", "sidecar", "publish"):
+    for name in ("claim", "stash", "overlay", "clef", "llm", "check", "sidecar", "publish"):
         registry.register(name, lambda name=name: _full_registry_cube(name))
     return registry
 
@@ -551,28 +671,70 @@ def test_h3_square_fixtures_are_small_clean_data(
     plans = plan_variants(variants)
     assert [variant.id for variant in variants] == ["photo"]
     assert variants[0].type == "photo"
+    assert variants[0].steps[0].id == "claim"
     planned = plans[0].steps
-    assert [step.id for step in planned] == [
-        "server",
-        "comfy",
-        "download",
+    assert [step.id for step in planned] == list(_PROFILE_STEP_IDS)
+    assert [step.cube for step in planned] == [
+        "claim",
         "check",
+        "overlay",
         "clef",
-        "signature",
+        "llm",
         "sidecar",
         "publish",
     ]
+    assert not {"server", "comfy", "download", "stash"} & {step.cube for step in planned}
     steps_by_id = {step.id: step for step in planned}
+    assert steps_by_id["claim"].config == {"supplier": _SUPPLIER_ID, "variant": "photo"}
     assert steps_by_id["clef"].inputs["kind"] == "image"
-    sample = json.loads((_FIXTURES / "h3_sample_graph.json").read_text(encoding="utf-8"))
-    declared = steps_by_id["comfy"].config["stages"][0]["outputs"]["photo"]
+    assert steps_by_id["check"].inputs["media"] == {"$step": "claim", "output": "media"}
+    assert steps_by_id["materialize"].inputs["media"] == {"$step": "check", "output": "media"}
+    assert steps_by_id["materialize"].config == {"output": _PHOTO_NAME}
+    for step_id in ("clef", "signature", "sidecar", "publish"):
+        assert steps_by_id[step_id].inputs["media"] == {
+            "$step": "materialize",
+            "output": "media",
+        }
+
+    supplier_dir = tmp_path / "suppliers" / _SUPPLIER_ID
+    supplier_dir.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(_SUPPLIER_DIR, supplier_dir)
+    supplier = get_supplier(tmp_path, _SUPPLIER_ID)
+    assert supplier.id == _SUPPLIER_ID
+    assert supplier.target >= 1
+    assert 0 <= supplier.refill_at < supplier.target
+    assert set(supplier.variants) == {"photo"}
+    supplier_variant = supplier.variants["photo"]
+    supplier_planned = plan_variants((supplier_variant,))[0].steps
+    assert [step.id for step in supplier_planned] == list(_SUPPLIER_STEP_IDS)
+    assert [step.cube for step in supplier_planned] == [
+        "server",
+        "comfy",
+        "download",
+        "stash",
+    ]
+    supplier_steps = {step.id: step for step in supplier_planned}
+    assert supplier_variant.steps[-1].cube == "stash"
+    assert supplier_steps["stash"].config == {
+        "supplier_id": _SUPPLIER_ID,
+        "type": "photo",
+    }
+    assert supplier_steps["comfy"].inputs["server"] == {"$step": "server", "output": "server"}
+    assert supplier_steps["download"].inputs["outputs"] == {
+        "$step": "comfy",
+        "output": "outputs",
+    }
+
+    declared = supplier_steps["comfy"].config["stages"][0]["outputs"]["photo"]
     assert declared == "9"
-    assert sample[declared]["class_type"] == "SaveImage"
-    assert sample[declared]["inputs"]["filename_prefix"] == "h3split_01_sq"
-    assert sample[declared]["inputs"]["images"] == ["8", 0]
-    assert sample["8"]["class_type"] == "ImageComposite"
-    assert sample["7"]["class_type"] == "SaveImage"
-    assert sample["7"]["inputs"]["images"] == ["6", 0]
+    graph = supplier_steps["comfy"].config["stages"][0]["graph"]
+    assert graph == sample
+    assert graph[declared]["class_type"] == "SaveImage"
+    assert graph[declared]["inputs"]["filename_prefix"] == "h3split_01_sq"
+    assert graph[declared]["inputs"]["images"] == ["8", 0]
+    assert graph["8"]["class_type"] == "ImageComposite"
+    assert graph["7"]["class_type"] == "SaveImage"
+    assert graph["7"]["inputs"]["images"] == ["6", 0]
 
     context = CubeContext(data_dir=_FIXTURES, work_dir=_FIXTURES)
     generator_settings = _GEN._settings(tmp_path)
@@ -600,6 +762,9 @@ def test_h3_square_fixtures_are_small_clean_data(
             journal=journal,
             transport=fake_comfy,
         ),
+        "claim": ClaimCube(),
+        "stash": StashCube(),
+        "overlay": OverlayCube(),
         "check": CheckCube(),
         "clef": _clef_cube(
             _ClefTransport(
@@ -619,6 +784,10 @@ def test_h3_square_fixtures_are_small_clean_data(
     }
     for step in planned:
         result = real_cubes[step.cube].run([], step.config, context=context)
+        assert result.outcomes == ()
+    supplier_context = CubeContext(data_dir=tmp_path, work_dir=supplier.directory)
+    for step in supplier_planned:
+        result = real_cubes[step.cube].run([], step.config, context=supplier_context)
         assert result.outcomes == ()
 
     source_root = Path(__file__).resolve().parents[3] / "src" / "content_factory"
@@ -640,14 +809,15 @@ def test_manual_skip_vs_manual_pass_for_generation_step(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    profile_id = _setup_recipe(data_dir)
-    _enqueue(data_dir, step_id="server")
+    _setup_recipe(data_dir)
+    del monkeypatch
+    _enqueue_supplier(data_dir, step_id="server")
     provider = _GEN._Provider()
     comfy = _GEN._FakeComfy()
     journal = _GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME)
 
     manual = StepSettings(
-        profile_id=profile_id,
+        profile_id=_SUPPLIER_OWNER,
         step="server",
         mode=StepMode.MANUAL,
         target=0,
@@ -660,7 +830,7 @@ def test_manual_skip_vs_manual_pass_for_generation_step(
     sentinel = StepState(
         2, 4, "2026-11-22T08:00:00+00:00", None, None, "2026-11-22T08:00:00+00:00", "old"
     )
-    _TICK._persist_state(data_dir, "server", sentinel)
+    _persist_supplier_state(data_dir, "server", sentinel)
 
     def run_tick(scheduled: bool) -> Any:
         connection = _TICK._connection(data_dir)
@@ -670,7 +840,7 @@ def test_manual_skip_vs_manual_pass_for_generation_step(
                 data_dir=data_dir,
                 config=_CONFIG,
                 scheduled=scheduled,
-                profile=profile_id,
+                supplier=_SUPPLIER_ID,
                 step="server",
                 registry=_recipe_generate_registry(data_dir, provider, journal, comfy),
                 now=_NOW,
@@ -688,8 +858,8 @@ def test_manual_skip_vs_manual_pass_for_generation_step(
     assert provider.created == []
     assert provider.destroyed == []
     assert comfy.submitted == []
-    assert _TICK._read_settings(data_dir, "server") == manual
-    skipped_state = _TICK._read_state(data_dir, "server")
+    assert _read_supplier_settings(data_dir, "server") == manual
+    skipped_state = _read_supplier_state(data_dir, "server")
     assert skipped_state is not None
     assert skipped_state.last_tick_at == _NOW_TEXT
     assert (
@@ -707,22 +877,22 @@ def test_manual_skip_vs_manual_pass_for_generation_step(
         sentinel.tripped_at,
         sentinel.trip_reason,
     )
-    assert len(_items(data_dir, "queued")) == 1
-    assert _items(data_dir, "done") == []
+    assert len(_supplier_items(data_dir, "queued")) == 1
+    assert _supplier_items(data_dir, "done") == []
 
     passed_report = run_tick(False)
     assert passed_report.code() == "done"
-    assert _TICK._read_settings(data_dir, "server") == manual
-    assert _TICK._read_state(data_dir, "server") == skipped_state
+    assert _read_supplier_settings(data_dir, "server") == manual
+    assert _read_supplier_state(data_dir, "server") == skipped_state
     assert len(provider.created) == 1
     assert provider.destroyed == ["c1"]
     assert comfy.submitted == []
-    done = _items(data_dir, "done")
+    done = _supplier_items(data_dir, "done")
     assert len(done) == 1
     assert done[0].step_id == "server"
     assert done[0].outputs["server"]["contract_id"] == "c1"
-    assert [item.step_id for item in _items(data_dir, "queued")] == ["comfy"]
-    assert [item.step_id for item in _items(data_dir)] == ["comfy", "server"]
+    assert [item.step_id for item in _supplier_items(data_dir, "queued")] == ["comfy"]
+    assert [item.step_id for item in _supplier_items(data_dir)] == ["comfy", "server"]
 
 
 def test_manual_generation_endpoint_runs_one_pass_without_mutating_state(
@@ -730,10 +900,10 @@ def test_manual_generation_endpoint_runs_one_pass_without_mutating_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     profile_id = _setup_recipe(data_dir)
-    _enqueue(data_dir, step_id="server")
+    _enqueue_supplier(data_dir, step_id="server")
     _enqueue(data_dir, step_id="clef")
     manual = StepSettings(
-        profile_id=profile_id,
+        profile_id=_SUPPLIER_OWNER,
         step="server",
         mode=StepMode.MANUAL,
         target=0,
@@ -744,7 +914,7 @@ def test_manual_generation_endpoint_runs_one_pass_without_mutating_state(
     )
     _TICK._persist_settings(data_dir, manual)
     sentinel = StepState(1, 2, "2026-11-22T08:00:00+00:00", None, None, None, "manual-old")
-    _TICK._persist_state(data_dir, "server", sentinel)
+    _persist_supplier_state(data_dir, "server", sentinel)
     connection = _TICK._connection(data_dir)
     try:
         claimed = queue.claim(
@@ -771,7 +941,8 @@ def test_manual_generation_endpoint_runs_one_pass_without_mutating_state(
     def fake_run(deployment: str, *, parameters: dict[str, Any], timeout: int) -> Any:
         assert deployment == "generate_tick/generate_tick"
         assert parameters["scheduled_tick"] is False
-        assert parameters["profile"] == profile_id
+        assert parameters.get("profile") is None
+        assert parameters["supplier"] == _SUPPLIER_ID
         assert parameters["step"] == "server"
         assert timeout == 0
         connection = _TICK._connection(data_dir)
@@ -782,7 +953,7 @@ def test_manual_generation_endpoint_runs_one_pass_without_mutating_state(
                     data_dir=data_dir,
                     config=_CONFIG,
                     scheduled=False,
-                    profile=profile_id,
+                    supplier=_SUPPLIER_ID,
                     step="server",
                     registry=_recipe_generate_registry(data_dir, provider, journal, comfy),
                     now=_NOW,
@@ -800,12 +971,12 @@ def test_manual_generation_endpoint_runs_one_pass_without_mutating_state(
     monkeypatch.setattr(steps_routes, "start_tick_deployment", fake_run)
     client = TestClient(create_app())
     response = client.post(
-        "/api/v1/production/steps/dating/profile_1/server/run",
+        f"/api/v1/production/suppliers/{_SUPPLIER_ID}/server/run",
         headers={"Authorization": "Bearer delivery-secret"},
     )
     assert response.status_code == 202, response.text
     assert response.json() == {
-        "profile_id": "profile_1",
+        "profile_id": _SUPPLIER_OWNER,
         "step": "server",
         "status": "started",
         "flow_run_id": "flow-1",
@@ -814,9 +985,9 @@ def test_manual_generation_endpoint_runs_one_pass_without_mutating_state(
     assert len(provider.created) == 1
     assert provider.destroyed == ["c1"]
     assert comfy.submitted == []
-    assert _TICK._read_settings(data_dir, "server") == manual
-    assert _TICK._read_state(data_dir, "server") == sentinel
-    assert [item.step_id for item in _items(data_dir, "queued")] == ["comfy"]
+    assert _read_supplier_settings(data_dir, "server") == manual
+    assert _read_supplier_state(data_dir, "server") == sentinel
+    assert [item.step_id for item in _supplier_items(data_dir, "queued")] == ["comfy"]
     assert [(item.step_id, item.lease_owner) for item in _items(data_dir, "running")] == [
         ("clef", "other-worker")
     ]
@@ -826,44 +997,10 @@ def test_server_crash_resume_adopts_prompt_and_verified_destroy(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    profile_id = _setup_recipe(data_dir)
+    _setup_recipe(data_dir)
     sample_graph = json.loads(_SAMPLE_GRAPH.read_text(encoding="utf-8"))
-    connection = _TICK._connection(data_dir)
-    try:
-        queue.enqueue(
-            connection,
-            profile_id=profile_id,
-            variant_id="photo",
-            item_key="item-1",
-            step_id="server",
-            inputs={},
-            now=_NOW,
-            state={"server": dict(_GEN._SERVER)},
-        )
-        claimed = queue.claim(
-            connection,
-            profile_id=profile_id,
-            owner="seed",
-            now=_NOW,
-            limit=1,
-            variant_id="photo",
-            step_id="server",
-        )
-        assert len(claimed) == 1
-        assert queue.mark_ok(
-            connection,
-            profile_id=profile_id,
-            variant_id="photo",
-            item_key="item-1",
-            step_id="server",
-            owner="seed",
-            now=_NOW,
-            outputs={"server": dict(_GEN._SERVER)},
-        )
-        connection.commit()
-    finally:
-        connection.close()
-    _enqueue(
+    _seed_done_step(data_dir, "server", {"server": dict(_GEN._SERVER)})
+    _enqueue_supplier(
         data_dir,
         step_id="comfy",
         inputs={"server": dict(_GEN._SERVER)},
@@ -922,7 +1059,7 @@ def test_server_crash_resume_adopts_prompt_and_verified_destroy(
     )
     journal = _LifecycleJournal(_GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME), events)
     registry = _GEN._registry(data_dir, provider, journal, comfy)
-    for name in ("clef", "llm", "check", "sidecar", "publish"):
+    for name in ("claim", "stash", "overlay", "clef", "llm", "check", "sidecar", "publish"):
         registry.register(name, lambda name=name: _ok_cube(name))
     tracker = _GEN.PassServerTracker(provider=provider, journal=journal, sleep=lambda _s: None)
     connection = _TICK._connection(data_dir)
@@ -932,7 +1069,6 @@ def test_server_crash_resume_adopts_prompt_and_verified_destroy(
             data_dir=data_dir,
             config=_CONFIG,
             scheduled=True,
-            profile=profile_id,
             step="comfy",
             registry=registry,
             now=_NOW,
@@ -941,7 +1077,7 @@ def test_server_crash_resume_adopts_prompt_and_verified_destroy(
     finally:
         connection.close()
 
-    failed = _items(data_dir, "failed")
+    failed = _supplier_items(data_dir, "failed")
     assert report.code() == "done", [(item.step_id, item.reason) for item in failed]
     assert comfy.submitted == []
     assert provider.created == []
@@ -950,12 +1086,12 @@ def test_server_crash_resume_adopts_prompt_and_verified_destroy(
     assert "c2" in provider.instances
     assert "c1" not in provider.instances
     assert _GEN._journal_by_contract(data_dir, "c1").status == "destroyed"
-    done = _items(data_dir, "done")
+    done = _supplier_items(data_dir, "done")
     comfy_done = [item for item in done if item.step_id == "comfy"]
     assert len(comfy_done) == 1
     assert comfy_done[0].outputs["outputs"]["photo"]["filename"] == "h3split_01_sq_00001_.png"
-    assert [item.step_id for item in _items(data_dir, "queued")] == ["download"]
-    assert [item.step_id for item in _items(data_dir, "failed")] == []
+    assert [item.step_id for item in _supplier_items(data_dir, "queued")] == ["download"]
+    assert _supplier_items(data_dir, "failed") == []
     assert events == ["ready", "destroying", "destroy_verified", "destroyed"]
 
 
@@ -970,7 +1106,7 @@ def _seed_done_step(
     try:
         queue.enqueue(
             connection,
-            profile_id="dating/profile_1",
+            profile_id=_SUPPLIER_OWNER,
             variant_id="photo",
             item_key="item-1",
             step_id=step,
@@ -980,7 +1116,7 @@ def _seed_done_step(
         )
         claimed = queue.claim(
             connection,
-            profile_id="dating/profile_1",
+            profile_id=_SUPPLIER_OWNER,
             owner="seed",
             now=_NOW,
             limit=1,
@@ -990,7 +1126,7 @@ def _seed_done_step(
         assert len(claimed) == 1
         assert queue.mark_ok(
             connection,
-            profile_id="dating/profile_1",
+            profile_id=_SUPPLIER_OWNER,
             variant_id="photo",
             item_key="item-1",
             step_id=step,
@@ -1014,11 +1150,11 @@ def _seed_adopted_comfy(
     queue_running: bool,
     stats_fail_after: int | None = None,
     outputs_node: str = "9",
-) -> tuple[str, Any, Any, list[str], Any, Any]:
-    profile_id = _setup_recipe(data_dir)
+) -> tuple[Any, Any, list[str], Any, Any]:
+    _setup_recipe(data_dir)
     sample_graph = json.loads(_SAMPLE_GRAPH.read_text(encoding="utf-8"))
     _seed_done_step(data_dir, "server", {"server": dict(_GEN._SERVER)})
-    _enqueue(
+    _enqueue_supplier(
         data_dir,
         step_id="comfy",
         inputs={"server": dict(_GEN._SERVER)},
@@ -1068,17 +1204,20 @@ def _seed_adopted_comfy(
     )
     journal = _LifecycleJournal(_GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME), events)
     registry = _GEN._registry(data_dir, provider, journal, comfy)
-    registry.register("clef", lambda: _full_registry_cube("clef"))
-    registry.register("llm", lambda: _full_registry_cube("llm"))
-    registry.register("check", lambda: _full_registry_cube("check"))
-    registry.register("sidecar", lambda: _full_registry_cube("sidecar"))
-    registry.register("publish", lambda: _full_registry_cube("publish"))
-    return profile_id, provider, comfy, events, journal, registry
+    for name in ("claim", "stash", "overlay", "clef", "llm", "check", "sidecar", "publish"):
+        registry.register(name, lambda name=name: _full_registry_cube(name))
+    return provider, comfy, events, journal, registry
 
 
 def _full_registry_cube(name: str) -> Any:
     cubes = {cube_name: _ok_cube(cube_name) for cube_name in _CUBE_TYPES}
-    if name == "clef":
+    if name == "claim":
+        cubes[name] = ClaimCube()
+    elif name == "stash":
+        cubes[name] = StashCube()
+    elif name == "overlay":
+        cubes[name] = OverlayCube()
+    elif name == "clef":
         config = yaml.safe_load((_FIXTURES / "h3_clef_questions.json").read_text(encoding="utf-8"))
         cubes[name] = _clef_cube(_ClefTransport([dict.fromkeys(config["questions"], 0.1)]))
     elif name == "llm":
@@ -1096,7 +1235,7 @@ def test_crash_resume_adopts_active_queue_prompt_only(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    profile_id, provider, comfy, events, journal, registry = _seed_adopted_comfy(
+    provider, comfy, events, journal, registry = _seed_adopted_comfy(
         data_dir, monkeypatch, queue_running=True
     )
     tracker = _GEN.PassServerTracker(provider=provider, journal=journal, sleep=lambda _s: None)
@@ -1107,7 +1246,6 @@ def test_crash_resume_adopts_active_queue_prompt_only(
             data_dir=data_dir,
             config=_CONFIG,
             scheduled=True,
-            profile=profile_id,
             step="comfy",
             registry=registry,
             now=_NOW,
@@ -1122,7 +1260,7 @@ def test_crash_resume_adopts_active_queue_prompt_only(
     assert provider.destroyed == ["c1"]
     assert "c2" in provider.instances and "c1" not in provider.instances
     assert events == ["ready", "destroying", "destroy_verified", "destroyed"]
-    done = [item for item in _items(data_dir, "done") if item.step_id == "comfy"]
+    done = [item for item in _supplier_items(data_dir, "done") if item.step_id == "comfy"]
     assert len(done) == 1
 
 
@@ -1130,7 +1268,7 @@ def test_adoption_health_failure_retries_without_rental_or_submit(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    profile_id, provider, comfy, events, journal, registry = _seed_adopted_comfy(
+    provider, comfy, events, journal, registry = _seed_adopted_comfy(
         data_dir, monkeypatch, queue_running=True, stats_fail_after=0
     )
     tracker = _GEN.PassServerTracker(provider=provider, journal=journal, sleep=lambda _s: None)
@@ -1141,7 +1279,6 @@ def test_adoption_health_failure_retries_without_rental_or_submit(
             data_dir=data_dir,
             config=_CONFIG,
             scheduled=True,
-            profile=profile_id,
             step="comfy",
             registry=registry,
             now=_NOW,
@@ -1150,17 +1287,17 @@ def test_adoption_health_failure_retries_without_rental_or_submit(
     finally:
         connection.close()
     assert report.code() == "retry", [
-        (item.step_id, item.status, item.reason) for item in _items(data_dir)
+        (item.step_id, item.status, item.reason) for item in _supplier_items(data_dir)
     ]
     assert comfy.stats_calls >= 1, [
-        (item.step_id, item.status, item.reason) for item in _items(data_dir)
+        (item.step_id, item.status, item.reason) for item in _supplier_items(data_dir)
     ]
     assert comfy.submitted == []
     assert provider.created == []
-    queued = [item for item in _items(data_dir, "queued") if item.step_id == "comfy"]
+    queued = [item for item in _supplier_items(data_dir, "queued") if item.step_id == "comfy"]
     assert len(queued) == 1 and queued[0].reason
     assert "attempt" not in queued[0].state
-    assert _items(data_dir, "failed") == []
+    assert _supplier_items(data_dir, "failed") == []
     assert "destroy_verified" in events
 
 
@@ -1168,7 +1305,7 @@ def test_adoption_failure_still_verified_destroys_in_finally(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    profile_id, provider, comfy, events, journal, registry = _seed_adopted_comfy(
+    provider, comfy, events, journal, registry = _seed_adopted_comfy(
         data_dir, monkeypatch, queue_running=True, outputs_node="1"
     )
     tracker = _GEN.PassServerTracker(provider=provider, journal=journal, sleep=lambda _s: None)
@@ -1179,7 +1316,6 @@ def test_adoption_failure_still_verified_destroys_in_finally(
             data_dir=data_dir,
             config=_CONFIG,
             scheduled=True,
-            profile=profile_id,
             step="comfy",
             registry=registry,
             now=_NOW,
@@ -1188,7 +1324,7 @@ def test_adoption_failure_still_verified_destroys_in_finally(
     finally:
         connection.close()
     assert report.code() == "retry", [
-        (item.step_id, item.status, item.reason) for item in _items(data_dir)
+        (item.step_id, item.status, item.reason) for item in _supplier_items(data_dir)
     ]
     assert comfy.submitted == []
     assert provider.created == []
@@ -1202,10 +1338,10 @@ def test_download_after_adoption_is_atomic(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    profile_id = _setup_recipe(data_dir)
+    _setup_recipe(data_dir)
     _seed_done_step(data_dir, "server", {"server": dict(_GEN._SERVER)})
     _seed_done_step(data_dir, "comfy", _comfy_done_outputs())
-    _enqueue(
+    _enqueue_supplier(
         data_dir,
         step_id="download",
         inputs={"outputs": _comfy_done_outputs()["outputs"]},
@@ -1227,7 +1363,7 @@ def test_download_after_adoption_is_atomic(
     comfy = _GEN._FakeComfy(auto_history=False, payload=payload)
     journal = _LifecycleJournal(_GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME), events)
     registry = _GEN._registry(data_dir, provider, journal, comfy)
-    for name in ("clef", "llm", "check", "sidecar", "publish"):
+    for name in ("claim", "stash", "overlay", "clef", "llm", "check", "sidecar", "publish"):
         registry.register(name, lambda name=name: _full_registry_cube(name))
     tracker = _GEN.PassServerTracker(provider=provider, journal=journal, sleep=lambda _s: None)
     connection = _TICK._connection(data_dir)
@@ -1237,7 +1373,6 @@ def test_download_after_adoption_is_atomic(
             data_dir=data_dir,
             config=_CONFIG,
             scheduled=True,
-            profile=profile_id,
             step="download",
             registry=registry,
             now=_NOW,
@@ -1246,7 +1381,7 @@ def test_download_after_adoption_is_atomic(
     finally:
         connection.close()
     assert report.code() == "done"
-    done = [item for item in _items(data_dir, "done") if item.step_id == "download"]
+    done = [item for item in _supplier_items(data_dir, "done") if item.step_id == "download"]
     assert len(done) == 1
     downloaded = Path(done[0].outputs["files"]["photo"])
     assert downloaded.is_file()
@@ -1267,7 +1402,7 @@ def test_h3_square_photo_full_chain_without_seeded_rows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     profile_id = _setup_recipe(data_dir)
-    _enqueue(data_dir, step_id="server")
+    _enqueue_supplier(data_dir)
     provider = _GEN._Provider()
     journal = _GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME)
     buffer = io.BytesIO()
@@ -1296,9 +1431,12 @@ def test_h3_square_photo_full_chain_without_seeded_rows(
     llm_transport = _LlmTransport([json.dumps({"text": "caption"})])
     check_spy = _SpyCube(CheckCube())
     registry = _GEN._registry(data_dir, provider, journal, comfy)
+    registry.register("claim", lambda: ClaimCube())
+    registry.register("stash", lambda: StashCube())
     registry.register("clef", lambda: _clef_cube(clef_transport))
     registry.register("llm", lambda: _llm_cube(llm_transport))
     registry.register("check", lambda: check_spy)
+    registry.register("overlay", lambda: OverlayCube())
     registry.register("sidecar", lambda: SidecarCube())
     registry.register("publish", lambda: PublishCube())
 
@@ -1309,7 +1447,7 @@ def test_h3_square_photo_full_chain_without_seeded_rows(
             data_dir=data_dir,
             config=_CONFIG,
             scheduled=False,
-            profile=profile_id,
+            supplier=_SUPPLIER_ID,
             registry=registry,
             now=_NOW,
             tracker=_GEN.PassServerTracker(
@@ -1320,23 +1458,111 @@ def test_h3_square_photo_full_chain_without_seeded_rows(
         connection.close()
 
     assert generated.code() == "done", [
-        (item.step_id, item.status, item.reason) for item in _items(data_dir)
+        (item.step_id, item.status, item.reason) for item in _supplier_items(data_dir)
     ]
-    assert sorted(item.step_id for item in _items(data_dir, "done")) == [
+    assert sorted(item.step_id for item in _supplier_items(data_dir, "done")) == [
         "comfy",
         "download",
         "server",
     ]
-    assert [item.step_id for item in _items(data_dir, "queued")] == ["check"]
-    assert _items(data_dir, "failed") == []
+    assert [item.step_id for item in _supplier_items(data_dir, "queued")] == ["stash"]
+    assert _supplier_items(data_dir, "failed") == []
     assert len(provider.created) == 1
     assert provider.destroyed == ["c1"]
     assert len(comfy.submitted) == 1
     assert len(comfy.downloads) == 1
+    supplier_media = data_dir / "work" / "suppliers" / _SUPPLIER_ID / _PHOTO_NAME
+    assert supplier_media.is_file()
+    assert supplier_media.read_bytes() == png
+    assert not (data_dir / "raw").exists()
+    assert not (data_dir / "content").exists()
 
-    media = _media_path(data_dir)
-    assert media.is_file()
-    assert media.read_bytes() == png
+    connection = _TICK._connection(data_dir)
+    try:
+        stashed = run_supplier_tick(
+            connection,
+            data_dir=data_dir,
+            work_type=WorkType.LOCAL,
+            config=_CONFIG,
+            scheduled=False,
+            supplier=_SUPPLIER_ID,
+            step="stash",
+            registry=registry,
+            now=_NOW,
+        )
+    finally:
+        connection.close()
+
+    assert stashed.code() == "done", [
+        (item.step_id, item.status, item.reason) for item in _supplier_items(data_dir)
+    ]
+    assert sorted(item.step_id for item in _supplier_items(data_dir, "done")) == [
+        "comfy",
+        "download",
+        "server",
+        "stash",
+    ]
+    assert _supplier_items(data_dir, "queued") == []
+    assert _supplier_items(data_dir, "failed") == []
+    raw_id = hashlib.sha256(f"{_SUPPLIER_ID}:photo:item-1".encode()).hexdigest()
+    raw_relative = f"raw/{_SUPPLIER_ID}/photo/{raw_id}.png"
+    raw_media = data_dir / raw_relative
+    assert raw_media.is_file()
+    assert raw_media.read_bytes() == png
+
+    def raw_snapshot() -> dict[str, bytes]:
+        return {
+            path.relative_to(data_dir).as_posix(): path.read_bytes()
+            for path in sorted((data_dir / "raw").rglob("*"))
+            if path.is_file()
+        }
+
+    raw_before = {raw_relative: png}
+    assert raw_snapshot() == raw_before
+    stash_done = [item for item in _supplier_items(data_dir, "done") if item.step_id == "stash"]
+    assert len(stash_done) == 1
+    assert stash_done[0].outputs == {
+        "raw_id": raw_id,
+        "supplier_id": _SUPPLIER_ID,
+        "variant_id": "photo",
+        "type": "photo",
+        "path": raw_relative,
+        "media": str(raw_media.resolve()),
+    }
+    connection = _TICK._connection(data_dir)
+    try:
+        raw_items = raw_pool_db.list_raw_items(connection, supplier_id=_SUPPLIER_ID)
+        assert len(raw_items) == 1
+        assert raw_items[0].raw_id == raw_id
+        assert raw_items[0].variant_id == "photo"
+        assert raw_items[0].content_type == "photo"
+        assert raw_items[0].path == raw_relative
+        assert raw_pool_db.count_raw_items(connection, supplier_id=_SUPPLIER_ID) == 1
+        assert raw_pool_db.count_claims(connection, raw_id) == 0
+        supplier = get_supplier(data_dir, _SUPPLIER_ID)
+        repeated = enqueue_items(
+            connection,
+            _SUPPLIER_OWNER,
+            list(supplier.variants.values()),
+            [EnqueueItem(item_key="item-1")],
+            _NOW,
+        )
+    finally:
+        connection.close()
+    assert (repeated.created, repeated.skipped) == (0, 1)
+    assert sorted(
+        path.relative_to(data_dir).as_posix()
+        for path in (data_dir / "raw").rglob("*")
+        if path.is_file()
+    ) == [raw_relative]
+    connection = _TICK._connection(data_dir)
+    try:
+        assert raw_pool_db.count_raw_items(connection, supplier_id=_SUPPLIER_ID) == 1
+    finally:
+        connection.close()
+    assert not (data_dir / "content").exists()
+
+    _enqueue(data_dir, key="item-1")
 
     def run_recipe_step(step: str) -> str:
         monkeypatch.setattr(_TICK.local_module, "default_registry", lambda: registry)
@@ -1349,15 +1575,61 @@ def test_h3_square_photo_full_chain_without_seeded_rows(
             _TICK.local_module.local_tick.fn(scheduled_tick=True, profile=profile_id, step=step)
         )
 
+    assert run_recipe_step("claim") == "done"
+    claim_done = [item for item in _items(data_dir, "done") if item.step_id == "claim"]
+    assert len(claim_done) == 1
+    assert claim_done[0].outputs == {
+        "raw_id": raw_id,
+        "supplier_id": _SUPPLIER_ID,
+        "variant_id": "photo",
+        "type": "photo",
+        "path": raw_relative,
+        "media": str(raw_media.resolve()),
+        "claim_index": 1,
+    }
+    assert claim_done[0].state["claim"] == {
+        "raw_id": raw_id,
+        "supplier_id": _SUPPLIER_ID,
+        "claim_index": 1,
+    }
+    connection = _TICK._connection(data_dir)
+    try:
+        assert raw_pool_db.count_claims(connection, raw_id) == 1
+        binding = raw_pool_db.get_claim_binding(
+            connection,
+            profile_id=profile_id,
+            variant_id="photo",
+            item_key="item-1",
+        )
+    finally:
+        connection.close()
+    assert binding is not None
+    assert binding.raw_id == raw_id
+    assert binding.claim_index == 1
+    assert [item.step_id for item in _items(data_dir, "queued")] == ["check"]
+    assert not list((data_dir / "content").rglob("*"))
+
     assert run_recipe_step("check") == "done"
     check_done = [item for item in _items(data_dir, "done") if item.step_id == "check"]
     assert len(check_done) == 1
-    assert check_done[0].outputs["media"] == str(media)
+    assert check_done[0].outputs["media"] == str(raw_media.resolve())
     assert check_done[0].outputs["kind"] == "image"
     assert check_done[0].outputs["width"] == 1080
     assert check_done[0].outputs["height"] == 1080
     assert check_done[0].outputs["bytes"] == len(png)
     assert len(check_spy.calls) == 1
+    assert [item.step_id for item in _items(data_dir, "queued")] == ["materialize"]
+
+    assert run_recipe_step("materialize") == "done"
+    materialize_done = [item for item in _items(data_dir, "done") if item.step_id == "materialize"]
+    assert len(materialize_done) == 1
+    materialized = _media_path(data_dir)
+    assert materialized.is_file()
+    assert materialize_done[0].outputs == {
+        "media": str(materialized.resolve()),
+        "kind": "image",
+    }
+    assert raw_snapshot() == raw_before
     assert [item.step_id for item in _items(data_dir, "queued")] == ["clef"]
 
     assert run_recipe_step("clef") == "done"
@@ -1365,25 +1637,59 @@ def test_h3_square_photo_full_chain_without_seeded_rows(
     assert run_recipe_step("signature") == "done"
     assert [item.step_id for item in _items(data_dir, "queued")] == ["sidecar"]
     assert run_recipe_step("sidecar") == "done"
+    assert raw_snapshot() == raw_before
+    assert not raw_media.with_suffix(".json").exists()
     assert [item.step_id for item in _items(data_dir, "queued")] == ["publish"]
     assert run_recipe_step("publish") == "done"
+    assert raw_snapshot() == raw_before
     assert _items(data_dir, "queued") == []
     assert _items(data_dir, "failed") == []
 
-    sidecar = media.with_suffix(".json")
+    sidecar = materialized.with_suffix(".json")
+    assert sidecar.is_file()
     assert json.loads(sidecar.read_text(encoding="utf-8")) == {
         "type": "photo",
         "language": "ru",
         "text": "caption",
     }
     destination = _published_photo(data_dir)
-    assert destination.read_bytes() == png
+    assert destination.read_bytes() == materialized.read_bytes()
+    expected_pixels = Image.open(io.BytesIO(png)).convert("RGB").tobytes()
+    assert Image.open(destination).convert("RGB").tobytes() == expected_pixels
     assert json.loads(destination.with_suffix(".json").read_text(encoding="utf-8")) == {
         "type": "photo",
         "language": "ru",
         "text": "caption",
     }
-    assert len(_items(data_dir, "done")) == 8
+    relative = f"content/dating/ru/{_PHOTO_NAME}"
+    connection = _TICK._connection(data_dir)
+    try:
+        manifest_rows = connection.execute(
+            "SELECT path, profile_id, profile_type, method, theme, language, content_type, origin "
+            "FROM content_manifest"
+        ).fetchall()
+        stock_rows = connection.execute(
+            "SELECT path, niche, language, content_type, profile_id FROM stock_items"
+        ).fetchall()
+    finally:
+        connection.close()
+    assert [tuple(row) for row in manifest_rows] == [
+        (
+            relative,
+            profile_id,
+            "posts",
+            "programmatic",
+            "dating",
+            "ru",
+            "photo",
+            "generation",
+        )
+    ]
+    assert [tuple(row) for row in stock_rows] == [(relative, "dating", "ru", "photo", profile_id)]
+    assert sorted(item.step_id for item in _items(data_dir, "done")) == sorted(_PROFILE_STEP_IDS)
+    assert sorted(item.step_id for item in _supplier_items(data_dir, "done")) == sorted(
+        _SUPPLIER_STEP_IDS
+    )
 
     seed_catalog(data_dir, themes=(), languages=("ru",), targets={"ru": 150})
     get_settings.cache_clear()
@@ -1402,7 +1708,7 @@ def test_h3_square_photo_full_chain_without_seeded_rows(
     assert response.status_code == 200, response.text
     with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
         assert archive.namelist() == ["001.png", "001.json"]
-        assert archive.read("001.png") == png
+        assert archive.read("001.png") == materialized.read_bytes()
         assert json.loads(archive.read("001.json"))["text"] == "caption"
 
 
@@ -1411,9 +1717,9 @@ def test_transient_retry_at_comfy_boundary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     del monkeypatch
-    profile_id = _setup_recipe(data_dir)
+    _setup_recipe(data_dir)
     _seed_done_step(data_dir, "server", {"server": dict(_GEN._SERVER)})
-    _enqueue(data_dir, step_id="comfy", inputs={"server": dict(_GEN._SERVER)})
+    _enqueue_supplier(data_dir, step_id="comfy", inputs={"server": dict(_GEN._SERVER)})
     live = {
         "id": "c1",
         "public_ipaddr": "1.2.3.4",
@@ -1436,7 +1742,7 @@ def test_transient_retry_at_comfy_boundary(
     )
     journal = _GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME)
     registry = _GEN._registry(data_dir, provider, journal, comfy)
-    for name in ("clef", "llm", "check", "sidecar", "publish"):
+    for name in ("claim", "stash", "overlay", "clef", "llm", "check", "sidecar", "publish"):
         registry.register(name, lambda name=name: _full_registry_cube(name))
     connection = _TICK._connection(data_dir)
     try:
@@ -1445,7 +1751,6 @@ def test_transient_retry_at_comfy_boundary(
             data_dir=data_dir,
             config=_CONFIG,
             scheduled=True,
-            profile=profile_id,
             step="comfy",
             registry=registry,
             now=_NOW,
@@ -1457,10 +1762,10 @@ def test_transient_retry_at_comfy_boundary(
         connection.close()
     assert first.code() == "retry"
     assert comfy.submitted == []
-    queued = [item for item in _items(data_dir, "queued") if item.step_id == "comfy"]
+    queued = [item for item in _supplier_items(data_dir, "queued") if item.step_id == "comfy"]
     assert len(queued) == 1 and queued[0].reason
     assert "attempt" not in queued[0].state
-    assert _items(data_dir, "failed") == []
+    assert _supplier_items(data_dir, "failed") == []
     assert provider.destroyed == ["c1"]
 
     live2 = dict(live, id="c2", public_ipaddr="5.6.7.8")
@@ -1476,7 +1781,7 @@ def test_transient_retry_at_comfy_boundary(
             (
                 json.dumps({"server": server_link}),
                 json.dumps({"server": server_link}),
-                profile_id,
+                _SUPPLIER_OWNER,
                 "photo",
                 "item-1",
                 "comfy",
@@ -1487,7 +1792,7 @@ def test_transient_retry_at_comfy_boundary(
             "WHERE profile_id = ? AND variant_id = ? AND item_key = ? AND step_id = ?",
             (
                 json.dumps({"server": server_link}),
-                profile_id,
+                _SUPPLIER_OWNER,
                 "photo",
                 "item-1",
                 "server",
@@ -1517,7 +1822,6 @@ def test_transient_retry_at_comfy_boundary(
             data_dir=data_dir,
             config=_CONFIG,
             scheduled=True,
-            profile=profile_id,
             step="comfy",
             registry=registry,
             now=_NOW,
@@ -1529,9 +1833,9 @@ def test_transient_retry_at_comfy_boundary(
         connection.close()
     assert second.code() == "done"
     assert len(comfy.submitted) == 1
-    assert len([item for item in _items(data_dir) if item.step_id == "comfy"]) == 1
-    assert _items(data_dir, "failed") == []
-    assert [item.step_id for item in _items(data_dir, "queued")] == ["download"]
+    assert len([item for item in _supplier_items(data_dir) if item.step_id == "comfy"]) == 1
+    assert _supplier_items(data_dir, "failed") == []
+    assert [item.step_id for item in _supplier_items(data_dir, "queued")] == ["download"]
 
 
 class _LifecycleJournal:
@@ -1586,14 +1890,14 @@ def test_h3_recipe_server_lifecycle_journal_order(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    profile_id = _setup_recipe(data_dir)
-    _enqueue(data_dir, step_id="server")
+    _setup_recipe(data_dir)
+    _enqueue_supplier(data_dir, step_id="server")
     events: list[str] = []
     provider = _LifecycleProvider(_GEN._Provider(), events)
     comfy = _GEN._FakeComfy()
     journal = _LifecycleJournal(_GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME), events)
     registry = _GEN._registry(data_dir, provider, journal, comfy)
-    for name in ("clef", "llm", "check", "sidecar", "publish"):
+    for name in ("claim", "stash", "overlay", "clef", "llm", "check", "sidecar", "publish"):
         registry.register(name, lambda name=name: _ok_cube(name))
     tracker = _GEN.PassServerTracker(provider=provider, journal=journal, sleep=lambda _s: None)
     connection = _TICK._connection(data_dir)
@@ -1603,7 +1907,7 @@ def test_h3_recipe_server_lifecycle_journal_order(
             data_dir=data_dir,
             config=_CONFIG,
             scheduled=True,
-            profile=profile_id,
+            supplier=_SUPPLIER_ID,
             step="server",
             registry=registry,
             now=_NOW,
@@ -1627,7 +1931,7 @@ def test_h3_recipe_server_lifecycle_journal_order(
     assert provider.instances == {}
     row = _GEN._journal_by_contract(data_dir, "c1")
     assert row.status == "destroyed"
-    done = _items(data_dir, "done")
+    done = _supplier_items(data_dir, "done")
     assert len(done) == 1
     assert done[0].step_id == "server"
 
@@ -1636,15 +1940,15 @@ def test_h3_recipe_destroy_failure_keeps_server_destroying(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    profile_id = _setup_recipe(data_dir)
-    _enqueue(data_dir, step_id="server")
+    _setup_recipe(data_dir)
+    _enqueue_supplier(data_dir, step_id="server")
     events: list[str] = []
     provider = _LifecycleProvider(_GEN._Provider(fail_destroy=True), events)
     comfy = _GEN._FakeComfy()
     journal = _LifecycleJournal(_GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME), events)
     tracker = _GEN.PassServerTracker(provider=provider, journal=journal, sleep=lambda _s: None)
     registry = _GEN._registry(data_dir, provider, journal, comfy)
-    for name in ("clef", "llm", "check", "sidecar", "publish"):
+    for name in ("claim", "stash", "overlay", "clef", "llm", "check", "sidecar", "publish"):
         registry.register(name, lambda name=name: _ok_cube(name))
     connection = _TICK._connection(data_dir)
     try:
@@ -1653,7 +1957,7 @@ def test_h3_recipe_destroy_failure_keeps_server_destroying(
             data_dir=data_dir,
             config=_CONFIG,
             scheduled=True,
-            profile=profile_id,
+            supplier=_SUPPLIER_ID,
             step="server",
             registry=registry,
             now=_NOW,
@@ -1715,7 +2019,7 @@ def test_clef_reject_stops_chain_before_llm_and_publish(
     )
     later_steps = {"clef", "signature", "sidecar", "publish"}
     assert [item for item in _items(data_dir, "done") if item.step_id in later_steps] == []
-    assert len(_items(data_dir)) == 5
+    assert len(_items(data_dir)) == 4
     assert local.calls == []
     assert sidecar_cube.calls == []
     assert publish_cube.calls == []
@@ -1836,6 +2140,8 @@ def test_check_sidecar_publish_and_photo_delivery(
         )
 
     assert run_local("check") == "done"
+    assert [item.step_id for item in _items(data_dir, "queued")] == ["materialize"]
+    assert run_local("materialize") == "done"
     assert [item.step_id for item in _items(data_dir, "queued")] == ["clef"]
     assert run_local("clef") == "done"
     assert [item.step_id for item in _items(data_dir, "queued")] == ["signature"]
