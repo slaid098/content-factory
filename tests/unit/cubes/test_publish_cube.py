@@ -504,7 +504,11 @@ def test_title_conflict_with_other_file_fails_and_removes_files(tmp_path: Path) 
         connection.close()
 
 
-def test_uniqueization_video_with_invalid_title_is_rejected(tmp_path: Path) -> None:
+def test_uniqueization_video_with_arbitrary_title_is_published(tmp_path: Path) -> None:
+    import sqlite3
+
+    from content_factory.constants import DB_DIR, DB_FILENAME
+
     context = _context(tmp_path)
     media, sidecar = _pair(
         context,
@@ -519,8 +523,91 @@ def test_uniqueization_video_with_invalid_title_is_rejected(tmp_path: Path) -> N
 
     outcome = _run(context, media, sidecar, config)
 
-    assert outcome.status is CubeOutcomeStatus.FAILED
-    assert not (context.data_dir / "content").exists()
+    assert outcome.status is CubeOutcomeStatus.OK
+    assert (context.data_dir / "content" / "general" / "ru" / "clip.mp4").is_file()
+    connection = sqlite3.connect(context.data_dir / DB_DIR / DB_FILENAME)
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM titles").fetchone()[0] == 0
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Давай знакомиться ✨",
+        "Коротко",
+        "К" * 100,
+    ],
+)
+def test_fixed_profile_titles_bypass_generated_quality_rules(
+    tmp_path: Path,
+    title: str,
+) -> None:
+    import sqlite3
+
+    from content_factory.constants import DB_DIR, DB_FILENAME
+
+    context = _context(tmp_path)
+    make_programmatic_profile(
+        context.data_dir,
+        "dating",
+        "profile_1",
+        delivery={"title": {"mode": "fixed", "value": "Давай знакомиться ✨"}},
+    )
+    media, sidecar = _pair(
+        context,
+        sidecar={"type": "video", "language": "ru", "title": title},
+    )
+    config = {
+        "type": "video",
+        "niche": "dating",
+        "language": "ru",
+        "profile_id": "dating/profile_1",
+    }
+
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.OK
+    connection = sqlite3.connect(context.data_dir / DB_DIR / DB_FILENAME)
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM titles").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM content_manifest").fetchone()[0] == 1
+    finally:
+        connection.close()
+
+
+def test_none_profile_title_is_not_taken_from_sidecar(tmp_path: Path) -> None:
+    import sqlite3
+
+    from content_factory.constants import DB_DIR, DB_FILENAME
+
+    context = _context(tmp_path)
+    make_programmatic_profile(
+        context.data_dir,
+        "dating",
+        "profile_1",
+        delivery={"title": {"mode": "none"}},
+    )
+    media, sidecar = _pair(
+        context,
+        sidecar={"type": "video", "language": "ru", "title": "!!!"},
+    )
+    config = {
+        "type": "video",
+        "niche": "dating",
+        "language": "ru",
+        "profile_id": "dating/profile_1",
+    }
+
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.OK
+    connection = sqlite3.connect(context.data_dir / DB_DIR / DB_FILENAME)
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM titles").fetchone()[0] == 0
+    finally:
+        connection.close()
 
 
 @pytest.mark.parametrize(

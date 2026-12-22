@@ -109,6 +109,39 @@ def _resolve_profile(
     return profile
 
 
+def _title_needs_generation(profile: Any) -> bool:
+    """Return whether delivery expects generated titles for this profile."""
+    from content_factory.services.profiles.titles import general_title_policy, title_policy
+
+    if profile is None:
+        return general_title_policy().needs_generation
+    return title_policy(profile.delivery.title).needs_generation
+
+
+def _validate_title(payload: Mapping[str, Any], config: PublishCubeConfig, profile: Any) -> None:
+    """Enforce sidecar title requirements according to the delivery title policy."""
+    if config.type != "video" or config.origin != "generation":
+        return
+    title = payload.get("title")
+    if not isinstance(title, str) or not title.strip():
+        raise _PublishItemError("video-сайдкар должен содержать непустой title")
+    if not _title_needs_generation(profile):
+        return
+    from content_factory.services.titles.text import (
+        clean_title,
+        normalize_title_key,
+        validate_title,
+    )
+
+    cleaned = clean_title(title)
+    if not validate_title(cleaned, config.language):
+        raise _PublishItemError("title sidecar не прошёл проверку для языка")
+    try:
+        normalize_title_key(cleaned)
+    except ValueError as ex:
+        raise _PublishItemError("title sidecar не содержит пригодных символов") from ex
+
+
 def _record_published(
     context: CubeContext,
     config: PublishCubeConfig,
@@ -193,17 +226,15 @@ def _record_published(
             (manifest.asset_id, relative),
         )
         title = payload.get("title")
-        if config.type == "video" and isinstance(title, str) and title.strip():
-            from content_factory.services.profiles.titles import (
-                general_title_policy,
-                title_policy,
-            )
+        if (
+            config.type == "video"
+            and config.origin == "generation"
+            and isinstance(title, str)
+            and title.strip()
+        ):
             from content_factory.services.titles.text import clean_title
 
-            policy = (
-                general_title_policy() if profile is None else title_policy(profile.delivery.title)
-            )
-            if policy.needs_generation:
+            if _title_needs_generation(profile):
                 clean = clean_title(title)
                 inserted = save_title(
                     connection,
@@ -294,23 +325,6 @@ def _validate_sidecar(payload: Mapping[str, Any], config: PublishCubeConfig) -> 
         language = payload.get("language")
         if not isinstance(language, str) or not language.strip() or language != config.language:
             raise _PublishItemError("язык sidecar не совпадает с config.language")
-        title = payload.get("title")
-        if config.origin == "generation" or "title" in payload:
-            from content_factory.services.titles.text import (
-                clean_title,
-                normalize_title_key,
-                validate_title,
-            )
-
-            if not isinstance(title, str) or not title.strip():
-                raise _PublishItemError("video-сайдкар должен содержать непустой title")
-            cleaned = clean_title(title)
-            if not validate_title(cleaned, config.language):
-                raise _PublishItemError("title sidecar не прошёл проверку для языка")
-            try:
-                normalize_title_key(cleaned)
-            except ValueError as ex:
-                raise _PublishItemError("title sidecar не содержит пригодных символов") from ex
         return
     text = payload.get("text")
     if "text" in payload and not isinstance(text, str):
@@ -585,6 +599,7 @@ class PublishCube:
             payload = _read_sidecar(sidecar)
             _validate_sidecar(payload, config)
             profile = _resolve_profile(context.data_dir.resolve(strict=False), config)
+            _validate_title(payload, config, profile)
             destination_media, destination_sidecar = _destination(context, config, media.name)
             destination_media.parent.mkdir(parents=True, exist_ok=True)
             with _publish_lock(context):
