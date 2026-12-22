@@ -49,6 +49,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_raw_claims_item
 ON raw_claims (profile_id, variant_id, item_key)
 """
 
+_RAW_CLAIMS_INDEX_INDEX = """
+CREATE UNIQUE INDEX IF NOT EXISTS idx_raw_claims_index
+ON raw_claims (raw_id, claim_index)
+"""
+
 
 def apply(connection: Connection) -> None:
     """Create the raw pool tables and their indexes.
@@ -60,6 +65,7 @@ def apply(connection: Connection) -> None:
     connection.execute(_RAW_CLAIMS)
     connection.execute(_RAW_ITEMS_POOL_INDEX)
     connection.execute(_RAW_CLAIMS_ITEM_INDEX)
+    connection.execute(_RAW_CLAIMS_INDEX_INDEX)
 
 
 __all__ = ["VERSION", "apply"]

@@ -35,8 +35,12 @@ from content_factory.schemas.steps.tick import (
     RecipeTickReport,
     combine_reports,
 )
-from content_factory.services.cubes import CubeRegistry, default_registry, run_step_pass
-from content_factory.services.cubes.service import ItemStatePort
+from content_factory.services.cubes import (
+    CubeRegistry,
+    ItemStatePort,
+    default_registry,
+    run_step_pass,
+)
 from content_factory.services.profiles import is_safe_profile_id, list_profiles
 from content_factory.services.steps.catalog import profile_step_bindings
 from content_factory.services.steps.service import record_tick

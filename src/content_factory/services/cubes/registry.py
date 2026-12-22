@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from content_factory.exceptions.cubes import CubeError
 from content_factory.schemas.cubes.contract import Cube
 from content_factory.services.cubes.check import CheckCube
+from content_factory.services.cubes.claim import ClaimCube
 from content_factory.services.cubes.clef import ClefCube
 from content_factory.services.cubes.comfy import ComfyCube
 from content_factory.services.cubes.download import DownloadCube
@@ -15,7 +16,7 @@ from content_factory.services.cubes.overlay import OverlayCube
 from content_factory.services.cubes.patch import PatchCube
 from content_factory.services.cubes.prompts import PromptsCube
 from content_factory.services.cubes.publish import PublishCube
-from content_factory.services.cubes.raw_pool import ClaimCube, StashCube
+from content_factory.services.cubes.raw_pool import StashCube
 from content_factory.services.cubes.server import ServerCube
 from content_factory.services.cubes.sidecar import SidecarCube
 

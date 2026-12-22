@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -13,6 +16,7 @@ from tests.integration.db.postgres_guard import (
 )
 
 from content_factory.db import connection as connection_module
+from content_factory.db import raw_pool as raw_pool_db
 from content_factory.db.connection import connect
 from content_factory.db.migrations.runner import applied_versions, apply_migrations
 from content_factory.schemas.database.port import Connection
@@ -410,7 +414,7 @@ def test_profile_registry_migration_upgrades_a_populated_database(
         applied = apply_migrations(connection, db_path=pg)
 
         assert applied == ("0026", "0027", "0028", "0029", "0030", "0031", "0032", "0033")
-        assert applied_versions(connection)[-1] == "0034"
+        assert applied_versions(connection)[-1] == "0035"
         assert connection.has_table("themes")
         assert connection.has_table("languages")
         assert connection.has_table("profiles")
@@ -432,3 +436,45 @@ def test_profile_registry_migration_upgrades_a_populated_database(
         assert total["total"] == 0
     finally:
         connection.close()
+
+
+def test_concurrent_raw_claim_assigns_unique_claim_index(pg: Path) -> None:
+    """Two profiles racing for one raw item get distinct claim indexes."""
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+    setup = connect(pg)
+    try:
+        raw_pool_db.insert_raw_item(
+            setup,
+            raw_id="raw-race",
+            supplier_id="sup-1",
+            variant_id="source",
+            content_type="video",
+            path="raw/sup-1/source/raw-race.mp4",
+            now=now,
+        )
+        setup.commit()
+    finally:
+        setup.close()
+    barrier = threading.Barrier(2)
+
+    def claim(profile: str) -> int | None:
+        connection = connect(pg)
+        try:
+            barrier.wait(timeout=10)
+            binding = raw_pool_db.claim_raw_item(
+                connection,
+                supplier_id="sup-1",
+                content_type="video",
+                profile_id=profile,
+                variant_id="main",
+                item_key="item-1",
+                now=now,
+            )
+            connection.commit()
+            return None if binding is None else binding.claim_index
+        finally:
+            connection.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        indexes = list(pool.map(claim, ["dating/profile_1", "dating/profile_2"]))
+    assert sorted(indexes) == [1, 2]

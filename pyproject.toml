@@ -442,6 +442,13 @@ check_id = "dead_module"
 path = "src/content_factory/db/migrations/0034_production_items.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
 
+# Миграция 0035 подключается по строке из MIGRATION_MODULES, как остальные
+# миграции: прямой импорт модуля не требуется.
+[[tool.audit.ignore]]
+check_id = "dead_module"
+path = "src/content_factory/db/migrations/0035_raw_pool.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
 # runner.py — сервисный адаптер между очередью production_items и контрактом
 # кубиков: он вызывает db.production_items в транзакциях шага. ORM-моделей и
 # обхода слоя здесь нет; путь services/cubes/runner.py закреплён issue #342.
@@ -457,6 +464,19 @@ reason = "адаптер очереди шага: db.production_items через
 check_id = "orm_in_core"
 path = "src/content_factory/services/cubes/state.py"
 reason = "порт durable-состояния шага: db.production_items через db-порт, ORM-моделей нет (#345)"
+
+# raw_pool.py и claim.py — локальные кубики сырого пула: доступ к
+# raw_items/raw_claims идёт через db.raw_pool и открытое соединение db-порта;
+# ORM-моделей и обхода слоя в капсуле нет.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/cubes/raw_pool.py"
+reason = "кубик сырого пула: db.raw_pool через db-порт, ORM-моделей нет (#360)"
+
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/cubes/claim.py"
+reason = "кубик сырого пула: db.raw_pool через db-порт, ORM-моделей нет (#360)"
 
 # generate_tick.py — адаптер GPU-тика: читает журнал generator_runs и
 # generator_servers через db-порт, чтобы подхватить серверы прошлого прохода.

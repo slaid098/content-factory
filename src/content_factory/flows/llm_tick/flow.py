@@ -11,10 +11,8 @@ from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, DB_DIR, DB_FI
 from content_factory.db.connection import connect
 from content_factory.flows.schedule.flow import scheduled_run
 from content_factory.schemas.cubes.contract import WorkType
-from content_factory.services.cubes import default_registry
-from content_factory.services.cubes.service import ItemStatePort
-from content_factory.services.steps import run_recipe_tick
-from content_factory.services.steps.recipe_tick import build_cube_context
+from content_factory.services.cubes import ItemStatePort, default_registry
+from content_factory.services.steps import build_cube_context, run_recipe_tick
 
 _FLOW = "llm_tick"
 _WORK_TYPE = WorkType.LLM

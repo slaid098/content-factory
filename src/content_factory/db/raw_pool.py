@@ -30,18 +30,6 @@ class RawItem:
 
 
 @dataclass(frozen=True, slots=True)
-class RawClaim:
-    """One profile/variant/item claim of a raw item."""
-
-    raw_id: str
-    profile_id: str
-    variant_id: str
-    item_key: str
-    claim_index: int
-    created_at: str
-
-
-@dataclass(frozen=True, slots=True)
 class RawClaimBinding:
     """A raw item together with the claim binding that selected it."""
 
@@ -69,37 +57,26 @@ def _meta_text(meta: Mapping[str, Any] | None) -> str:
     return json.dumps(dict(meta), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _parse_meta(meta_text: Any) -> dict[str, Any]:
+    """Parse stored metadata JSON defensively."""
+    meta = json.loads(meta_text) if meta_text else {}
+    return meta if isinstance(meta, dict) else {}
+
+
 def _raw_item_from_row(row: Any) -> RawItem:
     """Build a RawItem from a database row."""
-    meta_text = row[5]
-    meta = json.loads(meta_text) if meta_text else {}
-    if not isinstance(meta, dict):
-        meta = {}
     return RawItem(
         raw_id=str(row[0]),
         supplier_id=str(row[1]),
         variant_id=str(row[2]),
         content_type=str(row[3]),
         path=str(row[4]),
-        meta=meta,
+        meta=_parse_meta(row[5]),
         created_at=str(row[6]),
     )
 
 
-def _claim_from_row(row: Any) -> RawClaim:
-    """Build a RawClaim from a database row."""
-    return RawClaim(
-        raw_id=str(row[0]),
-        profile_id=str(row[1]),
-        variant_id=str(row[2]),
-        item_key=str(row[3]),
-        claim_index=int(row[4]),
-        created_at=str(row[5]),
-    )
-
-
 _RAW_COLUMNS = "raw_id, supplier_id, variant_id, content_type, path, meta, created_at"
-_CLAIM_COLUMNS = "raw_id, profile_id, variant_id, item_key, claim_index, created_at"
 _BINDING_SELECT = """
     SELECT r.raw_id, r.supplier_id, r.variant_id, r.content_type, r.path,
            r.meta, r.created_at, c.profile_id, c.item_key, c.claim_index
@@ -110,17 +87,13 @@ _BINDING_SELECT = """
 
 def _binding_from_row(row: Any) -> RawClaimBinding:
     """Build a binding from a joined raw item and claim row."""
-    meta_text = row[5]
-    meta = json.loads(meta_text) if meta_text else {}
-    if not isinstance(meta, dict):
-        meta = {}
     return RawClaimBinding(
         raw_id=str(row[0]),
         supplier_id=str(row[1]),
         variant_id=str(row[2]),
         content_type=str(row[3]),
         path=str(row[4]),
-        meta=meta,
+        meta=_parse_meta(row[5]),
         created_at=str(row[6]),
         profile_id=str(row[7]),
         item_key=str(row[8]),
@@ -229,33 +202,6 @@ def count_raw_items(
     return 0 if row is None else int(row[0])
 
 
-def get_claim(
-    connection: Connection,
-    *,
-    profile_id: str,
-    variant_id: str,
-    item_key: str,
-) -> RawClaim | None:
-    """Return the claim binding of one profile/variant/item, if any."""
-    row = connection.execute(
-        f"""
-        SELECT {_CLAIM_COLUMNS} FROM raw_claims
-        WHERE profile_id = ? AND variant_id = ? AND item_key = ?
-        """,
-        (profile_id, variant_id, item_key),
-    ).fetchone()
-    return None if row is None else _claim_from_row(row)
-
-
-def count_claims(connection: Connection, raw_id: str) -> int:
-    """Return how many profile/variant bindings reference a raw item."""
-    row = connection.execute(
-        "SELECT COUNT(*) FROM raw_claims WHERE raw_id = ?",
-        (raw_id,),
-    ).fetchone()
-    return 0 if row is None else int(row[0])
-
-
 def get_claim_binding(
     connection: Connection,
     *,
@@ -272,6 +218,170 @@ def get_claim_binding(
         (profile_id, variant_id, item_key),
     ).fetchone()
     return None if row is None else _binding_from_row(row)
+
+
+def _select_raw_item(
+    connection: Connection,
+    *,
+    supplier_id: str,
+    content_type: str,
+    supplier_variant_id: str | None,
+    profile_id: str,
+    variant_id: str,
+) -> RawItem | None:
+    """Select the oldest raw item not yet bound to this profile variant."""
+    conditions = ["r.supplier_id = ?", "r.content_type = ?"]
+    params: list[object] = [supplier_id, content_type]
+    if supplier_variant_id is not None:
+        conditions.append("r.variant_id = ?")
+        params.append(supplier_variant_id)
+    params.extend([profile_id, variant_id])
+    row = connection.execute(
+        f"""
+        SELECT {", ".join(f"r.{col.strip()}" for col in _RAW_COLUMNS.split(","))}
+        FROM raw_items r
+        WHERE {" AND ".join(conditions)}
+          AND NOT EXISTS (
+              SELECT 1 FROM raw_claims c
+              WHERE c.raw_id = r.raw_id
+                AND c.profile_id = ? AND c.variant_id = ?
+          )
+        ORDER BY r.created_at, r.raw_id
+        LIMIT 1
+        """,
+        tuple(params),
+    ).fetchone()
+    return None if row is None else _raw_item_from_row(row)
+
+
+def _insert_claim(
+    connection: Connection,
+    *,
+    raw_id: str,
+    profile_id: str,
+    variant_id: str,
+    item_key: str,
+    now: datetime,
+) -> bool:
+    """Insert a claim with the next claim_index, or do nothing on conflict."""
+    cursor = connection.execute(
+        """
+        INSERT INTO raw_claims
+            (raw_id, profile_id, variant_id, item_key, claim_index, created_at)
+        SELECT ?, ?, ?, ?, COALESCE(MAX(claim_index), 0) + 1, ?
+        FROM raw_claims
+        WHERE raw_id = ?
+        ON CONFLICT DO NOTHING
+        """,
+        (raw_id, profile_id, variant_id, item_key, _iso(now), raw_id),
+    )
+    return cursor.rowcount == 1
+
+
+def _claim_index(
+    connection: Connection,
+    *,
+    raw_id: str,
+    profile_id: str,
+    variant_id: str,
+    item_key: str,
+) -> int:
+    """Return the stored claim_index of a just-inserted binding."""
+    row = connection.execute(
+        """
+        SELECT claim_index FROM raw_claims
+        WHERE profile_id = ? AND variant_id = ? AND item_key = ?
+        """,
+        (profile_id, variant_id, item_key),
+    ).fetchone()
+    if row is None:
+        row = connection.execute(
+            """
+            SELECT claim_index FROM raw_claims
+            WHERE raw_id = ? AND profile_id = ? AND variant_id = ?
+            """,
+            (raw_id, profile_id, variant_id),
+        ).fetchone()
+    if row is None:
+        raise RuntimeError("claim binding is missing after insert")
+    return int(row[0])
+
+
+def _binding_for(
+    raw: RawItem,
+    *,
+    profile_id: str,
+    item_key: str,
+    claim_index: int,
+) -> RawClaimBinding:
+    """Assemble a claim binding for a selected raw item."""
+    return RawClaimBinding(
+        raw_id=raw.raw_id,
+        supplier_id=raw.supplier_id,
+        variant_id=raw.variant_id,
+        content_type=raw.content_type,
+        path=raw.path,
+        meta=raw.meta,
+        created_at=raw.created_at,
+        profile_id=profile_id,
+        item_key=item_key,
+        claim_index=claim_index,
+    )
+
+
+def _claim_loop(
+    connection: Connection,
+    *,
+    supplier_id: str,
+    content_type: str,
+    supplier_variant_id: str | None,
+    profile_id: str,
+    variant_id: str,
+    item_key: str,
+    now: datetime,
+) -> RawClaimBinding | None:
+    """Retry selection until a claim is inserted or the pool is exhausted."""
+    while True:
+        raw = _select_raw_item(
+            connection,
+            supplier_id=supplier_id,
+            content_type=content_type,
+            supplier_variant_id=supplier_variant_id,
+            profile_id=profile_id,
+            variant_id=variant_id,
+        )
+        if raw is None:
+            return None
+        inserted = _insert_claim(
+            connection,
+            raw_id=raw.raw_id,
+            profile_id=profile_id,
+            variant_id=variant_id,
+            item_key=item_key,
+            now=now,
+        )
+        if inserted:
+            index = _claim_index(
+                connection,
+                raw_id=raw.raw_id,
+                profile_id=profile_id,
+                variant_id=variant_id,
+                item_key=item_key,
+            )
+            return _binding_for(
+                raw,
+                profile_id=profile_id,
+                item_key=item_key,
+                claim_index=index,
+            )
+        existing = get_claim_binding(
+            connection,
+            profile_id=profile_id,
+            variant_id=variant_id,
+            item_key=item_key,
+        )
+        if existing is not None:
+            return existing
 
 
 def claim_raw_item(
@@ -302,72 +412,13 @@ def claim_raw_item(
     )
     if existing is not None:
         return existing
-    while True:
-        conditions = [
-            "r.supplier_id = ?",
-            "r.content_type = ?",
-        ]
-        params: list[object] = [supplier_id, content_type]
-        if supplier_variant_id is not None:
-            conditions.append("r.variant_id = ?")
-            params.append(supplier_variant_id)
-        params.extend([profile_id, variant_id])
-        row = connection.execute(
-            f"""
-            SELECT {", ".join(f"r.{col.strip()}" for col in _RAW_COLUMNS.split(","))}
-            FROM raw_items r
-            WHERE {" AND ".join(conditions)}
-              AND NOT EXISTS (
-                  SELECT 1 FROM raw_claims c
-                  WHERE c.raw_id = r.raw_id
-                    AND c.profile_id = ? AND c.variant_id = ?
-              )
-            ORDER BY r.created_at, r.raw_id
-            LIMIT 1
-            """,
-            tuple(params),
-        ).fetchone()
-        if row is None:
-            return None
-        raw = _raw_item_from_row(row)
-        claim_index = count_claims(connection, raw.raw_id) + 1
-        moment = _iso(now)
-        cursor = connection.execute(
-            """
-            INSERT INTO raw_claims
-                (raw_id, profile_id, variant_id, item_key, claim_index, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(raw_id, profile_id, variant_id) DO NOTHING
-            """,
-            (
-                raw.raw_id,
-                profile_id,
-                variant_id,
-                item_key,
-                claim_index,
-                moment,
-            ),
-        )
-        if cursor.rowcount == 1:
-            return RawClaimBinding(
-                raw_id=raw.raw_id,
-                supplier_id=raw.supplier_id,
-                variant_id=raw.variant_id,
-                content_type=raw.content_type,
-                path=raw.path,
-                meta=raw.meta,
-                created_at=raw.created_at,
-                profile_id=profile_id,
-                item_key=item_key,
-                claim_index=claim_index,
-            )
-        # A parallel item won the race for this raw_id/profile variant or the
-        # same item key: check for our own binding first, then retry.
-        existing = get_claim_binding(
-            connection,
-            profile_id=profile_id,
-            variant_id=variant_id,
-            item_key=item_key,
-        )
-        if existing is not None:
-            return existing
+    return _claim_loop(
+        connection,
+        supplier_id=supplier_id,
+        content_type=content_type,
+        supplier_variant_id=supplier_variant_id,
+        profile_id=profile_id,
+        variant_id=variant_id,
+        item_key=item_key,
+        now=now,
+    )
