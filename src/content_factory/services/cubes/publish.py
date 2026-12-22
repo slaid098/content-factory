@@ -41,7 +41,8 @@ except ImportError:  # pragma: no cover - Windows has no fcntl
 _FILE_MODE = 0o644
 _LOCK_MODE = 0o600
 _PUBLISH_LOCK_NAME = "publish.lock"
-_CONFIG_KEYS = frozenset({"type", "niche", "language", "profile_id"})
+_CONFIG_KEYS = frozenset({"type", "niche", "language", "profile_id", "origin"})
+_ORIGINS = frozenset({"generation", "uniqueization"})
 _CANONICAL_PROFILE_RE = re.compile(r"profile_([1-9]\d*)")
 _VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".mkv"})
 _PHOTO_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
@@ -69,6 +70,75 @@ class _Placed:
     created: bool
 
 
+def _record_published(
+    context: CubeContext,
+    config: PublishCubeConfig,
+    payload: Mapping[str, Any],
+    destination: Path,
+    sidecar_destination: Path,
+) -> None:
+    """Записать manifest и stock-строку опубликованного элемента в одной транзакции."""
+    import hashlib
+    from datetime import UTC, datetime
+
+    from content_factory.constants import DB_FILENAME
+    from content_factory.db.connection import connect
+    from content_factory.db.manifest import ensure_asset
+    from content_factory.db.stock import upsert_item
+    from content_factory.db.titles import save_title
+    from content_factory.schemas.content.delivery import ContentType
+    from content_factory.schemas.stock.layout import StockFile
+    from content_factory.services.titles.text import normalize_title_key
+
+    data_root = context.data_dir.resolve(strict=False)
+    relative = destination.relative_to(data_root).as_posix()
+    stat = destination.stat()
+    created_at = datetime.now(UTC).isoformat()
+    payload_data = dict(payload)
+    connection = connect(data_root / DB_DIR / DB_FILENAME)
+    try:
+        ensure_asset(
+            connection,
+            relative,
+            asset_sha256=hashlib.sha256(destination.read_bytes()).hexdigest(),
+            profile_id=config.profile_id,
+            profile_type="posts" if config.type == "photo" else "shorts",
+            method="uniqueization" if config.origin == "uniqueization" else "generation",
+            theme=config.niche,
+            language=config.language,
+            content_type=config.type,
+            origin=config.origin,
+            data=payload_data,
+            created_at=created_at,
+        )
+        upsert_item(
+            connection,
+            StockFile(
+                path=Path(relative),
+                niche=config.niche,
+                language=config.language,
+                content_type=ContentType(config.type),
+                profile_id=config.profile_id,
+            ),
+            stat.st_size,
+            created_at,
+        )
+        title = payload.get("title")
+        if config.type == "video" and isinstance(title, str) and title.strip():
+            clean = title.strip()
+            save_title(
+                connection,
+                destination.stem,
+                clean,
+                normalize_title_key(clean),
+                created_at,
+                commit=False,
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+
 def _parse_config(config: Mapping[str, Any]) -> PublishCubeConfig:
     """Validate the stock address and type before item processing."""
     if not isinstance(config, Mapping):
@@ -90,11 +160,17 @@ def _parse_config(config: Mapping[str, Any]) -> PublishCubeConfig:
         not isinstance(raw_profile, str) or not raw_profile or not _is_safe_profile_id(raw_profile)
     ):
         raise CubePermanentError("config.profile_id кубика publish небезопасен")
+    origin = config.get("origin", "generation")
+    if not isinstance(origin, str) or origin not in _ORIGINS:
+        raise CubePermanentError(
+            "config.origin кубика publish должен быть generation или uniqueization"
+        )
     return PublishCubeConfig(
         type=kind,
         niche=niche,
         language=language,
         profile_id=raw_profile,
+        origin=origin,
     )
 
 
@@ -130,10 +206,16 @@ def _validate_sidecar(payload: Mapping[str, Any], config: PublishCubeConfig) -> 
         language = payload.get("language")
         if not isinstance(language, str) or not language.strip() or language != config.language:
             raise _PublishItemError("язык sidecar не совпадает с config.language")
+        if config.origin == "generation":
+            title = payload.get("title")
+            if not isinstance(title, str) or not title.strip():
+                raise _PublishItemError(
+                    "video-сайдкар для generation должен содержать непустой title"
+                )
         return
     text = payload.get("text")
-    if not isinstance(text, str) or not text.strip():
-        raise _PublishItemError("photo-сайдкар должен содержать непустой text")
+    if "text" in payload and not isinstance(text, str):
+        raise _PublishItemError("поле text photo-сайдкара должно быть строкой")
     if "type" in payload and payload.get("type") != "photo":
         raise _PublishItemError("тип sidecar не совпадает с config.type=photo")
     if "language" in payload and payload.get("language") != config.language:
@@ -398,6 +480,8 @@ class PublishCube:
                 )
             if config.type == "photo" and config.profile_id is None:
                 raise _PublishItemError("фото без профиля публиковать запрещено")
+            if config.origin not in _ORIGINS:
+                raise _PublishItemError(f"неизвестный origin: {config.origin}")
             payload = _read_sidecar(sidecar)
             _validate_sidecar(payload, config)
             destination_media, destination_sidecar = _destination(context, config, media.name)
@@ -405,6 +489,7 @@ class PublishCube:
             with _publish_lock(context):
                 destination_media, destination_sidecar = _destination(context, config, media.name)
                 _publish_pair(media, sidecar, destination_media, destination_sidecar)
+                _record_published(context, config, payload, destination_media, destination_sidecar)
         except _PublishItemError as ex:
             return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
         except OSError as ex:

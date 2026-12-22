@@ -87,10 +87,8 @@ def _validate_payload(payload: Mapping[str, Any]) -> None:
         meta = payload.get("meta")
         if not isinstance(meta, Mapping) or not _is_json_value(meta):
             raise ValueError("поле meta должно быть JSON-объектом")
-    if kind == "photo":
-        text = payload.get("text")
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError("для sidecar типа photo обязателен непустой text")
+    if kind == "photo" and "text" in payload and not isinstance(payload.get("text"), str):
+        raise ValueError("поле text должно быть строкой")
 
 
 _PASSPORT = CubePassport(

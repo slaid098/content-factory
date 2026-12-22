@@ -126,6 +126,155 @@ def test_profile_photo_and_video_publication(tmp_path: Path, profile_id: str) ->
     assert (context.data_dir / "content" / "dating" / "ru" / "dated.mp4").is_file()
 
 
+def test_photo_sidecar_without_text_is_accepted(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    photo, sidecar = _pair(
+        context,
+        media_name="notext.jpg",
+        media=b"photo",
+        sidecar={"type": "photo", "language": "ru", "extra": [1]},
+    )
+    config = {
+        "type": "photo",
+        "niche": "dating",
+        "language": "ru",
+        "profile_id": "dating/profile_1",
+    }
+
+    outcome = _run(context, photo, sidecar, config)
+    assert outcome.status is CubeOutcomeStatus.OK
+
+    empty, empty_sidecar = _pair(
+        context,
+        media_name="empty.jpg",
+        media=b"photo2",
+        sidecar={"type": "photo", "language": "ru", "text": ""},
+    )
+    empty_outcome = _run(context, empty, empty_sidecar, config)
+    assert empty_outcome.status is CubeOutcomeStatus.OK
+
+
+def test_generated_video_without_title_is_rejected(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    media, sidecar = _pair(
+        context,
+        sidecar={"type": "video", "language": "ru", "text": "Без заголовка"},
+    )
+    config = {"type": "video", "niche": "general", "language": "ru"}
+
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert "title" in str(outcome.reason)
+    assert not (context.data_dir / "content").exists()
+
+
+def test_publish_writes_manifest_stock_and_title(tmp_path: Path) -> None:
+    import sqlite3
+
+    from content_factory.constants import DB_DIR, DB_FILENAME
+
+    context = _context(tmp_path)
+    media, sidecar = _pair(context)
+    config = {"type": "video", "niche": "general", "language": "ru"}
+
+    first = _run(context, media, sidecar, config)
+    assert first.status is CubeOutcomeStatus.OK
+    db_path = context.data_dir / DB_DIR / DB_FILENAME
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
+    try:
+        manifest = connection.execute("SELECT * FROM content_manifest").fetchall()
+        stock = connection.execute("SELECT * FROM stock_items").fetchall()
+        titles = connection.execute("SELECT * FROM titles").fetchall()
+    finally:
+        connection.close()
+    assert len(manifest) == 1
+    assert manifest[0]["origin"] == "generation"
+    assert manifest[0]["language"] == "ru"
+    assert manifest[0]["content_type"] == "video"
+    assert manifest[0]["asset_id"]
+    assert len(stock) == 1
+    assert stock[0]["path"] == "content/general/ru/clip.mp4"
+    assert stock[0]["asset_id"] == manifest[0]["asset_id"]
+    assert stock[0]["delivered_at"] is None
+    assert len(titles) == 1
+    assert titles[0]["sha256"] == "clip"
+    assert titles[0]["title"] == "Название"
+
+    second = _run(context, media, sidecar, config)
+    assert second.status is CubeOutcomeStatus.OK
+    connection = sqlite3.connect(db_path)
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM content_manifest").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM stock_items").fetchone()[0] == 1
+        assert (
+            connection.execute("SELECT asset_id FROM content_manifest").fetchone()[0]
+            == manifest[0]["asset_id"]
+        )
+    finally:
+        connection.close()
+
+
+def test_publish_recovers_after_copy_without_manifest(tmp_path: Path) -> None:
+    import sqlite3
+
+    from content_factory.constants import DB_DIR, DB_FILENAME
+
+    context = _context(tmp_path)
+    media, sidecar = _pair(context)
+    destination_dir = context.data_dir / "content" / "general" / "ru"
+    destination_dir.mkdir(parents=True)
+    (destination_dir / "clip.mp4").write_bytes(media.read_bytes())
+    (destination_dir / "clip.json").write_bytes(sidecar.read_bytes())
+    config = {"type": "video", "niche": "general", "language": "ru"}
+
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.OK
+    assert (destination_dir / "clip.mp4").read_bytes() == b"video bytes"
+    connection = sqlite3.connect(context.data_dir / DB_DIR / DB_FILENAME)
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM content_manifest").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM stock_items").fetchone()[0] == 1
+    finally:
+        connection.close()
+
+
+def test_publish_conflict_does_not_write_manifest(tmp_path: Path) -> None:
+    import sqlite3
+
+    from content_factory.constants import DB_DIR, DB_FILENAME
+
+    context = _context(tmp_path)
+    media, sidecar = _pair(context)
+    destination_dir = context.data_dir / "content" / "general" / "ru"
+    destination_dir.mkdir(parents=True)
+    (destination_dir / "clip.mp4").write_bytes(b"other")
+    config = {"type": "video", "niche": "general", "language": "ru"}
+
+    outcome = _run(context, media, sidecar, config)
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    db_path = context.data_dir / DB_DIR / DB_FILENAME
+    if db_path.exists():
+        connection = sqlite3.connect(db_path)
+        try:
+            tables = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            if "content_manifest" in tables:
+                assert (
+                    connection.execute("SELECT COUNT(*) FROM content_manifest").fetchone()[0] == 0
+                )
+            if "stock_items" in tables:
+                assert connection.execute("SELECT COUNT(*) FROM stock_items").fetchone()[0] == 0
+        finally:
+            connection.close()
+
+
 def test_legacy_photo_sidecar_text_only_is_accepted(tmp_path: Path) -> None:
     context = _context(tmp_path)
     photo, sidecar = _pair(
@@ -175,10 +324,14 @@ def test_general_photo_without_profile_is_failed_without_writes(tmp_path: Path) 
         ({"type": "video", "language": ""}, "язык"),
         ({"title": "Нет типа и языка"}, "type=video"),
         ({"type": "photo", "language": "ru"}, "type=video"),
-        ({"type": "video", "language": "ru", "meta": {"x": float("nan")}}, "JSON"),
-        ({"type": "video", "language": "ru", "meta": "not-an-object"}, "meta"),
-        ({"type": "video", "language": "ru", "meta": ["list"]}, "meta"),
-        ({"type": "video", "language": "ru", "meta": 5}, "meta"),
+        ({"type": "video", "language": "ru"}, "title"),
+        (
+            {"type": "video", "language": "ru", "title": "T", "meta": {"x": float("nan")}},
+            "JSON",
+        ),
+        ({"type": "video", "language": "ru", "title": "T", "meta": "not-an-object"}, "meta"),
+        ({"type": "video", "language": "ru", "title": "T", "meta": ["list"]}, "meta"),
+        ({"type": "video", "language": "ru", "title": "T", "meta": 5}, "meta"),
     ],
 )
 def test_invalid_video_sidecar_is_failed(
@@ -226,10 +379,6 @@ def test_corrupt_sidecar_and_photo_mismatch_are_failed(tmp_path: Path) -> None:
     assert outcome.status is CubeOutcomeStatus.FAILED
 
     photo_sidecar.write_text(json.dumps({"type": "photo", "language": "en", "text": "x"}))
-    outcome = _run(context, photo, photo_sidecar, photo_config)
-    assert outcome.status is CubeOutcomeStatus.FAILED
-
-    photo_sidecar.write_text(json.dumps({"type": "photo", "language": "ru", "text": " "}))
     outcome = _run(context, photo, photo_sidecar, photo_config)
     assert outcome.status is CubeOutcomeStatus.FAILED
 

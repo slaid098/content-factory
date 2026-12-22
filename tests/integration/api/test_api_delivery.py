@@ -365,6 +365,61 @@ def test_delivery_returns_zip_with_stored_title_and_removes_stock(data_dir: Path
     ]
 
 
+def test_delivery_finds_recipe_output_published_by_cube(data_dir: Path) -> None:
+    from content_factory.schemas.cubes.contract import (
+        CubeContext,
+        CubeItem,
+        CubeOutcomeStatus,
+    )
+    from content_factory.services.cubes import PublishCube
+
+    work = data_dir / "work"
+    work.mkdir()
+    media = work / "recipe-clip.mp4"
+    media.write_bytes(b"recipe video")
+    sidecar = work / "recipe-clip.json"
+    sidecar.write_text(
+        json.dumps(
+            {"type": "video", "language": "ru", "title": "Рецептное название"},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    context = CubeContext(data_dir=data_dir, work_dir=work)
+    outcome = (
+        PublishCube()
+        .run(
+            [CubeItem(key="a", inputs={"media": media, "sidecar": sidecar})],
+            {"type": "video", "niche": "general", "language": "ru"},
+            context=context,
+        )
+        .outcomes[0]
+    )
+    assert outcome.status is CubeOutcomeStatus.OK
+
+    response = _post(_client())
+
+    assert response.status_code == 200
+    assert response.headers["Content-Type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert archive.namelist() == ["001.mp4", "001.json"]
+        assert archive.read("001.mp4") == b"recipe video"
+        payload = json.loads(archive.read("001.json"))
+    connection = connect(data_dir / "db" / "db.sqlite3")
+    try:
+        rows = connection.execute("SELECT * FROM content_manifest").fetchall()
+        titles = connection.execute("SELECT * FROM titles").fetchall()
+    finally:
+        connection.close()
+    assert len(rows) == 1
+    assert rows[0]["origin"] == ORIGIN_GENERATION
+    assert "legacy" not in json.loads(rows[0]["data"])
+    assert rows[0]["path"] == "content/general/ru/recipe-clip.mp4"
+    assert payload["asset_id"] == rows[0]["asset_id"]
+    assert payload["title"] == "Рецептное название"
+    assert len(titles) == 1
+
+
 def test_stock_reports_general_videos_separately(data_dir: Path) -> None:
     seed_catalog(
         data_dir,
