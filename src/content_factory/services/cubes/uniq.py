@@ -379,14 +379,13 @@ def _process_failure(
             data = _read_result(result)
         except CubePermanentError:
             raise
-        except _RetryFailure:
-            pass
-        else:
-            status = data.get("status")
-            if status == "failed":
-                raise _classify_failed(data)
-            if status == "qc_failed":
-                return _RetryFailure("QC движка uniq не пройден")
+        except _RetryFailure as ex:
+            raise _RetryFailure(f"{_process_failure_text(process)}; result: {ex}") from ex
+        status = data.get("status")
+        if status == "failed":
+            raise _classify_failed(data)
+        if status == "qc_failed":
+            raise _RetryFailure("QC движка uniq не пройден")
     return _RetryFailure(_process_failure_text(process))
 
 

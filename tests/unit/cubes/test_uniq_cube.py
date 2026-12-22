@@ -62,6 +62,10 @@ digest = hashlib.sha256(payload).hexdigest()
 if scenario == "nonzero":
     sys.stderr.write("engine exploded")
     raise SystemExit(5)
+if scenario == "nonzero_malformed":
+    result.parent.mkdir(parents=True, exist_ok=True)
+    result.write_text("{broken", encoding="utf-8")
+    raise SystemExit(2)
 
 
 def write_result(status="completed", schema_version=1, **extra):
@@ -539,6 +543,7 @@ def test_attempt_symlink_escape_is_permanent(tmp_path: Path, engine: Path) -> No
         ("missing_field", {}),
         ("unknown_status", {}),
         ("nonzero", {}),
+        ("nonzero_malformed", {}),
     ],
 )
 def test_temporary_failures_retry(
