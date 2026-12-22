@@ -1,0 +1,67 @@
+target: 4
+refill_at: 1
+description: Программный поставщик базовых фонов и видеомастеров без текста и аудио.
+recipe:
+  variants:
+    video:
+      type: video
+      steps:
+        - id: background
+          cube: background
+          inputs: {}
+          config:
+            style: night_glass
+            width: 180
+            height: 320
+            seed: 42
+            output: background/video.png
+        - id: video
+          cube: procedural_video
+          inputs:
+            media:
+              $step: background
+              output: media
+          config:
+            frames: 12
+            fps: 12
+            width: 180
+            height: 320
+            crf: 12
+            preset: veryfast
+            fade: 0.25
+        - id: stash
+          cube: stash
+          inputs:
+            media:
+              $step: video
+              output: media
+          config:
+            supplier_id: programmatic
+            type: video
+    photo:
+      type: photo
+      steps:
+        - id: background
+          cube: background
+          inputs: {}
+          config:
+            style:
+              name: night_glass
+              top: "#141414"
+              bottom: "#141414"
+              glow: "#141414"
+              accent: "#141414"
+              grain: 0
+            width: 180
+            height: 320
+            seed: 7
+            output: background/photo.png
+        - id: stash
+          cube: stash
+          inputs:
+            media:
+              $step: background
+              output: media
+          config:
+            supplier_id: programmatic
+            type: photo

@@ -293,6 +293,32 @@ def resolve_destination(work_dir: Path, relative: str) -> Path:
     return candidate
 
 
+def parse_output_destination(
+    value: object, suffix: str, label: str = "config.output"
+) -> str | None:
+    """Validate an optional safe relative destination with the required suffix."""
+    if value is None:
+        return None
+    try:
+        relative = validate_destination(value)
+    except _ArtifactError as ex:
+        raise _ArtifactError(f"{label}: {ex}") from ex
+    if Path(relative).suffix.lower() != suffix:
+        raise _ArtifactError(f"{label} должен иметь расширение {suffix}")
+    return relative
+
+
+def resolve_work_destination(work_dir: Path, relative: str) -> Path:
+    """Resolve a destination inside *work_dir* and reject symlink components."""
+    target = resolve_destination(work_dir, relative)
+    current = work_dir.resolve(strict=False)
+    for part in Path(relative).parts:
+        current = current / part
+        if current.is_symlink():
+            raise _ArtifactError(f"путь назначения не должен быть symlink: {relative}")
+    return target
+
+
 def _error_status(error: BaseException) -> int | None:
     """Return an explicit or message-prefix HTTP status of *error*, if any."""
     for raw in (
@@ -387,10 +413,12 @@ __all__ = [
     "is_retryable_comfy_error",
     "nonblank_text",
     "parse_artifact",
+    "parse_output_destination",
     "parse_server_ref",
     "require_mapping",
     "resolve_client",
     "resolve_destination",
+    "resolve_work_destination",
     "validate_destination",
     "validate_filename",
     "validate_subfolder",

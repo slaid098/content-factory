@@ -935,3 +935,20 @@ reason = "добор профилей читает recipe catalog шагов; д
 check_id = "capsule_door"
 path = "src/content_factory/services/suppliers/steps.py"
 reason = "шаги поставщика переиспользуют catalog и pause шагов; дверь steps дала бы цикл steps → suppliers (#363)"
+
+# Процедурный рендер фона перенесён в капсулу cubes независимо от legacy
+# generator/background.py: импорт запрещён контрактом issue #364. Формулы
+# градиента, свечения, зерна и виньетки совпадают намеренно — это тот же
+# визуальный стиль, но модуль обязан жить в services/cubes.
+[[tool.audit.ignore]]
+check_id = "duplicate_code"
+path = "src/content_factory/services/cubes/_background_render.py"
+reason = "независимый порт рендера фона: импорт legacy generator/background.py запрещён (#364)"
+
+# ProceduralVideoCube.__init__ совпадает по форме с конструкторами адаптеров
+# (несколько присваиваний полей). Общий базовый класс ради двух полей добавил
+# бы наследование в локальную капсулу без выгоды.
+[[tool.audit.ignore]]
+check_id = "duplicate_code"
+path = "src/content_factory/services/cubes/procedural_video.py"
+reason = "тривиальный конструктор локального кубика: два поля, общий базовый класс не оправдан (#364)"
