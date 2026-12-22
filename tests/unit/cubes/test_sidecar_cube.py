@@ -119,13 +119,27 @@ def test_payload_can_come_from_config_fields_and_inputs(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "payload",
     [
+        {"type": "photo", "language": "ru"},
+        {"type": "photo", "language": "ru", "text": ""},
+    ],
+)
+def test_photo_without_text_is_accepted(tmp_path: Path, payload: dict[str, object]) -> None:
+    context = _context(tmp_path)
+    media = _media(context)
+
+    outcome = _run(context, {"media": media, "payload": payload})
+
+    assert outcome.status is CubeOutcomeStatus.OK
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
         "not object",
         ["list"],
         {"language": "ru"},
         {"type": "audio", "language": "ru"},
         {"type": "video", "language": "   "},
-        {"type": "photo", "language": "ru"},
-        {"type": "photo", "language": "ru", "text": ""},
         {"type": "photo", "language": "ru", "text": 5},
         {"type": "video", "language": "ru", "meta": {"x": float("nan")}},
         {"type": "video", "language": "ru", "meta": "not-an-object"},

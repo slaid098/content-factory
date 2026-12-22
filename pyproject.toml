@@ -280,6 +280,13 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/generator/publish.py"
 reason = "адаптер публикации: файл стока и metadata uniq под одним db.lock, ORM-моделей нет"
 
+# publish.py кубика — локальный адаптер публикации: пишет manifest, stock-строку
+# и title в одной транзакции через db-порт. ORM-моделей и обхода слоя нет.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/cubes/publish.py"
+reason = "адаптер публикации: manifest, stock и title в одной транзакции через db-порт, ORM-моделей нет"
+
 # text_data.py — адаптер текстового шага: карточки, проверки, темы, история
 # заголовков и настройки читаются через db.profile_text по открытому
 # соединению. ORM-моделей и обхода слоя в ядре капсулы нет: postprocess

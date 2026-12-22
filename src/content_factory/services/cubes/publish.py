@@ -41,7 +41,8 @@ except ImportError:  # pragma: no cover - Windows has no fcntl
 _FILE_MODE = 0o644
 _LOCK_MODE = 0o600
 _PUBLISH_LOCK_NAME = "publish.lock"
-_CONFIG_KEYS = frozenset({"type", "niche", "language", "profile_id"})
+_CONFIG_KEYS = frozenset({"type", "niche", "language", "profile_id", "origin"})
+_ORIGINS = frozenset({"generation", "uniqueization"})
 _CANONICAL_PROFILE_RE = re.compile(r"profile_([1-9]\d*)")
 _VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".mkv"})
 _PHOTO_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
@@ -69,6 +70,232 @@ class _Placed:
     created: bool
 
 
+def _resolve_profile(
+    data_root: Path,
+    config: PublishCubeConfig,
+) -> Any:
+    """Resolve the registered profile for a non-General publication."""
+    if config.profile_id is None:
+        if config.niche != "general":
+            raise _PublishItemError("General требует niche=general")
+        if config.type != "video":
+            raise _PublishItemError("фото без профиля публиковать запрещено")
+        return None
+    from content_factory.exceptions.generator import ProfileError
+    from content_factory.schemas.content.delivery import ContentType
+    from content_factory.services.profiles import get_profile
+
+    try:
+        profile = get_profile(data_root, config.profile_id)
+    except (ProfileError, OSError) as ex:
+        raise _PublishItemError(f"профиль публикации не найден: {config.profile_id}") from ex
+    if profile.niche != config.niche:
+        raise _PublishItemError("niche не совпадает с профилем")
+    if profile.language != config.language:
+        raise _PublishItemError("язык не совпадает с профилем")
+    if ContentType(config.type) not in profile.outputs:
+        raise _PublishItemError("тип публикации не поддерживается профилем")
+    return profile
+
+
+def _title_needs_generation(profile: Any) -> bool:
+    """Return whether delivery expects generated titles for this profile."""
+    from content_factory.services.profiles import general_title_policy, title_policy
+
+    if profile is None:
+        return general_title_policy().needs_generation
+    return title_policy(profile.delivery.title).needs_generation
+
+
+def _validate_title(payload: Mapping[str, Any], config: PublishCubeConfig, profile: Any) -> None:
+    """Enforce sidecar title requirements according to the delivery title policy."""
+    if config.type != "video" or config.origin != "generation":
+        return
+    title = payload.get("title")
+    if not isinstance(title, str) or not title.strip():
+        raise _PublishItemError("video-сайдкар должен содержать непустой title")
+    if not _title_needs_generation(profile):
+        return
+    from content_factory.services.titles import clean_title, normalize_title_key, validate_title
+
+    cleaned = clean_title(title)
+    if not validate_title(cleaned, config.language):
+        raise _PublishItemError("title sidecar не прошёл проверку для языка")
+    try:
+        normalize_title_key(cleaned)
+    except ValueError as ex:
+        raise _PublishItemError("title sidecar не содержит пригодных символов") from ex
+
+
+def _publish_payload_data(
+    config: PublishCubeConfig,
+    payload: Mapping[str, Any],
+    destination: Path,
+    profile: Any,
+    sidecar_sha256: str,
+) -> dict[str, Any]:
+    """Build manifest data from the sidecar payload and profile metadata."""
+    from content_factory.db.manifest import add_publish_metadata
+
+    data = dict(payload)
+    data["file"] = destination.name
+    add_publish_metadata(
+        data,
+        content_type=config.type,
+        sidecar_sha256=sidecar_sha256,
+        width=profile.width if profile is not None else 0,
+        height=profile.height if profile is not None else 0,
+    )
+    return data
+
+
+def _manifest_identity(connection: Any, relative: str) -> str | None:
+    """Resolve the stable asset identity for a stock path."""
+    from content_factory.db.manifest import ORIGIN_LEGACY
+    from content_factory.db.stock import asset_ids
+
+    known = connection.execute(
+        "SELECT asset_id, origin FROM content_manifest WHERE path = ?",
+        (relative,),
+    ).fetchone()
+    existing_id = str(known["asset_id"] or "") or None if known is not None else None
+    if known is not None and str(known["origin"]) == ORIGIN_LEGACY:
+        connection.execute("DELETE FROM content_manifest WHERE path = ?", (relative,))
+        known = None
+    stock_id = asset_ids(connection, [relative]).get(relative)
+    return existing_id if known is not None else (stock_id or existing_id)
+
+
+def _upsert_publish_rows(
+    connection: Any,
+    config: PublishCubeConfig,
+    relative: str,
+    size: int,
+    created_at: str,
+    asset_sha256: str,
+    payload_data: Mapping[str, Any],
+    profile: Any,
+) -> None:
+    """Insert or refresh manifest and stock rows in the caller's transaction."""
+    from content_factory.db.manifest import ensure_asset
+    from content_factory.db.stock import upsert_item
+    from content_factory.schemas.content.delivery import ContentType
+    from content_factory.schemas.stock.layout import StockFile
+
+    storage_profile_id = profile.id if profile is not None else None
+    niche = profile.niche if profile is not None else config.niche
+    language = profile.language if profile is not None else config.language
+    identity = _manifest_identity(connection, relative)
+    manifest = ensure_asset(
+        connection,
+        relative,
+        asset_id=identity,
+        asset_sha256=asset_sha256,
+        profile_id=storage_profile_id,
+        profile_type=profile.profile_type.value if profile is not None else None,
+        method=profile.method.value if profile is not None else None,
+        theme=niche,
+        language=language,
+        content_type=config.type,
+        origin=config.origin,
+        data=dict(payload_data),
+        created_at=created_at,
+    )
+    upsert_item(
+        connection,
+        StockFile(
+            path=Path(relative),
+            niche=niche,
+            language=language,
+            content_type=ContentType(config.type),
+            profile_id=storage_profile_id,
+        ),
+        size,
+        created_at,
+    )
+    connection.execute(
+        "UPDATE stock_items SET asset_id = ? WHERE path = ?",
+        (manifest.asset_id, relative),
+    )
+
+
+def _save_published_title(
+    connection: Any,
+    config: PublishCubeConfig,
+    payload: Mapping[str, Any],
+    destination: Path,
+    created_at: str,
+    profile: Any,
+) -> None:
+    """Store a generated video title when delivery expects generated titles."""
+    from content_factory.db.titles import save_title
+    from content_factory.services.titles import clean_title, normalize_title_key
+
+    title = payload.get("title")
+    if not (
+        config.type == "video"
+        and config.origin == "generation"
+        and isinstance(title, str)
+        and title.strip()
+        and _title_needs_generation(profile)
+    ):
+        return
+    clean = clean_title(title)
+    inserted = save_title(
+        connection,
+        destination.stem,
+        clean,
+        normalize_title_key(clean),
+        created_at,
+        commit=False,
+    )
+    if not inserted:
+        stored = connection.execute(
+            "SELECT sha256 FROM titles WHERE sha256 = ?",
+            (destination.stem,),
+        ).fetchone()
+        if stored is None:
+            raise _PublishItemError("title уже занят другим элементом")
+
+
+def _record_published(
+    context: CubeContext,
+    config: PublishCubeConfig,
+    payload: Mapping[str, Any],
+    destination: Path,
+    sidecar_destination: Path,
+    profile: Any = None,
+) -> None:
+    """Записать manifest и stock-строку опубликованного элемента в одной транзакции."""
+    from datetime import UTC, datetime
+
+    from content_factory.db.manifest import connect_manifest, file_sha256
+
+    data_root = context.data_dir.resolve(strict=False)
+    relative = destination.relative_to(data_root).as_posix()
+    stat = destination.stat()
+    created_at = datetime.now(UTC).isoformat()
+    asset_sha256 = file_sha256(destination)
+    sidecar_sha256 = file_sha256(sidecar_destination)
+    payload_data = _publish_payload_data(config, payload, destination, profile, sidecar_sha256)
+    connection = connect_manifest(data_root)
+    try:
+        _upsert_publish_rows(
+            connection,
+            config,
+            relative,
+            stat.st_size,
+            created_at,
+            asset_sha256,
+            payload_data,
+            profile,
+        )
+        _save_published_title(connection, config, payload, destination, created_at, profile)
+        connection.commit()
+    finally:
+        connection.close()
+
+
 def _parse_config(config: Mapping[str, Any]) -> PublishCubeConfig:
     """Validate the stock address and type before item processing."""
     if not isinstance(config, Mapping):
@@ -90,11 +317,19 @@ def _parse_config(config: Mapping[str, Any]) -> PublishCubeConfig:
         not isinstance(raw_profile, str) or not raw_profile or not _is_safe_profile_id(raw_profile)
     ):
         raise CubePermanentError("config.profile_id кубика publish небезопасен")
+    if raw_profile is None and niche != "general":
+        raise CubePermanentError("General-публикация требует config.niche=general")
+    origin = config.get("origin", "generation")
+    if not isinstance(origin, str) or origin not in _ORIGINS:
+        raise CubePermanentError(
+            "config.origin кубика publish должен быть generation или uniqueization"
+        )
     return PublishCubeConfig(
         type=kind,
         niche=niche,
         language=language,
         profile_id=raw_profile,
+        origin=origin,
     )
 
 
@@ -132,8 +367,8 @@ def _validate_sidecar(payload: Mapping[str, Any], config: PublishCubeConfig) -> 
             raise _PublishItemError("язык sidecar не совпадает с config.language")
         return
     text = payload.get("text")
-    if not isinstance(text, str) or not text.strip():
-        raise _PublishItemError("photo-сайдкар должен содержать непустой text")
+    if "text" in payload and not isinstance(text, str):
+        raise _PublishItemError("поле text photo-сайдкара должно быть строкой")
     if "type" in payload and payload.get("type") != "photo":
         raise _PublishItemError("тип sidecar не совпадает с config.type=photo")
     if "language" in payload and payload.get("language") != config.language:
@@ -338,7 +573,7 @@ def _publish_pair(
     source_sidecar: Path,
     destination_media: Path,
     destination_sidecar: Path,
-) -> None:
+) -> list[tuple[Path, os.stat_result]]:
     """Place the pair atomically with rollback of a newly created first file."""
     created: list[tuple[Path, os.stat_result]] = []
     try:
@@ -353,6 +588,7 @@ def _publish_pair(
         for path, stat in reversed(created):
             _remove_if_same(path, stat)
         raise
+    return created
 
 
 _PASSPORT = CubePassport(
@@ -398,13 +634,30 @@ class PublishCube:
                 )
             if config.type == "photo" and config.profile_id is None:
                 raise _PublishItemError("фото без профиля публиковать запрещено")
+            if config.origin not in _ORIGINS:
+                raise _PublishItemError(f"неизвестный origin: {config.origin}")
             payload = _read_sidecar(sidecar)
             _validate_sidecar(payload, config)
+            profile = _resolve_profile(context.data_dir.resolve(strict=False), config)
+            _validate_title(payload, config, profile)
             destination_media, destination_sidecar = _destination(context, config, media.name)
             destination_media.parent.mkdir(parents=True, exist_ok=True)
             with _publish_lock(context):
                 destination_media, destination_sidecar = _destination(context, config, media.name)
-                _publish_pair(media, sidecar, destination_media, destination_sidecar)
+                created = _publish_pair(media, sidecar, destination_media, destination_sidecar)
+                try:
+                    _record_published(
+                        context,
+                        config,
+                        payload,
+                        destination_media,
+                        destination_sidecar,
+                        profile,
+                    )
+                except (_PublishItemError, OSError):
+                    for path, stat in reversed(created):
+                        _remove_if_same(path, stat)
+                    raise
         except _PublishItemError as ex:
             return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
         except OSError as ex:

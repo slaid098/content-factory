@@ -31,7 +31,9 @@ from content_factory.db.lock import DELIVERY_LOCK, lock_path, locked
 from content_factory.db.manifest import (
     ORIGIN_GENERATION,
     ORIGIN_UNIQUEIZATION,
+    add_publish_metadata,
     ensure_asset,
+    file_sha256,
 )
 from content_factory.db.stock import upsert_uniqueization
 from content_factory.db.uniq import COMPLETED, read_claim_by_item
@@ -212,7 +214,7 @@ def _publish_with_metadata(
     """Place the media and commit its metadata and manifest under the lock."""
     relative = _relative_stock_path(destination, data_root)
     created_at = datetime.now(UTC).isoformat()
-    copy_sha256 = _sha256_file(final)
+    copy_sha256 = file_sha256(final)
     try:
         with locked(lock_path(data_root / DB_DIR, DELIVERY_LOCK)):
             placed = _place(final, destination)
@@ -303,7 +305,7 @@ def _record_generation(
             ensure_asset(
                 connection,
                 relative,
-                asset_sha256=_sha256_file(destination),
+                asset_sha256=file_sha256(destination),
                 profile_id=profile.name,
                 profile_type=profile.profile_type.value,
                 method=profile.method.value,
@@ -331,19 +333,20 @@ def _record_photo(
     relative = _relative_stock_path(destination, data_root)
     sidecar = destination.with_suffix(".json")
     try:
-        sidecar_sha256 = _sha256_file(sidecar)
+        sidecar_sha256 = file_sha256(sidecar)
         connection = connect(data_root / DB_DIR / DB_FILENAME)
         try:
-            data = _generation_data(connection, final, None)
-            data["sidecar_sha256"] = sidecar_sha256
-            if profile.width > 0:
-                data["width"] = profile.width
-            if profile.height > 0:
-                data["height"] = profile.height
+            data = add_publish_metadata(
+                _generation_data(connection, final, None),
+                content_type="photo",
+                sidecar_sha256=sidecar_sha256,
+                width=profile.width,
+                height=profile.height,
+            )
             ensure_asset(
                 connection,
                 relative,
-                asset_sha256=_sha256_file(destination),
+                asset_sha256=file_sha256(destination),
                 profile_id=profile.name,
                 profile_type=profile.profile_type.value,
                 method=profile.method.value,
@@ -607,7 +610,7 @@ def _verify_checked_bytes(
             f"нет опубликованного MP4 uniq для {item}",
         )
     try:
-        digest = _sha256_file(Path(claim.published_path))
+        digest = file_sha256(Path(claim.published_path))
     except OSError as ex:
         raise _withdraw_qc_pass(
             db_path,
@@ -712,15 +715,6 @@ def _relative_stock_path(destination: Path, data_root: Path) -> str:
         return destination.relative_to(data_root.resolve()).as_posix()
     except ValueError as ex:
         raise GeneratorError(_metadata_error(destination)) from ex
-
-
-def _sha256_file(path: Path) -> str:
-    """Return the lowercase SHA-256 of a file."""
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _metadata_error(destination: Path) -> str:

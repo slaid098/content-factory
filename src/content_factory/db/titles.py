@@ -65,6 +65,8 @@ def save_title(
     title: str,
     norm: str,
     created_at: str,
+    *,
+    commit: bool = True,
 ) -> bool:
     """Insert one title unless its hash or normalized key is already taken.
 
@@ -74,6 +76,7 @@ def save_title(
         title: Cleaned title text.
         norm: Normalized uniqueness key of the title.
         created_at: ISO 8601 creation moment.
+        commit: Whether to commit the transaction immediately.
 
     Returns:
         ``True`` when the row was actually inserted.
@@ -86,7 +89,8 @@ def save_title(
         """,
         (sha256, title, norm, created_at),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return cursor.rowcount > 0
 
 

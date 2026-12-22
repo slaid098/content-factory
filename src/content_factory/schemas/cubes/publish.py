@@ -13,6 +13,7 @@ class PublishCubeConfig:
     niche: str
     language: str
     profile_id: str | None = None
+    origin: str = "generation"
 
 
 __all__ = ["PublishCubeConfig"]

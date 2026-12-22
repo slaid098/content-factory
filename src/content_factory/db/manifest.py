@@ -403,6 +403,54 @@ def purge_expired(connection: Connection, *, now: datetime | None = None) -> int
     return removed
 
 
+def connect_manifest(data_dir: Path) -> Connection:
+    """Open the operational database connection for a publication adapter."""
+    from content_factory.constants import DB_DIR, DB_FILENAME
+    from content_factory.db.connection import connect
+
+    return connect(data_dir / DB_DIR / DB_FILENAME)
+
+
+def file_sha256(path: Path) -> str:
+    """Compute the SHA-256 of a file in fixed-size chunks."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def add_publish_metadata(
+    data: dict[str, object],
+    *,
+    content_type: str,
+    sidecar_sha256: str,
+    width: int | None = None,
+    height: int | None = None,
+) -> dict[str, object]:
+    """Attach publish metadata shared by recipe and legacy manifests.
+
+    Args:
+        data: Manifest data payload to enrich in place.
+        content_type: ``photo`` or ``video``.
+        sidecar_sha256: SHA-256 of the published sidecar file.
+        width: Profile photo width, when known.
+        height: Profile photo height, when known.
+
+    Returns:
+        The same mapping with photo sidecar metadata added.
+    """
+    if content_type == "photo":
+        data["sidecar_sha256"] = sidecar_sha256
+        if width is not None and width > 0:
+            data["width"] = width
+        if height is not None and height > 0:
+            data["height"] = height
+    return data
+
+
 def _row(row: Row) -> ContentManifest:
     """Build one manifest from a selected row."""
     return ContentManifest(
@@ -442,7 +490,10 @@ __all__ = [
     "ORIGIN_LEGACY",
     "ORIGIN_UNIQUEIZATION",
     "ContentManifest",
+    "add_publish_metadata",
+    "connect_manifest",
     "ensure_asset",
+    "file_sha256",
     "existing_paths",
     "expires_at",
     "load_manifest_by_asset_id",
