@@ -26,7 +26,5 @@ __all__ = (
     "CubePermanentError", "CubeRegistry", "CubeTransientError", "DownloadCube",
     "ItemStatePort", "LlmCube", "OverlayCube", "ProceduralVideoCube", "PublishCube",
     "ServerCube", "SidecarCube", "StashCube", "UniqCube", "UniqQcCube", "EnqueueItem",
-    "available",
-    "default_registry", "enqueue_items", "plan_variants", "read_variants", "register",
-    "reset", "resolve", "run_batch", "run_cube", "run_step_pass",
-)  # fmt: skip
+    "available", "default_registry", "enqueue_items", "plan_variants", "read_variants",
+    "register", "reset", "resolve", "run_batch", "run_cube", "run_step_pass")  # fmt: skip
