@@ -17,12 +17,18 @@ from content_factory.schemas.cubes.contract import (
     CubeItem,
     CubeOutcomeStatus,
 )
+from content_factory.schemas.cubes.overlay import LegacyCardStyle
 from content_factory.services.cubes import OverlayCube
 from content_factory.services.cubes import overlay as overlay_module
 from content_factory.services.cubes._local import (
     MediaReadError,
     ToolUnavailableError,
     VideoFacts,
+)
+from content_factory.services.cubes._overlay_render import (
+    StyleError,
+    parse_legacy_card,
+    render_legacy_card,
 )
 
 
@@ -1056,3 +1062,197 @@ def test_real_ffmpeg_format_trim_overlay_and_audio_modes(tmp_path: Path) -> None
         context.work_dir / "keep-no-audio.mp4"
     )
     assert has_audio is False
+
+
+def test_modern_style_shared_keys_do_not_trigger_legacy_card(tmp_path: Path) -> None:
+    style = _style(size=10, text_color="#00FF00")
+    assert parse_legacy_card(style) is None
+    assert parse_legacy_card({"size": 10, "text_color": "#000000"}) is not None
+
+    context = _context(tmp_path)
+    source = context.work_dir / "source.png"
+    Image.new("RGB", (120, 100), (0, 0, 255)).save(source)
+    cube = OverlayCube(font_loader=_font_loader)
+    outcome = cube.run(
+        [CubeItem(key="a", inputs={"media": source, "texts": {"title": "Заголовок", "n": 1}})],
+        {"output": "out.png", "style": style},
+        context=context,
+    ).outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.OK
+    with Image.open(context.work_dir / "out.png") as rendered:
+        # Legacy card default block1_y=0.62 would paint a white card around y=62.
+        pixel = rendered.convert("RGB").getpixel((60, 62))
+        assert pixel[2] > 50
+        assert pixel[0] < 50
+
+
+def _render_legacy(
+    width: int,
+    height: int,
+    legacy: LegacyCardStyle,
+    blocks: list[list[str]],
+) -> Image.Image:
+    return render_legacy_card(
+        width,
+        height,
+        legacy,
+        blocks,
+        lambda _name, size: _font_loader("fonts/ui.ttf", size),
+        "fonts/ui.ttf",
+    )
+
+
+def test_legacy_card_non_hug_geometry_line_height_and_radius() -> None:
+    legacy = LegacyCardStyle(
+        size=0.1,
+        block1_y=0.5,
+        text_pad_x=0.0,
+        text_bg_color="#FFFFFF",
+        text_bg_alpha=255,
+        text_color="#000000",
+    )
+    rendered = _render_legacy(200, 200, legacy, [["A"]])
+    alpha = rendered.getchannel("A")
+    # base_px=20, line_px=int(20*1.28)=25, pad_y=6 -> height=37, top=81.
+    # Pillow's rectangle includes both endpoints, so the alpha bbox is 38 px tall.
+    assert alpha.getbbox() == (0, 81, 200, 119)
+    # Non-hug legacy cards use radius 18, so the corner stays transparent.
+    assert alpha.getpixel((0, 81)) == 0
+    assert alpha.getpixel((0, 100)) == 255
+
+
+def test_legacy_card_hug_geometry_floor_and_padding() -> None:
+    legacy = LegacyCardStyle(
+        size=0.05,
+        block1_y=0.5,
+        hug_text=True,
+        text_bg_color="#FFFFFF",
+        text_bg_alpha=255,
+        text_color="#000000",
+    )
+    rendered = _render_legacy(200, 200, legacy, [["A"]])
+    font = _font_loader("fonts/ui.ttf", 12)
+    expected_width = int(font.getlength("A")) + 2 * 10
+    expected_left = (200 - expected_width) // 2
+    # floor=12 (not 18): line_px=15, pad_y=7 -> height=29, top=85.
+    assert rendered.getchannel("A").getbbox() == (
+        expected_left,
+        85,
+        expected_left + expected_width + 1,
+        115,
+    )
+
+
+def test_legacy_card_second_block_uses_second_y_center() -> None:
+    legacy = LegacyCardStyle(
+        size=0.1,
+        block1_y=0.2,
+        gap=0.1,
+        text_pad_x=0.0,
+        text_bg_color="#FFFFFF",
+        text_bg_alpha=255,
+        text_color="#000000",
+        block2_bg="#FF0000",
+        block2_text="#FFFFFF",
+        block2_alpha=255,
+    )
+    rendered = _render_legacy(200, 200, legacy, [["A"], ["B"]])
+    rgba = rendered.convert("RGBA")
+    red_points = [
+        (x, y) for y in range(200) for x in range(200) if rgba.getpixel((x, y)) == (255, 0, 0, 255)
+    ]
+    assert red_points
+    # Second block centre is (block1_y + gap) * height = 0.3 * 200 = 60;
+    # height 37 -> top 41, bottom 78.
+    assert min(y for _, y in red_points) == 41
+    assert max(y for _, y in red_points) == 78
+
+
+def test_legacy_card_fit_stack_raises_when_hug_stack_overflows() -> None:
+    legacy = LegacyCardStyle(
+        size=0.2,
+        block1_y=0.5,
+        hug_text=True,
+        gap=0.5,
+        text_bg_color="#FFFFFF",
+        text_bg_alpha=255,
+        text_color="#000000",
+    )
+    with pytest.raises(StyleError):
+        _render_legacy(200, 200, legacy, [["A"], ["B"]])
+
+
+def test_legacy_card_wrap_joins_block_lines_and_chunks_long_words() -> None:
+    font = _font_loader("fonts/ui.ttf", 20)
+    joined_limit = int(font.getlength("aaa bbb")) + 1
+    legacy = LegacyCardStyle(
+        size=0.1,
+        block1_y=0.5,
+        text_bg_color="#FFFFFF",
+        text_bg_alpha=255,
+        text_color="#000000",
+        max_text_width=joined_limit / 200,
+    )
+    joined = _render_legacy(200, 200, legacy, [["aaa", "bbb"]])
+    height_one_line = int(20 * 1.28) + 2 * (20 // 3)
+    joined_bbox = joined.getchannel("A").getbbox()
+    assert joined_bbox[1] == 81
+    assert joined_bbox[3] - joined_bbox[1] == height_one_line + 1
+
+    limit = 100
+    char_width = font.getlength("x")
+    max_chars = int(limit / char_width)
+    word = "x" * (max_chars * 2 + 1)
+    legacy_chunks = LegacyCardStyle(
+        size=0.1,
+        block1_y=0.5,
+        text_bg_color="#FFFFFF",
+        text_bg_alpha=255,
+        text_color="#000000",
+        max_text_width=limit / 200,
+    )
+    chunked = _render_legacy(200, 200, legacy_chunks, [[word]])
+    expected_height = int(20 * 1.28) * 3 + 2 * (20 // 3)
+    bbox = chunked.getchannel("A").getbbox()
+    assert bbox[3] - bbox[1] == expected_height + 1
+
+
+def test_legacy_card_keep_lines_fits_one_font_for_all_blocks() -> None:
+    width, height = 200, 300
+    base_px = 100
+    floor = 20
+    limit = 200
+    floor_font = _font_loader("fonts/ui.ttf", floor)
+    long_text = "x" * max(1, int(limit / floor_font.getlength("x")))
+    fitted = base_px
+    while fitted > floor and _font_loader("fonts/ui.ttf", fitted).getlength(long_text) > limit:
+        fitted -= 1
+    assert fitted < base_px
+    legacy = LegacyCardStyle(
+        size=0.5,
+        block1_y=0.5,
+        keep_lines=True,
+        text_pad_x=0.0,
+        text_bg_color="#FFFFFF",
+        text_bg_alpha=255,
+        text_color="#000000",
+        block2_bg="#FF0000",
+        block2_text="#FFFFFF",
+        block2_alpha=255,
+        max_text_width=1.0,
+    )
+    rendered = _render_legacy(width, height, legacy, [[long_text], ["B"]])
+    rgba = rendered.convert("RGBA")
+    red_points = [
+        (x, y)
+        for y in range(height)
+        for x in range(width)
+        if rgba.getpixel((x, y)) == (255, 0, 0, 255)
+    ]
+    assert red_points
+    expected_cta_px = int(fitted * legacy.cta_scale)
+    expected_line_px = int(fitted * legacy.cta_scale * 1.28)
+    expected_height = expected_line_px + 2 * (expected_cta_px // 3)
+    assert max(y for _, y in red_points) - min(y for _, y in red_points) + 1 == (
+        expected_height + 1
+    )
