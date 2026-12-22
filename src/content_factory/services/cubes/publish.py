@@ -87,8 +87,13 @@ def _resolve_profile(
 ) -> Any:
     """Resolve the registered profile for a non-General publication."""
     if config.profile_id is None:
+        if config.niche != "general":
+            raise _PublishItemError("General требует niche=general")
+        if config.type != "video":
+            raise _PublishItemError("фото без профиля публиковать запрещено")
         return None
     from content_factory.exceptions.generator import ProfileError
+    from content_factory.schemas.content.delivery import ContentType
     from content_factory.services.profiles.registry import get_profile
 
     try:
@@ -99,6 +104,8 @@ def _resolve_profile(
         raise _PublishItemError("niche не совпадает с профилем")
     if profile.language != config.language:
         raise _PublishItemError("язык не совпадает с профилем")
+    if ContentType(config.type) not in profile.outputs:
+        raise _PublishItemError("тип публикации не поддерживается профилем")
     return profile
 
 
@@ -229,6 +236,8 @@ def _parse_config(config: Mapping[str, Any]) -> PublishCubeConfig:
         not isinstance(raw_profile, str) or not raw_profile or not _is_safe_profile_id(raw_profile)
     ):
         raise CubePermanentError("config.profile_id кубика publish небезопасен")
+    if raw_profile is None and niche != "general":
+        raise CubePermanentError("General-публикация требует config.niche=general")
     origin = config.get("origin", "generation")
     if not isinstance(origin, str) or origin not in _ORIGINS:
         raise CubePermanentError(

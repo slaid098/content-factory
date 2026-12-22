@@ -100,7 +100,13 @@ def test_general_video_publishes_pair_with_mode_and_sidecar(tmp_path: Path) -> N
 @pytest.mark.parametrize("profile_id", ["dating/profile_1", "profile_1"])
 def test_profile_photo_and_video_publication(tmp_path: Path, profile_id: str) -> None:
     context = _context(tmp_path)
-    make_programmatic_profile(context.data_dir, "dating", "profile_1")
+    make_programmatic_profile(
+        context.data_dir,
+        "dating",
+        "profile_1",
+        profile_type="posts",
+    )
+    make_programmatic_profile(context.data_dir, "dating", "profile_2")
     photo, photo_sidecar = _pair(
         context,
         media_name="post.jpg",
@@ -121,11 +127,52 @@ def test_profile_photo_and_video_publication(tmp_path: Path, profile_id: str) ->
     assert destination.read_bytes() == b"photo"
     assert destination.with_suffix(".json").read_bytes() == photo_sidecar.read_bytes()
 
+    video_profile_id = profile_id.replace("profile_1", "profile_2")
     video, video_sidecar = _pair(context, media_name="dated.mp4", media=b"video")
-    video_config = {**config, "type": "video"}
+    video_config = {**config, "type": "video", "profile_id": video_profile_id}
     video_outcome = _run(context, video, video_sidecar, video_config)
     assert video_outcome.status is CubeOutcomeStatus.OK
     assert (context.data_dir / "content" / "dating" / "ru" / "dated.mp4").is_file()
+
+
+@pytest.mark.parametrize(
+    ("profile_type", "config_type", "sidecar"),
+    [
+        ("posts", "video", {"type": "video", "language": "ru", "title": "Видео"}),
+        ("shorts", "photo", {"type": "photo", "language": "ru", "text": "Фото"}),
+    ],
+)
+def test_profile_type_mismatch_is_failed_without_writes(
+    tmp_path: Path,
+    profile_type: str,
+    config_type: str,
+    sidecar: dict[str, Any],
+) -> None:
+    context = _context(tmp_path)
+    make_programmatic_profile(
+        context.data_dir,
+        "dating",
+        "profile_1",
+        profile_type=profile_type,
+    )
+    media, sidecar_path = _pair(
+        context,
+        media_name="item.jpg" if config_type == "photo" else "item.mp4",
+        media=b"bytes",
+        sidecar=sidecar,
+    )
+    config = {
+        "type": config_type,
+        "niche": "dating",
+        "language": "ru",
+        "profile_id": "dating/profile_1",
+    }
+
+    outcome = _run(context, media, sidecar_path, config)
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert "тип" in str(outcome.reason)
+    assert not (context.data_dir / "content").exists()
 
 
 def test_photo_sidecar_without_text_is_accepted(tmp_path: Path) -> None:
@@ -587,6 +634,7 @@ def test_corrupt_sidecar_and_photo_mismatch_are_failed(tmp_path: Path) -> None:
         {"type": "video", "niche": "general", "language": "ru", "profile_id": "a\\b"},
         {"type": "video", "niche": "general", "language": "ru", "extra": 1},
         {"type": "video", "niche": "general"},
+        {"type": "video", "niche": "dating", "language": "ru"},
         {"type": "video", "niche": "dating", "profile_id": "dating/profile_1"},
     ],
 )
