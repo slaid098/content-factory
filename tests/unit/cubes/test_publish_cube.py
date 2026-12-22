@@ -193,6 +193,8 @@ def test_publish_writes_manifest_stock_and_title(tmp_path: Path) -> None:
     assert manifest[0]["origin"] == "generation"
     assert manifest[0]["language"] == "ru"
     assert manifest[0]["content_type"] == "video"
+    assert manifest[0]["profile_type"] is None
+    assert manifest[0]["method"] is None
     assert manifest[0]["asset_id"]
     assert len(stock) == 1
     assert stock[0]["path"] == "content/general/ru/clip.mp4"
@@ -273,6 +275,94 @@ def test_publish_conflict_does_not_write_manifest(tmp_path: Path) -> None:
                 assert connection.execute("SELECT COUNT(*) FROM stock_items").fetchone()[0] == 0
         finally:
             connection.close()
+
+
+def test_title_without_letters_is_rejected(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    media, sidecar = _pair(
+        context,
+        sidecar={"type": "video", "language": "ru", "title": "!!!"},
+    )
+    config = {"type": "video", "niche": "general", "language": "ru"}
+
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert not (context.data_dir / "content").exists()
+
+
+def test_publish_reuses_stock_asset_id_when_manifest_missing(tmp_path: Path) -> None:
+    import sqlite3
+
+    from content_factory.constants import DB_DIR, DB_FILENAME
+
+    context = _context(tmp_path)
+    media, sidecar = _pair(context)
+    config = {"type": "video", "niche": "general", "language": "ru"}
+    assert _run(context, media, sidecar, config).status is CubeOutcomeStatus.OK
+    db_path = context.data_dir / DB_DIR / DB_FILENAME
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
+    try:
+        original = connection.execute("SELECT asset_id FROM stock_items").fetchone()["asset_id"]
+        connection.execute("DELETE FROM content_manifest")
+        connection.commit()
+    finally:
+        connection.close()
+
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.OK
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
+    try:
+        manifest = connection.execute("SELECT asset_id FROM content_manifest").fetchone()
+        stock = connection.execute("SELECT asset_id FROM stock_items").fetchone()
+    finally:
+        connection.close()
+    assert manifest["asset_id"] == original
+    assert stock["asset_id"] == original
+
+
+def test_publish_replaces_legacy_manifest_preserving_asset_id(tmp_path: Path) -> None:
+    import sqlite3
+
+    from content_factory.constants import DB_DIR, DB_FILENAME
+
+    context = _context(tmp_path)
+    media, sidecar = _pair(context)
+    config = {"type": "video", "niche": "general", "language": "ru"}
+    assert _run(context, media, sidecar, config).status is CubeOutcomeStatus.OK
+    db_path = context.data_dir / DB_DIR / DB_FILENAME
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
+    try:
+        original = connection.execute("SELECT asset_id FROM content_manifest").fetchone()[
+            "asset_id"
+        ]
+        connection.execute(
+            "UPDATE content_manifest SET origin = 'legacy', data = ?",
+            ('{"legacy": true}',),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.OK
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
+    try:
+        manifest = connection.execute("SELECT * FROM content_manifest").fetchall()
+        stock = connection.execute("SELECT * FROM stock_items").fetchall()
+    finally:
+        connection.close()
+    assert len(manifest) == 1
+    assert manifest[0]["asset_id"] == original
+    assert manifest[0]["origin"] == "generation"
+    assert "legacy" not in json.loads(manifest[0]["data"])
+    assert stock[0]["asset_id"] == original
 
 
 def test_legacy_photo_sidecar_text_only_is_accepted(tmp_path: Path) -> None:

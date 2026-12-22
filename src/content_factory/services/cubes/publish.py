@@ -70,6 +70,17 @@ class _Placed:
     created: bool
 
 
+def _sha256_file(path: Path) -> str:
+    """Compute the SHA-256 of a file without loading it into memory."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _record_published(
     context: CubeContext,
     config: PublishCubeConfig,
@@ -78,16 +89,17 @@ def _record_published(
     sidecar_destination: Path,
 ) -> None:
     """Записать manifest и stock-строку опубликованного элемента в одной транзакции."""
-    import hashlib
     from datetime import UTC, datetime
 
     from content_factory.constants import DB_FILENAME
     from content_factory.db.connection import connect
-    from content_factory.db.manifest import ensure_asset
-    from content_factory.db.stock import upsert_item
+    from content_factory.db.manifest import ORIGIN_LEGACY, ensure_asset
+    from content_factory.db.stock import asset_ids, upsert_item
     from content_factory.db.titles import save_title
+    from content_factory.exceptions.generator import ProfileError
     from content_factory.schemas.content.delivery import ContentType
     from content_factory.schemas.stock.layout import StockFile
+    from content_factory.services.profiles.registry import get_profile
     from content_factory.services.titles.text import normalize_title_key
 
     data_root = context.data_dir.resolve(strict=False)
@@ -95,15 +107,38 @@ def _record_published(
     stat = destination.stat()
     created_at = datetime.now(UTC).isoformat()
     payload_data = dict(payload)
+    asset_sha256 = _sha256_file(destination)
+    profile_type: str | None = None
+    method: str | None = None
+    if config.profile_id is not None:
+        try:
+            profile = get_profile(data_root, config.profile_id)
+        except ProfileError:
+            profile_type = "posts" if config.type == "photo" else "shorts"
+            method = "uniqueization" if config.origin == "uniqueization" else "generation"
+        else:
+            profile_type = profile.profile_type.value
+            method = profile.method.value
     connection = connect(data_root / DB_DIR / DB_FILENAME)
     try:
-        ensure_asset(
+        known = connection.execute(
+            "SELECT asset_id, origin FROM content_manifest WHERE path = ?",
+            (relative,),
+        ).fetchone()
+        existing_id = str(known["asset_id"] or "") or None if known is not None else None
+        if known is not None and str(known["origin"]) == ORIGIN_LEGACY:
+            connection.execute("DELETE FROM content_manifest WHERE path = ?", (relative,))
+            known = None
+        stock_id = asset_ids(connection, [relative]).get(relative)
+        identity = existing_id if known is not None else (stock_id or existing_id)
+        manifest = ensure_asset(
             connection,
             relative,
-            asset_sha256=hashlib.sha256(destination.read_bytes()).hexdigest(),
+            asset_id=identity,
+            asset_sha256=asset_sha256,
             profile_id=config.profile_id,
-            profile_type="posts" if config.type == "photo" else "shorts",
-            method="uniqueization" if config.origin == "uniqueization" else "generation",
+            profile_type=profile_type,
+            method=method,
             theme=config.niche,
             language=config.language,
             content_type=config.type,
@@ -122,6 +157,10 @@ def _record_published(
             ),
             stat.st_size,
             created_at,
+        )
+        connection.execute(
+            "UPDATE stock_items SET asset_id = ? WHERE path = ?",
+            (manifest.asset_id, relative),
         )
         title = payload.get("title")
         if config.type == "video" and isinstance(title, str) and title.strip():
@@ -207,11 +246,17 @@ def _validate_sidecar(payload: Mapping[str, Any], config: PublishCubeConfig) -> 
         if not isinstance(language, str) or not language.strip() or language != config.language:
             raise _PublishItemError("язык sidecar не совпадает с config.language")
         if config.origin == "generation":
+            from content_factory.services.titles.text import normalize_title_key
+
             title = payload.get("title")
             if not isinstance(title, str) or not title.strip():
                 raise _PublishItemError(
                     "video-сайдкар для generation должен содержать непустой title"
                 )
+            try:
+                normalize_title_key(title.strip())
+            except ValueError as ex:
+                raise _PublishItemError("title sidecar не содержит пригодных символов") from ex
         return
     text = payload.get("text")
     if "text" in payload and not isinstance(text, str):
