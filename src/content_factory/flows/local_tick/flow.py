@@ -16,6 +16,7 @@ from content_factory.services.cubes import ItemStatePort, default_registry
 from content_factory.services.steps import (
     build_cube_context,
     build_supplier_cube_context,
+    require_single_owner_filter,
     run_recipe_tick,
     run_supplier_tick,
 )
@@ -45,8 +46,7 @@ def local_tick(
         step: Необязательный id шага рецепта.
         supplier: Необязательный безопасный фильтр поставщика.
     """
-    if profile is not None and supplier is not None:
-        raise ValueError("фильтры profile и supplier взаимоисключающие")
+    require_single_owner_filter(profile, supplier)
     settings = get_settings()
     prepare_data_dirs(settings)
     runtime = load_runtime_config(settings.data_dir / CONFIG_DIR / CONFIG_FILENAME)

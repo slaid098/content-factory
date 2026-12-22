@@ -2,7 +2,6 @@
 
 from content_factory.schemas.suppliers.registry import (
     SUPPLIER_ID_RE,
-    SupplierInfo,
     is_safe_supplier_id,
     parse_supplier_owner,
     require_supplier_id,
@@ -12,7 +11,6 @@ from content_factory.schemas.suppliers.registry import (
 
 __all__ = [
     "SUPPLIER_ID_RE",
-    "SupplierInfo",
     "is_safe_supplier_id",
     "parse_supplier_owner",
     "require_supplier_id",

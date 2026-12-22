@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -13,31 +12,16 @@ from content_factory.db.steps import get_state
 from content_factory.exceptions.errors import ProfileStorageError, SupplierError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.steps.api import StepView
-from content_factory.schemas.steps.catalog import RecipeStepBinding
 from content_factory.schemas.steps.settings import StepMode, require_step_id
 from content_factory.schemas.suppliers.registry import (
-    SupplierInfo,
+    SupplierStepTarget,
     require_supplier_id,
-    supplier_owner_id,
 )
 from content_factory.services.cubes import CubeRegistry
 from content_factory.services.steps.catalog import find_supplier_binding
 from content_factory.services.steps.pause import _view, reset, set_mode
 from content_factory.services.suppliers.registry import get_supplier
 from content_factory.utils.storage import log_storage_failure
-
-
-@dataclass(frozen=True, slots=True)
-class SupplierStepTarget:
-    """Validated supplier and recipe step binding."""
-
-    supplier: SupplierInfo
-    binding: RecipeStepBinding
-
-    @property
-    def owner_id(self) -> str:
-        """Return the queue/settings owner ``supplier/<id>``."""
-        return supplier_owner_id(self.supplier.id)
 
 
 def supplier_step_target(
@@ -140,7 +124,6 @@ def reset_supplier_step(
 
 
 __all__ = [
-    "SupplierStepTarget",
     "reset_supplier_step",
     "supplier_step_target",
     "update_supplier_step_mode",

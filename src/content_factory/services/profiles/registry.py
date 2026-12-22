@@ -22,7 +22,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import yaml
 from loguru import logger
 
 from content_factory.constants import (
@@ -61,6 +60,7 @@ from content_factory.schemas.profiles.registry import (
 )
 from content_factory.services import production
 from content_factory.services.cubes import read_variants
+from content_factory.utils.filesystem import read_yaml_mapping
 from content_factory.utils.profiles import (
     read_profile_content_id,
     read_profile_delivery,
@@ -470,16 +470,9 @@ def _optional_size(
 def _read_yaml(path: Path) -> Mapping[str, Any]:
     """Read ``profile.yaml`` as a mapping."""
     try:
-        payload: Any = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except UnicodeDecodeError as ex:
-        raise ProfileError(f"не удалось прочитать {path}: файл не в UTF-8") from ex
-    except OSError as ex:
-        raise ProfileError(f"не удалось прочитать {path}: {ex}") from ex
-    except yaml.YAMLError as ex:
-        raise ProfileError(f"не удалось разобрать {path}: {ex}") from ex
-    if not isinstance(payload, dict):
-        raise ProfileError(f"profile.yaml должен быть словарём: {path}")
-    return payload
+        return read_yaml_mapping(path, _PROFILE_FILENAME)
+    except ValueError as ex:
+        raise ProfileError(str(ex)) from ex
 
 
 __all__ = [

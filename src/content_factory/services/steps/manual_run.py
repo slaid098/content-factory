@@ -23,13 +23,19 @@ from content_factory.services.steps.catalog import (
     profile_step_bindings,
     supplier_step_bindings,
 )
-from content_factory.services.suppliers.registry import get_supplier
+from content_factory.services.suppliers import get_supplier
 
 _TICK_DEPLOYMENTS: Mapping[WorkType, str] = {
     WorkType.LLM: "llm_tick/llm_tick",
     WorkType.LOCAL: "local_tick/local_tick",
     WorkType.GENERATE: "generate_tick/generate_tick",
 }
+
+
+def require_single_owner_filter(profile: str | None, supplier: str | None) -> None:
+    """Reject mutually exclusive profile and supplier tick filters."""
+    if profile is not None and supplier is not None:
+        raise ValueError("фильтры profile и supplier взаимоисключающие")
 
 
 def run_step(

@@ -9,7 +9,7 @@ from content_factory.services.cubes.overlay import OverlayCube
 from content_factory.services.cubes.publish import PublishCube
 from content_factory.services.cubes.raw_pool import ClaimCube, StashCube
 from content_factory.services.cubes.recipe import plan_variants, read_variants
-from content_factory.services.cubes.runner import enqueue_items, run_step_pass
+from content_factory.services.cubes.runner import EnqueueItem, enqueue_items, run_step_pass
 from content_factory.services.cubes.server import ServerCube
 from content_factory.services.cubes.service import (
     CubeError, CubePermanentError, CubeRegistry, CubeTransientError, ItemStatePort,
@@ -21,7 +21,7 @@ __all__ = (
     "CheckCube", "ClaimCube", "ClefCube", "ComfyCube", "CubeError", "CubePermanentError",
     "CubeRegistry", "CubeTransientError", "DownloadCube", "ItemStatePort", "LlmCube",
     "OverlayCube", "PublishCube", "ServerCube", "SidecarCube", "StashCube",
-    "available", "default_registry", "enqueue_items", "plan_variants",
+    "EnqueueItem", "available", "default_registry", "enqueue_items", "plan_variants",
     "read_variants", "register", "reset", "resolve", "run_batch", "run_cube",
     "run_step_pass",
 )  # fmt: skip

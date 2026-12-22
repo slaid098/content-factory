@@ -53,7 +53,7 @@ from content_factory.services.steps import (
     update_profile_mode,
     update_step_mode,
 )
-from content_factory.services.suppliers.steps import (
+from content_factory.services.suppliers import (
     reset_supplier_step,
     update_supplier_step_mode,
 )

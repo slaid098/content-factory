@@ -51,7 +51,7 @@ from content_factory.services.cubes import (
 from content_factory.services.cubes.service import PassServerTracker
 from content_factory.services.steps.catalog import supplier_step_bindings
 from content_factory.services.steps.service import record_tick
-from content_factory.services.suppliers.registry import get_supplier, list_suppliers
+from content_factory.services.suppliers import get_supplier, list_suppliers
 
 _EMPTY_REPORT = StepPassReport()
 
@@ -243,6 +243,20 @@ def _filter_step(step: str | None) -> str | None:
         return None
 
 
+def _load_binding_settings(
+    connection: Connection,
+    owner: str,
+    binding: RecipeStepBinding,
+    config: GeneratorConfig,
+    scheduled: bool,
+) -> StepSettings | RecipeStepTick:
+    """Read step settings or return a failed tick descriptor."""
+    try:
+        return get_settings(connection, owner, binding.id, config, binding.work_type)
+    except Exception as ex:  # a broken settings read must not stop other steps
+        return _settings_failure(owner, binding, scheduled, ex)
+
+
 def _tick_binding(
     connection: Connection,
     *,
@@ -257,16 +271,10 @@ def _tick_binding(
 ) -> RecipeStepTick:
     """Run one supplier step binding and apply guard semantics for its mode."""
     owner = supplier_owner_id(supplier.id)
-    try:
-        settings = get_settings(
-            connection,
-            owner,
-            binding.id,
-            config,
-            binding.work_type,
-        )
-    except Exception as ex:  # a broken settings read must not stop other steps
-        return _settings_failure(owner, binding, scheduled, ex)
+    loaded = _load_binding_settings(connection, owner, binding, config, scheduled)
+    if isinstance(loaded, RecipeStepTick):
+        return loaded
+    settings = loaded
     if scheduled and settings.mode is not StepMode.AUTO:
         return _skip_scheduled(connection, supplier, binding, settings, now)
     report, pass_error = _run_binding_pass(

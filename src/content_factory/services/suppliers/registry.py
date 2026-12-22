@@ -12,7 +12,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-import yaml
 from loguru import logger
 
 from content_factory.constants import SUPPLIERS_DIR
@@ -29,6 +28,7 @@ from content_factory.schemas.suppliers.registry import (
     supplier_owner_id,
 )
 from content_factory.services.cubes import CubeRegistry, read_variants
+from content_factory.utils.filesystem import read_yaml_mapping
 
 SUPPLIER_FILENAME = "supplier.yaml"
 _ALLOWED_KEYS = frozenset({"target", "refill_at", "recipe", "description"})
@@ -129,16 +129,9 @@ def list_suppliers(
 def _read_yaml(path: Path) -> Mapping[str, Any]:
     """Read ``supplier.yaml`` as a mapping."""
     try:
-        payload: Any = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except UnicodeDecodeError as ex:
-        raise SupplierError(f"не удалось прочитать {path}: файл не в UTF-8") from ex
-    except OSError as ex:
-        raise SupplierError(f"не удалось прочитать {path}: {ex}") from ex
-    except yaml.YAMLError as ex:
-        raise SupplierError(f"не удалось разобрать {path}: {ex}") from ex
-    if not isinstance(payload, dict):
-        raise SupplierError(f"{SUPPLIER_FILENAME} должен быть словарём: {path}")
-    return payload
+        return read_yaml_mapping(path, SUPPLIER_FILENAME)
+    except ValueError as ex:
+        raise SupplierError(str(ex)) from ex
 
 
 def _parse_supplier(

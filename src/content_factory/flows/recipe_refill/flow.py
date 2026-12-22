@@ -8,8 +8,7 @@ from prefect import flow
 from content_factory.config.settings import get_settings, prepare_data_dirs
 from content_factory.constants import DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
-from content_factory.services.profiles import list_profiles
-from content_factory.services.profiles.recipe_refill import run_recipe_refill
+from content_factory.services.profiles import list_profiles, run_recipe_refill
 
 
 @flow(name="recipe_refill")

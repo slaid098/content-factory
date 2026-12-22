@@ -8,8 +8,7 @@ from prefect import flow
 from content_factory.config.settings import get_settings, prepare_data_dirs
 from content_factory.constants import DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
-from content_factory.services.suppliers.refill import run_supplier_refill
-from content_factory.services.suppliers.registry import list_suppliers
+from content_factory.services.suppliers import list_suppliers, run_supplier_refill
 
 
 @flow(name="supplier_refill")

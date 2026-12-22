@@ -18,7 +18,7 @@ from pathlib import Path
 from content_factory.db.item_store import STATUS_QUEUED, STATUS_RUNNING
 from content_factory.schemas.database.port import Connection, Row
 from content_factory.schemas.suppliers.registry import SupplierInfo, supplier_owner_id
-from content_factory.services.cubes.runner import EnqueueItem, enqueue_items
+from content_factory.services.cubes import EnqueueItem, enqueue_items
 from content_factory.services.suppliers.registry import list_suppliers
 
 _SUPPLIER_KEY_RE = re.compile(r"^refill-(\d+)$")

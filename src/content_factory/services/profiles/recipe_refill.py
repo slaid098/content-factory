@@ -26,7 +26,7 @@ from content_factory.schemas.cubes.recipe import RecipeVariant
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.profiles.registry import ProfileInfo, ProfileType
 from content_factory.schemas.steps.settings import StepMode, StepName
-from content_factory.services.cubes.runner import EnqueueItem, enqueue_items
+from content_factory.services.cubes import EnqueueItem, enqueue_items
 from content_factory.services.profiles.titles import title_policy
 from content_factory.services.steps.catalog import profile_variants
 
