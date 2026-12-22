@@ -55,6 +55,7 @@ class StepModeRequest(BaseModel):
 
     mode: StepMode
     target: int | None = Field(default=None, ge=0)
+    refill_at: int | None = Field(default=None, ge=0)
 
 
 class StepRunResponse(BaseModel):

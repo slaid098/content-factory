@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 from tests.unit.common.profile_helpers import add_recipe_profile
+from tests.unit.common.supplier_helpers import add_supplier
 
 from content_factory.config.settings import get_settings
 from content_factory.constants import DB_DIR, DB_FILENAME
@@ -20,6 +21,7 @@ from content_factory.db.steps import (
 )
 from content_factory.db.steps import get_state, upsert_settings, upsert_state
 from content_factory.exceptions.cubes import CubePermanentError
+from content_factory.flows.generate_tick import flow as generate_module
 from content_factory.flows.llm_tick import flow as llm_module
 from content_factory.flows.local_tick import flow as local_module
 from content_factory.schemas.config.runtime import GeneratorConfig
@@ -44,6 +46,7 @@ from content_factory.services.profiles import get_profile
 from content_factory.services.steps import recipe_tick as recipe_tick_module
 from content_factory.services.steps import service as step_service
 from content_factory.services.steps.catalog import profile_variants
+from content_factory.services.suppliers.registry import get_supplier
 
 _CONFIG = GeneratorConfig(target=20, refill_at=2)
 _NOW = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
@@ -121,6 +124,8 @@ def _registry(*cubes: _FakeCube) -> CubeRegistry:
     known = {cube.passport.name: cube for cube in cubes}
     if "prompts" not in known:
         known["prompts"] = _FakeCube("prompts", WorkType.LOCAL, _ok)
+    if "stash" not in known:
+        known["stash"] = _FakeCube("stash", WorkType.LOCAL, _ok)
     return CubeRegistry({name: (lambda cube=cube: cube) for name, cube in known.items()})
 
 
@@ -874,3 +879,313 @@ def test_manual_pass_does_not_cancel_or_touch_a_running_lease(
     assert _read_settings(data_dir, "llm_step") == manual
     assert _read_state(data_dir, "llm_step") == state
     assert alerts == []
+
+
+# ---------------------------------------------------------------------------
+# Supplier ticks
+
+
+_SUPPLIER_OWNER = "supplier/feed"
+
+
+def _supplier_settings(
+    step: str,
+    *,
+    mode: StepMode = StepMode.MANUAL,
+    **overrides: Any,
+) -> StepSettings:
+    values: dict[str, Any] = {
+        "profile_id": _SUPPLIER_OWNER,
+        "step": step,
+        "mode": mode,
+        "target": 0,
+        "refill_at": 0,
+        "limit": 5,
+        "max_errors": 3,
+        "max_idle_ticks": 6,
+    }
+    values.update(overrides)
+    return StepSettings(**values)
+
+
+def _persist_supplier_settings(data_dir: Path, settings: StepSettings) -> None:
+    connection = _connection(data_dir)
+    try:
+        upsert_settings(connection, settings, _NOW_TEXT)
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _read_supplier_settings(data_dir: Path, step: str) -> StepSettings:
+    connection = _connection(data_dir)
+    try:
+        return read_step_settings(connection, _SUPPLIER_OWNER, step, _CONFIG, WorkType.LLM)
+    finally:
+        connection.close()
+
+
+def _enqueue_supplier(
+    data_dir: Path,
+    item_key: str = "item-1",
+    *,
+    variant_id: str = "main",
+) -> None:
+    supplier = get_supplier(data_dir, "feed")
+    connection = _connection(data_dir)
+    try:
+        enqueue_items(
+            connection,
+            _SUPPLIER_OWNER,
+            list(supplier.variants.values()),
+            [EnqueueItem(item_key=item_key, inputs={})],
+            _NOW,
+            selected_variants=[variant_id],
+        )
+    finally:
+        connection.close()
+
+
+def _supplier_items(data_dir: Path, status: str | None = None) -> list[queue.ProductionItem]:
+    connection = _connection(data_dir)
+    try:
+        return list_items(connection, _SUPPLIER_OWNER, status=status)
+    finally:
+        connection.close()
+
+
+def test_llm_tick_runs_profile_and_supplier_steps_with_same_registry(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_recipe_profile(data_dir)
+    add_supplier(data_dir, "feed")
+    _enqueue(data_dir, "dating/profile_1")
+    _enqueue_supplier(data_dir)
+    cube = _FakeCube("llm", WorkType.LLM, _ok)
+    monkeypatch.setattr(llm_module, "default_registry", lambda: _registry(cube))
+
+    code = llm_module.llm_tick.fn(scheduled_tick=True)
+
+    assert code == "done"
+    assert {context.owner_id for _batch, _config, context in cube.calls} == {
+        "dating/profile_1",
+        _SUPPLIER_OWNER,
+    }
+    assert len(_items(data_dir, "done")) == 1
+    assert len(_supplier_items(data_dir, "done")) == 1
+    supplier_context = next(
+        context for _batch, _config, context in cube.calls if context.owner_id == _SUPPLIER_OWNER
+    )
+    assert supplier_context.work_dir == data_dir.resolve() / "work" / "suppliers" / "feed"
+    assert _read_state(data_dir, "llm_step").last_success_at is not None
+    connection = _connection(data_dir)
+    try:
+        supplier_state = get_state(connection, _SUPPLIER_OWNER, "llm_step")
+    finally:
+        connection.close()
+    assert supplier_state.last_success_at is not None
+
+
+def test_llm_tick_supplier_filter_skips_profiles(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_recipe_profile(data_dir)
+    add_supplier(data_dir, "feed")
+    _enqueue(data_dir, "dating/profile_1")
+    _enqueue_supplier(data_dir)
+    cube = _FakeCube("llm", WorkType.LLM, _ok)
+    monkeypatch.setattr(llm_module, "default_registry", lambda: _registry(cube))
+
+    code = llm_module.llm_tick.fn(
+        scheduled_tick=True,
+        supplier="feed",
+        step="llm_step",
+    )
+
+    assert code == "done"
+    assert [context.owner_id for _batch, _config, context in cube.calls] == [_SUPPLIER_OWNER]
+    assert len(_items(data_dir, "queued")) == 1
+    assert _read_state(data_dir, "llm_step") == EMPTY_STATE
+    assert len(_supplier_items(data_dir, "done")) == 1
+
+
+def test_scheduled_tick_skips_manual_supplier_step(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    alerts: list[tuple[str, datetime]],
+) -> None:
+    add_supplier(data_dir, "feed")
+    _enqueue_supplier(data_dir)
+    manual = _supplier_settings("llm_step", mode=StepMode.MANUAL)
+    _persist_supplier_settings(data_dir, manual)
+    cube = _FakeCube("llm", WorkType.LLM, _ok)
+    monkeypatch.setattr(llm_module, "default_registry", lambda: _registry(cube))
+
+    code = llm_module.llm_tick.fn(
+        scheduled_tick=True,
+        supplier="feed",
+        step="llm_step",
+    )
+
+    assert code == "idle"
+    assert cube.calls == []
+    assert len(_supplier_items(data_dir, "queued")) == 1
+    assert _read_supplier_settings(data_dir, "llm_step") == manual
+    connection = _connection(data_dir)
+    try:
+        state = get_state(connection, _SUPPLIER_OWNER, "llm_step")
+    finally:
+        connection.close()
+    assert state.last_tick_at is not None
+    assert alerts == []
+
+
+def test_manual_supplier_pass_runs_in_manual_without_touching_guard(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    alerts: list[tuple[str, datetime]],
+) -> None:
+    add_supplier(data_dir, "feed")
+    _enqueue_supplier(data_dir)
+    manual = _supplier_settings("llm_step", mode=StepMode.MANUAL, limit=2)
+    _persist_supplier_settings(data_dir, manual)
+    state = StepState(2, 4, "2026-11-23T10:00:00+00:00", None, None, _NOW_TEXT, "old")
+    connection = _connection(data_dir)
+    try:
+        upsert_state(connection, _SUPPLIER_OWNER, "llm_step", state, _NOW_TEXT)
+        connection.commit()
+    finally:
+        connection.close()
+    cube = _FakeCube("llm", WorkType.LLM, _ok)
+    monkeypatch.setattr(llm_module, "default_registry", lambda: _registry(cube))
+
+    code = llm_module.llm_tick.fn(supplier="feed", step="llm_step")
+
+    assert code == "done"
+    assert len(cube.calls) == 1
+    assert len(_supplier_items(data_dir, "done")) == 1
+    assert _read_supplier_settings(data_dir, "llm_step") == manual
+    connection = _connection(data_dir)
+    try:
+        assert get_state(connection, _SUPPLIER_OWNER, "llm_step") == state
+    finally:
+        connection.close()
+    assert alerts == []
+
+
+def test_local_tick_serves_supplier_local_step(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    steps = [
+        {"id": "local_step", "cube": "prompts", "inputs": {}, "config": {}},
+        {"id": "llm_step", "cube": "llm", "inputs": {}, "config": {}},
+        {
+            "id": "stash",
+            "cube": "stash",
+            "inputs": {},
+            "config": {"supplier_id": "feed", "type": "video"},
+        },
+    ]
+    add_supplier(data_dir, "feed", variants={"main": {"type": "video", "steps": steps}})
+    _enqueue_supplier(data_dir)
+    local_cube = _FakeCube("prompts", WorkType.LOCAL, _ok)
+    llm_cube = _FakeCube("llm", WorkType.LLM, _ok)
+    monkeypatch.setattr(
+        local_module,
+        "default_registry",
+        lambda: _registry(local_cube, llm_cube),
+    )
+
+    code = local_module.local_tick.fn(
+        scheduled_tick=True,
+        supplier="feed",
+        step="local_step",
+    )
+
+    assert code == "done"
+    assert len(local_cube.calls) == 1
+    assert local_cube.calls[0][2].owner_id == _SUPPLIER_OWNER
+    assert llm_cube.calls == []
+
+
+def test_supplier_idle_trips_guard_and_sends_alert(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    alerts: list[tuple[str, datetime]],
+) -> None:
+    add_supplier(data_dir, "feed")
+    _enqueue_supplier(data_dir)
+    manual = _supplier_settings("llm_step", mode=StepMode.AUTO, limit=1, max_idle_ticks=2)
+    _persist_supplier_settings(data_dir, manual)
+    cube = _FakeCube("llm", WorkType.LLM, _retry)
+    monkeypatch.setattr(llm_module, "default_registry", lambda: _registry(cube))
+
+    first = llm_module.llm_tick.fn(scheduled_tick=True, supplier="feed", step="llm_step")
+    second = llm_module.llm_tick.fn(scheduled_tick=True, supplier="feed", step="llm_step")
+
+    assert first == "retry"
+    assert second == "retry"
+    assert len(alerts) == 1
+    assert "supplier/feed" in alerts[0][0]
+    connection = _connection(data_dir)
+    try:
+        state = get_state(connection, _SUPPLIER_OWNER, "llm_step")
+    finally:
+        connection.close()
+    assert state.tripped_at is not None
+    assert _read_supplier_settings(data_dir, "llm_step").mode is StepMode.MANUAL
+
+
+def test_generate_tick_runs_supplier_generate_step(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    steps = [
+        {"id": "gen_step", "cube": "comfy", "inputs": {}, "config": {}},
+        {
+            "id": "stash",
+            "cube": "stash",
+            "inputs": {},
+            "config": {"supplier_id": "feed", "type": "video"},
+        },
+    ]
+    add_supplier(
+        data_dir,
+        "feed",
+        variants={"main": {"type": "video", "steps": steps}},
+    )
+    _enqueue_supplier(data_dir)
+    _persist_supplier_settings(
+        data_dir,
+        _supplier_settings("gen_step", mode=StepMode.AUTO, limit=1),
+    )
+    comfy = _FakeCube("comfy", WorkType.GENERATE, _ok)
+    stash = _FakeCube("stash", WorkType.LOCAL, _ok)
+    monkeypatch.setattr(
+        generate_module,
+        "default_registry",
+        lambda: _registry(comfy, stash),
+    )
+
+    code = generate_module.generate_tick.fn(
+        scheduled_tick=True,
+        supplier="feed",
+        step="gen_step",
+    )
+
+    assert code == "done"
+    assert len(comfy.calls) == 1
+    assert comfy.calls[0][2].owner_id == _SUPPLIER_OWNER
+    assert len(_supplier_items(data_dir, "done")) == 1
+
+
+def test_generate_tick_rejects_profile_and_supplier_together() -> None:
+    with pytest.raises(ValueError, match="взаимоисключ"):
+        generate_module.generate_tick.fn(
+            scheduled_tick=True,
+            profile="dating/profile_1",
+            supplier="feed",
+        )

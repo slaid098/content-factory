@@ -1,4 +1,4 @@
-"""Scheduled tick of recipe steps whose cubes do local work."""
+"""Scheduled tick of recipe and supplier steps whose cubes do local work."""
 
 from __future__ import annotations
 
@@ -11,8 +11,15 @@ from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, DB_DIR, DB_FI
 from content_factory.db.connection import connect
 from content_factory.flows.schedule.flow import scheduled_run
 from content_factory.schemas.cubes.contract import WorkType
+from content_factory.schemas.steps.tick import RecipeTickReport
 from content_factory.services.cubes import ItemStatePort, default_registry
-from content_factory.services.steps import build_cube_context, run_recipe_tick
+from content_factory.services.steps import (
+    build_cube_context,
+    build_supplier_cube_context,
+    require_single_owner_filter,
+    run_recipe_tick,
+    run_supplier_tick,
+)
 
 _FLOW = "local_tick"
 _WORK_TYPE = WorkType.LOCAL
@@ -23,22 +30,23 @@ def local_tick(
     scheduled_tick: bool | None = None,
     profile: str | None = None,
     step: str | None = None,
+    supplier: str | None = None,
 ) -> str:
-    """Выполнить один тик шагов рецептов с локальной работой и вернуть код.
+    """Выполнить один тик шагов рецептов и поставщиков с локальной работой.
 
-    Тик проходит профили с ``recipe.variants``, выбирает шаги с work_type
-    ``local`` (``prompts``, ``patch`` и др.), берёт до ``limit`` элементов
-    очереди каждого шага и отдаёт их кубику через ``run_step_pass``.
-    Автоматический тик уважает режим шага и пишет исход в guard; ручной
-    запуск (в том числе с фильтрами профиля и шага) выполняет шаг даже в
-    ``manual`` и не меняет настройки и состояние guard.
+    Автоматический тик проходит профили и поставщиков, уважает режим шага и
+    пишет исход в guard; ручной запуск (в том числе с фильтрами профиля или
+    поставщика и шага) выполняет шаг даже в ``manual`` и не меняет настройки и
+    состояние guard. Фильтры ``profile`` и ``supplier`` взаимоисключающие.
 
     Args:
         scheduled_tick: Явный признак расписания для тестов; ``None`` —
             определить по текущему flow run Prefect.
         profile: Необязательный безопасный фильтр профиля ``category/name``.
         step: Необязательный id шага рецепта.
+        supplier: Необязательный безопасный фильтр поставщика.
     """
+    require_single_owner_filter(profile, supplier)
     settings = get_settings()
     prepare_data_dirs(settings)
     runtime = load_runtime_config(settings.data_dir / CONFIG_DIR / CONFIG_FILENAME)
@@ -46,19 +54,37 @@ def local_tick(
     connection = connect(settings.data_dir / DB_DIR / DB_FILENAME)
     state = ItemStatePort()
     try:
-        report = run_recipe_tick(
-            connection,
-            data_dir=settings.data_dir,
-            work_type=_WORK_TYPE,
-            config=runtime.generator,
-            scheduled=scheduled,
-            profile=profile,
-            step=step,
-            registry=default_registry(),
-            context_factory=lambda profile_info: build_cube_context(
-                settings.data_dir, profile_info, state
-            ),
-        )
+        profile_report = RecipeTickReport()
+        if supplier is None:
+            profile_report = run_recipe_tick(
+                connection,
+                data_dir=settings.data_dir,
+                work_type=_WORK_TYPE,
+                config=runtime.generator,
+                scheduled=scheduled,
+                profile=profile,
+                step=step,
+                registry=default_registry(),
+                context_factory=lambda profile_info: build_cube_context(
+                    settings.data_dir, profile_info, state
+                ),
+            )
+        supplier_report = RecipeTickReport()
+        if profile is None:
+            supplier_report = run_supplier_tick(
+                connection,
+                data_dir=settings.data_dir,
+                work_type=_WORK_TYPE,
+                config=runtime.generator,
+                scheduled=scheduled,
+                supplier=supplier,
+                step=step,
+                registry=default_registry(),
+                context_factory=lambda supplier_info: build_supplier_cube_context(
+                    settings.data_dir, supplier_info, state
+                ),
+            )
+        report = RecipeTickReport(results=profile_report.results + supplier_report.results)
     finally:
         connection.close()
     code = report.code()
@@ -66,6 +92,7 @@ def local_tick(
         flow=_FLOW,
         work_type=_WORK_TYPE.value,
         profile=profile,
+        supplier=supplier,
         step=step,
         scheduled=scheduled,
         result=code,

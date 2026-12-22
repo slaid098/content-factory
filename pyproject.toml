@@ -889,3 +889,49 @@ reason = "read-only обзор собирает метаданные контр�
 check_id = "orm_in_core"
 path = "src/content_factory/services/settings/overview.py"
 reason = "read-only чтение languages/step_settings через db.connection без записи и ORM; БД не создаётся (#313)"
+
+# Адаптер добора рецептурной очереди: читает settings и готовый сток через
+# db.steps/db.stock и считает pending по production_items через db.item_store.
+# ORM-моделей в капсуле нет, доступ идёт через db-порт (#363).
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/profiles/recipe_refill.py"
+reason = "адаптер добора рецептов: db.steps/db.stock/db.item_store — порт БД, ORM-моделей нет (#363)"
+
+# supplier_tick — адаптер тика шагов поставщиков: читает settings и очередь
+# production_items через db-порт в тех же транзакциях прохода, как recipe_tick.
+# ORM-моделей здесь нет (#363).
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/steps/supplier_tick.py"
+reason = "адаптер тика поставщиков: settings и очередь через db-порт, ORM-моделей нет (#363)"
+
+# refill.py — адаптер добора сырого пула: считает raw_items/raw_claims и
+# pending по production_items через db.item_store/db-порт. ORM-моделей нет (#363).
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/suppliers/refill.py"
+reason = "адаптер добора поставщиков: raw pool и очередь через db-порт, ORM-моделей нет (#363)"
+
+# steps.py — адаптер управления шагами поставщика: пишет settings/state через
+# db.connection и db.steps, как pause.py. ORM-моделей нет (#363).
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/suppliers/steps.py"
+reason = "адаптер шагов поставщика: settings/state через db-порт, ORM-моделей нет (#363)"
+
+# Добор рецептурной очереди переиспользует разбор рецепта профиля из капсулы
+# шагов. Импорт через дверь steps замкнул бы цикл profiles → steps → profiles:
+# дверь steps уже импортирует profiles. Поэтому берём внутренний catalog (#363).
+[[tool.audit.ignore]]
+check_id = "capsule_door"
+path = "src/content_factory/services/profiles/recipe_refill.py"
+reason = "добор профилей читает recipe catalog шагов; дверь steps замкнула бы цикл profiles → steps (#363)"
+
+# Шаги поставщика переиспользуют recipe catalog и writers паузы шагов, чтобы не
+# дублировать поиск binding и запись settings/state. Импорт через дверь steps
+# создал бы цикл steps → suppliers → steps, поэтому берём адаптеры напрямую.
+[[tool.audit.ignore]]
+check_id = "capsule_door"
+path = "src/content_factory/services/suppliers/steps.py"
+reason = "шаги поставщика переиспользуют catalog и pause шагов; дверь steps дала бы цикл steps → suppliers (#363)"

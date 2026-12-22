@@ -65,6 +65,7 @@ from content_factory.utils.prompts import (
 )
 
 _SHARED_DIR = "_shared"
+_RESERVED_CATEGORIES = frozenset({_SHARED_DIR, "supplier"})
 _STAGING_PREFIX = ".staging-"
 _PROFILE_FILENAME = "profile.yaml"
 _LOOKS_FILENAME = "looks.yaml"
@@ -486,7 +487,7 @@ def _safe_parts(profile_id: str) -> tuple[str, str]:
     if not is_storage_profile_id(profile_id):
         raise ProfileValidationError(f"небезопасный id профиля: {profile_id!r}")
     category, name = profile_id.split("/", 1)
-    if category == _SHARED_DIR or name == _SHARED_DIR:
+    if category in _RESERVED_CATEGORIES or name == _SHARED_DIR:
         raise ProfileValidationError(f"id профиля зарезервирован: {profile_id!r}")
     return category, name
 

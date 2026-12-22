@@ -22,6 +22,7 @@ from content_factory.constants.paths import (
     PROFILES_DIR,
     QUERIES_DIR,
     SOURCES_DIR,
+    SUPPLIERS_DIR,
     UNIQUE_DIR,
 )
 
@@ -43,6 +44,7 @@ __all__ = [
     "PROFILES_DIR",
     "QUERIES_DIR",
     "SOURCES_DIR",
+    "SUPPLIERS_DIR",
     "UNIQUE_DIR",
     "language_for_phrase",
     "language_label",

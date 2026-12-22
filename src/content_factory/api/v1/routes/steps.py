@@ -22,6 +22,7 @@ from content_factory.exceptions.errors import (
     ProfileStorageError,
     ProfileValidationError,
     StepRunError,
+    SupplierError,
 )
 from content_factory.exceptions.generator import ProfileError
 from content_factory.flows.step_run.flow import start_tick_deployment
@@ -39,6 +40,9 @@ from content_factory.schemas.steps.api import (
     StepView,
 )
 from content_factory.schemas.steps.settings import require_step_id
+from content_factory.schemas.suppliers.registry import (
+    require_supplier_id as require_safe_supplier_id,
+)
 from content_factory.services.steps import (
     list_profile_items,
     list_profile_journal,
@@ -48,6 +52,10 @@ from content_factory.services.steps import (
     run_step,
     update_profile_mode,
     update_step_mode,
+)
+from content_factory.services.suppliers import (
+    reset_supplier_step,
+    update_supplier_step_mode,
 )
 from content_factory.utils.storage import log_storage_failure
 
@@ -189,6 +197,7 @@ def put_step_mode_by_id(
             payload.mode,
             config=global_config,
             target=payload.target,
+            refill_at=payload.refill_at,
         )
     except ProfileValidationError as ex:
         raise HTTPException(
@@ -353,6 +362,7 @@ def put_step_mode(
             payload.mode,
             config=global_config,
             target=payload.target,
+            refill_at=payload.refill_at,
         )
     except ProfileValidationError as ex:
         raise HTTPException(
@@ -515,6 +525,153 @@ def get_profile_journal(
         ) from ex
 
 
+@steps_router.post(
+    "/production/suppliers/{supplier_id}/{step}/run",
+    response_model=StepRunResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {
+            "description": "Unsafe supplier or step id, missing supplier or unknown recipe step"
+        },
+        status.HTTP_503_SERVICE_UNAVAILABLE: {
+            "description": "Delivery is disabled or the tick cannot be started"
+        },
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The run cannot be started"},
+    },
+)
+def post_supplier_step_run(
+    supplier_id: Annotated[str, PathParam(min_length=1, max_length=100)],
+    step: str,
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> StepRunResponse:
+    """Start a manual run of one supplier recipe step without touching its guard."""
+    sid = _supplier_id(supplier_id)
+    step_id = _step(step)
+    _context(settings)
+    try:
+        return run_step(
+            settings.data_dir,
+            "",
+            step_id,
+            supplier=sid,
+            starter=start_tick_deployment,
+        )
+    except StepRunError as ex:
+        logger.bind(
+            supplier=sid,
+            step=step_id,
+            error=ex,
+            error_type=type(ex).__name__,
+        ).error("Ручной запуск шага поставщика недоступен")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="step run unavailable",
+        ) from ex
+    except (SupplierError, ProfileError) as ex:
+        raise _supplier_step_error(ex, sid, step_id) from ex
+    except (DatabaseError, OSError, ConfigError) as ex:
+        log_storage_failure(ex, "запустить", subject="шаг поставщика")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="step run failed",
+        ) from ex
+
+
+@steps_router.put(
+    "/production/suppliers/{supplier_id}/{step}",
+    response_model=StepView,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {
+            "description": "Unsafe supplier or step id, missing supplier or unknown step"
+        },
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The mode cannot be written"},
+    },
+)
+@steps_router.put(
+    "/production/suppliers/{supplier_id}/{step}/mode",
+    response_model=StepView,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {
+            "description": "Unsafe supplier or step id, missing supplier or unknown step"
+        },
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The mode cannot be written"},
+    },
+)
+def put_supplier_step_mode(
+    supplier_id: Annotated[str, PathParam(min_length=1, max_length=100)],
+    step: str,
+    payload: StepModeRequest,
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> StepView:
+    """Switch one supplier recipe step mode and keep its other settings."""
+    sid = _supplier_id(supplier_id)
+    step_id = _step(step)
+    global_config = _context(settings)
+    try:
+        return update_supplier_step_mode(
+            settings.data_dir,
+            sid,
+            step_id,
+            payload.mode,
+            config=global_config,
+            target=payload.target,
+            refill_at=payload.refill_at,
+        )
+    except ProfileValidationError as ex:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(ex),
+        ) from ex
+    except (SupplierError, ProfileError) as ex:
+        raise _supplier_step_error(ex, sid, step_id) from ex
+    except ProfileStorageError as ex:
+        log_storage_failure(ex, "сохранить", subject="настройки шага поставщика")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="step write failed",
+        ) from ex
+
+
+@steps_router.post(
+    "/production/suppliers/{supplier_id}/{step}/reset",
+    response_model=StepView,
+    responses={
+        **_AUTH_RESPONSES,
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {
+            "description": "Unsafe supplier or step id, missing supplier or unknown step"
+        },
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The step cannot be reset"},
+    },
+)
+def post_supplier_step_reset(
+    supplier_id: Annotated[str, PathParam(min_length=1, max_length=100)],
+    step: str,
+    settings: Annotated[Settings, Depends(require_delivery_token)],
+) -> StepView:
+    """Clear one supplier step guard and restore its default mode."""
+    sid = _supplier_id(supplier_id)
+    step_id = _step(step)
+    global_config = _context(settings)
+    try:
+        return reset_supplier_step(
+            settings.data_dir,
+            sid,
+            step_id,
+            config=global_config,
+        )
+    except (SupplierError, ProfileError) as ex:
+        raise _supplier_step_error(ex, sid, step_id) from ex
+    except ProfileStorageError as ex:
+        log_storage_failure(ex, "сбросить", subject="настройки шага поставщика")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="step reset failed",
+        ) from ex
+
+
 def _step(step: str) -> str:
     """Validate a dynamic step path segment and return its stored id."""
     try:
@@ -541,6 +698,35 @@ def _missing_profile(ex: ProfileError, profile_id: str) -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         detail="profile not found",
+    )
+
+
+def _supplier_id(supplier_id: str) -> str:
+    """Validate a supplier path segment and return its safe id."""
+    try:
+        return require_safe_supplier_id(supplier_id)
+    except SupplierError as ex:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="unsafe supplier id",
+        ) from ex
+
+
+def _supplier_step_error(
+    ex: Exception,
+    supplier_id: str,
+    step_id: str,
+) -> HTTPException:
+    """Map a missing or broken supplier or step to 422 without details."""
+    logger.bind(
+        supplier=supplier_id,
+        step=step_id,
+        error=ex,
+        error_type=type(ex).__name__,
+    ).warning("Шаг поставщика недоступен")
+    return HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail="supplier step not found",
     )
 
 

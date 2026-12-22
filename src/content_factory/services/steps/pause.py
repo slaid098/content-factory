@@ -169,6 +169,7 @@ def set_mode(
     config: GeneratorConfig,
     now: datetime,
     target: int | None = None,
+    refill_at: int | None = None,
     work_type: WorkType | None = None,
 ) -> StepSettings:
     """Switch the mode of one profile and step and keep its other settings.
@@ -186,6 +187,7 @@ def set_mode(
         config: Global generator goal and threshold for a missing row.
         now: Moment of the change.
         target: New goal; ``None`` keeps the stored one.
+        refill_at: New low-stock threshold; ``None`` keeps the stored one.
         work_type: Cube work type for the default of a recipe step.
 
     Returns:
@@ -202,6 +204,7 @@ def set_mode(
         current,
         mode=mode,
         target=current.target if target is None else target,
+        refill_at=current.refill_at if refill_at is None else refill_at,
     )
     require_auto_target(step, updated)
     upsert_settings(connection, updated, now.isoformat())
@@ -275,6 +278,7 @@ def update_step_mode(
     *,
     config: GeneratorConfig,
     target: int | None = None,
+    refill_at: int | None = None,
     now: datetime | None = None,
     cubes: CubeRegistry | None = None,
 ) -> StepView:
@@ -286,9 +290,10 @@ def update_step_mode(
         step: Legacy production step or dynamic recipe step id.
         mode: New mode.
         config: Global generator goal and threshold for a missing row.
-        target: New goal; ``None`` keeps the stored one. Both values are
-            written through the read-then-replace path, so the guard limits
-            and the threshold of the row survive.
+        target: New goal; ``None`` keeps the stored one.
+        refill_at: New low-stock threshold; ``None`` keeps the stored one.
+            Values are written through the read-then-replace path, so the
+            guard limits and the other fields of the row survive.
         now: Moment of the change; defaults to UTC now.
         cubes: Optional cube registry for recipe validation.
 
@@ -318,6 +323,7 @@ def update_step_mode(
             config=config,
             now=moment,
             target=target,
+            refill_at=refill_at,
             work_type=target_step.work_type,
         )
         state = get_state(connection, target_step.profile.id, target_step.step)
@@ -488,14 +494,21 @@ def _require_applicable(
     bindings = profile_step_bindings(profile, cubes=cubes)
     if bindings:
         binding = find_binding(bindings, step_id)
-        if binding is None:
-            raise ProfileError(f"шаг {step_id!r} не входит в рецепт профиля {profile_id}")
-        return StepTarget(
-            profile=profile,
-            step=binding.id,
-            work_type=binding.work_type,
-            recipe=True,
-        )
+        if binding is not None:
+            return StepTarget(
+                profile=profile,
+                step=binding.id,
+                work_type=binding.work_type,
+                recipe=True,
+            )
+        if step_id == StepName.GENERATION.value:
+            return StepTarget(
+                profile=profile,
+                step=StepName.GENERATION,
+                work_type=WorkType.GENERATE,
+                recipe=True,
+            )
+        raise ProfileError(f"шаг {step_id!r} не входит в рецепт профиля {profile_id}")
     normalized = normalize_step(step)
     if not isinstance(normalized, StepName) or not is_applicable(normalized, profile.pipeline):
         raise ProfileError(f"шаг {step_id!r} не входит в pipeline профиля {profile_id}")

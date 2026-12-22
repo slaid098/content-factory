@@ -1,4 +1,4 @@
-"""Scheduled tick of recipe steps whose cubes do GPU generation work."""
+"""Scheduled tick of recipe and supplier steps whose cubes do GPU generation work."""
 
 from __future__ import annotations
 
@@ -29,8 +29,9 @@ def generate_tick(
     scheduled_tick: bool | None = None,
     profile: str | None = None,
     step: str | None = None,
+    supplier: str | None = None,
 ) -> str:
-    """Выполнить один тик GPU-шагов рецептов и вернуть код исхода.
+    """Выполнить один тик GPU-шагов рецептов и поставщиков и вернуть код исхода.
 
     Весь проход идёт под общим ``GENERATOR_LOCK``: занятый lock означает
     живую генерацию, и flow выходит с ``generator_busy``, не захватывая
@@ -38,13 +39,17 @@ def generate_tick(
     режиме ``manual`` и пишет исход в guard; ручной проход выполняет шаг
     даже в ``manual`` и не меняет настройки и guard. Серверы, открытые или
     подхваченные за проход, гасятся подтверждённым ``destroy`` в ``finally``.
+    Фильтры ``profile`` и ``supplier`` взаимоисключающие.
 
     Args:
         scheduled_tick: Явный признак расписания для тестов; ``None`` —
             определить по текущему flow run Prefect.
         profile: Необязательный безопасный фильтр профиля ``category/name``.
         step: Необязательный id шага рецепта.
+        supplier: Необязательный безопасный фильтр поставщика.
     """
+    if profile is not None and supplier is not None:
+        raise ValueError("фильтры profile и supplier взаимоисключающие")
     settings = get_settings()
     prepare_data_dirs(settings)
     lock = try_acquire(lock_path(settings.data_dir / DB_DIR, GENERATOR_LOCK))
@@ -52,12 +57,13 @@ def generate_tick(
         logger.bind(
             flow=_FLOW,
             profile=profile,
+            supplier=supplier,
             step=step,
             result=_BUSY,
         ).info("Тик GPU-шагов пропущен: генератор занят, исход {}", _BUSY)
         return _BUSY
     try:
-        return _run(settings, scheduled_tick, profile, step)
+        return _run(settings, scheduled_tick, profile, step, supplier)
     finally:
         lock.release()
 
@@ -67,6 +73,7 @@ def _run(
     scheduled_tick: bool | None,
     profile: str | None,
     step: str | None,
+    supplier: str | None,
 ) -> str:
     """Open the database and runtime config, then run one generate pass."""
     runtime = load_runtime_config(settings.data_dir / CONFIG_DIR / CONFIG_FILENAME)
@@ -79,6 +86,7 @@ def _run(
             config=runtime.generator,
             scheduled=scheduled,
             profile=profile,
+            supplier=supplier,
             step=step,
             registry=default_registry(),
         )
@@ -89,6 +97,7 @@ def _run(
         flow=_FLOW,
         work_type=_WORK_TYPE.value,
         profile=profile,
+        supplier=supplier,
         step=step,
         scheduled=scheduled,
         result=code,
