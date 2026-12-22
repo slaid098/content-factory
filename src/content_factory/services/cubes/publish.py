@@ -194,22 +194,32 @@ def _record_published(
         )
         title = payload.get("title")
         if config.type == "video" and isinstance(title, str) and title.strip():
-            clean = title.strip()
-            inserted = save_title(
-                connection,
-                destination.stem,
-                clean,
-                normalize_title_key(clean),
-                created_at,
-                commit=False,
+            from content_factory.services.profiles.titles import (
+                general_title_policy,
+                title_policy,
             )
-            if not inserted:
-                stored = connection.execute(
-                    "SELECT sha256 FROM titles WHERE sha256 = ?",
-                    (destination.stem,),
-                ).fetchone()
-                if stored is None:
-                    raise _PublishItemError("title уже занят другим элементом")
+            from content_factory.services.titles.text import clean_title
+
+            policy = (
+                general_title_policy() if profile is None else title_policy(profile.delivery.title)
+            )
+            if policy.needs_generation:
+                clean = clean_title(title)
+                inserted = save_title(
+                    connection,
+                    destination.stem,
+                    clean,
+                    normalize_title_key(clean),
+                    created_at,
+                    commit=False,
+                )
+                if not inserted:
+                    stored = connection.execute(
+                        "SELECT sha256 FROM titles WHERE sha256 = ?",
+                        (destination.stem,),
+                    ).fetchone()
+                    if stored is None:
+                        raise _PublishItemError("title уже занят другим элементом")
         connection.commit()
     finally:
         connection.close()
@@ -286,12 +296,19 @@ def _validate_sidecar(payload: Mapping[str, Any], config: PublishCubeConfig) -> 
             raise _PublishItemError("язык sidecar не совпадает с config.language")
         title = payload.get("title")
         if config.origin == "generation" or "title" in payload:
-            from content_factory.services.titles.text import normalize_title_key
+            from content_factory.services.titles.text import (
+                clean_title,
+                normalize_title_key,
+                validate_title,
+            )
 
             if not isinstance(title, str) or not title.strip():
                 raise _PublishItemError("video-сайдкар должен содержать непустой title")
+            cleaned = clean_title(title)
+            if not validate_title(cleaned, config.language):
+                raise _PublishItemError("title sidecar не прошёл проверку для языка")
             try:
-                normalize_title_key(title.strip())
+                normalize_title_key(cleaned)
             except ValueError as ex:
                 raise _PublishItemError("title sidecar не содержит пригодных символов") from ex
         return
@@ -582,7 +599,7 @@ class PublishCube:
                         destination_sidecar,
                         profile,
                     )
-                except _PublishItemError:
+                except (_PublishItemError, OSError):
                     for path, stat in reversed(created):
                         _remove_if_same(path, stat)
                     raise

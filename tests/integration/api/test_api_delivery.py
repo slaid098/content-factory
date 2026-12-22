@@ -380,7 +380,11 @@ def test_delivery_finds_recipe_output_published_by_cube(data_dir: Path) -> None:
     sidecar = work / "recipe-clip.json"
     sidecar.write_text(
         json.dumps(
-            {"type": "video", "language": "ru", "title": "Рецептное название"},
+            {
+                "type": "video",
+                "language": "ru",
+                "title": "Красивый вечерний закат над морем",
+            },
             ensure_ascii=False,
         ),
         encoding="utf-8",
@@ -416,7 +420,7 @@ def test_delivery_finds_recipe_output_published_by_cube(data_dir: Path) -> None:
     assert "legacy" not in json.loads(rows[0]["data"])
     assert rows[0]["path"] == "content/general/ru/recipe-clip.mp4"
     assert payload["asset_id"] == rows[0]["asset_id"]
-    assert payload["title"] == "Рецептное название"
+    assert payload["title"] == "Красивый вечерний закат над морем"
     assert len(titles) == 1
 
 

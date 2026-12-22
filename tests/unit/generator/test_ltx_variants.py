@@ -293,6 +293,36 @@ def test_voice_explicit_audio_outside_audio_dir(tmp_path: Path) -> None:
     assert plan_variants(tuple(variants.values()))
 
 
+def test_ltx_sidecar_payload_passes_publish_validation(tmp_path: Path) -> None:
+    data = _data()
+    work = tmp_path / "work"
+    work.mkdir()
+    media = work / "clip.mp4"
+    media.write_bytes(b"video")
+    context = CubeContext(data_dir=tmp_path, work_dir=work)
+    for variant in ("silent", "voice"):
+        steps = {step["id"]: step for step in data["recipe"]["variants"][variant]["steps"]}
+        sidecar_step = steps["sidecar"]
+        item = CubeItem(
+            key="a",
+            inputs={"media": media, "payload": {"text": "Короткая подпись"}},
+        )
+        outcome = (
+            sidecar.SidecarCube()
+            .run(
+                [item],
+                sidecar_step["config"],
+                context=context,
+            )
+            .outcomes[0]
+        )
+        assert outcome.status.value == "ok", outcome.reason
+        payload = json.loads(Path(outcome.outputs["sidecar"]).read_text(encoding="utf-8"))
+        assert payload["title"] == "Красивый вечерний закат над морем"
+        config = publish._parse_config(steps["publish"]["config"])
+        publish._validate_sidecar(payload, config)
+
+
 def test_voice_external_step_audio_does_not_require_audio_dir(tmp_path: Path) -> None:
     data = _data()
     voice = data["recipe"]["variants"]["voice"]

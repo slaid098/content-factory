@@ -50,7 +50,9 @@ def _pair(
         sidecar_path.write_text(raw_sidecar, encoding="utf-8")
     else:
         payload = (
-            {"type": "video", "language": "ru", "title": "Название"} if sidecar is None else sidecar
+            {"type": "video", "language": "ru", "title": "Красивый вечерний закат над морем"}
+            if sidecar is None
+            else sidecar
         )
         sidecar_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     return media_path, sidecar_path
@@ -74,7 +76,7 @@ def test_general_video_publishes_pair_with_mode_and_sidecar(tmp_path: Path) -> N
             "type": "video",
             "language": "ru",
             "profile_id": "dating/profile_1",
-            "title": "Заголовок",
+            "title": "Красивый вечерний закат над морем",
             "text": "Текст",
             "meta": {"judge": {"score": 90}, "extra": [1, 2]},
         },
@@ -138,7 +140,11 @@ def test_profile_photo_and_video_publication(tmp_path: Path, profile_id: str) ->
 @pytest.mark.parametrize(
     ("profile_type", "config_type", "sidecar"),
     [
-        ("posts", "video", {"type": "video", "language": "ru", "title": "Видео"}),
+        (
+            "posts",
+            "video",
+            {"type": "video", "language": "ru", "title": "Красивый вечерний закат над морем"},
+        ),
         ("shorts", "photo", {"type": "photo", "language": "ru", "text": "Фото"}),
     ],
 )
@@ -291,10 +297,10 @@ def test_publish_writes_manifest_stock_and_title(tmp_path: Path) -> None:
     assert stock[0]["delivered_at"] is None
     assert len(titles) == 1
     assert titles[0]["sha256"] == "clip"
-    assert titles[0]["title"] == "Название"
+    assert titles[0]["title"] == "Красивый вечерний закат над морем"
     data = json.loads(manifest[0]["data"])
     assert data["file"] == "clip.mp4"
-    assert data["title"] == "Название"
+    assert data["title"] == "Красивый вечерний закат над морем"
 
     second = _run(context, media, sidecar, config)
     assert second.status is CubeOutcomeStatus.OK
@@ -466,7 +472,11 @@ def test_title_conflict_with_other_file_fails_and_removes_files(tmp_path: Path) 
     first_media, first_sidecar = _pair(
         context,
         media_name="first.mp4",
-        sidecar={"type": "video", "language": "ru", "title": "Одинаковый заголовок"},
+        sidecar={
+            "type": "video",
+            "language": "ru",
+            "title": "Тихий вечерний закат над морем",
+        },
     )
     config = {"type": "video", "niche": "general", "language": "ru"}
     assert _run(context, first_media, first_sidecar, config).status is CubeOutcomeStatus.OK
@@ -474,7 +484,11 @@ def test_title_conflict_with_other_file_fails_and_removes_files(tmp_path: Path) 
     second_media, second_sidecar = _pair(
         context,
         media_name="second.mp4",
-        sidecar={"type": "video", "language": "ru", "title": "Одинаковый заголовок"},
+        sidecar={
+            "type": "video",
+            "language": "ru",
+            "title": "Тихий вечерний закат над морем",
+        },
     )
     outcome = _run(context, second_media, second_sidecar, config)
 
@@ -507,6 +521,120 @@ def test_uniqueization_video_with_invalid_title_is_rejected(tmp_path: Path) -> N
 
     assert outcome.status is CubeOutcomeStatus.FAILED
     assert not (context.data_dir / "content").exists()
+
+
+@pytest.mark.parametrize(
+    "delivery",
+    [
+        {"title": {"mode": "fixed", "value": "Тихий вечерний закат над морем"}},
+        {"title": {"mode": "none"}},
+    ],
+)
+def test_fixed_and_none_profiles_publish_same_title_without_titles_rows(
+    tmp_path: Path,
+    delivery: dict[str, Any],
+) -> None:
+    import sqlite3
+
+    from content_factory.constants import DB_DIR, DB_FILENAME
+
+    context = _context(tmp_path)
+    make_programmatic_profile(context.data_dir, "dating", "profile_1", delivery=delivery)
+    config = {
+        "type": "video",
+        "niche": "dating",
+        "language": "ru",
+        "profile_id": "dating/profile_1",
+    }
+    for name in ("first.mp4", "second.mp4"):
+        media, sidecar = _pair(
+            context,
+            media_name=name,
+            sidecar={
+                "type": "video",
+                "language": "ru",
+                "title": "Тихий вечерний закат над морем",
+            },
+        )
+        assert _run(context, media, sidecar, config).status is CubeOutcomeStatus.OK
+    connection = sqlite3.connect(context.data_dir / DB_DIR / DB_FILENAME)
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM titles").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM content_manifest").fetchone()[0] == 2
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Beautiful evening sunset over sea",
+        "Красивый закат https://example.com",
+        "Закат",
+        "Красивый закат видео",
+    ],
+)
+def test_invalid_generated_title_is_rejected_without_files(tmp_path: Path, title: str) -> None:
+    context = _context(tmp_path)
+    media, sidecar = _pair(
+        context,
+        sidecar={"type": "video", "language": "ru", "title": title},
+    )
+    config = {"type": "video", "niche": "general", "language": "ru"}
+
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert not (context.data_dir / "content").exists()
+
+
+def test_record_oserror_rolls_back_copied_files_without_legacy_manifest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    from content_factory.constants import DB_DIR, DB_FILENAME
+    from content_factory.services.stock.index import sync_stock
+
+    context = _context(tmp_path)
+    media, sidecar = _pair(context)
+    config = {"type": "video", "niche": "general", "language": "ru"}
+
+    def fail_record(*args: Any, **kwargs: Any) -> None:
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(publish_module, "_record_published", fail_record)
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    destination_dir = context.data_dir / "content" / "general" / "ru"
+    assert not (destination_dir / "clip.mp4").exists()
+    assert not (destination_dir / "clip.json").exists()
+    monkeypatch.undo()
+    sync_stock(context.data_dir)
+    connection = sqlite3.connect(context.data_dir / DB_DIR / DB_FILENAME)
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM content_manifest").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM stock_items").fetchone()[0] == 0
+    finally:
+        connection.close()
+
+
+def test_sync_stock_lock_error_is_database_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from content_factory.db.errors import DatabaseError
+    from content_factory.exceptions.errors import LockError
+    from content_factory.services.stock import index as stock_index
+
+    def fail_lock(*args: Any, **kwargs: Any) -> Any:
+        raise LockError("busy")
+
+    monkeypatch.setattr(stock_index, "locked", fail_lock)
+    with pytest.raises(DatabaseError):
+        stock_index.sync_stock(tmp_path)
 
 
 def test_legacy_photo_sidecar_text_only_is_accepted(tmp_path: Path) -> None:
@@ -561,12 +689,41 @@ def test_general_photo_without_profile_is_failed_without_writes(tmp_path: Path) 
         ({"type": "photo", "language": "ru"}, "type=video"),
         ({"type": "video", "language": "ru"}, "title"),
         (
-            {"type": "video", "language": "ru", "title": "T", "meta": {"x": float("nan")}},
+            {
+                "type": "video",
+                "language": "ru",
+                "title": "Красивый вечерний закат над морем",
+                "meta": {"x": float("nan")},
+            },
             "JSON",
         ),
-        ({"type": "video", "language": "ru", "title": "T", "meta": "not-an-object"}, "meta"),
-        ({"type": "video", "language": "ru", "title": "T", "meta": ["list"]}, "meta"),
-        ({"type": "video", "language": "ru", "title": "T", "meta": 5}, "meta"),
+        (
+            {
+                "type": "video",
+                "language": "ru",
+                "title": "Красивый вечерний закат над морем",
+                "meta": "not-an-object",
+            },
+            "meta",
+        ),
+        (
+            {
+                "type": "video",
+                "language": "ru",
+                "title": "Красивый вечерний закат над морем",
+                "meta": ["list"],
+            },
+            "meta",
+        ),
+        (
+            {
+                "type": "video",
+                "language": "ru",
+                "title": "Красивый вечерний закат над морем",
+                "meta": 5,
+            },
+            "meta",
+        ),
     ],
 )
 def test_invalid_video_sidecar_is_failed(
@@ -759,12 +916,16 @@ def test_concurrent_publish_keeps_complete_winner_pair(
     payload_a = {
         "type": "video",
         "language": "ru",
-        "title": "same" if same_sidecar else "A",
+        "title": (
+            "Тихий вечерний закат над морем" if same_sidecar else "Тихий вечерний закат над озером"
+        ),
     }
     payload_b = {
         "type": "video",
         "language": "ru",
-        "title": "same" if same_sidecar else "B",
+        "title": (
+            "Тихий вечерний закат над морем" if same_sidecar else "Тихий вечерний закат в горах"
+        ),
     }
     media_a, sidecar_a = _pair(context_a, media=media_a_bytes, sidecar=payload_a)
     media_b, sidecar_b = _pair(context_b, media=media_b_bytes, sidecar=payload_b)
@@ -815,7 +976,15 @@ def test_concurrent_publish_keeps_complete_winner_pair(
         index for index, outcome in enumerate(results) if outcome.status is CubeOutcomeStatus.OK
     )
     expected_media = media_a_bytes if winner_index == 0 else media_b_bytes
-    expected_title = "same" if same_sidecar else ("A" if winner_index == 0 else "B")
+    expected_title = (
+        "Тихий вечерний закат над морем"
+        if same_sidecar
+        else (
+            "Тихий вечерний закат над озером"
+            if winner_index == 0
+            else "Тихий вечерний закат в горах"
+        )
+    )
     assert (destination / "clip.mp4").read_bytes() == expected_media
     published = json.loads((destination / "clip.json").read_text(encoding="utf-8"))
     assert published["title"] == expected_title

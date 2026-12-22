@@ -13,6 +13,7 @@ from content_factory.db.connection import connect
 from content_factory.db.lock import PUBLISH_LOCK, lock_path, locked
 from content_factory.db.manifest import ORIGIN_LEGACY, ensure_asset, existing_paths
 from content_factory.db.stock import asset_ids, prune_missing, upsert_items
+from content_factory.exceptions.errors import DatabaseError, LockError
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.stock.layout import StockFile
 from content_factory.services.stock.layout import stock_files
@@ -36,21 +37,24 @@ def sync_stock(data_dir: Path) -> int:
     Returns:
         Number of rows in the stock table after synchronization.
     """
-    with locked(lock_path(data_dir / DB_DIR, PUBLISH_LOCK)):
-        connection = connect(data_dir / DB_DIR / DB_FILENAME)
-        try:
-            rows = _scan(data_dir)
-            _ensure_legacy_manifests(connection, rows, data_dir)
-            upsert_items(connection, rows)
-            prune_missing(
-                connection,
-                {item.path.as_posix() for item, _, _ in rows},
-                data_dir=data_dir,
-            )
-            connection.commit()
-            return _row_count(connection)
-        finally:
-            connection.close()
+    try:
+        with locked(lock_path(data_dir / DB_DIR, PUBLISH_LOCK)):
+            connection = connect(data_dir / DB_DIR / DB_FILENAME)
+            try:
+                rows = _scan(data_dir)
+                _ensure_legacy_manifests(connection, rows, data_dir)
+                upsert_items(connection, rows)
+                prune_missing(
+                    connection,
+                    {item.path.as_posix() for item, _, _ in rows},
+                    data_dir=data_dir,
+                )
+                connection.commit()
+                return _row_count(connection)
+            finally:
+                connection.close()
+    except LockError as ex:
+        raise DatabaseError("не удалось заблокировать индекс стока") from ex
 
 
 def _ensure_legacy_manifests(
