@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -21,7 +19,6 @@ from content_factory.schemas.cubes.contract import (
 )
 from content_factory.services.cubes import BackgroundCube, ProceduralVideoCube
 from content_factory.services.cubes import background as background_module
-from content_factory.services.cubes._local import probe_video
 
 _MAX_SEED = (1 << 48) - 1
 
@@ -90,28 +87,6 @@ class _FakeFfmpeg:
             return subprocess.CompletedProcess(command, 1, "", "boom")
         Path(command[-1]).write_bytes(b"fake-mp4")
         return subprocess.CompletedProcess(command, 0, "", "")
-
-
-def _probe(path: Path) -> dict[str, Any]:
-    ffprobe = shutil.which("ffprobe")
-    assert ffprobe is not None, "ffprobe is required for the master video test"
-    completed = subprocess.run(
-        [
-            ffprobe,
-            "-v",
-            "error",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-            str(path),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=True,
-    )
-    return json.loads(completed.stdout)
 
 
 def test_background_is_deterministic_and_covers_all_styles(tmp_path: Path) -> None:
@@ -245,7 +220,7 @@ def test_background_rejects_output_symlink_and_returns_retry_on_render_failure(
     assert outcome.reason and "render failed" in outcome.reason
 
 
-def test_procedural_video_real_master_ffprobe(tmp_path: Path) -> None:
+def test_procedural_video_real_master_metadata(tmp_path: Path) -> None:
     context = _context(tmp_path)
     background = _background(context, _item("clip"), width=96, height=128, seed=5)
     cube = ProceduralVideoCube(ffmpeg=_real_ffmpeg)
@@ -263,17 +238,24 @@ def test_procedural_video_real_master_ffprobe(tmp_path: Path) -> None:
     assert outputs["path"].startswith("video/") and outputs["path"].endswith(".mp4")
     media = Path(outputs["media"])
     assert media.is_file() and media.is_absolute()
-    facts = probe_video(media, timeout=60)
-    assert facts.has_video and not facts.has_audio
-    assert (facts.width, facts.height) == (96, 128)
-    assert facts.duration is not None and abs(facts.duration - 1.0) < 0.15
-    payload = _probe(media)
-    streams = payload["streams"]
-    video = next(stream for stream in streams if stream["codec_type"] == "video")
-    assert video["r_frame_rate"] in {"12/1", "24/2"}
-    assert video["codec_name"] == "h264"
-    assert video["pix_fmt"] == "yuv420p"
-    assert not [stream for stream in streams if stream["codec_type"] == "audio"]
+    reader = imageio_ffmpeg.read_frames(str(media))
+    meta = next(reader)
+    frames = list(reader)
+    assert meta["codec"] == "h264"
+    assert meta["pix_fmt"].startswith("yuv420p")
+    assert meta["source_size"] == (96, 128)
+    assert meta["fps"] == pytest.approx(12.0)
+    assert meta["duration"] == pytest.approx(1.0, abs=0.15)
+    assert len(frames) == 12
+    probe = subprocess.run(
+        [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-i", str(media)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert "Video: h264" in probe.stderr
+    assert "Audio:" not in probe.stderr
     assert media.read_bytes()[4:8] == b"ftyp"
     assert b"moov" in media.read_bytes()
 

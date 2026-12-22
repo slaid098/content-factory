@@ -20,7 +20,7 @@ from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.cubes.contract import WorkType
 from content_factory.services.cubes import ItemStatePort
 from content_factory.services.cubes.runner import EnqueueItem, enqueue_items
-from content_factory.services.steps import build_supplier_cube_context
+from content_factory.services.steps import build_supplier_cube_context, supplier_work_dir
 from content_factory.services.steps.supplier_tick import run_supplier_tick
 from content_factory.services.suppliers.registry import get_supplier
 
@@ -91,6 +91,18 @@ def test_fixture_programmatic_supplier_runs_video_and_photo_to_raw_pool(
         assert len(raw_items) == 2
         by_type = {item.content_type: item for item in raw_items}
         assert set(by_type) == {"video", "photo"}
+        work_dir = supplier_work_dir(tmp_path, "programmatic")
+        video_background = work_dir / "background" / "video.png"
+        photo_background = work_dir / "background" / "photo.png"
+        assert video_background.is_file() and photo_background.is_file()
+        assert video_background.read_bytes() != photo_background.read_bytes()
+        solid = ((20, 20), (20, 20), (20, 20))
+        with Image.open(photo_background) as image:
+            assert image.convert("RGB").getextrema() == solid
+        with Image.open(video_background) as image:
+            video_extrema = image.convert("RGB").getextrema()
+        assert any(low != high for low, high in video_extrema)
+        assert video_extrema != solid
         for content_type, item in by_type.items():
             assert item.supplier_id == "programmatic"
             assert item.variant_id == content_type
@@ -101,8 +113,18 @@ def test_fixture_programmatic_supplier_runs_video_and_photo_to_raw_pool(
                 assert media.suffix == ".png"
                 with Image.open(media) as image:
                     assert image.size == (180, 320)
+                    assert image.convert("RGB").getextrema() == solid
             else:
                 assert media.suffix == ".mp4"
                 assert media.read_bytes()[4:8] == b"ftyp"
+                reader = imageio_ffmpeg.read_frames(str(media))
+                meta = next(reader)
+                frames = list(reader)
+                assert meta["source_size"] == (180, 320)
+                assert frames
+                frame = Image.frombytes("RGB", meta["source_size"], frames[-1])
+                frame_extrema = frame.getextrema()
+                assert any(low != high for low, high in frame_extrema)
+                assert frame_extrema != solid
     finally:
         connection.close()
