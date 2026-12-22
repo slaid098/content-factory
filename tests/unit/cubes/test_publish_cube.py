@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 from pathlib import Path
@@ -63,9 +64,47 @@ def _run(
     media: Path,
     sidecar: Path,
     config: dict[str, Any],
+    **inputs: Any,
 ) -> Any:
-    item = CubeItem(key="a", inputs={"media": media, "sidecar": sidecar})
+    item = CubeItem(key="a", inputs={"media": media, "sidecar": sidecar, **inputs})
     return PublishCube().run([item], config, context=context).outcomes[0]
+
+
+def _uniq_payload(media: bytes = b"video bytes", **overrides: Any) -> dict[str, Any]:
+    provenance: dict[str, Any] = {
+        "copy_id": "c" * 64,
+        "copy_index": 1,
+        "source_sha256": "d" * 64,
+        "copy_sha256": hashlib.sha256(media).hexdigest(),
+        "engine_profile": "dating/profile_1",
+        "engine_version": "1.4.2",
+        "recipe_version": "recipe-7",
+        "seed": 123456,
+        "effects": {"grain": 0.2, "mirror": False},
+        "qc": {"engine": {"passed": True}, "hashes": True},
+        "content_id": {
+            "available": True,
+            "checked": True,
+            "similarity": 0.12,
+            "reason": None,
+            "max_similarity": 0.8,
+        },
+        "qc_passed": True,
+        "status": "completed",
+    }
+    provenance.update(overrides)
+    return provenance
+
+
+def _uniqueization_config(**overrides: Any) -> dict[str, Any]:
+    config: dict[str, Any] = {
+        "type": "video",
+        "niche": "general",
+        "language": "ru",
+        "origin": "uniqueization",
+    }
+    config.update(overrides)
+    return config
 
 
 def test_general_video_publishes_pair_with_mode_and_sidecar(tmp_path: Path) -> None:
@@ -514,22 +553,259 @@ def test_uniqueization_video_with_arbitrary_title_is_published(tmp_path: Path) -
         context,
         sidecar={"type": "video", "language": "ru", "title": "!!!"},
     )
-    config = {
-        "type": "video",
-        "niche": "general",
-        "language": "ru",
-        "origin": "uniqueization",
-    }
+    config = _uniqueization_config()
+    uniq = _uniq_payload()
 
-    outcome = _run(context, media, sidecar, config)
+    outcome = _run(context, media, sidecar, config, uniq=uniq)
 
     assert outcome.status is CubeOutcomeStatus.OK
     assert (context.data_dir / "content" / "general" / "ru" / "clip.mp4").is_file()
     connection = sqlite3.connect(context.data_dir / DB_DIR / DB_FILENAME)
     try:
         assert connection.execute("SELECT COUNT(*) FROM titles").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM stock_uniqueization").fetchone()[0] == 1
     finally:
         connection.close()
+
+
+def test_uniqueization_publish_writes_provenance_and_stock_rows(tmp_path: Path) -> None:
+    import sqlite3
+
+    from content_factory.constants import DB_DIR, DB_FILENAME
+
+    context = _context(tmp_path)
+    media_bytes = b"unique video bytes"
+    media, sidecar = _pair(
+        context,
+        media=media_bytes,
+        sidecar={"type": "video", "language": "ru", "title": "!!!"},
+    )
+    uniq = _uniq_payload(media_bytes)
+    config = _uniqueization_config()
+
+    outcome = _run(context, media, sidecar, config, uniq=uniq)
+
+    destination_dir = context.data_dir / "content" / "general" / "ru"
+    assert outcome.status is CubeOutcomeStatus.OK
+    assert outcome.outputs == {
+        "media": str((destination_dir / "clip.mp4").resolve()),
+        "sidecar": str((destination_dir / "clip.json").resolve()),
+    }
+    assert sorted(path.name for path in destination_dir.iterdir()) == ["clip.json", "clip.mp4"]
+    assert not list(destination_dir.glob("*.uniq.json"))
+    connection = sqlite3.connect(context.data_dir / DB_DIR / DB_FILENAME)
+    connection.row_factory = sqlite3.Row
+    try:
+        manifest = connection.execute("SELECT * FROM content_manifest").fetchone()
+        stock = connection.execute("SELECT * FROM stock_items").fetchone()
+        uniqueization = connection.execute("SELECT * FROM stock_uniqueization").fetchone()
+    finally:
+        connection.close()
+    assert manifest["origin"] == "uniqueization"
+    data = json.loads(manifest["data"])
+    assert data["file"] == "clip.mp4"
+    assert data["title"] == "!!!"
+    for name in (
+        "copy_id",
+        "copy_index",
+        "source_sha256",
+        "copy_sha256",
+        "engine_profile",
+        "engine_version",
+        "recipe_version",
+        "seed",
+        "effects",
+        "qc",
+        "content_id",
+    ):
+        assert data[name] == uniq[name]
+    assert stock["asset_id"] == manifest["asset_id"]
+    assert uniqueization["path"] == "content/general/ru/clip.mp4"
+    assert uniqueization["copy_id"] == uniq["copy_id"]
+    assert uniqueization["source_sha256"] == uniq["source_sha256"]
+    assert uniqueization["copy_index"] == uniq["copy_index"]
+    assert uniqueization["copy_sha256"] == uniq["copy_sha256"]
+    assert uniqueization["engine_version"] == uniq["engine_version"]
+    assert uniqueization["recipe_version"] == uniq["recipe_version"]
+    assert uniqueization["seed"] == uniq["seed"]
+    assert json.loads(uniqueization["effects"]) == uniq["effects"]
+    assert json.loads(uniqueization["qc"]) == uniq["qc"]
+    assert uniqueization["created_at"]
+
+
+def test_uniqueization_reads_the_configured_uniq_input(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    media, sidecar = _pair(context)
+    uniq = _uniq_payload()
+    config = _uniqueization_config(uniq_input="provenance")
+
+    missing = _run(context, media, sidecar, config, uniq=uniq)
+
+    assert missing.status is CubeOutcomeStatus.FAILED
+    assert not (context.data_dir / "content").exists()
+    outcome = _run(context, media, sidecar, config, provenance=uniq)
+    assert outcome.status is CubeOutcomeStatus.OK
+
+
+def test_uniqueization_republish_is_idempotent(tmp_path: Path) -> None:
+    import sqlite3
+
+    from content_factory.constants import DB_DIR, DB_FILENAME
+
+    context = _context(tmp_path)
+    media, sidecar = _pair(context)
+    uniq = _uniq_payload()
+    config = _uniqueization_config()
+    assert _run(context, media, sidecar, config, uniq=uniq).status is CubeOutcomeStatus.OK
+    db_path = context.data_dir / DB_DIR / DB_FILENAME
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
+    try:
+        manifest = dict(connection.execute("SELECT * FROM content_manifest").fetchone())
+        stock = dict(connection.execute("SELECT * FROM stock_items").fetchone())
+        uniqueization = dict(connection.execute("SELECT * FROM stock_uniqueization").fetchone())
+        connection.execute(
+            "UPDATE stock_items SET delivered_at = ?, request_id = ? WHERE path = ?",
+            ("2026-01-02T03:04:05+00:00", "request-7", stock["path"]),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    second = _run(context, media, sidecar, config, uniq=uniq)
+
+    assert second.status is CubeOutcomeStatus.OK
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM content_manifest").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM stock_items").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM stock_uniqueization").fetchone()[0] == 1
+        republished_manifest = dict(connection.execute("SELECT * FROM content_manifest").fetchone())
+        republished_stock = dict(connection.execute("SELECT * FROM stock_items").fetchone())
+        republished_uniqueization = dict(
+            connection.execute("SELECT * FROM stock_uniqueization").fetchone()
+        )
+    finally:
+        connection.close()
+    assert republished_manifest["asset_id"] == manifest["asset_id"]
+    assert republished_manifest["created_at"] == manifest["created_at"]
+    assert republished_manifest["data"] == manifest["data"]
+    assert republished_stock["asset_id"] == stock["asset_id"]
+    assert republished_stock["created_at"] == stock["created_at"]
+    assert republished_stock["delivered_at"] == "2026-01-02T03:04:05+00:00"
+    assert republished_stock["request_id"] == "request-7"
+    assert republished_uniqueization["created_at"] == uniqueization["created_at"]
+
+
+@pytest.mark.parametrize(
+    "inputs",
+    [
+        {},
+        {"uniq": "not a mapping"},
+        {"uniq": {}},
+        {"uniq": _uniq_payload(qc_passed=False)},
+        {"uniq": _uniq_payload(qc_passed="yes")},
+        {"uniq": _uniq_payload(status="failed")},
+        {"uniq": {key: value for key, value in _uniq_payload().items() if key != "copy_id"}},
+        {"uniq": _uniq_payload(copy_id="")},
+        {"uniq": _uniq_payload(copy_index=0)},
+        {"uniq": _uniq_payload(copy_index=True)},
+        {"uniq": _uniq_payload(source_sha256="xyz")},
+        {"uniq": _uniq_payload(copy_sha256="0" * 64)},
+        {"uniq": _uniq_payload(engine_profile="")},
+        {"uniq": _uniq_payload(engine_version=1)},
+        {"uniq": _uniq_payload(recipe_version=None)},
+        {"uniq": _uniq_payload(seed="7")},
+        {"uniq": _uniq_payload(seed=True)},
+        {"uniq": _uniq_payload(effects=None)},
+        {"uniq": _uniq_payload(qc=None)},
+        {"uniq": _uniq_payload(content_id={"available": True})},
+        {"uniq": _uniq_payload(content_id={"available": 1, "checked": True})},
+    ],
+)
+def test_uniqueization_rejects_bad_provenance_without_side_effects(
+    tmp_path: Path,
+    inputs: dict[str, Any],
+) -> None:
+    import sqlite3
+
+    from content_factory.constants import DB_DIR, DB_FILENAME
+
+    context = _context(tmp_path)
+    media, sidecar = _pair(context)
+    config = _uniqueization_config()
+
+    outcome = _run(context, media, sidecar, config, **inputs)
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert outcome.reason
+    assert not (context.data_dir / "content").exists()
+    db_path = context.data_dir / DB_DIR / DB_FILENAME
+    if db_path.exists():
+        connection = sqlite3.connect(db_path)
+        try:
+            for table in ("content_manifest", "stock_items", "stock_uniqueization"):
+                assert connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+        finally:
+            connection.close()
+
+
+def test_uniqueization_metadata_failure_rolls_back_files_and_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    from content_factory.constants import DB_DIR, DB_FILENAME
+    from content_factory.db import stock as stock_module
+
+    context = _context(tmp_path)
+    media, sidecar = _pair(context)
+    uniq = _uniq_payload()
+    config = _uniqueization_config()
+
+    def fail_upsert(*args: Any, **kwargs: Any) -> None:
+        raise OSError("metadata unavailable")
+
+    monkeypatch.setattr(stock_module, "upsert_uniqueization", fail_upsert)
+    outcome = _run(context, media, sidecar, config, uniq=uniq)
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    destination_dir = context.data_dir / "content" / "general" / "ru"
+    assert not (destination_dir / "clip.mp4").exists()
+    assert not (destination_dir / "clip.json").exists()
+    connection = sqlite3.connect(context.data_dir / DB_DIR / DB_FILENAME)
+    try:
+        for table in ("content_manifest", "stock_items", "stock_uniqueization"):
+            assert connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+    finally:
+        connection.close()
+
+
+def test_generation_origin_does_not_require_uniq_input(tmp_path: Path) -> None:
+    import sqlite3
+
+    from content_factory.constants import DB_DIR, DB_FILENAME
+
+    context = _context(tmp_path)
+    media, sidecar = _pair(context)
+    config = {"type": "video", "niche": "general", "language": "ru"}
+
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.OK
+    connection = sqlite3.connect(context.data_dir / DB_DIR / DB_FILENAME)
+    connection.row_factory = sqlite3.Row
+    try:
+        manifest = connection.execute("SELECT * FROM content_manifest").fetchone()
+        assert connection.execute("SELECT COUNT(*) FROM stock_uniqueization").fetchone()[0] == 0
+    finally:
+        connection.close()
+    assert manifest["origin"] == "generation"
+    data = json.loads(manifest["data"])
+    assert "copy_id" not in data
+    assert "engine_profile" not in data
 
 
 @pytest.mark.parametrize(
@@ -877,6 +1153,9 @@ def test_corrupt_sidecar_and_photo_mismatch_are_failed(tmp_path: Path) -> None:
         {"type": "video", "niche": "general", "language": "ru", "profile_id": "a/b/c"},
         {"type": "video", "niche": "general", "language": "ru", "profile_id": "a\\b"},
         {"type": "video", "niche": "general", "language": "ru", "extra": 1},
+        {"type": "video", "niche": "general", "language": "ru", "uniq_input": ""},
+        {"type": "video", "niche": "general", "language": "ru", "uniq_input": None},
+        {"type": "video", "niche": "general", "language": "ru", "uniq_input": 5},
         {"type": "video", "niche": "general"},
         {"type": "video", "niche": "dating", "language": "ru"},
         {"type": "video", "niche": "dating", "profile_id": "dating/profile_1"},

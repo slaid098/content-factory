@@ -41,9 +41,11 @@ except ImportError:  # pragma: no cover - Windows has no fcntl
 _FILE_MODE = 0o644
 _LOCK_MODE = 0o600
 _PUBLISH_LOCK_NAME = "publish.lock"
-_CONFIG_KEYS = frozenset({"type", "niche", "language", "profile_id", "origin"})
+_CONFIG_KEYS = frozenset({"type", "niche", "language", "profile_id", "origin", "uniq_input"})
 _ORIGINS = frozenset({"generation", "uniqueization"})
+_DEFAULT_UNIQ_INPUT = "uniq"
 _CANONICAL_PROFILE_RE = re.compile(r"profile_([1-9]\d*)")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".mkv"})
 _PHOTO_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 
@@ -68,6 +70,125 @@ class _Placed:
 
     stat: os.stat_result
     created: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _UniqProvenance:
+    """Validated provenance of one accepted uniqueization copy."""
+
+    copy_id: str
+    copy_index: int
+    source_sha256: str
+    copy_sha256: str
+    engine_profile: str
+    engine_version: str
+    recipe_version: str
+    seed: int
+    effects: Any
+    qc: Mapping[str, Any]
+    content_id: Mapping[str, Any]
+
+    def manifest_data(self) -> dict[str, Any]:
+        """Return the provenance block stored in the content manifest."""
+        return {
+            "copy_id": self.copy_id,
+            "copy_index": self.copy_index,
+            "source_sha256": self.source_sha256,
+            "copy_sha256": self.copy_sha256,
+            "engine_profile": self.engine_profile,
+            "engine_version": self.engine_version,
+            "recipe_version": self.recipe_version,
+            "seed": self.seed,
+            "effects": self.effects,
+            "qc": dict(self.qc),
+            "content_id": dict(self.content_id),
+        }
+
+
+def _required_text(raw: Mapping[str, Any], name: str) -> str:
+    """Return a required non-empty text field of the provenance mapping."""
+    value = raw.get(name)
+    if not isinstance(value, str) or not value.strip():
+        raise _PublishItemError(f"провенанс uniq: нет непустого {name}")
+    return value.strip()
+
+
+def _required_int(raw: Mapping[str, Any], name: str, *, minimum: int | None = None) -> int:
+    """Return a required integer field, rejecting bools and small values."""
+    value = raw.get(name)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _PublishItemError(f"провенанс uniq: {name} должен быть целым числом")
+    if minimum is not None and value < minimum:
+        raise _PublishItemError(f"провенанс uniq: {name} должен быть не меньше {minimum}")
+    return value
+
+
+def _required_sha256(raw: Mapping[str, Any], name: str) -> str:
+    """Return a normalized lowercase SHA-256 field of the provenance."""
+    value = raw.get(name)
+    if not isinstance(value, str):
+        raise _PublishItemError(f"провенанс uniq: нет корректного {name}")
+    text = value.strip().lower()
+    if _SHA256_RE.fullmatch(text) is None:
+        raise _PublishItemError(f"провенанс uniq: нет корректного {name}")
+    return text
+
+
+def _parse_uniq_provenance(raw: object) -> _UniqProvenance:
+    """Validate the ``uniq_qc`` mapping before any file or database write."""
+    if not isinstance(raw, Mapping):
+        raise _PublishItemError("вход uniq должен быть словарём uniq_qc")
+    if not raw:
+        raise _PublishItemError("вход uniq не содержит провенанса")
+    if raw.get("qc_passed") is not True:
+        raise _PublishItemError("вход uniq не прошёл QC")
+    if "status" in raw and raw.get("status") != "completed":
+        raise _PublishItemError(f"вход uniq в статусе {raw.get('status')!r}")
+    copy_id = _required_text(raw, "copy_id")
+    copy_index = _required_int(raw, "copy_index", minimum=1)
+    source_sha256 = _required_sha256(raw, "source_sha256")
+    copy_sha256 = _required_sha256(raw, "copy_sha256")
+    engine_profile = _required_text(raw, "engine_profile")
+    engine_version = _required_text(raw, "engine_version")
+    recipe_version = _required_text(raw, "recipe_version")
+    seed = _required_int(raw, "seed")
+    effects = raw.get("effects")
+    if effects is None or not _is_json_value(effects):
+        raise _PublishItemError("провенанс uniq: effects должен быть JSON-значением")
+    qc = raw.get("qc")
+    if not isinstance(qc, Mapping) or not _is_json_value(qc):
+        raise _PublishItemError("провенанс uniq: qc должен быть JSON-объектом")
+    content_id = raw.get("content_id")
+    if not isinstance(content_id, Mapping) or not _is_json_value(content_id):
+        raise _PublishItemError("провенанс uniq: content_id должен быть JSON-объектом")
+    for name in ("checked", "available"):
+        if not isinstance(content_id.get(name), bool):
+            raise _PublishItemError(f"провенанс uniq: content_id.{name} должен быть bool")
+    return _UniqProvenance(
+        copy_id=copy_id,
+        copy_index=copy_index,
+        source_sha256=source_sha256,
+        copy_sha256=copy_sha256,
+        engine_profile=engine_profile,
+        engine_version=engine_version,
+        recipe_version=recipe_version,
+        seed=seed,
+        effects=effects,
+        qc=qc,
+        content_id=content_id,
+    )
+
+
+def _verify_copy_sha256(media: Path, expected: str) -> None:
+    """Require the media bytes to match the accepted ``copy_sha256``."""
+    from content_factory.db.manifest import file_sha256
+
+    try:
+        actual = file_sha256(media)
+    except OSError as ex:
+        raise _PublishItemError("медиа uniq не читается") from ex
+    if actual != expected:
+        raise _PublishItemError("copy_sha256 не совпадает с медиа")
 
 
 def _resolve_profile(
@@ -133,6 +254,7 @@ def _publish_payload_data(
     destination: Path,
     profile: Any,
     sidecar_sha256: str,
+    provenance: _UniqProvenance | None = None,
 ) -> dict[str, Any]:
     """Build manifest data from the sidecar payload and profile metadata."""
     from content_factory.db.manifest import add_publish_metadata
@@ -146,6 +268,8 @@ def _publish_payload_data(
         width=profile.width if profile is not None else 0,
         height=profile.height if profile is not None else 0,
     )
+    if provenance is not None:
+        data.update(provenance.manifest_data())
     return data
 
 
@@ -175,12 +299,14 @@ def _upsert_publish_rows(
     asset_sha256: str,
     payload_data: Mapping[str, Any],
     profile: Any,
+    provenance: _UniqProvenance | None = None,
 ) -> None:
     """Insert or refresh manifest and stock rows in the caller's transaction."""
     from content_factory.db.manifest import ensure_asset
-    from content_factory.db.stock import upsert_item
+    from content_factory.db.stock import upsert_item, upsert_uniqueization
     from content_factory.schemas.content.delivery import ContentType
     from content_factory.schemas.stock.layout import StockFile
+    from content_factory.schemas.stock.uniqueization import StockUniqueization
 
     storage_profile_id = profile.id if profile is not None else None
     niche = profile.niche if profile is not None else config.niche
@@ -217,6 +343,23 @@ def _upsert_publish_rows(
         "UPDATE stock_items SET asset_id = ? WHERE path = ?",
         (manifest.asset_id, relative),
     )
+    if provenance is not None:
+        upsert_uniqueization(
+            connection,
+            StockUniqueization(
+                path=relative,
+                copy_id=provenance.copy_id,
+                source_sha256=provenance.source_sha256,
+                copy_index=provenance.copy_index,
+                copy_sha256=provenance.copy_sha256,
+                engine_version=provenance.engine_version,
+                recipe_version=provenance.recipe_version,
+                seed=provenance.seed,
+                effects=provenance.effects,
+                qc=provenance.qc,
+                created_at=created_at,
+            ),
+        )
 
 
 def _save_published_title(
@@ -265,6 +408,7 @@ def _record_published(
     destination: Path,
     sidecar_destination: Path,
     profile: Any = None,
+    provenance: _UniqProvenance | None = None,
 ) -> None:
     """Записать manifest и stock-строку опубликованного элемента в одной транзакции."""
     from datetime import UTC, datetime
@@ -277,7 +421,14 @@ def _record_published(
     created_at = datetime.now(UTC).isoformat()
     asset_sha256 = file_sha256(destination)
     sidecar_sha256 = file_sha256(sidecar_destination)
-    payload_data = _publish_payload_data(config, payload, destination, profile, sidecar_sha256)
+    payload_data = _publish_payload_data(
+        config,
+        payload,
+        destination,
+        profile,
+        sidecar_sha256,
+        provenance,
+    )
     connection = connect_manifest(data_root)
     try:
         _upsert_publish_rows(
@@ -289,6 +440,7 @@ def _record_published(
             asset_sha256,
             payload_data,
             profile,
+            provenance,
         )
         _save_published_title(connection, config, payload, destination, created_at, profile)
         connection.commit()
@@ -324,12 +476,16 @@ def _parse_config(config: Mapping[str, Any]) -> PublishCubeConfig:
         raise CubePermanentError(
             "config.origin кубика publish должен быть generation или uniqueization"
         )
+    uniq_input = config.get("uniq_input", _DEFAULT_UNIQ_INPUT)
+    if not isinstance(uniq_input, str) or not uniq_input.strip() or "\x00" in uniq_input:
+        raise CubePermanentError("config.uniq_input кубика publish должен быть непустой строкой")
     return PublishCubeConfig(
         type=kind,
         niche=niche,
         language=language,
         profile_id=raw_profile,
         origin=origin,
+        uniq_input=uniq_input.strip(),
     )
 
 
@@ -636,6 +792,10 @@ class PublishCube:
                 raise _PublishItemError("фото без профиля публиковать запрещено")
             if config.origin not in _ORIGINS:
                 raise _PublishItemError(f"неизвестный origin: {config.origin}")
+            provenance: _UniqProvenance | None = None
+            if config.origin == "uniqueization":
+                provenance = _parse_uniq_provenance(item.inputs.get(config.uniq_input))
+                _verify_copy_sha256(media, provenance.copy_sha256)
             payload = _read_sidecar(sidecar)
             _validate_sidecar(payload, config)
             profile = _resolve_profile(context.data_dir.resolve(strict=False), config)
@@ -653,6 +813,7 @@ class PublishCube:
                         destination_media,
                         destination_sidecar,
                         profile,
+                        provenance,
                     )
                 except (_PublishItemError, OSError):
                     for path, stat in reversed(created):
