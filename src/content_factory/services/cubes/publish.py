@@ -46,10 +46,12 @@ _ORIGINS = frozenset({"generation", "uniqueization"})
 _DEFAULT_UNIQ_INPUT = "uniq"
 _CANONICAL_PROFILE_RE = re.compile(r"profile_([1-9]\d*)")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
-# ``stock_uniqueization.seed`` is a SQLite 64-bit signed INTEGER and
-# ``copy_index`` is a PostgreSQL INTEGER; the cube is backend-agnostic, so
-# provenance outside these ranges is rejected before any file or row is written.
-_SEED_MAX = 2**63 - 1
+# ``stock_uniqueization.seed`` follows the engine domain: the whole uint64
+# range on PostgreSQL (migration 0022), while SQLite stores a signed 64-bit
+# integer. ``copy_index`` is a PostgreSQL INTEGER. Provenance outside the
+# engine domain is rejected before any file or row is written; a backend that
+# cannot store an accepted uint64 seed fails safely and rolls the pair back.
+_SEED_MAX = 2**64 - 1
 _COPY_INDEX_MAX = 2**31 - 1
 _VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".mkv"})
 _PHOTO_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})

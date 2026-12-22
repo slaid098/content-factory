@@ -698,6 +698,13 @@ def test_uniqueization_republish_is_idempotent(tmp_path: Path) -> None:
     assert republished_uniqueization["created_at"] == uniqueization["created_at"]
 
 
+@pytest.mark.parametrize("seed", [0, 2**63, 2**64 - 1])
+def test_uniqueization_provenance_accepts_the_full_uint64_seed(seed: int) -> None:
+    provenance = publish_module._parse_uniq_provenance(_uniq_payload(seed=seed))
+
+    assert provenance.seed == seed
+
+
 @pytest.mark.parametrize(
     "inputs",
     [
@@ -720,7 +727,6 @@ def test_uniqueization_republish_is_idempotent(tmp_path: Path) -> None:
         {"uniq": _uniq_payload(seed="7")},
         {"uniq": _uniq_payload(seed=True)},
         {"uniq": _uniq_payload(seed=-1)},
-        {"uniq": _uniq_payload(seed=2**63)},
         {"uniq": _uniq_payload(seed=2**64)},
         {"uniq": _uniq_payload(seed=2**70)},
         {"uniq": _uniq_payload(effects=None)},
