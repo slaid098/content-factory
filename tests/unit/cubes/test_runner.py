@@ -464,7 +464,14 @@ def test_ok_advances_next_step_queued_without_running_it_in_same_pass(
         assert report.code == "done"
         assert len(gen_recording.calls) == 1
         assert gen_recording.calls[0].config == {"k": 1}
-        assert gen_recording.calls[0].context == context
+        passed_context = gen_recording.calls[0].context
+        assert passed_context.data_dir == context.data_dir
+        assert passed_context.work_dir == context.work_dir
+        assert passed_context.state is context.state
+        assert passed_context.owner_id == _PROFILE
+        assert passed_context.variant_id == variant.id
+        assert passed_context.step_id == gen_step.id
+        assert passed_context.content_type == "video"
         gen_row = _row(connection, "item-1", "gen")
         post_row = _row(connection, "item-1", "post")
         assert gen_row is not None

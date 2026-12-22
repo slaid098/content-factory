@@ -45,6 +45,8 @@ ALL_TABLES = (
     "generator_prompts",
     "production_item_journal",
     "production_items",
+    "raw_claims",
+    "raw_items",
     "supplier_sessions",
     "supplier_queries",
     "supplier_cycle_queries",

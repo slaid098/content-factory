@@ -38,6 +38,8 @@ _TABLES = (
     "generator_prompts",
     "production_items",
     "production_item_journal",
+    "raw_items",
+    "raw_claims",
     "supplier_sessions",
     "supplier_queries",
     "supplier_cycle_queries",
@@ -109,6 +111,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0032",
             "0033",
             "0034",
+            "0035",
         )
     finally:
         first.close()
@@ -151,6 +154,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0032",
             "0033",
             "0034",
+            "0035",
         )
     finally:
         second.close()

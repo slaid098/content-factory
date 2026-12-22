@@ -1052,6 +1052,7 @@ def test_profile_registry_migration_upgrades_a_populated_database(
                 "0032_generator_prompts",
                 "0033_profile_multi_channel",
                 "0034_production_items",
+                "0035_raw_pool",
             )
         )
     )
@@ -1076,8 +1077,19 @@ def test_profile_registry_migration_upgrades_a_populated_database(
         monkeypatch.undo()
         applied = runner.apply_migrations(connection, db_path=db_path)
 
-        assert applied == ("0026", "0027", "0028", "0029", "0030", "0031", "0032", "0033", "0034")
-        assert applied_versions(connection)[-1] == "0034"
+        assert applied == (
+            "0026",
+            "0027",
+            "0028",
+            "0029",
+            "0030",
+            "0031",
+            "0032",
+            "0033",
+            "0034",
+            "0035",
+        )
+        assert applied_versions(connection)[-1] == "0035"
         assert connection.has_table("profile_prompts")
         assert connection.has_table("themes")
         assert connection.has_table("languages")

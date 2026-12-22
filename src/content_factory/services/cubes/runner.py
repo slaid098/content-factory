@@ -462,7 +462,13 @@ def run_step_pass(
     )
     if not claimed:
         return StepPassReport(released=released)
-    bound = _bind_state(context, connection, claimed, owner=lease_owner, now=now)
+    pass_context = _pass_context(
+        context,
+        profile_id=profile_id,
+        variant=variant,
+        step=step,
+    )
+    bound = _bind_state(pass_context, connection, claimed, owner=lease_owner, now=now)
     try:
         return _run_claimed(
             connection,
@@ -473,14 +479,33 @@ def run_step_pass(
             next_step=next_step,
             cube=cube,
             config=config,
-            context=context,
+            context=pass_context,
             lease_owner=lease_owner,
             now=now,
             released=released,
         )
     finally:
         if bound:
-            _release_state(context)
+            _release_state(pass_context)
+
+
+def _pass_context(
+    context: CubeContext,
+    *,
+    profile_id: str,
+    variant: RecipeVariant,
+    step: RecipeStep,
+) -> CubeContext:
+    """Return a copy of the cube context carrying the pass identity."""
+    content_type = getattr(variant.type, "value", variant.type)
+    return context.model_copy(
+        update={
+            "owner_id": profile_id,
+            "variant_id": variant.id,
+            "step_id": step.id,
+            "content_type": str(content_type),
+        }
+    )
 
 
 def _bind_state(
