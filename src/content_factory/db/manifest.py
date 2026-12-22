@@ -403,6 +403,25 @@ def purge_expired(connection: Connection, *, now: datetime | None = None) -> int
     return removed
 
 
+def connect_manifest(data_dir: Path) -> Connection:
+    """Open the operational database connection for a publication adapter."""
+    from content_factory.constants import DB_DIR, DB_FILENAME
+    from content_factory.db.connection import connect
+
+    return connect(data_dir / DB_DIR / DB_FILENAME)
+
+
+def file_sha256(path: Path) -> str:
+    """Compute the SHA-256 of a file in fixed-size chunks."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def add_publish_metadata(
     data: dict[str, object],
     *,
@@ -472,7 +491,9 @@ __all__ = [
     "ORIGIN_UNIQUEIZATION",
     "ContentManifest",
     "add_publish_metadata",
+    "connect_manifest",
     "ensure_asset",
+    "file_sha256",
     "existing_paths",
     "expires_at",
     "load_manifest_by_asset_id",

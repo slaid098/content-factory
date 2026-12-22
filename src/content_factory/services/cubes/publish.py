@@ -70,17 +70,6 @@ class _Placed:
     created: bool
 
 
-def _sha256_file(path: Path) -> str:
-    """Compute the SHA-256 of a file without loading it into memory."""
-    import hashlib
-
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _resolve_profile(
     data_root: Path,
     config: PublishCubeConfig,
@@ -94,7 +83,7 @@ def _resolve_profile(
         return None
     from content_factory.exceptions.generator import ProfileError
     from content_factory.schemas.content.delivery import ContentType
-    from content_factory.services.profiles.registry import get_profile
+    from content_factory.services.profiles import get_profile
 
     try:
         profile = get_profile(data_root, config.profile_id)
@@ -111,7 +100,7 @@ def _resolve_profile(
 
 def _title_needs_generation(profile: Any) -> bool:
     """Return whether delivery expects generated titles for this profile."""
-    from content_factory.services.profiles.titles import general_title_policy, title_policy
+    from content_factory.services.profiles import general_title_policy, title_policy
 
     if profile is None:
         return general_title_policy().needs_generation
@@ -127,11 +116,7 @@ def _validate_title(payload: Mapping[str, Any], config: PublishCubeConfig, profi
         raise _PublishItemError("video-сайдкар должен содержать непустой title")
     if not _title_needs_generation(profile):
         return
-    from content_factory.services.titles.text import (
-        clean_title,
-        normalize_title_key,
-        validate_title,
-    )
+    from content_factory.services.titles import clean_title, normalize_title_key, validate_title
 
     cleaned = clean_title(title)
     if not validate_title(cleaned, config.language):
@@ -140,6 +125,137 @@ def _validate_title(payload: Mapping[str, Any], config: PublishCubeConfig, profi
         normalize_title_key(cleaned)
     except ValueError as ex:
         raise _PublishItemError("title sidecar не содержит пригодных символов") from ex
+
+
+def _publish_payload_data(
+    config: PublishCubeConfig,
+    payload: Mapping[str, Any],
+    destination: Path,
+    profile: Any,
+    sidecar_sha256: str,
+) -> dict[str, Any]:
+    """Build manifest data from the sidecar payload and profile metadata."""
+    from content_factory.db.manifest import add_publish_metadata
+
+    data = dict(payload)
+    data["file"] = destination.name
+    add_publish_metadata(
+        data,
+        content_type=config.type,
+        sidecar_sha256=sidecar_sha256,
+        width=profile.width if profile is not None else 0,
+        height=profile.height if profile is not None else 0,
+    )
+    return data
+
+
+def _manifest_identity(connection: Any, relative: str) -> str | None:
+    """Resolve the stable asset identity for a stock path."""
+    from content_factory.db.manifest import ORIGIN_LEGACY
+    from content_factory.db.stock import asset_ids
+
+    known = connection.execute(
+        "SELECT asset_id, origin FROM content_manifest WHERE path = ?",
+        (relative,),
+    ).fetchone()
+    existing_id = str(known["asset_id"] or "") or None if known is not None else None
+    if known is not None and str(known["origin"]) == ORIGIN_LEGACY:
+        connection.execute("DELETE FROM content_manifest WHERE path = ?", (relative,))
+        known = None
+    stock_id = asset_ids(connection, [relative]).get(relative)
+    return existing_id if known is not None else (stock_id or existing_id)
+
+
+def _upsert_publish_rows(
+    connection: Any,
+    config: PublishCubeConfig,
+    relative: str,
+    size: int,
+    created_at: str,
+    asset_sha256: str,
+    payload_data: Mapping[str, Any],
+    profile: Any,
+) -> None:
+    """Insert or refresh manifest and stock rows in the caller's transaction."""
+    from content_factory.db.manifest import ensure_asset
+    from content_factory.db.stock import upsert_item
+    from content_factory.schemas.content.delivery import ContentType
+    from content_factory.schemas.stock.layout import StockFile
+
+    storage_profile_id = profile.id if profile is not None else None
+    niche = profile.niche if profile is not None else config.niche
+    language = profile.language if profile is not None else config.language
+    identity = _manifest_identity(connection, relative)
+    manifest = ensure_asset(
+        connection,
+        relative,
+        asset_id=identity,
+        asset_sha256=asset_sha256,
+        profile_id=storage_profile_id,
+        profile_type=profile.profile_type.value if profile is not None else None,
+        method=profile.method.value if profile is not None else None,
+        theme=niche,
+        language=language,
+        content_type=config.type,
+        origin=config.origin,
+        data=dict(payload_data),
+        created_at=created_at,
+    )
+    upsert_item(
+        connection,
+        StockFile(
+            path=Path(relative),
+            niche=niche,
+            language=language,
+            content_type=ContentType(config.type),
+            profile_id=storage_profile_id,
+        ),
+        size,
+        created_at,
+    )
+    connection.execute(
+        "UPDATE stock_items SET asset_id = ? WHERE path = ?",
+        (manifest.asset_id, relative),
+    )
+
+
+def _save_published_title(
+    connection: Any,
+    config: PublishCubeConfig,
+    payload: Mapping[str, Any],
+    destination: Path,
+    created_at: str,
+    profile: Any,
+) -> None:
+    """Store a generated video title when delivery expects generated titles."""
+    from content_factory.db.titles import save_title
+    from content_factory.services.titles import clean_title, normalize_title_key
+
+    title = payload.get("title")
+    if not (
+        config.type == "video"
+        and config.origin == "generation"
+        and isinstance(title, str)
+        and title.strip()
+        and _title_needs_generation(profile)
+    ):
+        return
+    clean = clean_title(title)
+    inserted = save_title(
+        connection,
+        destination.stem,
+        clean,
+        normalize_title_key(clean),
+        created_at,
+        commit=False,
+    )
+    if not inserted:
+        stored = connection.execute(
+            "SELECT sha256 FROM titles WHERE sha256 = ?",
+            (destination.stem,),
+        ).fetchone()
+        if stored is None:
+            raise _PublishItemError("title уже занят другим элементом")
 
 
 def _record_published(
@@ -153,104 +269,28 @@ def _record_published(
     """Записать manifest и stock-строку опубликованного элемента в одной транзакции."""
     from datetime import UTC, datetime
 
-    from content_factory.constants import DB_FILENAME
-    from content_factory.db.connection import connect
-    from content_factory.db.manifest import ORIGIN_LEGACY, add_publish_metadata, ensure_asset
-    from content_factory.db.stock import asset_ids, upsert_item
-    from content_factory.db.titles import save_title
-    from content_factory.schemas.content.delivery import ContentType
-    from content_factory.schemas.stock.layout import StockFile
-    from content_factory.services.titles.text import normalize_title_key
+    from content_factory.db.manifest import connect_manifest, file_sha256
 
     data_root = context.data_dir.resolve(strict=False)
     relative = destination.relative_to(data_root).as_posix()
     stat = destination.stat()
     created_at = datetime.now(UTC).isoformat()
-    asset_sha256 = _sha256_file(destination)
-    sidecar_sha256 = _sha256_file(sidecar_destination)
-    storage_profile_id = profile.id if profile is not None else None
-    profile_type = profile.profile_type.value if profile is not None else None
-    method = profile.method.value if profile is not None else None
-    niche = profile.niche if profile is not None else config.niche
-    language = profile.language if profile is not None else config.language
-    payload_data = dict(payload)
-    payload_data["file"] = destination.name
-    add_publish_metadata(
-        payload_data,
-        content_type=config.type,
-        sidecar_sha256=sidecar_sha256,
-        width=profile.width if profile is not None else 0,
-        height=profile.height if profile is not None else 0,
-    )
-    connection = connect(data_root / DB_DIR / DB_FILENAME)
+    asset_sha256 = file_sha256(destination)
+    sidecar_sha256 = file_sha256(sidecar_destination)
+    payload_data = _publish_payload_data(config, payload, destination, profile, sidecar_sha256)
+    connection = connect_manifest(data_root)
     try:
-        known = connection.execute(
-            "SELECT asset_id, origin FROM content_manifest WHERE path = ?",
-            (relative,),
-        ).fetchone()
-        existing_id = str(known["asset_id"] or "") or None if known is not None else None
-        if known is not None and str(known["origin"]) == ORIGIN_LEGACY:
-            connection.execute("DELETE FROM content_manifest WHERE path = ?", (relative,))
-            known = None
-        stock_id = asset_ids(connection, [relative]).get(relative)
-        identity = existing_id if known is not None else (stock_id or existing_id)
-        manifest = ensure_asset(
+        _upsert_publish_rows(
             connection,
+            config,
             relative,
-            asset_id=identity,
-            asset_sha256=asset_sha256,
-            profile_id=storage_profile_id,
-            profile_type=profile_type,
-            method=method,
-            theme=niche,
-            language=language,
-            content_type=config.type,
-            origin=config.origin,
-            data=payload_data,
-            created_at=created_at,
-        )
-        upsert_item(
-            connection,
-            StockFile(
-                path=Path(relative),
-                niche=niche,
-                language=language,
-                content_type=ContentType(config.type),
-                profile_id=storage_profile_id,
-            ),
             stat.st_size,
             created_at,
+            asset_sha256,
+            payload_data,
+            profile,
         )
-        connection.execute(
-            "UPDATE stock_items SET asset_id = ? WHERE path = ?",
-            (manifest.asset_id, relative),
-        )
-        title = payload.get("title")
-        if (
-            config.type == "video"
-            and config.origin == "generation"
-            and isinstance(title, str)
-            and title.strip()
-        ):
-            from content_factory.services.titles.text import clean_title
-
-            if _title_needs_generation(profile):
-                clean = clean_title(title)
-                inserted = save_title(
-                    connection,
-                    destination.stem,
-                    clean,
-                    normalize_title_key(clean),
-                    created_at,
-                    commit=False,
-                )
-                if not inserted:
-                    stored = connection.execute(
-                        "SELECT sha256 FROM titles WHERE sha256 = ?",
-                        (destination.stem,),
-                    ).fetchone()
-                    if stored is None:
-                        raise _PublishItemError("title уже занят другим элементом")
+        _save_published_title(connection, config, payload, destination, created_at, profile)
         connection.commit()
     finally:
         connection.close()
