@@ -22,6 +22,7 @@ from content_factory.services.cubes.raw_pool import StashCube
 from content_factory.services.cubes.server import ServerCube
 from content_factory.services.cubes.sidecar import SidecarCube
 from content_factory.services.cubes.uniq import UniqCube
+from content_factory.services.cubes.uniq_qc import UniqQcCube
 
 _PROMPTS_CUBE = "prompts"
 _PATCH_CUBE = "patch"
@@ -39,6 +40,7 @@ _CLAIM_CUBE = "claim"
 _BACKGROUND_CUBE = "background"
 _PROCEDURAL_VIDEO_CUBE = "procedural_video"
 _UNIQ_CUBE = "uniq"
+_UNIQ_QC_CUBE = "uniq_qc"
 
 _CubeFactory = Callable[[], Cube]
 
@@ -123,6 +125,11 @@ def _uniq() -> Cube:
     return UniqCube()
 
 
+def _uniq_qc() -> Cube:
+    """Build the local uniqueization acceptance cube."""
+    return UniqQcCube()
+
+
 _BUILTINS: Mapping[str, _CubeFactory] = {
     _PROMPTS_CUBE: _prompts,
     _PATCH_CUBE: _patch,
@@ -140,6 +147,7 @@ _BUILTINS: Mapping[str, _CubeFactory] = {
     _BACKGROUND_CUBE: _background,
     _PROCEDURAL_VIDEO_CUBE: _procedural_video,
     _UNIQ_CUBE: _uniq,
+    _UNIQ_QC_CUBE: _uniq_qc,
 }
 
 
