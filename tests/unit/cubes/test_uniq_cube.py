@@ -132,6 +132,16 @@ elif scenario == "qc_failed":
     write_result(status="qc_failed", qc={"passed": False}, error="too similar")
 elif scenario == "bad_schema":
     write_result(schema_version=999)
+elif scenario == "schema_bool":
+    write_result(schema_version=True)
+elif scenario == "schema_float":
+    write_result(schema_version=1.0)
+elif scenario == "schema_list":
+    write_result(schema_version=[1])
+elif scenario == "schema_object":
+    write_result(schema_version={"version": 1})
+elif scenario == "schema_null":
+    write_result(schema_version=None)
 elif scenario == "unknown_status":
     write_result(status="weird")
 else:
@@ -579,6 +589,11 @@ def test_timeout_retries(tmp_path: Path, engine: Path, monkeypatch: pytest.Monke
     [
         "bad_schema",
         "missing_schema",
+        "schema_bool",
+        "schema_float",
+        "schema_list",
+        "schema_object",
+        "schema_null",
         "failed_permanent_v1",
         "failed_permanent_v1_code",
         "failed_permanent_v2",

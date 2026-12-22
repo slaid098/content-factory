@@ -252,6 +252,14 @@ def _normalized_sha256(value: object) -> str | None:
     return text if _SHA256_RE.fullmatch(text) else None
 
 
+def _require_schema_version(value: object) -> None:
+    """Accept only the integer 1/2 and their string forms as schema versions."""
+    if isinstance(value, bool) or not isinstance(value, int | str):
+        raise CubePermanentError(f"несовместимая schema_version result: {value!r}")
+    if value not in _SUPPORTED_SCHEMA_VERSIONS:
+        raise CubePermanentError(f"несовместимая schema_version result: {value!r}")
+
+
 def _read_result(path: Path) -> Mapping[str, Any]:
     """Read and schema-check the engine result document.
 
@@ -269,9 +277,7 @@ def _read_result(path: Path) -> Mapping[str, Any]:
         raise _RetryFailure(f"result.json движка uniq не JSON: {ex}") from ex
     if not isinstance(data, Mapping):
         raise _RetryFailure("result.json движка uniq не объект")
-    version = data.get("schema_version")
-    if version not in _SUPPORTED_SCHEMA_VERSIONS:
-        raise CubePermanentError(f"несовместимая schema_version result: {version!r}")
+    _require_schema_version(data.get("schema_version"))
     return data
 
 
