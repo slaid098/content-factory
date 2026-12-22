@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.unit.common.profile_helpers import make_programmatic_profile
 
 from content_factory.exceptions.cubes import CubePermanentError
 from content_factory.schemas.cubes.contract import (
@@ -99,6 +100,7 @@ def test_general_video_publishes_pair_with_mode_and_sidecar(tmp_path: Path) -> N
 @pytest.mark.parametrize("profile_id", ["dating/profile_1", "profile_1"])
 def test_profile_photo_and_video_publication(tmp_path: Path, profile_id: str) -> None:
     context = _context(tmp_path)
+    make_programmatic_profile(context.data_dir, "dating", "profile_1")
     photo, photo_sidecar = _pair(
         context,
         media_name="post.jpg",
@@ -127,7 +129,20 @@ def test_profile_photo_and_video_publication(tmp_path: Path, profile_id: str) ->
 
 
 def test_photo_sidecar_without_text_is_accepted(tmp_path: Path) -> None:
+    import hashlib
+    import sqlite3
+
+    from content_factory.constants import DB_DIR, DB_FILENAME
+
     context = _context(tmp_path)
+    make_programmatic_profile(
+        context.data_dir,
+        "dating",
+        "profile_1",
+        profile_type="posts",
+        width=640,
+        height=480,
+    )
     photo, sidecar = _pair(
         context,
         media_name="notext.jpg",
@@ -152,6 +167,33 @@ def test_photo_sidecar_without_text_is_accepted(tmp_path: Path) -> None:
     )
     empty_outcome = _run(context, empty, empty_sidecar, config)
     assert empty_outcome.status is CubeOutcomeStatus.OK
+
+    destination = context.data_dir / "content" / "dating" / "ru" / "notext.jpg"
+    connection = sqlite3.connect(context.data_dir / DB_DIR / DB_FILENAME)
+    connection.row_factory = sqlite3.Row
+    try:
+        manifest = connection.execute(
+            "SELECT * FROM content_manifest WHERE path = ?", ("content/dating/ru/notext.jpg",)
+        ).fetchone()
+        stock = connection.execute(
+            "SELECT * FROM stock_items WHERE path = ?", ("content/dating/ru/notext.jpg",)
+        ).fetchone()
+    finally:
+        connection.close()
+    data = json.loads(manifest["data"])
+    assert manifest["profile_id"] == "dating/profile_1"
+    assert manifest["profile_type"] == "posts"
+    assert manifest["method"] == "programmatic"
+    assert manifest["theme"] == "dating"
+    assert stock["profile_id"] == "dating/profile_1"
+    assert data["file"] == "notext.jpg"
+    assert (
+        data["sidecar_sha256"]
+        == hashlib.sha256(destination.with_suffix(".json").read_bytes()).hexdigest()
+    )
+    assert data["width"] == 640
+    assert data["height"] == 480
+    assert data["extra"] == [1]
 
 
 def test_generated_video_without_title_is_rejected(tmp_path: Path) -> None:
@@ -203,6 +245,9 @@ def test_publish_writes_manifest_stock_and_title(tmp_path: Path) -> None:
     assert len(titles) == 1
     assert titles[0]["sha256"] == "clip"
     assert titles[0]["title"] == "Название"
+    data = json.loads(manifest[0]["data"])
+    assert data["file"] == "clip.mp4"
+    assert data["title"] == "Название"
 
     second = _run(context, media, sidecar, config)
     assert second.status is CubeOutcomeStatus.OK
@@ -365,8 +410,61 @@ def test_publish_replaces_legacy_manifest_preserving_asset_id(tmp_path: Path) ->
     assert stock[0]["asset_id"] == original
 
 
+def test_title_conflict_with_other_file_fails_and_removes_files(tmp_path: Path) -> None:
+    import sqlite3
+
+    from content_factory.constants import DB_DIR, DB_FILENAME
+
+    context = _context(tmp_path)
+    first_media, first_sidecar = _pair(
+        context,
+        media_name="first.mp4",
+        sidecar={"type": "video", "language": "ru", "title": "Одинаковый заголовок"},
+    )
+    config = {"type": "video", "niche": "general", "language": "ru"}
+    assert _run(context, first_media, first_sidecar, config).status is CubeOutcomeStatus.OK
+
+    second_media, second_sidecar = _pair(
+        context,
+        media_name="second.mp4",
+        sidecar={"type": "video", "language": "ru", "title": "Одинаковый заголовок"},
+    )
+    outcome = _run(context, second_media, second_sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    destination_dir = context.data_dir / "content" / "general" / "ru"
+    assert not (destination_dir / "second.mp4").exists()
+    assert not (destination_dir / "second.json").exists()
+    connection = sqlite3.connect(context.data_dir / DB_DIR / DB_FILENAME)
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM content_manifest").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM stock_items").fetchone()[0] == 1
+    finally:
+        connection.close()
+
+
+def test_uniqueization_video_with_invalid_title_is_rejected(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    media, sidecar = _pair(
+        context,
+        sidecar={"type": "video", "language": "ru", "title": "!!!"},
+    )
+    config = {
+        "type": "video",
+        "niche": "general",
+        "language": "ru",
+        "origin": "uniqueization",
+    }
+
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert not (context.data_dir / "content").exists()
+
+
 def test_legacy_photo_sidecar_text_only_is_accepted(tmp_path: Path) -> None:
     context = _context(tmp_path)
+    make_programmatic_profile(context.data_dir, "dating", "profile_1", profile_type="posts")
     photo, sidecar = _pair(
         context,
         media_name="legacy.jpg",

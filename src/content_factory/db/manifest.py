@@ -403,6 +403,35 @@ def purge_expired(connection: Connection, *, now: datetime | None = None) -> int
     return removed
 
 
+def add_publish_metadata(
+    data: dict[str, object],
+    *,
+    content_type: str,
+    sidecar_sha256: str,
+    width: int | None = None,
+    height: int | None = None,
+) -> dict[str, object]:
+    """Attach publish metadata shared by recipe and legacy manifests.
+
+    Args:
+        data: Manifest data payload to enrich in place.
+        content_type: ``photo`` or ``video``.
+        sidecar_sha256: SHA-256 of the published sidecar file.
+        width: Profile photo width, when known.
+        height: Profile photo height, when known.
+
+    Returns:
+        The same mapping with photo sidecar metadata added.
+    """
+    if content_type == "photo":
+        data["sidecar_sha256"] = sidecar_sha256
+        if width is not None and width > 0:
+            data["width"] = width
+        if height is not None and height > 0:
+            data["height"] = height
+    return data
+
+
 def _row(row: Row) -> ContentManifest:
     """Build one manifest from a selected row."""
     return ContentManifest(
@@ -442,6 +471,7 @@ __all__ = [
     "ORIGIN_LEGACY",
     "ORIGIN_UNIQUEIZATION",
     "ContentManifest",
+    "add_publish_metadata",
     "ensure_asset",
     "existing_paths",
     "expires_at",

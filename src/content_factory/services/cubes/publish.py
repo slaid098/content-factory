@@ -81,44 +81,67 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _resolve_profile(
+    data_root: Path,
+    config: PublishCubeConfig,
+) -> Any:
+    """Resolve the registered profile for a non-General publication."""
+    if config.profile_id is None:
+        return None
+    from content_factory.exceptions.generator import ProfileError
+    from content_factory.services.profiles.registry import get_profile
+
+    try:
+        profile = get_profile(data_root, config.profile_id)
+    except (ProfileError, OSError) as ex:
+        raise _PublishItemError(f"профиль публикации не найден: {config.profile_id}") from ex
+    if profile.niche != config.niche:
+        raise _PublishItemError("niche не совпадает с профилем")
+    if profile.language != config.language:
+        raise _PublishItemError("язык не совпадает с профилем")
+    return profile
+
+
 def _record_published(
     context: CubeContext,
     config: PublishCubeConfig,
     payload: Mapping[str, Any],
     destination: Path,
     sidecar_destination: Path,
+    profile: Any = None,
 ) -> None:
     """Записать manifest и stock-строку опубликованного элемента в одной транзакции."""
     from datetime import UTC, datetime
 
     from content_factory.constants import DB_FILENAME
     from content_factory.db.connection import connect
-    from content_factory.db.manifest import ORIGIN_LEGACY, ensure_asset
+    from content_factory.db.manifest import ORIGIN_LEGACY, add_publish_metadata, ensure_asset
     from content_factory.db.stock import asset_ids, upsert_item
     from content_factory.db.titles import save_title
-    from content_factory.exceptions.generator import ProfileError
     from content_factory.schemas.content.delivery import ContentType
     from content_factory.schemas.stock.layout import StockFile
-    from content_factory.services.profiles.registry import get_profile
     from content_factory.services.titles.text import normalize_title_key
 
     data_root = context.data_dir.resolve(strict=False)
     relative = destination.relative_to(data_root).as_posix()
     stat = destination.stat()
     created_at = datetime.now(UTC).isoformat()
-    payload_data = dict(payload)
     asset_sha256 = _sha256_file(destination)
-    profile_type: str | None = None
-    method: str | None = None
-    if config.profile_id is not None:
-        try:
-            profile = get_profile(data_root, config.profile_id)
-        except ProfileError:
-            profile_type = "posts" if config.type == "photo" else "shorts"
-            method = "uniqueization" if config.origin == "uniqueization" else "generation"
-        else:
-            profile_type = profile.profile_type.value
-            method = profile.method.value
+    sidecar_sha256 = _sha256_file(sidecar_destination)
+    storage_profile_id = profile.id if profile is not None else None
+    profile_type = profile.profile_type.value if profile is not None else None
+    method = profile.method.value if profile is not None else None
+    niche = profile.niche if profile is not None else config.niche
+    language = profile.language if profile is not None else config.language
+    payload_data = dict(payload)
+    payload_data["file"] = destination.name
+    add_publish_metadata(
+        payload_data,
+        content_type=config.type,
+        sidecar_sha256=sidecar_sha256,
+        width=profile.width if profile is not None else 0,
+        height=profile.height if profile is not None else 0,
+    )
     connection = connect(data_root / DB_DIR / DB_FILENAME)
     try:
         known = connection.execute(
@@ -136,11 +159,11 @@ def _record_published(
             relative,
             asset_id=identity,
             asset_sha256=asset_sha256,
-            profile_id=config.profile_id,
+            profile_id=storage_profile_id,
             profile_type=profile_type,
             method=method,
-            theme=config.niche,
-            language=config.language,
+            theme=niche,
+            language=language,
             content_type=config.type,
             origin=config.origin,
             data=payload_data,
@@ -150,10 +173,10 @@ def _record_published(
             connection,
             StockFile(
                 path=Path(relative),
-                niche=config.niche,
-                language=config.language,
+                niche=niche,
+                language=language,
                 content_type=ContentType(config.type),
-                profile_id=config.profile_id,
+                profile_id=storage_profile_id,
             ),
             stat.st_size,
             created_at,
@@ -165,7 +188,7 @@ def _record_published(
         title = payload.get("title")
         if config.type == "video" and isinstance(title, str) and title.strip():
             clean = title.strip()
-            save_title(
+            inserted = save_title(
                 connection,
                 destination.stem,
                 clean,
@@ -173,6 +196,13 @@ def _record_published(
                 created_at,
                 commit=False,
             )
+            if not inserted:
+                stored = connection.execute(
+                    "SELECT sha256 FROM titles WHERE sha256 = ?",
+                    (destination.stem,),
+                ).fetchone()
+                if stored is None:
+                    raise _PublishItemError("title уже занят другим элементом")
         connection.commit()
     finally:
         connection.close()
@@ -245,14 +275,12 @@ def _validate_sidecar(payload: Mapping[str, Any], config: PublishCubeConfig) -> 
         language = payload.get("language")
         if not isinstance(language, str) or not language.strip() or language != config.language:
             raise _PublishItemError("язык sidecar не совпадает с config.language")
-        if config.origin == "generation":
+        title = payload.get("title")
+        if config.origin == "generation" or "title" in payload:
             from content_factory.services.titles.text import normalize_title_key
 
-            title = payload.get("title")
             if not isinstance(title, str) or not title.strip():
-                raise _PublishItemError(
-                    "video-сайдкар для generation должен содержать непустой title"
-                )
+                raise _PublishItemError("video-сайдкар должен содержать непустой title")
             try:
                 normalize_title_key(title.strip())
             except ValueError as ex:
@@ -465,7 +493,7 @@ def _publish_pair(
     source_sidecar: Path,
     destination_media: Path,
     destination_sidecar: Path,
-) -> None:
+) -> list[tuple[Path, os.stat_result]]:
     """Place the pair atomically with rollback of a newly created first file."""
     created: list[tuple[Path, os.stat_result]] = []
     try:
@@ -480,6 +508,7 @@ def _publish_pair(
         for path, stat in reversed(created):
             _remove_if_same(path, stat)
         raise
+    return created
 
 
 _PASSPORT = CubePassport(
@@ -529,12 +558,25 @@ class PublishCube:
                 raise _PublishItemError(f"неизвестный origin: {config.origin}")
             payload = _read_sidecar(sidecar)
             _validate_sidecar(payload, config)
+            profile = _resolve_profile(context.data_dir.resolve(strict=False), config)
             destination_media, destination_sidecar = _destination(context, config, media.name)
             destination_media.parent.mkdir(parents=True, exist_ok=True)
             with _publish_lock(context):
                 destination_media, destination_sidecar = _destination(context, config, media.name)
-                _publish_pair(media, sidecar, destination_media, destination_sidecar)
-                _record_published(context, config, payload, destination_media, destination_sidecar)
+                created = _publish_pair(media, sidecar, destination_media, destination_sidecar)
+                try:
+                    _record_published(
+                        context,
+                        config,
+                        payload,
+                        destination_media,
+                        destination_sidecar,
+                        profile,
+                    )
+                except _PublishItemError:
+                    for path, stat in reversed(created):
+                        _remove_if_same(path, stat)
+                    raise
         except _PublishItemError as ex:
             return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
         except OSError as ex:

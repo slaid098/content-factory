@@ -31,6 +31,7 @@ from content_factory.db.lock import DELIVERY_LOCK, lock_path, locked
 from content_factory.db.manifest import (
     ORIGIN_GENERATION,
     ORIGIN_UNIQUEIZATION,
+    add_publish_metadata,
     ensure_asset,
 )
 from content_factory.db.stock import upsert_uniqueization
@@ -334,12 +335,13 @@ def _record_photo(
         sidecar_sha256 = _sha256_file(sidecar)
         connection = connect(data_root / DB_DIR / DB_FILENAME)
         try:
-            data = _generation_data(connection, final, None)
-            data["sidecar_sha256"] = sidecar_sha256
-            if profile.width > 0:
-                data["width"] = profile.width
-            if profile.height > 0:
-                data["height"] = profile.height
+            data = add_publish_metadata(
+                _generation_data(connection, final, None),
+                content_type="photo",
+                sidecar_sha256=sidecar_sha256,
+                width=profile.width,
+                height=profile.height,
+            )
             ensure_asset(
                 connection,
                 relative,

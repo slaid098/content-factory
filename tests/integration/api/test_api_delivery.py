@@ -420,6 +420,90 @@ def test_delivery_finds_recipe_output_published_by_cube(data_dir: Path) -> None:
     assert len(titles) == 1
 
 
+def test_delivery_finds_recipe_output_published_with_canonical_profile(data_dir: Path) -> None:
+    from content_factory.db.stock import count_ready
+    from content_factory.schemas.content.delivery import ContentType
+    from content_factory.schemas.cubes.contract import (
+        CubeContext,
+        CubeItem,
+        CubeOutcomeStatus,
+    )
+    from content_factory.services.cubes import PublishCube
+    from content_factory.services.profiles.registry import get_profile
+
+    make_programmatic_profile(
+        data_dir,
+        "dating",
+        "profile_1",
+        profile_type="posts",
+        width=1080,
+        height=1350,
+    )
+    work = data_dir / "work"
+    work.mkdir()
+    media = work / "recipe-post.jpg"
+    media.write_bytes(b"recipe photo")
+    sidecar = work / "recipe-post.json"
+    sidecar.write_text(
+        json.dumps({"type": "photo", "language": "ru", "text": "Текст поста"}),
+        encoding="utf-8",
+    )
+    context = CubeContext(data_dir=data_dir, work_dir=work)
+    outcome = (
+        PublishCube()
+        .run(
+            [CubeItem(key="a", inputs={"media": media, "sidecar": sidecar})],
+            {
+                "type": "photo",
+                "niche": "dating",
+                "language": "ru",
+                "profile_id": "profile_1",
+            },
+            context=context,
+        )
+        .outcomes[0]
+    )
+    assert outcome.status is CubeOutcomeStatus.OK
+    profile = get_profile(data_dir, "profile_1")
+    assert profile.id == "dating/profile_1"
+    db_path = data_dir / "db" / "db.sqlite3"
+    connection = connect(db_path)
+    try:
+        assert (
+            count_ready(
+                connection,
+                db_path,
+                profile.id,
+                needs_title=False,
+                content_type=ContentType.PHOTO,
+            )
+            == 1
+        )
+        manifest = connection.execute("SELECT * FROM content_manifest").fetchone()
+        stock = connection.execute("SELECT * FROM stock_items").fetchone()
+    finally:
+        connection.close()
+    assert manifest["profile_id"] == "dating/profile_1"
+    assert manifest["profile_type"] == "posts"
+    assert manifest["method"] == "programmatic"
+    assert stock["profile_id"] == "dating/profile_1"
+    data = json.loads(manifest["data"])
+    assert data["file"] == "recipe-post.jpg"
+    assert data["width"] == 1080
+    assert data["height"] == 1350
+    assert "sidecar_sha256" in data
+
+    response = _post(_client(), profile="dating/profile_1", type="photo")
+
+    assert response.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert archive.namelist() == ["001.jpg", "001.json"]
+        assert archive.read("001.jpg") == b"recipe photo"
+        payload = json.loads(archive.read("001.json"))
+    assert payload["asset_id"] == manifest["asset_id"]
+    assert payload["text"] == "Текст поста"
+
+
 def test_stock_reports_general_videos_separately(data_dir: Path) -> None:
     seed_catalog(
         data_dir,
