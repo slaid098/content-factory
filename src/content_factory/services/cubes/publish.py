@@ -305,6 +305,34 @@ def _manifest_identity(connection: Any, relative: str) -> str | None:
     return existing_id if known is not None else (stock_id or existing_id)
 
 
+def _upsert_uniqueization_row(
+    connection: Any,
+    relative: str,
+    provenance: _UniqProvenance,
+    created_at: str,
+) -> None:
+    """Write the uniqueization metadata of one published stock path."""
+    from content_factory.db.stock import upsert_uniqueization
+    from content_factory.schemas.stock.uniqueization import StockUniqueization
+
+    upsert_uniqueization(
+        connection,
+        StockUniqueization(
+            path=relative,
+            copy_id=provenance.copy_id,
+            source_sha256=provenance.source_sha256,
+            copy_index=provenance.copy_index,
+            copy_sha256=provenance.copy_sha256,
+            engine_version=provenance.engine_version,
+            recipe_version=provenance.recipe_version,
+            seed=provenance.seed,
+            effects=provenance.effects,
+            qc=provenance.qc,
+            created_at=created_at,
+        ),
+    )
+
+
 def _upsert_publish_rows(
     connection: Any,
     config: PublishCubeConfig,
@@ -318,10 +346,9 @@ def _upsert_publish_rows(
 ) -> None:
     """Insert or refresh manifest and stock rows in the caller's transaction."""
     from content_factory.db.manifest import ensure_asset
-    from content_factory.db.stock import upsert_item, upsert_uniqueization
+    from content_factory.db.stock import upsert_item
     from content_factory.schemas.content.delivery import ContentType
     from content_factory.schemas.stock.layout import StockFile
-    from content_factory.schemas.stock.uniqueization import StockUniqueization
 
     storage_profile_id = profile.id if profile is not None else None
     niche = profile.niche if profile is not None else config.niche
@@ -359,22 +386,7 @@ def _upsert_publish_rows(
         (manifest.asset_id, relative),
     )
     if provenance is not None:
-        upsert_uniqueization(
-            connection,
-            StockUniqueization(
-                path=relative,
-                copy_id=provenance.copy_id,
-                source_sha256=provenance.source_sha256,
-                copy_index=provenance.copy_index,
-                copy_sha256=provenance.copy_sha256,
-                engine_version=provenance.engine_version,
-                recipe_version=provenance.recipe_version,
-                seed=provenance.seed,
-                effects=provenance.effects,
-                qc=provenance.qc,
-                created_at=created_at,
-            ),
-        )
+        _upsert_uniqueization_row(connection, relative, provenance, created_at)
 
 
 def _save_published_title(
@@ -461,6 +473,35 @@ def _record_published(
         connection.commit()
     finally:
         connection.close()
+
+
+def _record_or_rollback(
+    context: CubeContext,
+    config: PublishCubeConfig,
+    payload: Mapping[str, Any],
+    destination: Path,
+    sidecar_destination: Path,
+    profile: Any,
+    provenance: _UniqProvenance | None,
+    created: Sequence[tuple[Path, os.stat_result]],
+) -> None:
+    """Write the stock rows or remove every newly created file on any failure."""
+    try:
+        _record_published(
+            context,
+            config,
+            payload,
+            destination,
+            sidecar_destination,
+            profile,
+            provenance,
+        )
+    except Exception as ex:
+        for path, stat in reversed(created):
+            _remove_if_same(path, stat)
+        if isinstance(ex, _PublishItemError):
+            raise
+        raise _PublishItemError(f"ошибка записи публикации: {type(ex).__name__}") from ex
 
 
 def _parse_config(config: Mapping[str, Any]) -> PublishCubeConfig:
@@ -820,24 +861,16 @@ class PublishCube:
             with _publish_lock(context):
                 destination_media, destination_sidecar = _destination(context, config, media.name)
                 created = _publish_pair(media, sidecar, destination_media, destination_sidecar)
-                try:
-                    _record_published(
-                        context,
-                        config,
-                        payload,
-                        destination_media,
-                        destination_sidecar,
-                        profile,
-                        provenance,
-                    )
-                except Exception as ex:
-                    for path, stat in reversed(created):
-                        _remove_if_same(path, stat)
-                    if isinstance(ex, _PublishItemError):
-                        raise
-                    raise _PublishItemError(
-                        f"ошибка записи публикации: {type(ex).__name__}"
-                    ) from ex
+                _record_or_rollback(
+                    context,
+                    config,
+                    payload,
+                    destination_media,
+                    destination_sidecar,
+                    profile,
+                    provenance,
+                    created,
+                )
         except _PublishItemError as ex:
             return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
         except OSError as ex:
