@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
 
+import imageio_ffmpeg
 import pytest
 from PIL import Image, ImageFont
 
@@ -203,7 +205,7 @@ def test_image_missing_media_and_audio_input_are_failed(tmp_path: Path) -> None:
     config = {"output": "out.png", "style": _style()}
 
     missing = cube.run(_item("missing.png"), config, context=context).outcomes[0]
-    assert missing.status is CubeOutcomeStatus.FAILED
+    assert missing.status is CubeOutcomeStatus.RETRY
     assert missing.reason
 
     source = _image(context.work_dir / "input.png")
@@ -233,6 +235,26 @@ def test_image_missing_media_and_audio_input_are_failed(tmp_path: Path) -> None:
         {"output": "out.png", "style": []},
         {"output": "out.png", "style": _style(), "audio_input": ""},
         {"output": "out.png", "style": _style(), "extra": 1},
+        {"output": "out.mp4", "style": _style(), "format": []},
+        {"output": "out.mp4", "style": _style(), "audio": []},
+        {"output": "out.mp4", "style": _style(), "format": {"width": 0}},
+        {"output": "out.mp4", "style": _style(), "format": {"height": -5}},
+        {"output": "out.mp4", "style": _style(), "format": {"crop": "fit"}},
+        {"output": "out.mp4", "style": _style(), "format": {"crop": []}},
+        {"output": "out.mp4", "style": _style(), "audio": {"mode": []}},
+        {"output": "out.mp4", "style": _style(), "format": {"fps": 0}},
+        {"output": "out.mp4", "style": _style(), "format": {"start": -1}},
+        {"output": "out.mp4", "style": _style(), "format": {"duration": 0}},
+        {"output": "out.mp4", "style": _style(), "format": {"crf": 52}},
+        {"output": "out.mp4", "style": _style(), "format": {"preset": "bad"}},
+        {"output": "out.mp4", "style": _style(), "format": {"unknown": 1}},
+        {"output": "out.mp4", "style": _style(), "audio": {"mode": "bad"}},
+        {"output": "out.mp4", "style": _style(), "audio": {"mode": "silent", "codec": "mp3"}},
+        {"output": "out.mp4", "style": _style(), "audio": {"mode": "silent", "bitrate": ""}},
+        {"output": "out.mp4", "style": _style(), "audio": {"mode": "silent", "volume": -1}},
+        {"output": "out.mp4", "style": _style(), "audio": {"mode": "silent", "loop": "yes"}},
+        {"output": "out.mp4", "style": _style(), "audio": {"mode": "music"}},
+        {"output": "out.png", "style": _style(), "audio": {"mode": "silent"}},
     ],
 )
 def test_invalid_overlay_config_is_permanent(tmp_path: Path, config: dict[str, Any]) -> None:
@@ -329,7 +351,7 @@ def test_video_missing_external_audio_and_probe_failures(tmp_path: Path) -> None
         "audio_input": "audio",
     }
     missing_audio = cube.run(_item(source, audio="no-audio.m4a"), config, context=context)
-    assert missing_audio.outcomes[0].status is CubeOutcomeStatus.FAILED
+    assert missing_audio.outcomes[0].status is CubeOutcomeStatus.RETRY
 
     def unavailable(_path: Path, timeout: float | None = None) -> VideoFacts:
         raise ToolUnavailableError("нет ffprobe")
@@ -365,7 +387,7 @@ def test_video_missing_external_audio_and_probe_failures(tmp_path: Path) -> None
         )
         .outcomes[0]
     )
-    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert outcome.status is CubeOutcomeStatus.RETRY
 
     no_stream = (
         OverlayCube(
@@ -552,3 +574,485 @@ def test_second_temp_file_failure_cleans_first(
 
     assert outcome.status is CubeOutcomeStatus.FAILED
     assert not [path.name for path in context.work_dir.iterdir() if path.name.startswith(".out.")]
+
+
+def test_audio_music_mode_command_defaults_and_custom_options(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    source = _video(tmp_path)
+    audio = context.work_dir / "music.mp3"
+    audio.write_bytes(b"music")
+    ffmpeg = _FakeFfmpeg()
+    cube = OverlayCube(
+        probe=lambda _path, timeout=None: _facts(has_audio=True),
+        ffmpeg=ffmpeg,
+        font_loader=_font_loader,
+    )
+
+    default = cube.run(
+        _item(source, audio=audio),
+        {
+            "output": "out.mp4",
+            "style": _style(),
+            "audio_input": "audio",
+            "audio": {"mode": "music"},
+        },
+        context=context,
+    ).outcomes[0]
+    assert default.status is CubeOutcomeStatus.OK
+    assert default.outputs["has_audio"] is True
+    assert len(ffmpeg.commands) == 1
+    command = ffmpeg.commands[0]
+    assert "-stream_loop" in command
+    assert command[command.index("-stream_loop") + 1] == "-1"
+    assert str(audio.resolve()) in command
+    assert "volume=0.35,afade=t=in:st=0:d=0.5" in command
+    assert "-shortest" in command
+    assert command[command.index("-c:a") + 1] == "aac"
+    assert command[command.index("-b:a") + 1] == "128k"
+    assert command[command.index("-preset") + 1] == "fast"
+    assert command[command.index("-crf") + 1] == "18"
+    assert "+faststart" in command
+
+    ffmpeg.commands.clear()
+    custom = cube.run(
+        _item(source, audio=audio),
+        {
+            "output": "out.mp4",
+            "style": _style(),
+            "audio_input": "audio",
+            "audio": {
+                "mode": "music",
+                "volume": 0.25,
+                "fade_in": 0.8,
+                "loop": False,
+                "bitrate": "192k",
+            },
+        },
+        context=context,
+    ).outcomes[0]
+    assert custom.status is CubeOutcomeStatus.OK
+    command = ffmpeg.commands[0]
+    assert "-stream_loop" not in command
+    assert "volume=0.25,afade=t=in:st=0:d=0.8" in command
+    assert command[command.index("-b:a") + 1] == "192k"
+
+
+def test_audio_keep_and_silent_modes_including_video_without_audio(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    source = _video(tmp_path)
+    ffmpeg = _FakeFfmpeg()
+    cube = OverlayCube(
+        probe=lambda _path, timeout=None: _facts(has_audio=True),
+        ffmpeg=ffmpeg,
+        font_loader=_font_loader,
+    )
+
+    keep = cube.run(
+        _item(source),
+        {"output": "keep.mp4", "style": _style(), "audio": {"mode": "keep"}},
+        context=context,
+    ).outcomes[0]
+    assert keep.status is CubeOutcomeStatus.OK
+    assert keep.outputs["has_audio"] is True
+    command = ffmpeg.commands[0]
+    assert command[command.index("-map", command.index("[v]") + 1) + 1] == "0:a?"
+    assert command[command.index("-c:a") + 1] == "aac"
+    assert command[command.index("-b:a") + 1] == "128k"
+    assert "-an" not in command
+
+    ffmpeg.commands.clear()
+    silent = cube.run(
+        _item(source),
+        {"output": "silent.mp4", "style": _style(), "audio": {"mode": "silent"}},
+        context=context,
+    ).outcomes[0]
+    assert silent.status is CubeOutcomeStatus.OK
+    assert silent.outputs["has_audio"] is False
+    assert "-an" in ffmpeg.commands[0]
+
+    ffmpeg.commands.clear()
+    no_audio = (
+        OverlayCube(
+            probe=lambda _path, timeout=None: _facts(has_audio=False),
+            ffmpeg=ffmpeg,
+            font_loader=_font_loader,
+        )
+        .run(
+            _item(source),
+            {"output": "keep.mp4", "style": _style(), "audio": {"mode": "keep"}},
+            context=context,
+        )
+        .outcomes[0]
+    )
+    assert no_audio.status is CubeOutcomeStatus.OK
+    assert no_audio.outputs["has_audio"] is False
+    assert "-an" in ffmpeg.commands[0]
+    assert "0:a?" not in ffmpeg.commands[0]
+
+
+def test_video_format_only_without_style_single_pass(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    source = _video(tmp_path)
+    ffmpeg = _FakeFfmpeg()
+    cube = OverlayCube(
+        probe=lambda _path, timeout=None: _facts(has_audio=False),
+        ffmpeg=ffmpeg,
+        font_loader=_font_loader,
+    )
+
+    outcome = cube.run(
+        _item(source),
+        {
+            "output": "out.mp4",
+            "format": {
+                "width": 64,
+                "height": 36,
+                "crop": "pad",
+                "fps": 24,
+                "start": 0.5,
+                "duration": 2,
+                "crf": 20,
+                "preset": "medium",
+            },
+        },
+        context=context,
+    ).outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.OK
+    assert outcome.outputs["has_audio"] is False
+    assert len(ffmpeg.commands) == 1
+    command = ffmpeg.commands[0]
+    assert not any("[1:v]" in part for part in command)
+    filters = command[command.index("-filter_complex") + 1]
+    assert filters.startswith("[0:v]null,")
+    assert "trim=start=0.5:duration=2" in filters
+    assert "fps=24" in filters
+    assert "scale=64:36:force_original_aspect_ratio=decrease" in filters
+    assert "pad=64:36" in filters
+    assert filters.endswith("format=yuv420p[v]")
+    assert command[command.index("-preset") + 1] == "medium"
+    assert command[command.index("-crf") + 1] == "20"
+    assert "-an" in command
+
+    ffmpeg.commands.clear()
+    empty_style = cube.run(
+        _item(source),
+        {"output": "empty.mp4", "style": {}, "format": {"width": 32, "height": 32}},
+        context=context,
+    ).outcomes[0]
+    assert empty_style.status is CubeOutcomeStatus.OK
+    assert len(ffmpeg.commands) == 1
+
+
+def test_image_format_dimensions_and_audio_forbidden(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    source = _image(context.work_dir / "source.png")
+    cube = OverlayCube(font_loader=_font_loader)
+
+    outcome = cube.run(
+        _item(source),
+        {
+            "output": "out.png",
+            "format": {"width": 60, "height": 30, "crop": "pad", "fps": 99, "duration": 1},
+        },
+        context=context,
+    ).outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.OK
+    with Image.open(context.work_dir / "out.png") as rendered:
+        assert rendered.size == (60, 30)
+
+    with pytest.raises(CubePermanentError):
+        cube.run(
+            _item(source),
+            {"output": "out.png", "format": {"width": 60}, "audio": {"mode": "silent"}},
+            context=context,
+        )
+
+
+def test_legacy_card_style_on_image_and_combined_with_blocks(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    source = _image(context.work_dir / "source.png")
+    legacy = {
+        "font": "fonts/ui.ttf",
+        "size": 0.08,
+        "block1_y": 0.35,
+        "block2_y": 0.7,
+        "gap": 0.04,
+        "hug_text": False,
+        "keep_lines": True,
+        "max_text_width": 0.8,
+        "card_width": 0.8,
+        "text_pad_x": 0.03,
+        "cta_scale": 1.1,
+        "cta_divider": True,
+        "merge_blocks": False,
+        "text_color": "#000000",
+        "text_bg_color": "#FFFFFF",
+        "text_bg_alpha": 255,
+        "block2_bg": "#F0F0F0",
+        "block2_text": "#111111",
+        "block2_alpha": 240,
+        "footer_text": "footer",
+        "footer_note": "note",
+        "footer_size": 0.04,
+        "footer_color": "#FFFFFF",
+        "footer_alpha": 200,
+        "footer_gap": 0.02,
+        "footer_accent": "#FF0000",
+    }
+    cube = OverlayCube(font_loader=_font_loader)
+    texts = {"title": "Заголовок", "blocks": ["Первая строка", "CTA"]}
+    outcome = cube.run(
+        [CubeItem(key="a", inputs={"media": source, "texts": texts})],
+        {"output": "legacy.png", "style": legacy},
+        context=context,
+    ).outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.OK
+    with Image.open(context.work_dir / "legacy.png") as rendered:
+        pixels = list(rendered.convert("RGB").get_flattened_data())
+    assert sum(1 for pixel in pixels if all(channel > 200 for channel in pixel)) > 100
+    assert sum(1 for pixel in pixels if all(channel < 60 for channel in pixel)) > 0
+
+    combined = dict(_style())
+    combined.update(legacy)
+    outcome = cube.run(
+        _item(source, texts={"block1": "Текст", "block2": "CTA", "title": "Заголовок"}),
+        {"output": "combined.png", "style": combined},
+        context=context,
+    ).outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.OK
+    assert (context.work_dir / "combined.png").is_file()
+
+
+def test_music_mode_requires_item_audio_path_and_missing_audio_retries(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    source = _video(tmp_path)
+    cube = OverlayCube(
+        probe=lambda _path, timeout=None: _facts(has_audio=True),
+        ffmpeg=_FakeFfmpeg(),
+        font_loader=_font_loader,
+    )
+    config = {
+        "output": "out.mp4",
+        "style": _style(),
+        "audio_input": "audio",
+        "audio": {"mode": "music"},
+    }
+    missing_path = cube.run(_item(source), config, context=context).outcomes[0]
+    assert missing_path.status is CubeOutcomeStatus.FAILED
+    missing_file = cube.run(_item(source, audio="absent.mp3"), config, context=context).outcomes[0]
+    assert missing_file.status is CubeOutcomeStatus.RETRY
+
+
+def test_legacy_card_style_rejects_invalid_values(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    source = _image(context.work_dir / "source.png")
+    cube = OverlayCube(font_loader=_font_loader)
+    outcome = cube.run(
+        _item(source, texts={"block1": "Текст"}),
+        {"output": "out.png", "style": {"text_bg_color": "red", "block1_y": 0.4}},
+        context=context,
+    ).outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.FAILED
+
+
+def _real_ffmpeg() -> str:
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def _make_real_video(path: Path, *, with_audio: bool = True) -> None:
+    command = [
+        _real_ffmpeg(),
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=320x240:rate=15:duration=3",
+    ]
+    if with_audio:
+        command += [
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=3",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ]
+    else:
+        command += ["-c:v", "libx264", "-pix_fmt", "yuv420p"]
+    command.append(str(path))
+    subprocess.run(command, check=True, timeout=120)
+
+
+def _make_real_audio(path: Path) -> None:
+    subprocess.run(
+        [
+            _real_ffmpeg(),
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:duration=1",
+            "-c:a",
+            "libmp3lame",
+            str(path),
+        ],
+        check=True,
+        timeout=120,
+    )
+
+
+def _inspect_media(path: Path) -> tuple[int, int, float, float, bool]:
+    result = subprocess.run(
+        [_real_ffmpeg(), "-i", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    stderr = result.stderr
+    video = next(line for line in stderr.splitlines() if "Video:" in line)
+    dimensions = re.search(r"(?<![0-9A-Za-z])(\d{2,})x(\d{2,})(?![0-9A-Za-z])", video)
+    assert dimensions is not None
+    fps_match = re.search(r"(\d+(?:\.\d+)?) fps", video)
+    assert fps_match is not None
+    duration_match = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
+    assert duration_match is not None
+    duration = int(duration_match.group(1)) * 3600 + int(duration_match.group(2)) * 60
+    duration += float(duration_match.group(3))
+    return (
+        int(dimensions.group(1)),
+        int(dimensions.group(2)),
+        float(fps_match.group(1)),
+        duration,
+        "Audio:" in stderr,
+    )
+
+
+def test_real_ffmpeg_format_trim_overlay_and_audio_modes(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    source = context.work_dir / "clip.mp4"
+    _make_real_video(source)
+    music = context.work_dir / "music.mp3"
+    _make_real_audio(music)
+    calls: list[list[str]] = []
+
+    def runner(command: list[str]) -> subprocess.CompletedProcess[str]:
+        calls.append(list(command))
+        return subprocess.run(
+            [_real_ffmpeg(), *command[1:]],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+
+    cube = OverlayCube(
+        probe=lambda _path, timeout=None: _facts(
+            width=320, height=240, has_audio=True, duration=3.0
+        ),
+        ffmpeg=runner,
+        font_loader=_font_loader,
+    )
+    old_output = context.work_dir / "music.mp4"
+    old_output.write_bytes(b"old")
+    outcome = cube.run(
+        _item(
+            source,
+            audio=music,
+            texts={"block1": "Hello", "block2": "CTA"},
+        ),
+        {
+            "output": "music.mp4",
+            "format": {
+                "width": 160,
+                "height": 120,
+                "crop": "crop",
+                "fps": 25,
+                "start": 1,
+                "duration": 1.5,
+                "crf": 20,
+                "preset": "veryfast",
+            },
+            "audio_input": "audio",
+            "audio": {"mode": "music", "volume": 0.25, "fade_in": 0.7},
+            "style": {
+                "font": "fonts/ui.ttf",
+                "size": 0.07,
+                "block1_y": 0.4,
+                "text_bg_color": "#FFFFFF",
+                "text_bg_alpha": 220,
+            },
+        },
+        context=context,
+    ).outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.OK, outcome.reason
+    assert len(calls) == 1
+    assert old_output.read_bytes() != b"old"
+    assert not [path.name for path in context.work_dir.iterdir() if path.name.startswith(".music.")]
+    width, height, fps, duration, has_audio = _inspect_media(old_output)
+    assert (width, height, round(fps)) == (160, 120, 25)
+    assert 1.2 <= duration <= 1.9
+    assert has_audio is True
+
+    keep_outcome = cube.run(
+        _item(source),
+        {
+            "output": "keep.mp4",
+            "format": {"width": 200, "height": 100, "crop": "pad", "start": 0.5, "duration": 1},
+            "audio": {"mode": "keep"},
+        },
+        context=context,
+    ).outcomes[0]
+    assert keep_outcome.status is CubeOutcomeStatus.OK, keep_outcome.reason
+    width, height, _fps, duration, has_audio = _inspect_media(context.work_dir / "keep.mp4")
+    assert (width, height) == (200, 100)
+    assert 0.7 <= duration <= 1.5
+    assert has_audio is True
+
+    silent_outcome = cube.run(
+        _item(source),
+        {
+            "output": "silent.mp4",
+            "format": {"width": 100, "height": 80},
+            "audio": {"mode": "silent"},
+        },
+        context=context,
+    ).outcomes[0]
+    assert silent_outcome.status is CubeOutcomeStatus.OK, silent_outcome.reason
+    width, height, _fps, _duration, has_audio = _inspect_media(context.work_dir / "silent.mp4")
+    assert (width, height) == (100, 80)
+    assert has_audio is False
+
+    silent_source = context.work_dir / "silent-clip.mp4"
+    _make_real_video(silent_source, with_audio=False)
+    keep_no_audio_cube = OverlayCube(
+        probe=lambda _path, timeout=None: _facts(
+            width=320, height=240, has_audio=False, duration=3.0
+        ),
+        ffmpeg=runner,
+        font_loader=_font_loader,
+    )
+    keep_no_audio = keep_no_audio_cube.run(
+        _item(silent_source),
+        {
+            "output": "keep-no-audio.mp4",
+            "format": {"width": 100, "height": 80},
+            "audio": {"mode": "keep"},
+        },
+        context=context,
+    ).outcomes[0]
+    assert keep_no_audio.status is CubeOutcomeStatus.OK
+    assert keep_no_audio.outputs["has_audio"] is False
+    _width, _height, _fps, _duration, has_audio = _inspect_media(
+        context.work_dir / "keep-no-audio.mp4"
+    )
+    assert has_audio is False

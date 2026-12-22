@@ -466,3 +466,50 @@ def test_load_profile_rejects_production_and_variants_together(tmp_path: Path) -
 
     with pytest.raises(ProfileError, match="production"):
         load_profile("dating/profile_2", root)
+
+
+def test_overlay_audio_music_mode_resolves_audio_dir_and_input_path(tmp_path: Path) -> None:
+    profile_dir = tmp_path / "profile"
+    audio_dir = profile_dir / "audio"
+    audio_dir.mkdir(parents=True)
+    track = audio_dir / "track.mp3"
+    track.write_bytes(b"mp3")
+    data = _data(
+        steps=[
+            {
+                "id": "mix",
+                "cube": "overlay",
+                "inputs": {"media": "video.mp4"},
+                "config": {
+                    "output": "out.mp4",
+                    "style": {},
+                    "audio": {"mode": "music"},
+                },
+            }
+        ]
+    )
+    variants = read_variants(data, profile_dir)
+    assert [variant.id for variant in variants] == ["main"]
+
+    track.unlink()
+    with pytest.raises(ProfileError, match="аудиодорожк"):
+        read_variants(data, profile_dir)
+
+    track.write_bytes(b"mp3")
+    data_input = _data(
+        steps=[
+            {
+                "id": "mix",
+                "cube": "overlay",
+                "inputs": {"media": "video.mp4", "audio": "audio/track.mp3"},
+                "config": {
+                    "output": "out.mp4",
+                    "style": {},
+                    "audio_input": "audio",
+                    "audio": {"mode": "music"},
+                },
+            }
+        ]
+    )
+    variant = read_variants(data_input, profile_dir)[0]
+    assert variant.steps[0].inputs["audio"] == str(track.resolve())

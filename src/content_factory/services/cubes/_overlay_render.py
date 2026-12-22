@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
 from content_factory.exceptions.cubes import StyleError
 from content_factory.schemas.cubes.overlay import (
+    LegacyCardStyle,
     OverlayBlock,
     OverlayDecoration,
     OverlayStyle,
@@ -155,14 +157,64 @@ def resolve_color(raw: object, palette: Mapping[str, Any], label: str) -> tuple[
     return _color_tuple(current, label)
 
 
+_LEGACY_HUG_PAD_Y = 0.42
+_LEGACY_HUG_LINE_HEIGHT = 1.25
+_LEGACY_HUG_RADIUS = 10
+_LEGACY_CTA_DIVIDER_INSET = 14
+_LEGACY_CTA_DIVIDER_GAP = 6
+_LEGACY_CTA_DIVIDER_ALPHA = 60
+_LEGACY_FOOTER_SAFE_BOTTOM = 0.85
+_LEGACY_FOOTER_NOTE_SCALE = 0.78
+_LEGACY_FOOTER_NOTE_ALPHA = 0.62
+_LEGACY_FOOTER_LINE_HEIGHT = 1.3
+_LEGACY_FOOTER_TRACKING = 0.07
+_LEGACY_FOOTER_DIVIDER = 0.055
+_LEGACY_FOOTER_TOP_MARGIN = 0.05
+_LEGACY_MIN_FOOTER_FONT_PX = 14
+
+LEGACY_CARD_KEYS = frozenset(
+    {
+        "size",
+        "block1_y",
+        "block2_y",
+        "gap",
+        "hug_text",
+        "keep_lines",
+        "max_text_width",
+        "card_width",
+        "text_pad_x",
+        "cta_scale",
+        "cta_divider",
+        "merge_blocks",
+        "text_color",
+        "text_bg_color",
+        "text_bg_alpha",
+        "block2_bg",
+        "block2_text",
+        "block2_alpha",
+        "footer_text",
+        "footer_note",
+        "footer_size",
+        "footer_color",
+        "footer_alpha",
+        "footer_gap",
+        "footer_accent",
+    }
+)
+_LEGACY_ONLY_KEYS = LEGACY_CARD_KEYS - _STYLE_KEYS
+
+
 def parse_style(raw: object) -> OverlayStyle:
     """Parse data-driven overlay style into validated DTOs."""
     if not isinstance(raw, Mapping):
         raise StyleError("style должен быть словарём")
-    _reject_keys(raw, _STYLE_KEYS, "style")
+    _reject_keys(raw, _STYLE_KEYS | LEGACY_CARD_KEYS, "style")
+    legacy = any(key in raw for key in LEGACY_CARD_KEYS)
     font = raw.get("font")
-    if not isinstance(font, str) or not font.strip():
+    if (not isinstance(font, str) or not font.strip()) and not legacy:
         raise StyleError("style.font должен быть непустой строкой")
+    if not isinstance(font, str) or not font.strip():
+        font = ""
     palette = _palette(raw.get("colors"))
     line_height = _number(
         raw.get("line_height", DEFAULT_LINE_HEIGHT), "style.line_height", positive=True
@@ -171,7 +223,9 @@ def parse_style(raw: object) -> OverlayStyle:
     style_size = None if size_raw is None else _number(size_raw, "style.font_size", positive=True)
     style_color = raw.get("color", raw.get("text_color"))
     raw_blocks = raw.get("blocks")
-    if not isinstance(raw_blocks, list) or not raw_blocks:
+    if raw_blocks is None and legacy:
+        raw_blocks = []
+    if not isinstance(raw_blocks, list) or (not raw_blocks and not legacy):
         raise StyleError("style.blocks должен быть непустым списком")
     blocks = tuple(
         _parse_block(entry, index, font, palette, style_size, style_color, line_height)
@@ -451,6 +505,455 @@ def render_template_text(template: str, values: Mapping[str, Any]) -> str:
     return "".join(pieces)
 
 
+def parse_legacy_card(raw: Mapping[str, Any]) -> LegacyCardStyle | None:
+    """Parse legacy profile card fields from a cube style mapping."""
+    if not any(key in raw for key in LEGACY_CARD_KEYS):
+        return None
+
+    def num(
+        key: str, default: float, *, positive: bool = False, non_negative: bool = False
+    ) -> float:
+        value = raw.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise StyleError(f"style.{key} должен быть числом")
+        number = float(value)
+        if positive and number <= 0:
+            raise StyleError(f"style.{key} должен быть > 0")
+        if non_negative and number < 0:
+            raise StyleError(f"style.{key} должен быть >= 0")
+        return number
+
+    def opt_num(key: str, default: float | None, *, non_negative: bool = False) -> float | None:
+        value = raw.get(key, default)
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise StyleError(f"style.{key} должен быть числом")
+        number = float(value)
+        if non_negative and number < 0:
+            raise StyleError(f"style.{key} должен быть >= 0")
+        return number
+
+    def flag(key: str, default: bool) -> bool:
+        value = raw.get(key, default)
+        if not isinstance(value, bool):
+            raise StyleError(f"style.{key} должен быть bool")
+        return value
+
+    def color(key: str, default: str | None) -> str | None:
+        value = raw.get(key, default)
+        if value is None:
+            return None
+        if not isinstance(value, str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", value):
+            raise StyleError(f"style.{key} должен быть цветом #RRGGBB")
+        return value
+
+    def alpha(key: str, default: int | None) -> int | None:
+        value = raw.get(key, default)
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 255:
+            raise StyleError(f"style.{key} должен быть целым 0..255")
+        return value
+
+    footer_text = raw.get("footer_text")
+    if footer_text is not None and not isinstance(footer_text, str):
+        raise StyleError("style.footer_text должен быть строкой")
+    footer_note = raw.get("footer_note")
+    if footer_note is not None and not isinstance(footer_note, str):
+        raise StyleError("style.footer_note должен быть строкой")
+    block2_text = raw.get("block2_text")
+    if block2_text is not None and not isinstance(block2_text, str):
+        raise StyleError("style.block2_text должен быть строкой")
+    return LegacyCardStyle(
+        size=num("size", 0.06, positive=True),
+        block1_y=num("block1_y", 0.62),
+        block2_y=opt_num("block2_y", None),
+        gap=num("gap", 0.05, non_negative=True),
+        hug_text=flag("hug_text", False),
+        keep_lines=flag("keep_lines", False),
+        max_text_width=num("max_text_width", 0.86, positive=True),
+        card_width=opt_num("card_width", None, non_negative=True),
+        text_pad_x=num("text_pad_x", 0.04, non_negative=True),
+        cta_scale=num("cta_scale", 1.0, positive=True),
+        cta_divider=flag("cta_divider", False),
+        merge_blocks=flag("merge_blocks", False),
+        text_color=color("text_color", "#000000") or "#000000",
+        text_bg_color=color("text_bg_color", "#FFFFFF") or "#FFFFFF",
+        text_bg_alpha=alpha("text_bg_alpha", 255) or 0,
+        block2_bg=color("block2_bg", None),
+        block2_text=color("block2_text", None),
+        block2_alpha=alpha("block2_alpha", None),
+        footer_text=footer_text or None,
+        footer_note=footer_note or None,
+        footer_size=num("footer_size", 0.026, positive=True),
+        footer_color=color("footer_color", "#FFFFFF") or "#FFFFFF",
+        footer_alpha=alpha("footer_alpha", 170) or 0,
+        footer_gap=num("footer_gap", 0.014, non_negative=True),
+        footer_accent=color("footer_accent", None),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _LegacyBox:
+    """One layout box of the legacy card renderer."""
+
+    lines: tuple[str, ...]
+    font_px: int
+    line_px: int
+    left: int
+    top: int
+    width: int
+    height: int
+    background: tuple[int, int, int, int]
+    color: tuple[int, int, int]
+    cta_lines: tuple[str, ...] = ()
+    cta_font_px: int = 0
+    cta_line_px: int = 0
+    cta_color: tuple[int, int, int] | None = None
+    divider: bool = False
+
+
+def _legacy_rgba(value: str, alpha: int) -> tuple[int, int, int, int]:
+    cleaned = value.lstrip("#")
+    r, g, b = int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16)
+    return (r, g, b, max(0, min(255, alpha)))
+
+
+def _legacy_rgb(value: str) -> tuple[int, int, int]:
+    cleaned = value.lstrip("#")
+    return (int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16))
+
+
+def _legacy_wrap(
+    lines: Sequence[str],
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    max_width: int,
+    draw: ImageDraw.ImageDraw,
+) -> tuple[str, ...]:
+    """Wrap legacy paragraph lines to ``max_width``."""
+    wrapped: list[str] = []
+    for source in lines:
+        for paragraph in source.splitlines() or [source]:
+            words = paragraph.split()
+            if not words:
+                wrapped.append("")
+                continue
+            current = ""
+            for word in words:
+                candidate = word if not current else f"{current} {word}"
+                if not current or draw.textlength(candidate, font=font) <= max_width:
+                    current = candidate
+                else:
+                    wrapped.append(current)
+                    current = word
+            if current:
+                wrapped.append(current)
+    return tuple(wrapped)
+
+
+def _legacy_wrap_each(
+    lines: Sequence[str],
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    max_width: int,
+    draw: ImageDraw.ImageDraw,
+) -> tuple[str, ...]:
+    """Wrap each declared legacy line on its own."""
+    wrapped: list[str] = []
+    for line in lines:
+        if line.strip():
+            wrapped.extend(_legacy_wrap((line,), font, max_width, draw))
+    return tuple(wrapped)
+
+
+def render_legacy_card(
+    width: int,
+    height: int,
+    legacy: LegacyCardStyle,
+    blocks: Sequence[Sequence[str]],
+    font_for: Callable[[str, float], ImageFont.FreeTypeFont | ImageFont.ImageFont],
+    font_name: str = "",
+) -> Image.Image:
+    """Render the legacy profile card (geometry, blocks, CTA and footer)."""
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    layout = [tuple(line for line in block if line.strip()) for block in blocks]
+    layout = [block for block in layout if block]
+    if not layout:
+        return image
+
+    def font_at(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+        return font_for(font_name, float(size))
+
+    def pad_x() -> int:
+        return int(width * legacy.text_pad_x)
+
+    def geometry() -> tuple[int, int]:
+        card_w = (
+            int(width * legacy.card_width) if legacy.card_width is not None else width - 2 * pad_x()
+        )
+        return max(1, card_w), (width - card_w) // 2
+
+    def text_limit() -> int:
+        if legacy.hug_text:
+            return max(1, int(width * legacy.max_text_width))
+        card_w, _ = geometry()
+        if legacy.card_width is not None:
+            return max(1, card_w - 2 * pad_x())
+        return max(1, min(int(width * legacy.max_text_width), card_w))
+
+    def colors(index: int) -> tuple[tuple[int, int, int, int], tuple[int, int, int]]:
+        background = _legacy_rgba(legacy.text_bg_color, legacy.text_bg_alpha)
+        color = _legacy_rgb(legacy.text_color)
+        if index > 0:
+            alpha = legacy.text_bg_alpha if legacy.block2_alpha is None else legacy.block2_alpha
+            background = _legacy_rgba(legacy.block2_bg or legacy.text_bg_color, alpha)
+            color = _legacy_rgb(legacy.block2_text or legacy.text_color)
+        return background, color
+
+    floor = 18 if legacy.hug_text else 20
+    base_px = max(floor, int(width * legacy.size))
+    if legacy.merge_blocks:
+        all_blocks = layout
+        cta_raw = all_blocks[-1] if len(all_blocks) > 1 else ()
+        main_raw = tuple(
+            line for block in (all_blocks[:-1] if cta_raw else all_blocks) for line in block
+        )
+        main_font = font_at(base_px)
+        limit = text_limit()
+        lines = _legacy_wrap(main_raw, main_font, limit, draw)
+        cta_px = int(base_px * legacy.cta_scale)
+        cta_font = font_at(cta_px)
+        cta_lines = _legacy_wrap(cta_raw, cta_font, limit, draw)
+        line_px = int(base_px * (_LEGACY_HUG_LINE_HEIGHT if legacy.hug_text else 1.16))
+        cta_line_px = int(base_px * legacy.cta_scale * 1.16)
+        divider = bool(cta_lines and legacy.cta_divider)
+        pad_y = base_px // 3
+        card_h = line_px * len(lines) + cta_line_px * len(cta_lines) + 2 * pad_y
+        if divider:
+            card_h += 2 * _LEGACY_CTA_DIVIDER_GAP + 1
+        card_w, left = geometry()
+        background, color = colors(0)
+        top = int(legacy.block1_y * height - card_h / 2)
+        top = max(0, min(top, height - card_h))
+        boxes = [
+            _LegacyBox(
+                lines=lines,
+                font_px=base_px,
+                line_px=line_px,
+                left=left,
+                top=top,
+                width=card_w,
+                height=card_h,
+                background=background,
+                color=color,
+                cta_lines=cta_lines,
+                cta_font_px=cta_px,
+                cta_line_px=cta_line_px,
+                cta_color=colors(1)[1] if cta_lines else None,
+                divider=divider,
+            )
+        ]
+    else:
+        boxes = []
+        previous: _LegacyBox | None = None
+        for index, block in enumerate(layout):
+            fit_px = base_px
+            limit = text_limit()
+            if legacy.keep_lines:
+                while fit_px > floor:
+                    size = int(fit_px * legacy.cta_scale) if index else fit_px
+                    candidate_font = font_at(size)
+                    if all(
+                        draw.textlength(line.strip(), font=candidate_font) <= limit
+                        for line in block
+                    ):
+                        break
+                    fit_px -= 1
+            size = int(fit_px * legacy.cta_scale) if index else fit_px
+            font = font_at(size)
+            if legacy.keep_lines:
+                lines = _legacy_wrap_each(block, font, limit, draw)
+            else:
+                lines = _legacy_wrap(block, font, limit, draw)
+            line_px = int(size * (_LEGACY_HUG_LINE_HEIGHT if legacy.hug_text else 1.16))
+            background, color = colors(index)
+            if legacy.hug_text:
+                hug_pad_x = max(10, int(width * 0.04))
+                hug_pad_y = max(7, int(size * _LEGACY_HUG_PAD_Y))
+                card_w = max((int(draw.textlength(line, font=font)) for line in lines), default=0)
+                card_w = min(card_w + 2 * hug_pad_x, width)
+                left = max(0, (width - card_w) // 2)
+                pad_y = hug_pad_y
+            else:
+                card_w, left = geometry()
+                pad_y = size // 3
+            card_h = line_px * len(lines) + 2 * pad_y
+            if index == 0 or legacy.block2_y is not None:
+                y_pct = legacy.block1_y if index == 0 else float(legacy.block2_y or 0.0)
+                top = int(y_pct * height - card_h / 2)
+                top = max(0, min(top, height - card_h))
+            else:
+                assert previous is not None
+                top = previous.top + previous.height + int(height * legacy.gap)
+                top = max(0, min(top, height - card_h))
+            box = _LegacyBox(
+                lines=lines,
+                font_px=size,
+                line_px=line_px,
+                left=left,
+                top=top,
+                width=card_w,
+                height=card_h,
+                background=background,
+                color=color,
+            )
+            boxes.append(box)
+            previous = box
+    # Move the stack up when it overflows the frame.
+    bottom = max(box.top + box.height for box in boxes)
+    if bottom > height:
+        shift = bottom - height
+        if any(box.top - shift < 0 for box in boxes):
+            raise StyleError("legacy-карточка не помещается в кадр")
+        boxes = [
+            _LegacyBox(
+                lines=box.lines,
+                font_px=box.font_px,
+                line_px=box.line_px,
+                left=box.left,
+                top=box.top - shift,
+                width=box.width,
+                height=box.height,
+                background=box.background,
+                color=box.color,
+                cta_lines=box.cta_lines,
+                cta_font_px=box.cta_font_px,
+                cta_line_px=box.cta_line_px,
+                cta_color=box.cta_color,
+                divider=box.divider,
+            )
+            for box in boxes
+        ]
+    radius = _LEGACY_HUG_RADIUS if legacy.hug_text else 0
+    for box in boxes:
+        draw.rounded_rectangle(
+            [box.left, box.top, box.left + box.width, box.top + box.height],
+            radius=radius,
+            fill=box.background,
+        )
+        main_h = box.line_px * len(box.lines)
+        cta_h = box.cta_line_px * len(box.cta_lines)
+        divider_h = 2 * _LEGACY_CTA_DIVIDER_GAP + 1 if box.divider else 0
+        y = box.top + (box.height - main_h - divider_h - cta_h) // 2
+        main_font = font_at(box.font_px)
+        for line in box.lines:
+            text_width = draw.textlength(line, font=main_font)
+            draw.text(
+                (box.left + (box.width - text_width) / 2, y),
+                line,
+                font=main_font,
+                fill=box.color,
+            )
+            y += box.line_px
+        if box.divider:
+            y += _LEGACY_CTA_DIVIDER_GAP
+            draw.line(
+                [
+                    (box.left + _LEGACY_CTA_DIVIDER_INSET, y),
+                    (box.left + box.width - _LEGACY_CTA_DIVIDER_INSET, y),
+                ],
+                fill=(*_legacy_rgb(legacy.text_color), _LEGACY_CTA_DIVIDER_ALPHA),
+                width=1,
+            )
+            y += 1 + _LEGACY_CTA_DIVIDER_GAP
+        if box.cta_lines:
+            cta_font = font_at(box.cta_font_px)
+            for line in box.cta_lines:
+                text_width = draw.textlength(line, font=cta_font)
+                draw.text(
+                    (box.left + (box.width - text_width) / 2, y),
+                    line,
+                    font=cta_font,
+                    fill=box.cta_color or box.color,
+                )
+                y += box.cta_line_px
+    # Footer under the last card with safe-bottom lift.
+    footer_text = (legacy.footer_text or "").strip()
+    if footer_text and boxes:
+        footer_note = (legacy.footer_note or "").strip()
+        footer_px = max(_LEGACY_MIN_FOOTER_FONT_PX, int(width * legacy.footer_size))
+        note_px = max(10, int(footer_px * _LEGACY_FOOTER_NOTE_SCALE)) if footer_note else 0
+        divider_gap = max(6, footer_px // 2)
+        line_gap = max(4, footer_px // 5)
+        footer_h = 2 + divider_gap + int(footer_px * _LEGACY_FOOTER_LINE_HEIGHT)
+        if footer_note:
+            footer_h += line_gap + int(note_px * _LEGACY_FOOTER_LINE_HEIGHT)
+        footer_top = boxes[-1].top + boxes[-1].height + int(legacy.footer_gap * height)
+        limit = int(height * _LEGACY_FOOTER_SAFE_BOTTOM)
+        overflow = footer_top + footer_h - limit
+        if overflow > 0:
+            if boxes[0].top - overflow < int(height * _LEGACY_FOOTER_TOP_MARGIN):
+                overflow = -1
+            else:
+                boxes = [
+                    _LegacyBox(
+                        lines=box.lines,
+                        font_px=box.font_px,
+                        line_px=box.line_px,
+                        left=box.left,
+                        top=box.top - overflow,
+                        width=box.width,
+                        height=box.height,
+                        background=box.background,
+                        color=box.color,
+                        cta_lines=box.cta_lines,
+                        cta_font_px=box.cta_font_px,
+                        cta_line_px=box.cta_line_px,
+                        cta_color=box.cta_color,
+                        divider=box.divider,
+                    )
+                    for box in boxes
+                ]
+                footer_top -= overflow
+        if overflow != -1:
+            footer_color = _legacy_rgba(legacy.footer_color, legacy.footer_alpha)
+            note_color = _legacy_rgba(
+                legacy.footer_color, int(legacy.footer_alpha * _LEGACY_FOOTER_NOTE_ALPHA)
+            )
+            accent = _legacy_rgba(legacy.footer_accent or legacy.text_bg_color, 255)
+            center = width // 2
+            half = int(width * _LEGACY_FOOTER_DIVIDER) // 2
+            draw.rectangle([center - half, footer_top, center + half, footer_top + 1], fill=accent)
+            footer_font = font_at(footer_px)
+
+            def tracked(
+                text: str, font: Any, top: int, fill: tuple[int, int, int, int], px: int
+            ) -> None:
+                step = max(1, int(px * _LEGACY_FOOTER_TRACKING))
+                widths = [draw.textlength(char, font=font) for char in text]
+                total = sum(widths) + step * max(0, len(text) - 1)
+                x = center - total / 2
+                for char, char_w in zip(text, widths, strict=True):
+                    draw.text((x, top), char, font=font, fill=fill)
+                    x += char_w + step
+
+            tracked(footer_text, footer_font, footer_top + 2 + divider_gap, footer_color, footer_px)
+            if footer_note:
+                tracked(
+                    footer_note,
+                    font_at(note_px),
+                    footer_top
+                    + 2
+                    + divider_gap
+                    + int(footer_px * _LEGACY_FOOTER_LINE_HEIGHT)
+                    + line_gap,
+                    note_color,
+                    note_px,
+                )
+    return image
+
+
 def render_layer(
     width: int,
     height: int,
@@ -597,9 +1100,12 @@ def _draw_lines(
 
 __all__ = [
     "DEFAULT_LINE_HEIGHT",
+    "LEGACY_CARD_KEYS",
     "StyleError",
+    "parse_legacy_card",
     "parse_style",
     "render_layer",
+    "render_legacy_card",
     "render_template_text",
     "resolve_color",
 ]

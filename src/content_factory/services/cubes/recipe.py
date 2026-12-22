@@ -123,16 +123,22 @@ def _collect_audio_inputs(
             video = config.get("video")
             if isinstance(video, Mapping) and video.get("audio") == "required":
                 needs_audio = True
-        if cube == "overlay" and config.get("audio_input"):
-            name = config["audio_input"]
-            inputs = getattr(step, "inputs", {})
-            raw = inputs.get(name) if isinstance(inputs, Mapping) else None
-            if isinstance(raw, Mapping):
+        if cube == "overlay":
+            audio = config.get("audio")
+            music_mode = isinstance(audio, Mapping) and audio.get("mode") == "music"
+            name = config.get("audio_input")
+            if music_mode and not name:
                 needs_audio = True
-                external_audio = True
                 continue
-            explicit_inputs.append((step, name, raw))
-            needs_audio = True
+            if name:
+                inputs = getattr(step, "inputs", {})
+                raw = inputs.get(name) if isinstance(inputs, Mapping) else None
+                if isinstance(raw, Mapping):
+                    needs_audio = True
+                    external_audio = True
+                    continue
+                explicit_inputs.append((step, name, raw))
+                needs_audio = True
     return needs_audio, external_audio, explicit_inputs
 
 
