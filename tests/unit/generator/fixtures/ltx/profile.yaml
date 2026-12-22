@@ -24,15 +24,21 @@ recipe:
             video:
               min_bytes: 1
               audio: forbidden
+        - id: materialize
+          cube: overlay
+          inputs:
+            media: {"$step": "check", "output": "media"}
+          config:
+            output: dating_ltx_silent.mp4
         - id: signature
           cube: llm
           inputs:
-            media: {"$step": "check", "output": "media"}
+            media: {"$step": "materialize", "output": "media"}
           config: {"$file": "llm_signature_config.json"}
         - id: sidecar
           cube: sidecar
           inputs:
-            media: {"$step": "check", "output": "media"}
+            media: {"$step": "materialize", "output": "media"}
             payload: {"$step": "signature", "output": "data"}
           config:
             fields:
@@ -42,7 +48,7 @@ recipe:
         - id: publish
           cube: publish
           inputs:
-            media: {"$step": "check", "output": "media"}
+            media: {"$step": "materialize", "output": "media"}
             sidecar: {"$step": "sidecar", "output": "sidecar"}
           config:
             type: video

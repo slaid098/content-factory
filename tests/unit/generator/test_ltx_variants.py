@@ -52,7 +52,7 @@ SUPPLIER_ID = "ltx"
 SUPPLIER_DIR = FIXTURE / "suppliers" / SUPPLIER_ID
 SECRET_RE = re.compile(r"(token|secret|api[_-]?key|password|bearer)", re.IGNORECASE)
 SUPPLIER_CUBES = ["server", "patch", "comfy", "download", "stash"]
-SILENT_CUBES = ["claim", "check", "llm", "sidecar", "publish"]
+SILENT_CUBES = ["claim", "check", "overlay", "llm", "sidecar", "publish"]
 VOICE_CUBES = ["claim", "overlay", "check", "llm", "sidecar", "publish"]
 GENERATION_CUBES = frozenset({"server", "patch", "comfy", "download", "stash"})
 _CONFIG = GeneratorConfig(target=20, refill_at=2)
@@ -96,6 +96,12 @@ def test_ltx_variants_resolve_templates_by_file_marker(tmp_path: Path) -> None:
     assert [step.cube for step in variants["silent"].steps] == SILENT_CUBES
     assert not GENERATION_CUBES & {step.cube for step in variants["silent"].steps}
     assert silent["check"].config["video"]["audio"] == "forbidden"
+    assert silent["check"].inputs["media"] == {"$step": "claim", "output": "media"}
+    assert silent["materialize"].cube == "overlay"
+    assert silent["materialize"].inputs["media"] == {"$step": "check", "output": "media"}
+    assert silent["materialize"].config == {"output": "dating_ltx_silent.mp4"}
+    for step_id in ("signature", "sidecar", "publish"):
+        assert silent[step_id].inputs["media"] == {"$step": "materialize", "output": "media"}
 
     voice = {step.id: step for step in variants["voice"].steps}
     assert variants["voice"].steps[0].id == "claim"
@@ -393,6 +399,122 @@ def test_ltx_sidecar_payload_passes_publish_validation(tmp_path: Path) -> None:
         publish._validate_sidecar(payload, config)
 
 
+def test_silent_materialize_sidecar_and_publish_keep_raw_pool_unchanged(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    from content_factory.services.cubes._local import VideoFacts
+    from content_factory.services.cubes.overlay import OverlayCube
+
+    _, _ = _copy_profile(tmp_path)
+    index_profile(tmp_path, "dating/ltx")
+    profile = load_profile("dating/ltx", tmp_path / "profiles")
+    variants = {variant.id: variant for variant in profile.variants}
+    silent = {step.id: step for step in variants["silent"].steps}
+    connection = _connection(tmp_path)
+    try:
+        stashed = _stash(
+            connection,
+            tmp_path,
+            variant_id="silent",
+            item_key="raw-silent",
+            name="silent.mp4",
+            content=b"raw-silent-video",
+        )
+        raw_media = Path(stashed.outputs["media"])
+        assert raw_media.is_file()
+        raw_before = _raw_snapshot(tmp_path)
+        assert raw_before == {raw_media.relative_to(tmp_path).as_posix(): b"raw-silent-video"}
+
+        work = tmp_path / "work" / "dating" / "ltx"
+        work.mkdir(parents=True)
+        context = CubeContext(data_dir=tmp_path, work_dir=work)
+        commands: list[list[str]] = []
+
+        def fake_ffmpeg(command: list[str]) -> object:
+            commands.append(list(command))
+            Path(command[-1]).write_bytes(b"materialized-silent-video")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        materialize = OverlayCube(
+            probe=lambda _path, timeout=None: VideoFacts(
+                duration=5.0,
+                width=704,
+                height=1280,
+                has_video=True,
+                has_audio=False,
+            ),
+            ffmpeg=fake_ffmpeg,
+        )
+        materialize_outcome = materialize.run(
+            [CubeItem(key="item-1", inputs={"media": str(raw_media)})],
+            silent["materialize"].config,
+            context=context,
+        ).outcomes[0]
+        assert materialize_outcome.status.value == "ok", materialize_outcome.reason
+        materialized = Path(materialize_outcome.outputs["media"])
+        assert materialized == (work / "dating_ltx_silent.mp4").resolve()
+        assert materialized.read_bytes() == b"materialized-silent-video"
+        assert commands and "-an" in commands[0]
+        assert _raw_snapshot(tmp_path) == raw_before
+        assert not raw_media.with_suffix(".json").exists()
+
+        sidecar_outcome = (
+            sidecar.SidecarCube()
+            .run(
+                [
+                    CubeItem(
+                        key="item-1",
+                        inputs={
+                            "media": str(materialized),
+                            "payload": {
+                                "type": "video",
+                                "language": "ru",
+                                "title": "Красивый вечерний закат над морем",
+                            },
+                        },
+                    )
+                ],
+                silent["sidecar"].config,
+                context=context,
+            )
+            .outcomes[0]
+        )
+        assert sidecar_outcome.status.value == "ok", sidecar_outcome.reason
+        sidecar_path = Path(sidecar_outcome.outputs["sidecar"])
+        assert sidecar_path == materialized.with_suffix(".json")
+        assert sidecar_path.is_file()
+        assert _raw_snapshot(tmp_path) == raw_before
+        assert not raw_media.with_suffix(".json").exists()
+
+        publish_outcome = (
+            publish.PublishCube()
+            .run(
+                [
+                    CubeItem(
+                        key="item-1",
+                        inputs={
+                            "media": str(materialized),
+                            "sidecar": str(sidecar_path),
+                        },
+                    )
+                ],
+                silent["publish"].config,
+                context=context,
+            )
+            .outcomes[0]
+        )
+        assert publish_outcome.status.value == "ok", publish_outcome.reason
+        destination = tmp_path / "content" / "dating" / "ru" / "dating_ltx_silent.mp4"
+        assert destination.read_bytes() == b"materialized-silent-video"
+        assert destination.with_suffix(".json").is_file()
+        assert _raw_snapshot(tmp_path) == raw_before
+        assert not raw_media.with_suffix(".json").exists()
+    finally:
+        connection.close()
+
+
 def test_voice_external_step_audio_does_not_require_audio_dir(tmp_path: Path) -> None:
     data = _data()
     voice = data["recipe"]["variants"]["voice"]
@@ -422,6 +544,15 @@ class _FakeStatePort:
 
 def _connection(data_dir: Path) -> Any:
     return connect(data_dir / DB_DIR / DB_FILENAME)
+
+
+def _raw_snapshot(data_dir: Path) -> dict[str, bytes]:
+    raw = data_dir / "raw"
+    return {
+        path.relative_to(data_dir).as_posix(): path.read_bytes()
+        for path in sorted(raw.rglob("*"))
+        if path.is_file()
+    }
 
 
 def _stash(

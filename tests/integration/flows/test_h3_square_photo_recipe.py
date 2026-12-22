@@ -50,6 +50,7 @@ from content_factory.services.cubes import (
     ComfyCube,
     DownloadCube,
     LlmCube,
+    OverlayCube,
     PublishCube,
     ServerCube,
     SidecarCube,
@@ -76,7 +77,7 @@ _SAMPLE_GRAPH = _SUPPLIER_DIR / "h3_sample_graph.json"
 _NOW = datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
 _NOW_TEXT = _NOW.isoformat()
 _CONFIG = GeneratorConfig(target=20, refill_at=2)
-_PROFILE_STEP_IDS = ("claim", "check", "clef", "signature", "sidecar", "publish")
+_PROFILE_STEP_IDS = ("claim", "check", "materialize", "clef", "signature", "sidecar", "publish")
 _SUPPLIER_STEP_IDS = ("server", "comfy", "download", "stash")
 
 
@@ -275,6 +276,7 @@ _CUBE_TYPES = {
     "download": WorkType.GENERATE,
     "claim": WorkType.LOCAL,
     "stash": WorkType.LOCAL,
+    "overlay": WorkType.LOCAL,
     "clef": WorkType.LLM,
     "llm": WorkType.LLM,
     "check": WorkType.LOCAL,
@@ -290,6 +292,7 @@ _STEP_CUBES = {
     "clef": "clef",
     "signature": "llm",
     "check": "check",
+    "materialize": "overlay",
     "sidecar": "sidecar",
     "publish": "publish",
 }
@@ -351,6 +354,7 @@ def _step_outputs(data_dir: Path, step: str) -> dict[str, Any]:
             "height": 1080,
             "bytes": media.stat().st_size if media.is_file() else 1,
         },
+        "materialize": {"media": str(media), "kind": "image"},
         "sidecar": {"sidecar": str(media.with_suffix(".json"))},
         "publish": {
             "media": str(published),
@@ -435,6 +439,7 @@ def _full_registry(*overrides: Any) -> Any:
     cubes["check"] = CheckCube()
     cubes["sidecar"] = SidecarCube()
     cubes["publish"] = PublishCube()
+    cubes["overlay"] = OverlayCube()
     for cube in overrides:
         cubes[cube.passport.name] = cube
     return _TICK._registry(*cubes.values())
@@ -574,7 +579,7 @@ def _recipe_generate_registry(
     comfy: Any,
 ) -> Any:
     registry = _GEN._registry(data_dir, provider, journal, comfy)
-    for name in ("claim", "stash", "clef", "llm", "check", "sidecar", "publish"):
+    for name in ("claim", "stash", "overlay", "clef", "llm", "check", "sidecar", "publish"):
         registry.register(name, lambda name=name: _full_registry_cube(name))
     return registry
 
@@ -672,6 +677,7 @@ def test_h3_square_fixtures_are_small_clean_data(
     assert [step.cube for step in planned] == [
         "claim",
         "check",
+        "overlay",
         "clef",
         "llm",
         "sidecar",
@@ -682,6 +688,13 @@ def test_h3_square_fixtures_are_small_clean_data(
     assert steps_by_id["claim"].config == {"supplier": _SUPPLIER_ID, "variant": "photo"}
     assert steps_by_id["clef"].inputs["kind"] == "image"
     assert steps_by_id["check"].inputs["media"] == {"$step": "claim", "output": "media"}
+    assert steps_by_id["materialize"].inputs["media"] == {"$step": "check", "output": "media"}
+    assert steps_by_id["materialize"].config == {"output": _PHOTO_NAME}
+    for step_id in ("clef", "signature", "sidecar", "publish"):
+        assert steps_by_id[step_id].inputs["media"] == {
+            "$step": "materialize",
+            "output": "media",
+        }
 
     supplier_dir = tmp_path / "suppliers" / _SUPPLIER_ID
     supplier_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -751,6 +764,7 @@ def test_h3_square_fixtures_are_small_clean_data(
         ),
         "claim": ClaimCube(),
         "stash": StashCube(),
+        "overlay": OverlayCube(),
         "check": CheckCube(),
         "clef": _clef_cube(
             _ClefTransport(
@@ -1045,7 +1059,7 @@ def test_server_crash_resume_adopts_prompt_and_verified_destroy(
     )
     journal = _LifecycleJournal(_GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME), events)
     registry = _GEN._registry(data_dir, provider, journal, comfy)
-    for name in ("claim", "stash", "clef", "llm", "check", "sidecar", "publish"):
+    for name in ("claim", "stash", "overlay", "clef", "llm", "check", "sidecar", "publish"):
         registry.register(name, lambda name=name: _ok_cube(name))
     tracker = _GEN.PassServerTracker(provider=provider, journal=journal, sleep=lambda _s: None)
     connection = _TICK._connection(data_dir)
@@ -1190,7 +1204,7 @@ def _seed_adopted_comfy(
     )
     journal = _LifecycleJournal(_GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME), events)
     registry = _GEN._registry(data_dir, provider, journal, comfy)
-    for name in ("claim", "stash", "clef", "llm", "check", "sidecar", "publish"):
+    for name in ("claim", "stash", "overlay", "clef", "llm", "check", "sidecar", "publish"):
         registry.register(name, lambda name=name: _full_registry_cube(name))
     return provider, comfy, events, journal, registry
 
@@ -1201,6 +1215,8 @@ def _full_registry_cube(name: str) -> Any:
         cubes[name] = ClaimCube()
     elif name == "stash":
         cubes[name] = StashCube()
+    elif name == "overlay":
+        cubes[name] = OverlayCube()
     elif name == "clef":
         config = yaml.safe_load((_FIXTURES / "h3_clef_questions.json").read_text(encoding="utf-8"))
         cubes[name] = _clef_cube(_ClefTransport([dict.fromkeys(config["questions"], 0.1)]))
@@ -1347,7 +1363,7 @@ def test_download_after_adoption_is_atomic(
     comfy = _GEN._FakeComfy(auto_history=False, payload=payload)
     journal = _LifecycleJournal(_GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME), events)
     registry = _GEN._registry(data_dir, provider, journal, comfy)
-    for name in ("claim", "stash", "clef", "llm", "check", "sidecar", "publish"):
+    for name in ("claim", "stash", "overlay", "clef", "llm", "check", "sidecar", "publish"):
         registry.register(name, lambda name=name: _full_registry_cube(name))
     tracker = _GEN.PassServerTracker(provider=provider, journal=journal, sleep=lambda _s: None)
     connection = _TICK._connection(data_dir)
@@ -1420,6 +1436,7 @@ def test_h3_square_photo_full_chain_without_seeded_rows(
     registry.register("clef", lambda: _clef_cube(clef_transport))
     registry.register("llm", lambda: _llm_cube(llm_transport))
     registry.register("check", lambda: check_spy)
+    registry.register("overlay", lambda: OverlayCube())
     registry.register("sidecar", lambda: SidecarCube())
     registry.register("publish", lambda: PublishCube())
 
@@ -1492,6 +1509,16 @@ def test_h3_square_photo_full_chain_without_seeded_rows(
     raw_media = data_dir / raw_relative
     assert raw_media.is_file()
     assert raw_media.read_bytes() == png
+
+    def raw_snapshot() -> dict[str, bytes]:
+        return {
+            path.relative_to(data_dir).as_posix(): path.read_bytes()
+            for path in sorted((data_dir / "raw").rglob("*"))
+            if path.is_file()
+        }
+
+    raw_before = {raw_relative: png}
+    assert raw_snapshot() == raw_before
     stash_done = [item for item in _supplier_items(data_dir, "done") if item.step_id == "stash"]
     assert len(stash_done) == 1
     assert stash_done[0].outputs == {
@@ -1591,6 +1618,18 @@ def test_h3_square_photo_full_chain_without_seeded_rows(
     assert check_done[0].outputs["height"] == 1080
     assert check_done[0].outputs["bytes"] == len(png)
     assert len(check_spy.calls) == 1
+    assert [item.step_id for item in _items(data_dir, "queued")] == ["materialize"]
+
+    assert run_recipe_step("materialize") == "done"
+    materialize_done = [item for item in _items(data_dir, "done") if item.step_id == "materialize"]
+    assert len(materialize_done) == 1
+    materialized = _media_path(data_dir)
+    assert materialized.is_file()
+    assert materialize_done[0].outputs == {
+        "media": str(materialized.resolve()),
+        "kind": "image",
+    }
+    assert raw_snapshot() == raw_before
     assert [item.step_id for item in _items(data_dir, "queued")] == ["clef"]
 
     assert run_recipe_step("clef") == "done"
@@ -1598,25 +1637,31 @@ def test_h3_square_photo_full_chain_without_seeded_rows(
     assert run_recipe_step("signature") == "done"
     assert [item.step_id for item in _items(data_dir, "queued")] == ["sidecar"]
     assert run_recipe_step("sidecar") == "done"
+    assert raw_snapshot() == raw_before
+    assert not raw_media.with_suffix(".json").exists()
     assert [item.step_id for item in _items(data_dir, "queued")] == ["publish"]
     assert run_recipe_step("publish") == "done"
+    assert raw_snapshot() == raw_before
     assert _items(data_dir, "queued") == []
     assert _items(data_dir, "failed") == []
 
-    sidecar = raw_media.with_suffix(".json")
+    sidecar = materialized.with_suffix(".json")
+    assert sidecar.is_file()
     assert json.loads(sidecar.read_text(encoding="utf-8")) == {
         "type": "photo",
         "language": "ru",
         "text": "caption",
     }
-    destination = data_dir / "content" / "dating" / "ru" / f"{raw_id}.png"
-    assert destination.read_bytes() == png
+    destination = _published_photo(data_dir)
+    assert destination.read_bytes() == materialized.read_bytes()
+    expected_pixels = Image.open(io.BytesIO(png)).convert("RGB").tobytes()
+    assert Image.open(destination).convert("RGB").tobytes() == expected_pixels
     assert json.loads(destination.with_suffix(".json").read_text(encoding="utf-8")) == {
         "type": "photo",
         "language": "ru",
         "text": "caption",
     }
-    relative = f"content/dating/ru/{raw_id}.png"
+    relative = f"content/dating/ru/{_PHOTO_NAME}"
     connection = _TICK._connection(data_dir)
     try:
         manifest_rows = connection.execute(
@@ -1663,7 +1708,7 @@ def test_h3_square_photo_full_chain_without_seeded_rows(
     assert response.status_code == 200, response.text
     with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
         assert archive.namelist() == ["001.png", "001.json"]
-        assert archive.read("001.png") == png
+        assert archive.read("001.png") == materialized.read_bytes()
         assert json.loads(archive.read("001.json"))["text"] == "caption"
 
 
@@ -1697,7 +1742,7 @@ def test_transient_retry_at_comfy_boundary(
     )
     journal = _GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME)
     registry = _GEN._registry(data_dir, provider, journal, comfy)
-    for name in ("claim", "stash", "clef", "llm", "check", "sidecar", "publish"):
+    for name in ("claim", "stash", "overlay", "clef", "llm", "check", "sidecar", "publish"):
         registry.register(name, lambda name=name: _full_registry_cube(name))
     connection = _TICK._connection(data_dir)
     try:
@@ -1852,7 +1897,7 @@ def test_h3_recipe_server_lifecycle_journal_order(
     comfy = _GEN._FakeComfy()
     journal = _LifecycleJournal(_GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME), events)
     registry = _GEN._registry(data_dir, provider, journal, comfy)
-    for name in ("claim", "stash", "clef", "llm", "check", "sidecar", "publish"):
+    for name in ("claim", "stash", "overlay", "clef", "llm", "check", "sidecar", "publish"):
         registry.register(name, lambda name=name: _ok_cube(name))
     tracker = _GEN.PassServerTracker(provider=provider, journal=journal, sleep=lambda _s: None)
     connection = _TICK._connection(data_dir)
@@ -1903,7 +1948,7 @@ def test_h3_recipe_destroy_failure_keeps_server_destroying(
     journal = _LifecycleJournal(_GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME), events)
     tracker = _GEN.PassServerTracker(provider=provider, journal=journal, sleep=lambda _s: None)
     registry = _GEN._registry(data_dir, provider, journal, comfy)
-    for name in ("claim", "stash", "clef", "llm", "check", "sidecar", "publish"):
+    for name in ("claim", "stash", "overlay", "clef", "llm", "check", "sidecar", "publish"):
         registry.register(name, lambda name=name: _ok_cube(name))
     connection = _TICK._connection(data_dir)
     try:
@@ -1974,7 +2019,7 @@ def test_clef_reject_stops_chain_before_llm_and_publish(
     )
     later_steps = {"clef", "signature", "sidecar", "publish"}
     assert [item for item in _items(data_dir, "done") if item.step_id in later_steps] == []
-    assert len(_items(data_dir)) == 3
+    assert len(_items(data_dir)) == 4
     assert local.calls == []
     assert sidecar_cube.calls == []
     assert publish_cube.calls == []
@@ -2095,6 +2140,8 @@ def test_check_sidecar_publish_and_photo_delivery(
         )
 
     assert run_local("check") == "done"
+    assert [item.step_id for item in _items(data_dir, "queued")] == ["materialize"]
+    assert run_local("materialize") == "done"
     assert [item.step_id for item in _items(data_dir, "queued")] == ["clef"]
     assert run_local("clef") == "done"
     assert [item.step_id for item in _items(data_dir, "queued")] == ["signature"]

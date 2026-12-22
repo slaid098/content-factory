@@ -25,21 +25,27 @@ recipe:
               height: 1080
               formats: [png, jpeg]
               min_bytes: 1
+        - id: materialize
+          cube: overlay
+          inputs:
+            media: {"$step": "check", "output": "media"}
+          config:
+            output: dating_profile_1_post_h3sq.png
         - id: clef
           cube: clef
           inputs:
             kind: image
-            media: {"$step": "check", "output": "media"}
+            media: {"$step": "materialize", "output": "media"}
           config: {"$file": "h3_clef_questions.json"}
         - id: signature
           cube: llm
           inputs:
-            media: {"$step": "check", "output": "media"}
+            media: {"$step": "materialize", "output": "media"}
           config: {"$file": "llm_signature_config.json"}
         - id: sidecar
           cube: sidecar
           inputs:
-            media: {"$step": "check", "output": "media"}
+            media: {"$step": "materialize", "output": "media"}
             payload: {"$step": "signature", "output": "data"}
           config:
             fields:
@@ -48,7 +54,7 @@ recipe:
         - id: publish
           cube: publish
           inputs:
-            media: {"$step": "check", "output": "media"}
+            media: {"$step": "materialize", "output": "media"}
             sidecar: {"$step": "sidecar", "output": "sidecar"}
           config:
             type: photo
