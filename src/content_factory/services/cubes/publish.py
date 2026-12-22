@@ -46,6 +46,11 @@ _ORIGINS = frozenset({"generation", "uniqueization"})
 _DEFAULT_UNIQ_INPUT = "uniq"
 _CANONICAL_PROFILE_RE = re.compile(r"profile_([1-9]\d*)")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
+# ``stock_uniqueization.seed`` is a SQLite 64-bit signed INTEGER and
+# ``copy_index`` is a PostgreSQL INTEGER; the cube is backend-agnostic, so
+# provenance outside these ranges is rejected before any file or row is written.
+_SEED_MAX = 2**63 - 1
+_COPY_INDEX_MAX = 2**31 - 1
 _VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".mkv"})
 _PHOTO_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 
@@ -113,13 +118,21 @@ def _required_text(raw: Mapping[str, Any], name: str) -> str:
     return value.strip()
 
 
-def _required_int(raw: Mapping[str, Any], name: str, *, minimum: int | None = None) -> int:
-    """Return a required integer field, rejecting bools and small values."""
+def _required_int(
+    raw: Mapping[str, Any],
+    name: str,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    """Return a required integer field inside the database-safe range."""
     value = raw.get(name)
     if isinstance(value, bool) or not isinstance(value, int):
         raise _PublishItemError(f"провенанс uniq: {name} должен быть целым числом")
     if minimum is not None and value < minimum:
         raise _PublishItemError(f"провенанс uniq: {name} должен быть не меньше {minimum}")
+    if maximum is not None and value > maximum:
+        raise _PublishItemError(f"провенанс uniq: {name} должен быть не больше {maximum}")
     return value
 
 
@@ -145,13 +158,13 @@ def _parse_uniq_provenance(raw: object) -> _UniqProvenance:
     if "status" in raw and raw.get("status") != "completed":
         raise _PublishItemError(f"вход uniq в статусе {raw.get('status')!r}")
     copy_id = _required_text(raw, "copy_id")
-    copy_index = _required_int(raw, "copy_index", minimum=1)
+    copy_index = _required_int(raw, "copy_index", minimum=1, maximum=_COPY_INDEX_MAX)
     source_sha256 = _required_sha256(raw, "source_sha256")
     copy_sha256 = _required_sha256(raw, "copy_sha256")
     engine_profile = _required_text(raw, "engine_profile")
     engine_version = _required_text(raw, "engine_version")
     recipe_version = _required_text(raw, "recipe_version")
-    seed = _required_int(raw, "seed")
+    seed = _required_int(raw, "seed", minimum=0, maximum=_SEED_MAX)
     effects = raw.get("effects")
     if effects is None or not _is_json_value(effects):
         raise _PublishItemError("провенанс uniq: effects должен быть JSON-значением")
@@ -815,10 +828,14 @@ class PublishCube:
                         profile,
                         provenance,
                     )
-                except (_PublishItemError, OSError):
+                except Exception as ex:
                     for path, stat in reversed(created):
                         _remove_if_same(path, stat)
-                    raise
+                    if isinstance(ex, _PublishItemError):
+                        raise
+                    raise _PublishItemError(
+                        f"ошибка записи публикации: {type(ex).__name__}"
+                    ) from ex
         except _PublishItemError as ex:
             return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
         except OSError as ex:

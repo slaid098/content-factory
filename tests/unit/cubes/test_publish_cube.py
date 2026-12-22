@@ -711,6 +711,7 @@ def test_uniqueization_republish_is_idempotent(tmp_path: Path) -> None:
         {"uniq": _uniq_payload(copy_id="")},
         {"uniq": _uniq_payload(copy_index=0)},
         {"uniq": _uniq_payload(copy_index=True)},
+        {"uniq": _uniq_payload(copy_index=2**31)},
         {"uniq": _uniq_payload(source_sha256="xyz")},
         {"uniq": _uniq_payload(copy_sha256="0" * 64)},
         {"uniq": _uniq_payload(engine_profile="")},
@@ -718,6 +719,10 @@ def test_uniqueization_republish_is_idempotent(tmp_path: Path) -> None:
         {"uniq": _uniq_payload(recipe_version=None)},
         {"uniq": _uniq_payload(seed="7")},
         {"uniq": _uniq_payload(seed=True)},
+        {"uniq": _uniq_payload(seed=-1)},
+        {"uniq": _uniq_payload(seed=2**63)},
+        {"uniq": _uniq_payload(seed=2**64)},
+        {"uniq": _uniq_payload(seed=2**70)},
         {"uniq": _uniq_payload(effects=None)},
         {"uniq": _uniq_payload(qc=None)},
         {"uniq": _uniq_payload(content_id={"available": True})},
@@ -751,9 +756,18 @@ def test_uniqueization_rejects_bad_provenance_without_side_effects(
             connection.close()
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError("metadata unavailable"),
+        OverflowError("too large for storage"),
+        ValueError("bad metadata"),
+    ],
+)
 def test_uniqueization_metadata_failure_rolls_back_files_and_rows(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
 ) -> None:
     import sqlite3
 
@@ -766,12 +780,13 @@ def test_uniqueization_metadata_failure_rolls_back_files_and_rows(
     config = _uniqueization_config()
 
     def fail_upsert(*args: Any, **kwargs: Any) -> None:
-        raise OSError("metadata unavailable")
+        raise error
 
     monkeypatch.setattr(stock_module, "upsert_uniqueization", fail_upsert)
     outcome = _run(context, media, sidecar, config, uniq=uniq)
 
     assert outcome.status is CubeOutcomeStatus.FAILED
+    assert outcome.reason
     destination_dir = context.data_dir / "content" / "general" / "ru"
     assert not (destination_dir / "clip.mp4").exists()
     assert not (destination_dir / "clip.json").exists()
