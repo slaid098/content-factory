@@ -14,6 +14,7 @@ class PublishCubeConfig:
     language: str
     profile_id: str | None = None
     origin: str = "generation"
+    uniq_input: str = "uniq"
 
 
 __all__ = ["PublishCubeConfig"]
