@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageFont
+from PIL import Image, ImageFont, ImageOps
 
 from content_factory.exceptions.cubes import CubePermanentError
 from content_factory.schemas.cubes.contract import (
@@ -25,11 +25,11 @@ from content_factory.schemas.cubes.contract import (
     WorkType,
 )
 from content_factory.schemas.cubes.overlay import (
+    LegacyCardStyle,
     OverlayCubeConfig,
     OverlayStyle,
 )
 from content_factory.services.cubes._local import (
-    MEDIA_INPUT_ARGS,
     InputPathError,
     MediaReadError,
     ToolUnavailableError,
@@ -41,10 +41,20 @@ from content_factory.services.cubes._local import (
 from content_factory.services.cubes._local import (
     probe_video as _default_probe_video,
 )
+from content_factory.services.cubes._overlay_media import (
+    _AudioSpec,
+    _ffmpeg_command,
+    _FormatSpec,
+    _image_target_size,
+    _parse_audio,
+    _parse_format,
+)
 from content_factory.services.cubes._overlay_render import (
     StyleError,
+    parse_legacy_card,
     parse_style,
     render_layer,
+    render_legacy_card,
 )
 from content_factory.services.cubes._shared import (
     _ArtifactError,
@@ -59,15 +69,9 @@ _VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".mkv"})
 _OUTPUT_VIDEO_SUFFIXES = frozenset({".mp4"})
 _OUTPUT_SUFFIXES = _IMAGE_SUFFIXES | _OUTPUT_VIDEO_SUFFIXES
 _SYSTEM_FONT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_CONFIG_KEYS = frozenset({"output", "style", "audio_input"})
+_CONFIG_KEYS = frozenset({"output", "style", "audio_input", "format", "audio"})
 _FILE_MODE = 0o644
 _MAX_STDERR = 400
-_AUDIO_INPUT_ARGS = (
-    "-protocol_whitelist",
-    "file",
-    "-format_whitelist",
-    "mp4,m4a,mov,mp3,aac,wav,ogg,flac,opus,matroska,webm",
-)
 
 
 def _parse_config(
@@ -88,21 +92,63 @@ def _parse_config(
     if output_path.suffix.lower() not in _OUTPUT_SUFFIXES:
         raise CubePermanentError("config.output должен иметь расширение png, jpg, jpeg или mp4")
     style = config.get("style")
-    if not isinstance(style, Mapping):
+    if style is not None and not isinstance(style, Mapping):
         raise CubePermanentError("config.style кубика overlay должен быть словарём")
     audio_input = config.get("audio_input")
     if audio_input is not None and (
         not isinstance(audio_input, str) or not audio_input.strip() or "\x00" in audio_input
     ):
         raise CubePermanentError("config.audio_input должен быть непустой строкой")
+    format_spec = config.get("format")
+    if format_spec is not None and not isinstance(format_spec, Mapping):
+        raise CubePermanentError("config.format должен быть словарём")
+    audio_spec = config.get("audio")
+    if audio_spec is not None and not isinstance(audio_spec, Mapping):
+        raise CubePermanentError("config.audio должен быть словарём")
     return (
         OverlayCubeConfig(
             output=relative,
-            style=style,
+            style=dict(style) if isinstance(style, Mapping) else None,
             audio_input=audio_input.strip() if isinstance(audio_input, str) else None,
+            format=dict(format_spec) if isinstance(format_spec, Mapping) else None,
+            audio=dict(audio_spec) if isinstance(audio_spec, Mapping) else None,
         ),
         output_path,
     )
+
+
+def _legacy_blocks(values: Mapping[str, Any]) -> list[tuple[str, ...]]:
+    """Extract legacy card text blocks from cube template values."""
+    raw = values.get("blocks")
+    if isinstance(raw, str) and raw.strip():
+        return [tuple(raw.splitlines())]
+    if isinstance(raw, (list, tuple)):
+        blocks: list[tuple[str, ...]] = []
+        for entry in raw:
+            if isinstance(entry, str) and entry.strip():
+                blocks.append(tuple(entry.splitlines()))
+            elif isinstance(entry, (list, tuple)):
+                lines = tuple(str(line) for line in entry if str(line).strip())
+                if lines:
+                    blocks.append(lines)
+        return blocks
+    blocks = []
+    if "block1" in values or "block2" in values:
+        for key in ("block1", "block2"):
+            entry = values.get(key)
+            if isinstance(entry, str) and entry.strip():
+                blocks.append(tuple(entry.splitlines()))
+        return blocks
+    for key in ("text", "title", "body", "caption"):
+        entry = values.get(key)
+        if isinstance(entry, str) and entry.strip():
+            blocks.append(tuple(entry.splitlines()))
+    if blocks:
+        return blocks
+    for entry in values.values():
+        if isinstance(entry, str) and entry.strip():
+            blocks.append(tuple(entry.splitlines()))
+    return blocks[:2]
 
 
 def _load_font(source: str | Path, size: float) -> ImageFont.FreeTypeFont:
@@ -183,56 +229,6 @@ def _probe_result(facts: VideoFacts) -> str | None:
     return None
 
 
-def _ffmpeg_command(
-    source: Path,
-    layer: Path,
-    output: Path,
-    audio: Path | None,
-    *,
-    source_audio: bool,
-) -> list[str]:
-    """Build the ffmpeg command for a video overlay with audio policy."""
-    command = [
-        "ffmpeg",
-        "-y",
-        "-v",
-        "error",
-        *MEDIA_INPUT_ARGS,
-        "-i",
-        str(source),
-        "-protocol_whitelist",
-        "file",
-        "-i",
-        str(layer),
-    ]
-    if audio is not None:
-        command += [*_AUDIO_INPUT_ARGS, "-stream_loop", "-1", "-i", str(audio)]
-    command += [
-        "-filter_complex",
-        "[0:v][1:v]overlay=0:0:format=auto,format=yuv420p[v]",
-        "-map",
-        "[v]",
-    ]
-    if audio is not None:
-        command += ["-map", "2:a", "-c:a", "aac", "-b:a", "128k", "-shortest"]
-    elif source_audio:
-        command += ["-map", "0:a?", "-c:a", "aac", "-b:a", "128k"]
-    else:
-        command += ["-an"]
-    command += [
-        "-c:v",
-        "libx264",
-        "-preset",
-        "fast",
-        "-crf",
-        "18",
-        "-movflags",
-        "+faststart",
-        str(output),
-    ]
-    return command
-
-
 def _ffmpeg_failed(result: object) -> str | None:
     """Return a retry reason when an ffmpeg result reports failure."""
     code = getattr(result, "returncode", result)
@@ -280,6 +276,123 @@ def _create_video_temps(output_path: Path) -> tuple[Path, Path]:
         _close_fd(output_fd)
 
 
+def _load_rgba_image(
+    media: Path,
+) -> tuple[Image.Image, tuple[int, int]] | str:
+    """Open a supported image as RGBA or return a failure reason."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", Image.DecompressionBombWarning)
+        with Image.open(media) as source:
+            if source.format not in {"PNG", "JPEG"}:
+                return f"неподдерживаемый формат изображения: {source.format}"
+            source.load()
+            size = source.size
+            base = source.convert("RGBA")
+    return base, size
+
+
+def _render_styled_image(
+    base: Image.Image,
+    size: tuple[int, int],
+    style: OverlayStyle | None,
+    legacy: LegacyCardStyle | None,
+    style_font: str,
+    values: Mapping[str, Any],
+    font_for: Callable[[str, float], ImageFont.FreeTypeFont | ImageFont.ImageFont],
+) -> Image.Image:
+    """Composite the modern style and/or legacy card over an image."""
+    combined = base
+    if style is not None:
+        layer = render_layer(size[0], size[1], style, values, font_for)
+        combined = Image.alpha_composite(base, layer)
+    if legacy is not None:
+        legacy_layer = render_legacy_card(
+            size[0], size[1], legacy, _legacy_blocks(values), font_for, style_font
+        )
+        combined = Image.alpha_composite(combined, legacy_layer)
+    return combined
+
+
+def _fit_image_format(
+    combined: Image.Image,
+    format_spec: _FormatSpec,
+    size: tuple[int, int],
+) -> Image.Image:
+    """Resize or pad an image to the configured output dimensions."""
+    width, height = _image_target_size(format_spec, size)
+    if width is None or height is None:
+        return combined
+    if format_spec.crop == "pad":
+        fitted = ImageOps.contain(combined, (width, height))
+        canvas = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+        canvas.alpha_composite(fitted, ((width - fitted.width) // 2, (height - fitted.height) // 2))
+        return canvas
+    return ImageOps.fit(combined, (width, height))
+
+
+def _write_image(
+    output_path: Path,
+    combined: Image.Image,
+) -> None:
+    """Save an image atomically using the output suffix format."""
+    image_format = "PNG" if output_path.suffix.lower() == ".png" else "JPEG"
+    if image_format == "JPEG":
+        combined = combined.convert("RGB")
+    atomic_replace(
+        output_path,
+        lambda temp: combined.save(temp, format=image_format),
+        mode=_FILE_MODE,
+    )
+
+
+def _allocate_video_temp(output_path: Path) -> Path:
+    """Create an empty temporary output file for the ffmpeg pass."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(
+        dir=output_path.parent,
+        prefix=f".{output_path.stem}.",
+        suffix=output_path.suffix,
+    )
+    _close_fd(fd)
+    return Path(name)
+
+
+def _has_audio_output(
+    audio_spec: _AudioSpec | None,
+    audio: Path | None,
+    source_audio: bool,
+) -> bool:
+    """Return whether the final video will carry an audio stream."""
+    if audio_spec is not None:
+        mode = audio_spec.mode
+    elif audio is not None:
+        mode = "music"
+    elif source_audio:
+        mode = "keep"
+    else:
+        mode = "silent"
+    return mode == "music" or (mode == "keep" and source_audio)
+
+
+def _video_ok_outcome(
+    item: CubeItem,
+    output_path: Path,
+    audio_spec: _AudioSpec | None,
+    audio: Path | None,
+    source_audio: bool,
+) -> CubeOutcome:
+    """Build the successful outcome of a completed video pass."""
+    return _outcome(
+        item,
+        CubeOutcomeStatus.OK,
+        outputs={
+            "media": str(output_path),
+            "kind": "video",
+            "has_audio": _has_audio_output(audio_spec, audio, source_audio),
+        },
+    )
+
+
 _PASSPORT = CubePassport(
     name="overlay",
     work_type=WorkType.LOCAL,
@@ -319,8 +432,16 @@ class OverlayCube:
         """Validate config and style, then process every media item."""
         validate_unique_items(items)
         parsed, output_path = _parse_config(config, context)
+        format_spec = _parse_format(parsed.format)
+        audio_spec = _parse_audio(parsed.audio)
+        if audio_spec is not None and audio_spec.mode == "music" and parsed.audio_input is None:
+            raise CubePermanentError("config.audio.mode=music требует audio_input")
+        if audio_spec is not None and output_path.suffix.lower() in _IMAGE_SUFFIXES:
+            raise CubePermanentError("config.audio допустим только для видео")
+        raw_style = parsed.style if parsed.style else None
         try:
-            style = parse_style(parsed.style)
+            style = parse_style(raw_style) if raw_style is not None else None
+            legacy = parse_legacy_card(raw_style) if raw_style is not None else None
         except StyleError as ex:
             reason = str(ex)
             return CubeResult(
@@ -328,14 +449,36 @@ class OverlayCube:
                     _outcome(item, CubeOutcomeStatus.FAILED, reason=reason) for item in items
                 )
             )
-        outcomes = [self._overlay_item(item, parsed, style, output_path, context) for item in items]
+        style_font = ""
+        if raw_style is not None and isinstance(raw_style.get("font"), str):
+            style_font = str(raw_style["font"])
+        if not style_font and legacy is not None:
+            style_font = "DejaVuSans.ttf"
+        outcomes = [
+            self._overlay_item(
+                item,
+                parsed,
+                style,
+                legacy,
+                style_font,
+                format_spec,
+                audio_spec,
+                output_path,
+                context,
+            )
+            for item in items
+        ]
         return CubeResult(outcomes=tuple(outcomes))
 
     def _overlay_item(
         self,
         item: CubeItem,
         config: OverlayCubeConfig,
-        style: OverlayStyle,
+        style: OverlayStyle | None,
+        legacy: LegacyCardStyle | None,
+        style_font: str,
+        format_spec: _FormatSpec,
+        audio_spec: _AudioSpec | None,
         output_path: Path,
         context: CubeContext,
     ) -> CubeOutcome:
@@ -345,12 +488,33 @@ class OverlayCube:
         except InputPathError as ex:
             return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
         if not media.is_file():
-            return _outcome(item, CubeOutcomeStatus.FAILED, reason="файл медиа не найден")
+            return _outcome(item, CubeOutcomeStatus.RETRY, reason="файл медиа не найден")
         suffix = media.suffix.lower()
         if suffix in _IMAGE_SUFFIXES:
-            return self._overlay_image(item, media, config, style, output_path, context)
+            return self._overlay_image(
+                item,
+                media,
+                config,
+                style,
+                legacy,
+                style_font,
+                format_spec,
+                output_path,
+                context,
+            )
         if suffix in _VIDEO_SUFFIXES:
-            return self._overlay_video(item, media, config, style, output_path, context)
+            return self._overlay_video(
+                item,
+                media,
+                config,
+                style,
+                legacy,
+                style_font,
+                format_spec,
+                audio_spec,
+                output_path,
+                context,
+            )
         return _outcome(item, CubeOutcomeStatus.FAILED, reason="неподдерживаемый тип медиа")
 
     def _values(self, item: CubeItem, context: CubeContext) -> dict[str, Any] | None:
@@ -419,67 +583,77 @@ class OverlayCube:
         item: CubeItem,
         media: Path,
         config: OverlayCubeConfig,
-        style: OverlayStyle,
+        style: OverlayStyle | None,
+        legacy: LegacyCardStyle | None,
+        style_font: str,
+        format_spec: _FormatSpec,
         output_path: Path,
         context: CubeContext,
     ) -> CubeOutcome:
-        """Overlay a PIL layer on an image and save by output extension."""
+        """Overlay an optional PIL layer on an image and save by output extension."""
         if output_path.suffix.lower() not in _IMAGE_SUFFIXES:
             return _outcome(
                 item,
                 CubeOutcomeStatus.FAILED,
                 reason="для изображения output должен быть PNG или JPEG",
             )
-        try:
-            _, has_audio = self._audio_path(item, config, context)
-        except InputPathError as ex:
-            return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
-        if has_audio:
+        if config.audio is not None:
             return _outcome(
                 item,
                 CubeOutcomeStatus.FAILED,
-                reason="внешняя аудиодорожка допустима только для видео",
+                reason="config.audio допустим только для видео",
             )
-        values = self._values(item, context)
-        if values is None:
-            return _outcome(
-                item, CubeOutcomeStatus.FAILED, reason="texts и values должны быть словарями"
-            )
-        return self._render_image(item, media, output_path, style, values, context)
+        if config.audio_input is not None:
+            raw = item.inputs.get(config.audio_input)
+            if raw not in (None, ""):
+                try:
+                    path = resolve_input_path(raw, context, label="аудио")
+                except InputPathError as ex:
+                    return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
+                if not path.is_file():
+                    return _outcome(item, CubeOutcomeStatus.RETRY, reason="аудиодорожка не найдена")
+                return _outcome(
+                    item,
+                    CubeOutcomeStatus.FAILED,
+                    reason="внешняя аудиодорожка допустима только для видео",
+                )
+        values: Mapping[str, Any] = {}
+        if style is not None or legacy is not None:
+            raw_values = self._values(item, context)
+            if raw_values is None:
+                return _outcome(
+                    item, CubeOutcomeStatus.FAILED, reason="texts и values должны быть словарями"
+                )
+            values = raw_values
+        return self._render_image(
+            item, media, output_path, style, legacy, style_font, values, format_spec, context
+        )
 
     def _render_image(
         self,
         item: CubeItem,
         media: Path,
         output_path: Path,
-        style: OverlayStyle,
+        style: OverlayStyle | None,
+        legacy: LegacyCardStyle | None,
+        style_font: str,
         values: Mapping[str, Any],
+        format_spec: _FormatSpec,
         context: CubeContext,
     ) -> CubeOutcome:
-        """Draw the style layer over a decoded image and replace the output."""
+        """Draw the optional style layer over a decoded image and replace the output."""
         try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", Image.DecompressionBombWarning)
-                with Image.open(media) as source:
-                    if source.format not in {"PNG", "JPEG"}:
-                        return _outcome(
-                            item,
-                            CubeOutcomeStatus.FAILED,
-                            reason=f"неподдерживаемый формат изображения: {source.format}",
-                        )
-                    source.load()
-                    size = source.size
-                    base = source.convert("RGBA")
-            layer = render_layer(size[0], size[1], style, values, self._font_for(context))
-            combined = Image.alpha_composite(base, layer)
-            image_format = "PNG" if output_path.suffix.lower() == ".png" else "JPEG"
-            if image_format == "JPEG":
-                combined = combined.convert("RGB")
-            atomic_replace(
-                output_path,
-                lambda temp: combined.save(temp, format=image_format),
-                mode=_FILE_MODE,
-            )
+            loaded = _load_rgba_image(media)
+            if isinstance(loaded, str):
+                return _outcome(item, CubeOutcomeStatus.FAILED, reason=loaded)
+            base, size = loaded
+            combined = base
+            if style is not None or legacy is not None:
+                combined = _render_styled_image(
+                    base, size, style, legacy, style_font, values, self._font_for(context)
+                )
+            combined = _fit_image_format(combined, format_spec, size)
+            _write_image(output_path, combined)
         except (Image.DecompressionBombError, Image.DecompressionBombWarning):
             return _outcome(item, CubeOutcomeStatus.FAILED, reason="слишком большое изображение")
         except StyleError as ex:
@@ -499,26 +673,35 @@ class OverlayCube:
         item: CubeItem,
         media: Path,
         config: OverlayCubeConfig,
-        style: OverlayStyle,
+        style: OverlayStyle | None,
+        legacy: LegacyCardStyle | None,
+        style_font: str,
+        format_spec: _FormatSpec,
+        audio_spec: _AudioSpec | None,
         output_path: Path,
         context: CubeContext,
     ) -> CubeOutcome:
-        """Probe a video, render a layer and composite it through ffmpeg."""
+        """Probe a video, render an optional layer and composite through ffmpeg."""
         if output_path.suffix.lower() not in _OUTPUT_VIDEO_SUFFIXES:
             return _outcome(
                 item,
                 CubeOutcomeStatus.FAILED,
                 reason="для видео output должен быть файлом .mp4",
             )
-        values = self._values(item, context)
-        if values is None:
-            return _outcome(
-                item, CubeOutcomeStatus.FAILED, reason="texts и values должны быть словарями"
-            )
+        values: Mapping[str, Any] = {}
+        if style is not None or legacy is not None:
+            raw_values = self._values(item, context)
+            if raw_values is None:
+                return _outcome(
+                    item, CubeOutcomeStatus.FAILED, reason="texts и values должны быть словарями"
+                )
+            values = raw_values
         try:
-            audio, has_external = self._audio_path(item, config, context)
+            audio = self._resolve_video_audio(item, config, audio_spec, context)
         except InputPathError as ex:
             return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
+        except FileNotFoundError as ex:
+            return _outcome(item, CubeOutcomeStatus.RETRY, reason=str(ex))
         facts, failure = self._probe_item(item, media)
         if failure is not None or facts is None:
             return failure or _outcome(
@@ -533,13 +716,42 @@ class OverlayCube:
                 media,
                 output_path,
                 style,
+                legacy,
+                style_font,
                 values,
                 context,
                 facts,
-                audio if has_external else None,
+                audio,
+                format_spec,
+                audio_spec,
             )
         except StyleError as ex:
             return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
+
+    def _resolve_video_audio(
+        self,
+        item: CubeItem,
+        config: OverlayCubeConfig,
+        audio_spec: _AudioSpec | None,
+        context: CubeContext,
+    ) -> Path | None:
+        """Resolve the external audio path for the requested audio mode."""
+        need_music = audio_spec is not None and audio_spec.mode == "music"
+        if audio_spec is not None and audio_spec.mode in {"keep", "silent"}:
+            return None
+        if config.audio_input is None:
+            if need_music:
+                raise InputPathError("config.audio.mode=music требует audio_input")
+            return None
+        raw = item.inputs.get(config.audio_input)
+        if raw is None or raw == "":
+            if need_music:
+                raise InputPathError("config.audio.mode=music требует путь аудио в inputs")
+            return None
+        path = resolve_input_path(raw, context, label="аудио")
+        if not path.is_file():
+            raise FileNotFoundError(f"аудиодорожка не найдена: {raw}")
+        return path
 
     def _probe_item(
         self,
@@ -556,7 +768,7 @@ class OverlayCube:
                 reason=str(ex) or "ffprobe недоступен",
             )
         except MediaReadError as ex:
-            return None, _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
+            return None, _outcome(item, CubeOutcomeStatus.RETRY, reason=str(ex))
         except PermissionError as ex:
             return None, _outcome(
                 item, CubeOutcomeStatus.FAILED, reason=f"нет доступа к видео: {ex}"
@@ -574,44 +786,114 @@ class OverlayCube:
                 item, CubeOutcomeStatus.FAILED, reason=f"некорректные данные ffprobe: {ex}"
             )
 
+    def _render_video_layer(
+        self,
+        context: CubeContext,
+        style: OverlayStyle | None,
+        legacy: LegacyCardStyle | None,
+        style_font: str,
+        values: Mapping[str, Any],
+        facts: VideoFacts,
+    ) -> Image.Image | None:
+        """Render the optional combined style/legacy video overlay layer."""
+        if style is None and legacy is None:
+            return None
+        font_for = self._font_for(context)
+        layer = (
+            render_layer(facts.width, facts.height, style, values, font_for)
+            if style is not None
+            else Image.new("RGBA", (facts.width, facts.height), (0, 0, 0, 0))
+        )
+        if legacy is not None:
+            legacy_layer = render_legacy_card(
+                facts.width,
+                facts.height,
+                legacy,
+                _legacy_blocks(values),
+                font_for,
+                style_font,
+            )
+            layer = Image.alpha_composite(layer, legacy_layer)
+        return layer
+
+    def _run_video_pass(
+        self,
+        item: CubeItem,
+        media: Path,
+        temp_output: Path,
+        layer_path: Path | None,
+        audio: Path | None,
+        facts: VideoFacts,
+        format_spec: _FormatSpec,
+        audio_spec: _AudioSpec | None,
+        output_path: Path,
+    ) -> CubeOutcome | None:
+        """Run the single ffmpeg pass and atomically replace the final video."""
+        command = _ffmpeg_command(
+            media,
+            layer_path,
+            temp_output,
+            audio,
+            source_audio=facts.has_audio,
+            format_spec=format_spec,
+            audio_spec=audio_spec,
+            facts=facts,
+        )
+        failure = self._run_ffmpeg(item, command)
+        if failure is not None:
+            return failure
+        if not temp_output.is_file() or temp_output.stat().st_size == 0:
+            return _outcome(
+                item,
+                CubeOutcomeStatus.RETRY,
+                reason="ffmpeg не создал выходной файл",
+            )
+        temp_output.chmod(_FILE_MODE)
+        os.replace(temp_output, output_path)  # noqa: PTH105 - контракт: os.replace
+        return None
+
     def _composite_video(
         self,
         item: CubeItem,
         media: Path,
         output_path: Path,
-        style: OverlayStyle,
+        style: OverlayStyle | None,
+        legacy: LegacyCardStyle | None,
+        style_font: str,
         values: Mapping[str, Any],
         context: CubeContext,
         facts: VideoFacts,
         audio: Path | None,
+        format_spec: _FormatSpec,
+        audio_spec: _AudioSpec | None,
     ) -> CubeOutcome:
-        """Render the layer, run ffmpeg and atomically replace the output."""
+        """Render an optional layer, run ffmpeg once and atomically replace output."""
         layer_path: Path | None = None
         temp_output: Path | None = None
         moved = False
         try:
-            layer_path, temp_output = _create_video_temps(output_path)
-            layer = render_layer(facts.width, facts.height, style, values, self._font_for(context))
-            layer.save(layer_path, format="PNG")
-            command = _ffmpeg_command(
+            layer = self._render_video_layer(context, style, legacy, style_font, values, facts)
+            if layer is not None:
+                layer_path, temp_output = _create_video_temps(output_path)
+                layer.save(layer_path, format="PNG")
+            else:
+                temp_output = _allocate_video_temp(output_path)
+            failure = self._run_video_pass(
+                item,
                 media,
-                layer_path,
                 temp_output,
+                layer_path,
                 audio,
-                source_audio=facts.has_audio,
+                facts,
+                format_spec,
+                audio_spec,
+                output_path,
             )
-            failure = self._run_ffmpeg(item, command)
             if failure is not None:
                 return failure
-            if not temp_output.is_file() or temp_output.stat().st_size == 0:
-                return _outcome(
-                    item,
-                    CubeOutcomeStatus.RETRY,
-                    reason="ffmpeg не создал выходной файл",
-                )
-            temp_output.chmod(_FILE_MODE)
-            os.replace(temp_output, output_path)  # noqa: PTH105 - контракт: os.replace
             moved = True
+        except CubePermanentError as ex:
+            return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
         except OSError as ex:
             return _outcome(
                 item,
@@ -625,15 +907,7 @@ class OverlayCube:
             if temp_output is not None and not moved:
                 with contextlib.suppress(OSError):
                     temp_output.unlink(missing_ok=True)
-        return _outcome(
-            item,
-            CubeOutcomeStatus.OK,
-            outputs={
-                "media": str(output_path),
-                "kind": "video",
-                "has_audio": True if audio is not None else facts.has_audio,
-            },
-        )
+        return _video_ok_outcome(item, output_path, audio_spec, audio, facts.has_audio)
 
     def _run_ffmpeg(
         self,

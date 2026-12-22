@@ -15,6 +15,12 @@ from content_factory.schemas.cubes.overlay import (
     OverlayDecoration,
     OverlayStyle,
 )
+from content_factory.services.cubes._overlay_card import (
+    LEGACY_CARD_KEYS,
+    _is_legacy_style,
+    parse_legacy_card,
+    render_legacy_card,
+)
 
 _STYLE_KEYS = frozenset(
     {
@@ -159,10 +165,13 @@ def parse_style(raw: object) -> OverlayStyle:
     """Parse data-driven overlay style into validated DTOs."""
     if not isinstance(raw, Mapping):
         raise StyleError("style должен быть словарём")
-    _reject_keys(raw, _STYLE_KEYS, "style")
+    _reject_keys(raw, _STYLE_KEYS | LEGACY_CARD_KEYS, "style")
+    legacy = _is_legacy_style(raw)
     font = raw.get("font")
-    if not isinstance(font, str) or not font.strip():
+    if (not isinstance(font, str) or not font.strip()) and not legacy:
         raise StyleError("style.font должен быть непустой строкой")
+    if not isinstance(font, str) or not font.strip():
+        font = ""
     palette = _palette(raw.get("colors"))
     line_height = _number(
         raw.get("line_height", DEFAULT_LINE_HEIGHT), "style.line_height", positive=True
@@ -171,7 +180,9 @@ def parse_style(raw: object) -> OverlayStyle:
     style_size = None if size_raw is None else _number(size_raw, "style.font_size", positive=True)
     style_color = raw.get("color", raw.get("text_color"))
     raw_blocks = raw.get("blocks")
-    if not isinstance(raw_blocks, list) or not raw_blocks:
+    if raw_blocks is None and legacy:
+        raw_blocks = []
+    if not isinstance(raw_blocks, list) or (not raw_blocks and not legacy):
         raise StyleError("style.blocks должен быть непустым списком")
     blocks = tuple(
         _parse_block(entry, index, font, palette, style_size, style_color, line_height)
@@ -597,9 +608,12 @@ def _draw_lines(
 
 __all__ = [
     "DEFAULT_LINE_HEIGHT",
+    "LEGACY_CARD_KEYS",
     "StyleError",
+    "parse_legacy_card",
     "parse_style",
     "render_layer",
+    "render_legacy_card",
     "render_template_text",
     "resolve_color",
 ]
