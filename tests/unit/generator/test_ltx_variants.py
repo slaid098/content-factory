@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -12,78 +13,124 @@ import pytest
 import yaml
 from tests.unit.generator.helpers import make_profile
 
+from content_factory.constants import DB_DIR, DB_FILENAME
+from content_factory.db import production_items as queue
+from content_factory.db import raw_pool as raw_pool_db
+from content_factory.db.connection import connect
 from content_factory.exceptions.cubes import CubePermanentError
 from content_factory.exceptions.generator import ProfileError
-from content_factory.schemas.cubes.contract import CubeContext, CubeItem
+from content_factory.schemas.config.runtime import GeneratorConfig
+from content_factory.schemas.cubes.contract import CubeContext, CubeItem, WorkType
 from content_factory.services.cubes import (
     check,
+    claim,
     comfy_config,
     download,
     llm,
     overlay,
     patch,
     publish,
+    raw_pool,
     server,
     sidecar,
 )
+from content_factory.services.cubes.claim import ClaimCube
+from content_factory.services.cubes.raw_pool import StashCube
 from content_factory.services.cubes.recipe import plan_variants, read_variants
+from content_factory.services.cubes.runner import EnqueueItem, enqueue_items
+from content_factory.services.cubes.state import ItemStatePort
 from content_factory.services.generator.profiles import load_profile
 from content_factory.services.generator.workflow_roles import validate_roles
+from content_factory.services.profiles import get_profile
+from content_factory.services.profiles.registry import index_profile
+from content_factory.services.steps.catalog import profile_variants
+from content_factory.services.steps.recipe_tick import run_recipe_tick
+from content_factory.services.suppliers import get_supplier
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "ltx"
+SUPPLIER_ID = "ltx"
+SUPPLIER_DIR = FIXTURE / "suppliers" / SUPPLIER_ID
 SECRET_RE = re.compile(r"(token|secret|api[_-]?key|password|bearer)", re.IGNORECASE)
-SILENT_CUBES = ["server", "patch", "comfy", "download", "check", "llm", "sidecar", "publish"]
-VOICE_CUBES = [
-    "server",
-    "patch",
-    "comfy",
-    "download",
-    "overlay",
-    "check",
-    "llm",
-    "sidecar",
-    "publish",
-]
+SUPPLIER_CUBES = ["server", "patch", "comfy", "download", "stash"]
+SILENT_CUBES = ["claim", "check", "llm", "sidecar", "publish"]
+VOICE_CUBES = ["claim", "overlay", "check", "llm", "sidecar", "publish"]
+GENERATION_CUBES = frozenset({"server", "patch", "comfy", "download", "stash"})
+_CONFIG = GeneratorConfig(target=20, refill_at=2)
+_NOW = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
 
 
 def _data() -> dict[str, Any]:
     return yaml.safe_load((FIXTURE / "profile.yaml").read_text(encoding="utf-8"))
 
 
+def _install_supplier(data_dir: Path) -> Path:
+    target = data_dir / "suppliers" / SUPPLIER_ID
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(SUPPLIER_DIR, target)
+    return target
+
+
 def _copy_profile(tmp_path: Path) -> tuple[Path, Path]:
     root = tmp_path / "profiles"
     target = root / "dating" / "ltx"
     target.parent.mkdir(parents=True)
-    shutil.copytree(FIXTURE, target)
+    target.mkdir()
+    for path in FIXTURE.iterdir():
+        if path.name == "suppliers":
+            continue
+        if path.is_dir():
+            shutil.copytree(path, target / path.name)
+        else:
+            shutil.copy2(path, target / path.name)
+    _install_supplier(tmp_path)
     return root, target
 
 
-def test_ltx_variants_resolve_templates_by_file_marker() -> None:
+def test_ltx_variants_resolve_templates_by_file_marker(tmp_path: Path) -> None:
     variants = {variant.id: variant for variant in read_variants(_data(), FIXTURE)}
     assert set(variants) == {"silent", "voice"}
 
     silent = {step.id: step for step in variants["silent"].steps}
+    assert variants["silent"].steps[0].id == "claim"
+    assert silent["claim"].config == {"supplier": SUPPLIER_ID, "variant": "silent"}
     assert [step.cube for step in variants["silent"].steps] == SILENT_CUBES
-    silent_template = silent["patch"].inputs["document"]
-    assert isinstance(silent_template, dict)
-    assert validate_roles(silent_template["roles"])["sampler"]
-    assert silent["comfy"].config["stages"][0]["graph_input"] == "graph"
+    assert not GENERATION_CUBES & {step.cube for step in variants["silent"].steps}
+    assert silent["check"].config["video"]["audio"] == "forbidden"
 
     voice = {step.id: step for step in variants["voice"].steps}
+    assert variants["voice"].steps[0].id == "claim"
+    assert voice["claim"].config == {"supplier": SUPPLIER_ID, "variant": "voice"}
     assert [step.cube for step in variants["voice"].steps] == VOICE_CUBES
+    assert not GENERATION_CUBES & {step.cube for step in variants["voice"].steps}
     assert voice["mix"].config["audio_input"] == "audio"
     assert (
         Path(str(voice["mix"].inputs["audio"])).resolve()
         == (FIXTURE / "audio" / "track.mp3").resolve()
     )
     assert voice["check"].config["video"]["audio"] == "required"
-    assert silent["check"].config["video"]["audio"] == "forbidden"
 
-
-def test_ltx_variants_patch_parameters_by_roles_and_unpack_graph() -> None:
-    variants = {variant.id: variant for variant in read_variants(_data(), FIXTURE)}
+    _install_supplier(tmp_path)
+    supplier = get_supplier(tmp_path, SUPPLIER_ID)
+    assert supplier.target >= 1
+    assert 0 <= supplier.refill_at < supplier.target
+    assert set(supplier.variants) == {"silent", "voice"}
     for variant_id in ("silent", "voice"):
-        steps = {step.id: step for step in variants[variant_id].steps}
+        variant = supplier.variants[variant_id]
+        steps = {step.id: step for step in variant.steps}
+        assert [step.cube for step in variant.steps] == SUPPLIER_CUBES
+        template = steps["patch"].inputs["document"]
+        assert isinstance(template, dict)
+        assert validate_roles(template["roles"])["sampler"]
+        assert steps["comfy"].config["stages"][0]["graph_input"] == "graph"
+        assert steps["stash"].config == {"supplier_id": SUPPLIER_ID, "type": "video"}
+
+
+def test_ltx_variants_patch_parameters_by_roles_and_unpack_graph(tmp_path: Path) -> None:
+    variants = {variant.id: variant for variant in read_variants(_data(), FIXTURE)}
+    _install_supplier(tmp_path)
+    supplier = get_supplier(tmp_path, SUPPLIER_ID)
+    for variant_id in ("silent", "voice"):
+        steps = {step.id: step for step in supplier.variants[variant_id].steps}
         template = steps["patch"].inputs["document"]
         roles = validate_roles(template["roles"])
         config = steps["patch"].config
@@ -106,11 +153,13 @@ def test_ltx_variants_patch_parameters_by_roles_and_unpack_graph() -> None:
         assert graph[roles["output"]]["inputs"]["save_metadata"] is False
         parsed = comfy_config._parse_graph(graph, 1)
         assert set(parsed) == set(graph)
-        _parse_cubes_for_steps(variants[variant_id].steps)
+        _parse_cubes_for_steps(supplier.variants[variant_id].steps, base=supplier.directory)
+    for variant in variants.values():
+        _parse_cubes_for_steps(variant.steps)
 
 
-def _parse_cubes_for_steps(steps: Any) -> None:
-    ctx = CubeContext(data_dir=FIXTURE, work_dir=FIXTURE)
+def _parse_cubes_for_steps(steps: Any, *, base: Path = FIXTURE) -> None:
+    ctx = CubeContext(data_dir=base, work_dir=base)
     for step in steps:
         config = step.config
         if step.cube == "server":
@@ -121,6 +170,10 @@ def _parse_cubes_for_steps(steps: Any) -> None:
             comfy_config._parse_stages(config)
         elif step.cube == "download":
             download._parse_targets(config, ctx)
+        elif step.cube == "stash":
+            raw_pool._parse_stash_config(config)
+        elif step.cube == "claim":
+            claim._parse_claim_config(config)
         elif step.cube == "check":
             check._parse_config(config)
         elif step.cube == "llm":
@@ -135,7 +188,9 @@ def _parse_cubes_for_steps(steps: Any) -> None:
             pytest.fail(f"неизвестный кубик {step.cube}")
 
 
-def test_ltx_variants_dry_run_plan_reports_steps_cubes_and_work_type() -> None:
+def test_ltx_variants_dry_run_plan_reports_steps_cubes_and_work_type(
+    tmp_path: Path,
+) -> None:
     variants = read_variants(_data(), FIXTURE)
     plans = plan_variants(variants)
     assert {plan.variant_id for plan in plans} == {"silent", "voice"}
@@ -147,10 +202,21 @@ def test_ltx_variants_dry_run_plan_reports_steps_cubes_and_work_type() -> None:
     _parse_cubes_for_steps(variants[0].steps)
     _parse_cubes_for_steps(variants[1].steps)
 
+    _install_supplier(tmp_path)
+    supplier = get_supplier(tmp_path, SUPPLIER_ID)
+    supplier_plans = plan_variants(tuple(supplier.variants.values()))
+    assert {plan.variant_id for plan in supplier_plans} == {"silent", "voice"}
+    for plan in supplier_plans:
+        assert plan.type.value == "video"
+        assert [step.cube for step in plan.steps] == SUPPLIER_CUBES
+        assert all(step.work_type for step in plan.steps)
+    for variant in supplier.variants.values():
+        _parse_cubes_for_steps(variant.steps, base=supplier.directory)
+
 
 @pytest.mark.parametrize("name", ["ltx_silent.json", "ltx_voice.json"])
 def test_ltx_fixture_templates_have_roles_and_no_secrets(name: str) -> None:
-    raw = (FIXTURE / name).read_text(encoding="utf-8")
+    raw = (SUPPLIER_DIR / name).read_text(encoding="utf-8")
     assert SECRET_RE.search(raw) is None
     template = json.loads(raw)
     roles = validate_roles(template["roles"])
@@ -165,11 +231,11 @@ def _without_variant(data: dict[str, Any], keep: str) -> dict[str, Any]:
 
 
 def test_silent_variant_needs_no_audio_track(tmp_path: Path) -> None:
+    root, target = _copy_profile(tmp_path)
+    del root
+    (target / "audio" / "track.mp3").unlink()
     data = _without_variant(_data(), "silent")
-    copy = tmp_path / "ltx"
-    shutil.copytree(FIXTURE, copy)
-    (copy / "audio" / "track.mp3").unlink()
-    variants = read_variants(data, copy)
+    variants = read_variants(data, target)
     assert [variant.id for variant in variants] == ["silent"]
     assert plan_variants(variants)[0].steps
 
@@ -191,17 +257,17 @@ def test_voice_variant_with_track_loads_and_plans(tmp_path: Path) -> None:
 
 
 def test_voice_variant_audio_dir_fallback(tmp_path: Path) -> None:
+    root, target = _copy_profile(tmp_path)
+    del root
     data = _data()
     voice = data["recipe"]["variants"]["voice"]
     steps = [step for step in voice["steps"] if step["cube"] not in {"overlay"}]
     data["recipe"]["variants"]["voice"] = {"type": "video", "steps": steps}
-    copy = tmp_path / "ltx"
-    shutil.copytree(FIXTURE, copy)
-    assert [variant.id for variant in read_variants(data, copy)] == ["silent", "voice"]
-    (copy / "audio" / "track.mp3").unlink()
+    assert [variant.id for variant in read_variants(data, target)] == ["silent", "voice"]
+    (target / "audio" / "track.mp3").unlink()
     data = _without_variant(data, "voice")
     with pytest.raises(ProfileError, match="аудиодорожк"):
-        read_variants(data, copy)
+        read_variants(data, target)
 
 
 def test_legacy_audio_flag_semantics(tmp_path: Path) -> None:
@@ -252,6 +318,7 @@ def test_voice_audio_input_is_canonicalized_and_runs_overlay_in_other_work_dir(
     mix = voice["mix"]
     expected_audio = (target / "audio" / "track.mp3").resolve()
     assert mix.inputs["audio"] == str(expected_audio)
+    assert mix.inputs["media"] == {"$step": "claim", "output": "media"}
 
     work = tmp_path / "other-work"
     work.mkdir()
@@ -269,7 +336,10 @@ def test_voice_audio_input_is_canonicalized_and_runs_overlay_in_other_work_dir(
         ffmpeg=ffmpeg,
         font_loader=lambda source, size: ImageFont.load_default(size=max(1, int(size))),
     )
-    item = CubeItem(key="a", inputs=mix.inputs)
+    item = CubeItem(
+        key="a",
+        inputs={**mix.inputs, "media": str(work / "dating_ltx_voice.mp4")},
+    )
     outcome = cube.run([item], mix.config, context=ctx).outcomes[0]
     assert outcome.status.value == "ok", outcome.reason
     assert any(str(expected_audio) in command for command in ffmpeg.commands)
@@ -328,12 +398,290 @@ def test_voice_external_step_audio_does_not_require_audio_dir(tmp_path: Path) ->
     voice = data["recipe"]["variants"]["voice"]
     for step in voice["steps"]:
         if step["cube"] == "overlay":
-            step["inputs"]["audio"] = {"$step": "server", "output": "server"}
-    copy = tmp_path / "ltx"
-    shutil.copytree(FIXTURE, copy)
-    (copy / "audio" / "track.mp3").unlink()
-    (copy / "audio").rmdir()
-    variants = {variant.id: variant for variant in read_variants(data, copy)}
+            step["inputs"]["audio"] = {"$step": "claim", "output": "media"}
+    root, target = _copy_profile(tmp_path)
+    del root
+    (target / "audio" / "track.mp3").unlink()
+    (target / "audio").rmdir()
+    variants = {variant.id: variant for variant in read_variants(data, target)}
     mix = {step.id: step for step in variants["voice"].steps}["mix"]
     assert isinstance(mix.inputs["audio"], dict)
     assert plan_variants(tuple(variants.values()))
+
+
+class _FakeStatePort:
+    def __init__(self, connection: Any) -> None:
+        self.connection = connection
+        self.now = _NOW
+        self.checkpoints: list[tuple[str, dict[str, Any]]] = []
+
+    def checkpoint(self, item_key: str, state: dict[str, Any], **_: Any) -> bool:
+        self.checkpoints.append((item_key, dict(state)))
+        return True
+
+
+def _connection(data_dir: Path) -> Any:
+    return connect(data_dir / DB_DIR / DB_FILENAME)
+
+
+def _stash(
+    connection: Any,
+    data_dir: Path,
+    *,
+    variant_id: str,
+    item_key: str,
+    name: str,
+    content: bytes,
+) -> Any:
+    work = data_dir / "incoming" / variant_id
+    work.mkdir(parents=True, exist_ok=True)
+    source = work / name
+    source.write_bytes(content)
+    context = CubeContext(
+        data_dir=data_dir,
+        work_dir=work,
+        state=ItemStatePort(_connection=connection, _now=_NOW),
+        variant_id=variant_id,
+        owner_id=f"supplier/{SUPPLIER_ID}",
+        content_type="video",
+    )
+    outcome = (
+        StashCube()
+        .run(
+            [CubeItem(key=item_key, inputs={"media": str(source)})],
+            {"supplier_id": SUPPLIER_ID, "type": "video"},
+            context=context,
+        )
+        .outcomes[0]
+    )
+    assert outcome.status.value == "ok", outcome.reason
+    return outcome
+
+
+def _claim_tick(connection: Any, data_dir: Path, profile_id: str) -> Any:
+    return run_recipe_tick(
+        connection,
+        data_dir=data_dir,
+        work_type=WorkType.LOCAL,
+        config=_CONFIG,
+        scheduled=False,
+        profile=profile_id,
+        step="claim",
+        now=_NOW,
+    )
+
+
+def _failed_rows(connection: Any) -> int:
+    row = connection.execute(
+        "SELECT COUNT(*) FROM production_items WHERE status = 'failed'"
+    ).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def test_ltx_claim_matches_supplier_variants_retries_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    _copy_profile(tmp_path)
+    index_profile(tmp_path, "dating/ltx")
+    profile = get_profile(tmp_path, "dating/ltx")
+    variants = profile_variants(profile)
+    assert [variant.id for variant in variants] == ["silent", "voice"]
+    connection = _connection(tmp_path)
+    try:
+        enqueue_items(
+            connection,
+            profile.id,
+            variants,
+            [EnqueueItem(item_key="item-1", inputs={}, state={})],
+            _NOW,
+        )
+        voice = _stash(
+            connection,
+            tmp_path,
+            variant_id="voice",
+            item_key="raw-voice",
+            name="voice.mp4",
+            content=b"voice-only",
+        )
+        voice_again = _stash(
+            connection,
+            tmp_path,
+            variant_id="voice",
+            item_key="raw-voice",
+            name="voice.mp4",
+            content=b"voice-only",
+        )
+        assert voice_again.outputs == voice.outputs
+        assert raw_pool_db.count_raw_items(connection, supplier_id=SUPPLIER_ID) == 1
+
+        _claim_tick(connection, tmp_path, profile.id)
+        silent_row = queue.get_item(
+            connection,
+            profile_id=profile.id,
+            variant_id="silent",
+            item_key="item-1",
+            step_id="claim",
+        )
+        voice_row = queue.get_item(
+            connection,
+            profile_id=profile.id,
+            variant_id="voice",
+            item_key="item-1",
+            step_id="claim",
+        )
+        assert silent_row is not None
+        assert voice_row is not None
+        assert silent_row.status == queue.STATUS_QUEUED
+        assert silent_row.reason == "no raw items for supplier ltx"
+        assert voice_row.status == queue.STATUS_DONE
+        assert voice_row.outputs["raw_id"] == voice.outputs["raw_id"]
+        assert voice_row.outputs["supplier_id"] == SUPPLIER_ID
+        assert voice_row.outputs["variant_id"] == "voice"
+        assert voice_row.outputs["type"] == "video"
+        assert voice_row.state["claim"] == {
+            "raw_id": voice.outputs["raw_id"],
+            "supplier_id": SUPPLIER_ID,
+            "claim_index": 1,
+        }
+        assert raw_pool_db.count_claims(connection, voice.outputs["raw_id"]) == 1
+        assert raw_pool_db.list_raw_items(connection, supplier_variant_id="silent") == []
+        voice_mix = queue.get_item(
+            connection,
+            profile_id=profile.id,
+            variant_id="voice",
+            item_key="item-1",
+            step_id="mix",
+        )
+        assert voice_mix is not None and voice_mix.status == queue.STATUS_QUEUED
+        assert (
+            queue.get_item(
+                connection,
+                profile_id=profile.id,
+                variant_id="silent",
+                item_key="item-1",
+                step_id="check",
+            )
+            is None
+        )
+        assert _failed_rows(connection) == 0
+
+        silent = _stash(
+            connection,
+            tmp_path,
+            variant_id="silent",
+            item_key="raw-silent",
+            name="silent.mp4",
+            content=b"silent-first",
+        )
+        silent_again = _stash(
+            connection,
+            tmp_path,
+            variant_id="silent",
+            item_key="raw-silent",
+            name="silent.mp4",
+            content=b"silent-first",
+        )
+        assert silent_again.outputs == silent.outputs
+        assert raw_pool_db.count_raw_items(connection, supplier_id=SUPPLIER_ID) == 2
+        assert len(raw_pool_db.list_raw_items(connection, supplier_variant_id="silent")) == 1
+
+        _claim_tick(connection, tmp_path, profile.id)
+        silent_row = queue.get_item(
+            connection,
+            profile_id=profile.id,
+            variant_id="silent",
+            item_key="item-1",
+            step_id="claim",
+        )
+        assert silent_row is not None
+        assert silent_row.status == queue.STATUS_DONE
+        assert silent_row.outputs["raw_id"] == silent.outputs["raw_id"]
+        assert silent_row.outputs["supplier_id"] == SUPPLIER_ID
+        assert silent_row.outputs["variant_id"] == "silent"
+        assert silent_row.outputs["type"] == "video"
+        assert silent_row.outputs["claim_index"] == 1
+        assert silent_row.state["claim"] == {
+            "raw_id": silent.outputs["raw_id"],
+            "supplier_id": SUPPLIER_ID,
+            "claim_index": 1,
+        }
+        silent_check = queue.get_item(
+            connection,
+            profile_id=profile.id,
+            variant_id="silent",
+            item_key="item-1",
+            step_id="check",
+        )
+        assert silent_check is not None and silent_check.status == queue.STATUS_QUEUED
+        assert _failed_rows(connection) == 0
+
+        silent_config = {step.id: step for step in variants[0].steps}["claim"].config
+        port = _FakeStatePort(connection)
+        context = CubeContext(
+            data_dir=tmp_path,
+            work_dir=tmp_path,
+            state=port,
+            owner_id=profile.id,
+            variant_id="silent",
+            content_type="video",
+        )
+        repeated = (
+            ClaimCube()
+            .run(
+                [CubeItem(key="item-1", state=silent_row.state)],
+                silent_config,
+                context=context,
+            )
+            .outcomes[0]
+        )
+        assert repeated.status.value == "ok", repeated.reason
+        assert repeated.outputs["raw_id"] == silent.outputs["raw_id"]
+        assert repeated.outputs["claim_index"] == 1
+        assert raw_pool_db.count_claims(connection, silent.outputs["raw_id"]) == 1
+
+        second_silent = _stash(
+            connection,
+            tmp_path,
+            variant_id="silent",
+            item_key="raw-silent-2",
+            name="silent2.mp4",
+            content=b"silent-second",
+        )
+        enqueue_items(
+            connection,
+            profile.id,
+            variants,
+            [EnqueueItem(item_key="item-2", inputs={}, state={})],
+            _NOW,
+            selected_variants=["silent"],
+        )
+        _claim_tick(connection, tmp_path, profile.id)
+        new_row = queue.get_item(
+            connection,
+            profile_id=profile.id,
+            variant_id="silent",
+            item_key="item-2",
+            step_id="claim",
+        )
+        assert new_row is not None
+        assert new_row.status == queue.STATUS_DONE
+        assert new_row.outputs["raw_id"] == second_silent.outputs["raw_id"]
+        assert new_row.outputs["claim_index"] == 1
+        old_row = queue.get_item(
+            connection,
+            profile_id=profile.id,
+            variant_id="silent",
+            item_key="item-1",
+            step_id="claim",
+        )
+        assert old_row is not None
+        assert old_row.outputs["raw_id"] == silent.outputs["raw_id"]
+        assert old_row.outputs["claim_index"] == 1
+        assert len(raw_pool_db.list_raw_items(connection, supplier_variant_id="silent")) == 2
+        assert not (tmp_path / "content").exists()
+        for raw in raw_pool_db.list_raw_items(connection, supplier_id=SUPPLIER_ID):
+            assert raw.path.startswith(f"raw/{SUPPLIER_ID}/")
+            assert (tmp_path / raw.path).is_file()
+    finally:
+        connection.close()

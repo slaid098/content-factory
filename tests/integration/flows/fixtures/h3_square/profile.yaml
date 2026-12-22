@@ -9,34 +9,15 @@ recipe:
     photo:
       type: photo
       steps:
-        - id: server
-          cube: server
+        - id: claim
+          cube: claim
           config:
-            profile:
-              name: dating/profile_1
-              gpu: L40S
-              image: img
-              max_cost: 1.0
-        - id: comfy
-          cube: comfy
-          inputs:
-            server: {"$step": "server", "output": "server"}
-          config:
-            stages:
-              - graph: {"$file": "h3_sample_graph.json"}
-                outputs:
-                  photo: "9"
-        - id: download
-          cube: download
-          inputs:
-            outputs: {"$step": "comfy", "output": "outputs"}
-          config:
-            outputs:
-              photo: dating_profile_1_post_h3sq.png
+            supplier: h3_square
+            variant: photo
         - id: check
           cube: check
           inputs:
-            media: dating_profile_1_post_h3sq.png
+            media: {"$step": "claim", "output": "media"}
           config:
             kind: image
             image:

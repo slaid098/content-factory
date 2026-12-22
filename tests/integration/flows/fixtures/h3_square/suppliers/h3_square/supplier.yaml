@@ -1,0 +1,39 @@
+target: 1
+refill_at: 0
+description: Hermetic H3 square photo supplier.
+recipe:
+  variants:
+    photo:
+      type: photo
+      steps:
+        - id: server
+          cube: server
+          config:
+            profile:
+              name: dating/profile_1
+              gpu: L40S
+              image: img
+              max_cost: 1.0
+        - id: comfy
+          cube: comfy
+          inputs:
+            server: {"$step": "server", "output": "server"}
+          config:
+            stages:
+              - graph: {"$file": "h3_sample_graph.json"}
+                outputs:
+                  photo: "9"
+        - id: download
+          cube: download
+          inputs:
+            outputs: {"$step": "comfy", "output": "outputs"}
+          config:
+            outputs:
+              photo: dating_profile_1_post_h3sq.png
+        - id: stash
+          cube: stash
+          inputs:
+            media: dating_profile_1_post_h3sq.png
+          config:
+            supplier_id: h3_square
+            type: photo
