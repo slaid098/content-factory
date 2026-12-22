@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 
 from content_factory.exceptions.cubes import CubeError
 from content_factory.schemas.cubes.contract import Cube
+from content_factory.services.cubes.background import BackgroundCube
 from content_factory.services.cubes.check import CheckCube
 from content_factory.services.cubes.claim import ClaimCube
 from content_factory.services.cubes.clef import ClefCube
@@ -14,6 +15,7 @@ from content_factory.services.cubes.download import DownloadCube
 from content_factory.services.cubes.llm import LlmCube
 from content_factory.services.cubes.overlay import OverlayCube
 from content_factory.services.cubes.patch import PatchCube
+from content_factory.services.cubes.procedural_video import ProceduralVideoCube
 from content_factory.services.cubes.prompts import PromptsCube
 from content_factory.services.cubes.publish import PublishCube
 from content_factory.services.cubes.raw_pool import StashCube
@@ -33,6 +35,8 @@ _SIDECAR_CUBE = "sidecar"
 _PUBLISH_CUBE = "publish"
 _STASH_CUBE = "stash"
 _CLAIM_CUBE = "claim"
+_BACKGROUND_CUBE = "background"
+_PROCEDURAL_VIDEO_CUBE = "procedural_video"
 
 _CubeFactory = Callable[[], Cube]
 
@@ -102,6 +106,16 @@ def _claim() -> Cube:
     return ClaimCube()
 
 
+def _background() -> Cube:
+    """Build the local procedural background cube."""
+    return BackgroundCube()
+
+
+def _procedural_video() -> Cube:
+    """Build the local procedural video master cube."""
+    return ProceduralVideoCube()
+
+
 _BUILTINS: Mapping[str, _CubeFactory] = {
     _PROMPTS_CUBE: _prompts,
     _PATCH_CUBE: _patch,
@@ -116,6 +130,8 @@ _BUILTINS: Mapping[str, _CubeFactory] = {
     _PUBLISH_CUBE: _publish,
     _STASH_CUBE: _stash,
     _CLAIM_CUBE: _claim,
+    _BACKGROUND_CUBE: _background,
+    _PROCEDURAL_VIDEO_CUBE: _procedural_video,
 }
 
 

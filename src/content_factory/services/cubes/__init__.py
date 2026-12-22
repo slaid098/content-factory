@@ -1,11 +1,13 @@
 """Cube batch contract, registry and pure local cubes."""
 
-from content_factory.services.cubes.check import CheckCube  # noqa: I001 - лимит двери 30 строк
+from content_factory.services.cubes.background import BackgroundCube  # noqa: I001 - дверь 30
+from content_factory.services.cubes.check import CheckCube
 from content_factory.services.cubes.clef import ClefCube
 from content_factory.services.cubes.comfy import ComfyCube
 from content_factory.services.cubes.download import DownloadCube
 from content_factory.services.cubes.llm import LlmCube
 from content_factory.services.cubes.overlay import OverlayCube
+from content_factory.services.cubes.procedural_video import ProceduralVideoCube
 from content_factory.services.cubes.publish import PublishCube
 from content_factory.services.cubes.raw_pool import ClaimCube, StashCube
 from content_factory.services.cubes.recipe import plan_variants, read_variants
@@ -18,10 +20,10 @@ from content_factory.services.cubes.service import (
 from content_factory.services.cubes.sidecar import SidecarCube
 
 __all__ = (
-    "CheckCube", "ClaimCube", "ClefCube", "ComfyCube", "CubeError", "CubePermanentError",
-    "CubeRegistry", "CubeTransientError", "DownloadCube", "ItemStatePort", "LlmCube",
-    "OverlayCube", "PublishCube", "ServerCube", "SidecarCube", "StashCube",
-    "EnqueueItem", "available", "default_registry", "enqueue_items", "plan_variants",
-    "read_variants", "register", "reset", "resolve", "run_batch", "run_cube",
-    "run_step_pass",
+    "BackgroundCube", "CheckCube", "ClaimCube", "ClefCube", "ComfyCube", "CubeError",
+    "CubePermanentError", "CubeRegistry", "CubeTransientError", "DownloadCube",
+    "ItemStatePort", "LlmCube", "OverlayCube", "ProceduralVideoCube", "PublishCube",
+    "ServerCube", "SidecarCube", "StashCube", "EnqueueItem", "available",
+    "default_registry", "enqueue_items", "plan_variants", "read_variants", "register",
+    "reset", "resolve", "run_batch", "run_cube", "run_step_pass",
 )  # fmt: skip
