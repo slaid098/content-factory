@@ -218,7 +218,11 @@ def _read_result(path: Path) -> Mapping[str, Any]:
     if not isinstance(data, Mapping):
         raise _Rejected("result uniq не объект")
     version = data.get("schema_version")
-    if isinstance(version, bool) or version not in _SUPPORTED_SCHEMA_VERSIONS:
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int | str)
+        or version not in _SUPPORTED_SCHEMA_VERSIONS
+    ):
         raise _Rejected(f"несовместимая schema_version result: {version!r}")
     return data
 

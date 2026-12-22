@@ -465,6 +465,11 @@ def test_content_id_start_failure_is_retry(tmp_path: Path) -> None:
         ("effects", lambda data: data.update(effects=[])),
         ("output_sha256", lambda data: data.update(output_sha256="zzz")),
         ("schema_version", lambda data: data.update(schema_version=3)),
+        ("schema_float", lambda data: data.update(schema_version=1.0)),
+        ("schema_float_v2", lambda data: data.update(schema_version=2.0)),
+        ("schema_list", lambda data: data.update(schema_version=[])),
+        ("schema_object", lambda data: data.update(schema_version={})),
+        ("schema_bool", lambda data: data.update(schema_version=True)),
     ],
 )
 def test_invalid_result_is_rejected(
