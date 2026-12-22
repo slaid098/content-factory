@@ -202,6 +202,15 @@ def count_raw_items(
     return 0 if row is None else int(row[0])
 
 
+def count_claims(connection: Connection, raw_id: str) -> int:
+    """Return how many profile/variant bindings reference a raw item."""
+    row = connection.execute(
+        "SELECT COUNT(*) FROM raw_claims WHERE raw_id = ?",
+        (raw_id,),
+    ).fetchone()
+    return 0 if row is None else int(row[0])
+
+
 def get_claim_binding(
     connection: Connection,
     *,

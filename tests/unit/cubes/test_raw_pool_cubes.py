@@ -343,19 +343,23 @@ def test_claim_reuses_raw_between_profiles_and_variants_but_not_same_variant(
         assert first.status.value == "ok"
         assert first.outputs["raw_id"] == raw_id
         assert first.outputs["claim_index"] == 1
+        assert raw_pool_db.count_claims(connection, raw_id) == 1
         # Same profile+variant on a new item gets a retry: the raw item is
         # already used there and the pool has no other raw.
         same_variant = claim("dating/profile_1", "main", "item-2")
         assert same_variant.status.value == "retry"
         assert same_variant.reason
+        assert raw_pool_db.count_claims(connection, raw_id) == 1
         other_variant = claim("dating/profile_1", "second", "item-1")
         assert other_variant.status.value == "ok"
         assert other_variant.outputs["raw_id"] == raw_id
         assert other_variant.outputs["claim_index"] == 2
+        assert raw_pool_db.count_claims(connection, raw_id) == 2
         other_profile = claim("dating/profile_2", "main", "item-1")
         assert other_profile.status.value == "ok"
         assert other_profile.outputs["raw_id"] == raw_id
         assert other_profile.outputs["claim_index"] == 3
+        assert raw_pool_db.count_claims(connection, raw_id) == 3
         # A repeat item from durable state returns the same raw/claim_index.
         restored = claim(
             "dating/profile_1", "main", "item-1", state={"claim": first_raw_state(first)}
