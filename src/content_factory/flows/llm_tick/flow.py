@@ -11,8 +11,8 @@ from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, DB_DIR, DB_FI
 from content_factory.db.connection import connect
 from content_factory.flows.schedule.flow import scheduled_run
 from content_factory.schemas.cubes.contract import WorkType
-from content_factory.services.cubes import default_registry
-from content_factory.services.steps import run_recipe_tick
+from content_factory.services.cubes import ItemStatePort, default_registry
+from content_factory.services.steps import build_cube_context, run_recipe_tick
 
 _FLOW = "llm_tick"
 _WORK_TYPE = WorkType.LLM
@@ -44,6 +44,7 @@ def llm_tick(
     runtime = load_runtime_config(settings.data_dir / CONFIG_DIR / CONFIG_FILENAME)
     scheduled = scheduled_run() if scheduled_tick is None else scheduled_tick
     connection = connect(settings.data_dir / DB_DIR / DB_FILENAME)
+    state = ItemStatePort()
     try:
         report = run_recipe_tick(
             connection,
@@ -54,6 +55,9 @@ def llm_tick(
             profile=profile,
             step=step,
             registry=default_registry(),
+            context_factory=lambda profile_info: build_cube_context(
+                settings.data_dir, profile_info, state
+            ),
         )
     finally:
         connection.close()

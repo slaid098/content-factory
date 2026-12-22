@@ -35,7 +35,12 @@ from content_factory.schemas.steps.tick import (
     RecipeTickReport,
     combine_reports,
 )
-from content_factory.services.cubes import CubeRegistry, default_registry, run_step_pass
+from content_factory.services.cubes import (
+    CubeRegistry,
+    ItemStatePort,
+    default_registry,
+    run_step_pass,
+)
 from content_factory.services.profiles import is_safe_profile_id, list_profiles
 from content_factory.services.steps.catalog import profile_step_bindings
 from content_factory.services.steps.service import record_tick
@@ -504,8 +509,12 @@ def _log_tick(
         )
 
 
-def _cube_context(data_dir: Path, profile: ProfileInfo) -> CubeContext:
-    """Return a safe per-profile work directory inside the data directory."""
+def build_cube_context(
+    data_dir: Path,
+    profile: ProfileInfo,
+    state: ItemStatePort | None = None,
+) -> CubeContext:
+    """Return a CubeContext with durable item state and a safe work directory."""
     work_dir = data_dir / "work" / profile.category / profile.name
     try:
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -513,7 +522,16 @@ def _cube_context(data_dir: Path, profile: ProfileInfo) -> CubeContext:
         logger.bind(path=str(work_dir), error=ex, error_type=type(ex).__name__).warning(
             "Не удалось создать рабочий каталог шага {}: {}", work_dir, ex
         )
-    return CubeContext(data_dir=data_dir, work_dir=work_dir)
+    return CubeContext(
+        data_dir=data_dir,
+        work_dir=work_dir,
+        state=state if state is not None else ItemStatePort(),
+    )
 
 
-__all__ = ["run_recipe_tick"]
+def _cube_context(data_dir: Path, profile: ProfileInfo) -> CubeContext:
+    """Return the default per-profile cube context of recipe ticks."""
+    return build_cube_context(data_dir, profile)
+
+
+__all__ = ["build_cube_context", "run_recipe_tick"]

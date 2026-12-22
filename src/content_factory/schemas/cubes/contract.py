@@ -99,6 +99,10 @@ class CubeContext(BaseModel):
     work_dir: Path
     state: Any = None
     servers: Any = None
+    owner_id: str | None = None
+    variant_id: str | None = None
+    step_id: str | None = None
+    content_type: str | None = None
 
 
 class Cube(Protocol):

@@ -37,6 +37,7 @@ MIGRATION_MODULES = (
     "content_factory.db.migrations.0032_generator_prompts",
     "content_factory.db.migrations.0033_profile_multi_channel",
     "content_factory.db.migrations.0034_production_items",
+    "content_factory.db.migrations.0035_raw_pool",
 )
 
 __all__ = ["MIGRATION_MODULES"]

@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from content_factory.exceptions.cubes import CubeError
 from content_factory.schemas.cubes.contract import Cube
 from content_factory.services.cubes.check import CheckCube
+from content_factory.services.cubes.claim import ClaimCube
 from content_factory.services.cubes.clef import ClefCube
 from content_factory.services.cubes.comfy import ComfyCube
 from content_factory.services.cubes.download import DownloadCube
@@ -15,6 +16,7 @@ from content_factory.services.cubes.overlay import OverlayCube
 from content_factory.services.cubes.patch import PatchCube
 from content_factory.services.cubes.prompts import PromptsCube
 from content_factory.services.cubes.publish import PublishCube
+from content_factory.services.cubes.raw_pool import StashCube
 from content_factory.services.cubes.server import ServerCube
 from content_factory.services.cubes.sidecar import SidecarCube
 
@@ -29,6 +31,8 @@ _CHECK_CUBE = "check"
 _OVERLAY_CUBE = "overlay"
 _SIDECAR_CUBE = "sidecar"
 _PUBLISH_CUBE = "publish"
+_STASH_CUBE = "stash"
+_CLAIM_CUBE = "claim"
 
 _CubeFactory = Callable[[], Cube]
 
@@ -88,6 +92,16 @@ def _publish() -> Cube:
     return PublishCube()
 
 
+def _stash() -> Cube:
+    """Build the local raw pool stash cube."""
+    return StashCube()
+
+
+def _claim() -> Cube:
+    """Build the local raw pool claim cube."""
+    return ClaimCube()
+
+
 _BUILTINS: Mapping[str, _CubeFactory] = {
     _PROMPTS_CUBE: _prompts,
     _PATCH_CUBE: _patch,
@@ -100,6 +114,8 @@ _BUILTINS: Mapping[str, _CubeFactory] = {
     _OVERLAY_CUBE: _overlay,
     _SIDECAR_CUBE: _sidecar,
     _PUBLISH_CUBE: _publish,
+    _STASH_CUBE: _stash,
+    _CLAIM_CUBE: _claim,
 }
 
 

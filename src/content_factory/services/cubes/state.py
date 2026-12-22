@@ -63,6 +63,16 @@ class ItemStatePort:
         self._owner = owner
         self._now = now
 
+    @property
+    def connection(self) -> Connection | None:
+        """Return the connection bound to the current batch, if any."""
+        return self._connection
+
+    @property
+    def now(self) -> datetime | None:
+        """Return the pass timestamp bound to the current batch, if any."""
+        return self._now
+
     def release(self) -> None:
         """Drop the binding after the cube batch finishes."""
         self._connection = None
