@@ -5,6 +5,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 _ROOT = Path(__file__).resolve().parents[3]
@@ -494,6 +495,44 @@ def test_prefect_profile_refill_deployment_contract() -> None:
     assert callable(module.profile_refill)
 
 
+@pytest.mark.parametrize(
+    ("name", "entrypoint", "flow_name"),
+    [
+        (
+            "supplier_refill",
+            "src/content_factory/flows/supplier_refill/flow.py:supplier_refill",
+            "supplier_refill",
+        ),
+        (
+            "recipe_refill",
+            "src/content_factory/flows/recipe_refill/flow.py:recipe_refill",
+            "recipe_refill",
+        ),
+    ],
+)
+def test_prefect_new_refill_deployment_contract(
+    name: str,
+    entrypoint: str,
+    flow_name: str,
+) -> None:
+    deployment = _deployment(name)
+
+    assert deployment["entrypoint"] == entrypoint
+    assert deployment["work_pool"]["name"] == "content-factory"
+    assert deployment["concurrency_limit"] == 1
+    assert deployment["schedules"] == [
+        {
+            "slug": "every-15-minutes",
+            "cron": "*/15 * * * *",
+            "timezone": "UTC",
+            "active": True,
+        }
+    ]
+
+    module = importlib.import_module(f"content_factory.flows.{name}.flow")
+    assert callable(getattr(module, flow_name))
+
+
 def test_prefect_declares_all_deployments() -> None:
     names = [deployment["name"] for deployment in _load("prefect.yaml")["deployments"]]
 
@@ -504,6 +543,8 @@ def test_prefect_declares_all_deployments() -> None:
         "queries",
         "titles",
         "profile_refill",
+        "supplier_refill",
+        "recipe_refill",
         "generate_batch",
         "uniq_batch",
         "uniq_qc",

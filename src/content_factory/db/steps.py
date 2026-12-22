@@ -149,6 +149,35 @@ def get_settings(
     )
 
 
+def get_stored_settings(
+    connection: Connection,
+    profile_id: str,
+    step: str | StepName,
+    *,
+    work_type: WorkType | str | None = None,
+) -> StepSettings | None:
+    """Read the stored settings row of a pair without applying defaults.
+
+    Returns ``None`` when the row does not exist, so callers such as the
+    recipe refill can distinguish an unconfigured goal from a stored zero.
+    """
+    step_id = require_step_id(step)
+    normalized: str | StepName = step_id if work_type is not None else normalize_step(step)
+    row = connection.execute(_SELECT_SETTINGS, (profile_id, step_id)).fetchone()
+    if row is None:
+        return None
+    return StepSettings(
+        profile_id=profile_id,
+        step=normalized,
+        mode=StepMode(row[0]),
+        target=int(row[1]),
+        refill_at=int(row[2]),
+        limit=int(row[3]),
+        max_errors=int(row[4]),
+        max_idle_ticks=int(row[5]),
+    )
+
+
 def list_settings(
     connection: Connection,
     profile_ids: Iterable[str],
@@ -370,6 +399,7 @@ __all__ = [
     "get_photo_goal",
     "get_settings",
     "get_state",
+    "get_stored_settings",
     "list_settings",
     "move_photo_goal",
     "reset_state",

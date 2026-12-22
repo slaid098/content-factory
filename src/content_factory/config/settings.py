@@ -20,6 +20,7 @@ from content_factory.constants import (
     INCIDENTS_DIR,
     PREVIEW_DIR,
     QUERIES_DIR,
+    SUPPLIERS_DIR,
 )
 from content_factory.exceptions.errors import ConfigError
 from content_factory.schemas.config.runtime import RuntimeConfig
@@ -364,6 +365,7 @@ def _ensure_directories(data_dir: Path) -> None:
         GENERATED_DIR,
         PREVIEW_DIR,
         INCIDENTS_DIR,
+        SUPPLIERS_DIR,
     ):
         path = data_dir / name
         try:

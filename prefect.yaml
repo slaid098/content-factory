@@ -99,6 +99,34 @@ deployments:
         active: true
     concurrency_limit: 1
 
+  - name: supplier_refill
+    description: "Плановый добор сырого пула поставщиков"
+    entrypoint: src/content_factory/flows/supplier_refill/flow.py:supplier_refill
+    work_pool:
+      name: content-factory
+    # Тик каждые 15 минут: сверяет свободное сырьё без claim и pending
+    # очереди владельца supplier/<id>, ставит нехватку до target.
+    schedules:
+      - slug: every-15-minutes
+        cron: "*/15 * * * *"
+        timezone: UTC
+        active: true
+    concurrency_limit: 1
+
+  - name: recipe_refill
+    description: "Плановый добор очереди рецептурных профилей"
+    entrypoint: src/content_factory/flows/recipe_refill/flow.py:recipe_refill
+    work_pool:
+      name: content-factory
+    # Тик каждые 15 минут: для recipe-профилей с сохранённой целью
+    # generation в auto проверяет готовый сток и pending по типам контента.
+    schedules:
+      - slug: every-15-minutes
+        cron: "*/15 * * * *"
+        timezone: UTC
+        active: true
+    concurrency_limit: 1
+
   - name: generate_batch
     description: "Ручной батч дейтинг-роликов: Vast.ai + ComfyUI, без расписания"
     entrypoint: src/content_factory/flows/generate_batch/flow.py:generate_batch

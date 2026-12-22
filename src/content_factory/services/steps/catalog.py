@@ -6,6 +6,7 @@ from typing import Any
 
 import yaml
 
+from content_factory.exceptions.errors import SupplierError
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.cubes.contract import WorkType
 from content_factory.schemas.cubes.recipe import RecipeVariant
@@ -15,6 +16,7 @@ from content_factory.schemas.steps.catalog import (
     RecipeStepEntry,
 )
 from content_factory.schemas.steps.settings import require_step_id
+from content_factory.schemas.suppliers.registry import SupplierInfo
 from content_factory.services.cubes import plan_variants, read_variants
 
 _PROFILE_FILENAME = "profile.yaml"
@@ -105,10 +107,39 @@ def find_binding(
     return None
 
 
+def supplier_step_bindings(
+    supplier: SupplierInfo,
+    *,
+    cubes: Any = None,
+) -> tuple[RecipeStepBinding, ...]:
+    """Return the ordered step bindings across every variant of *supplier*.
+
+    Raises:
+        SupplierError: A variant recipe step fails validation.
+    """
+    variants = tuple(supplier.variants.values())
+    try:
+        return bindings_for_variants(variants, cubes=cubes)
+    except ProfileError as ex:
+        raise SupplierError(f"поставщик {supplier.id}: неверный рецепт: {ex}") from ex
+
+
+def find_supplier_binding(
+    supplier: SupplierInfo,
+    step_id: str,
+    *,
+    cubes: Any = None,
+) -> RecipeStepBinding | None:
+    """Return the binding with *step_id* in *supplier* or ``None``."""
+    return find_binding(supplier_step_bindings(supplier, cubes=cubes), step_id)
+
+
 __all__ = [
     "bindings_for_variants",
     "find_binding",
+    "find_supplier_binding",
     "profile_step_bindings",
     "profile_variants",
     "read_profile_data",
+    "supplier_step_bindings",
 ]

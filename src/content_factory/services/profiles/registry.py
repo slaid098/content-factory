@@ -79,6 +79,7 @@ if TYPE_CHECKING:
 
 _PROFILE_FILENAME = "profile.yaml"
 _SHARED_DIR = "_shared"
+_RESERVED_CATEGORIES = frozenset({_SHARED_DIR, "supplier"})
 
 
 def list_profiles(data_dir: Path) -> tuple[ProfileInfo, ...]:
@@ -342,7 +343,7 @@ def _split_id(profile_id: str) -> tuple[str, str]:
 def _safe_parts(profile_id: str) -> tuple[str, str] | None:
     """Return the two id segments, or ``None`` for an unsafe id."""
     parts = _lexically_safe_parts(profile_id)
-    if parts is None or parts[0] == _SHARED_DIR:
+    if parts is None or parts[0] in _RESERVED_CATEGORIES:
         return None
     return parts
 

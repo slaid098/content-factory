@@ -161,9 +161,7 @@ def test_put_and_reset_recipe_step_mode(data_dir: Path) -> None:
 @pytest.mark.parametrize(
     ("method", "path", "payload"),
     [
-        ("put", f"{_PREFIX}/dating/profile_1/generation", {"mode": "auto"}),
         ("put", f"{_PREFIX}/dating/profile_1/unknown", {"mode": "auto"}),
-        ("post", f"{_PREFIX}/dating/profile_1/generation/reset", None),
         ("post", f"{_PREFIX}/dating/profile_1/unknown/reset", None),
         ("put", f"{_PREFIX}/dating/profile_1/bad.id", {"mode": "auto"}),
         ("post", f"{_PREFIX}/dating/profile_1/bad.id/reset", None),
@@ -194,6 +192,44 @@ def test_put_recipe_step_rejects_an_invalid_body(
     response = _put(_client(), f"{_PREFIX}/dating/profile_1/llm_step", payload)
 
     assert response.status_code == 422
+
+
+def test_recipe_profile_virtual_generation_mode_and_refill_at(data_dir: Path) -> None:
+    add_recipe_profile(data_dir)
+    client = _client()
+
+    response = _put(
+        client,
+        f"{_PREFIX}/dating/profile_1/generation",
+        {"mode": "auto", "target": 12, "refill_at": 3},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["profile_id"] == "profile_1"
+    assert body["step"] == "generation"
+    assert body["mode"] == "auto"
+    assert body["target"] == 12
+    assert body["refill_at"] == 3
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        stored = read_step_settings(
+            connection,
+            "dating/profile_1",
+            "generation",
+            _CONFIG,
+            "generate",
+        )
+        assert (stored.mode, stored.target, stored.refill_at) == (StepMode.AUTO, 12, 3)
+    finally:
+        connection.close()
+
+    reset_response = _post(client, f"{_PREFIX}/dating/profile_1/generation/reset")
+
+    assert reset_response.status_code == 200
+    assert reset_response.json()["step"] == "generation"
+    assert reset_response.json()["mode"] == "auto"
+    assert reset_response.json()["error_streak"] == 0
 
 
 def test_run_recipe_step_starts_the_work_type_deployment(
