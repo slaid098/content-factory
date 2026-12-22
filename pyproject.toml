@@ -48,6 +48,7 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/content_factory"]
+include = ["src/content_factory/services/generator/data/*.json"]
 
 [tool.ruff]
 line-length = 100

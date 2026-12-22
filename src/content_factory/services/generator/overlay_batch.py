@@ -31,6 +31,7 @@ from content_factory.services.generator import comfy, media
 from content_factory.services.generator.comfy import _ClientFactory, _ServerSession
 from content_factory.services.generator.overlay_archive import package_overlays
 from content_factory.services.generator.overlay_plan import (
+    _overlay_roles,
     build_overlay_workflow,
     plan_overlay,
 )
@@ -211,6 +212,7 @@ def _run_missing(
         ),
         on_submit=_log_submit,
         on_download=_log_download,
+        roles=_overlay_roles(profile, None),
     )
     return results
 

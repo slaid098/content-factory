@@ -41,6 +41,7 @@ class _Stage:
 
     graph: Mapping[str, Any]
     outputs: tuple[tuple[str, str], ...]
+    graph_input: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

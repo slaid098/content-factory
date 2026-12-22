@@ -465,3 +465,36 @@ def test_missing_server_is_failed_without_request(tmp_path: Path) -> None:
     )
     assert result.outcomes[0].status is CubeOutcomeStatus.FAILED
     assert client.submitted == []
+
+
+def test_graph_input_missing_output_node_fails_without_submit(tmp_path: Path) -> None:
+    client = _Client(histories=[_history("1")])
+    item = CubeItem(
+        key="a",
+        inputs={"server": _SERVER, "graph": _graph("1")},
+    )
+    config = _config({"graph_input": "graph", "outputs": {"out": "missing"}})
+    result = ComfyCube(transport=client).run(
+        [item],
+        config,
+        context=_context(tmp_path),
+    )
+    assert result.outcomes[0].status is CubeOutcomeStatus.FAILED
+    assert "missing" in (result.outcomes[0].reason or "")
+    assert client.submitted == []
+
+
+def test_graph_input_valid_graph_runs_and_returns_declared_output(tmp_path: Path) -> None:
+    client = _Client(histories=[_history("1")])
+    item = CubeItem(
+        key="a",
+        inputs={"server": _SERVER, "graph": _graph("1")},
+    )
+    config = _config({"graph_input": "graph", "outputs": {"out": "1"}})
+    result = ComfyCube(transport=client).run(
+        [item],
+        config,
+        context=_context(tmp_path),
+    )
+    assert result.outcomes[0].status is CubeOutcomeStatus.OK
+    assert len(client.submitted) == 1

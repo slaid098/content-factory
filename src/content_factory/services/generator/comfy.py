@@ -25,7 +25,12 @@ from content_factory.services.generator.comfy_client import _ComfyTransport as _
 from content_factory.services.generator.comfy_client import _OutputFile as _OutputFile
 from content_factory.services.generator.plan import _PlannedItem
 from content_factory.services.generator.profiles import _Profile
-from content_factory.services.generator.workflow import extract_scene_prompt
+from content_factory.services.generator.workflow import (
+    _roles_from,
+    _scene_from_graph_candidate,
+    _scene_from_history,
+    extract_scene_prompt,
+)
 
 _MAX_IN_FLIGHT = 2
 _MAX_ATTEMPTS = 3
@@ -128,6 +133,8 @@ def find_prompt(
     client: _ComfyTransport,
     item: _PlannedItem,
     prompt_id: str | None = None,
+    *,
+    roles: Mapping[str, Any] | None = None,
 ) -> str | None:
     """Find the ComfyUI prompt that produces the deterministic file of *item*.
 
@@ -145,7 +152,7 @@ def find_prompt(
     Returns:
         The prompt id found in ``/history`` or ``/queue``, or ``None``.
     """
-    found = find_prompt_scene(client, item, prompt_id)
+    found = find_prompt_scene(client, item, prompt_id, roles=roles)
     return None if found is None else found[0]
 
 
@@ -153,6 +160,8 @@ def find_prompt_scene(
     client: _ComfyTransport,
     item: _PlannedItem,
     prompt_id: str | None = None,
+    *,
+    roles: Mapping[str, Any] | None = None,
 ) -> tuple[str, ScenePrompt | None] | None:
     """Find the ComfyUI prompt of *item* and its graph scene values.
 
@@ -173,17 +182,19 @@ def find_prompt_scene(
     if prompt_id:
         history = client.history(prompt_id)
         if history is not None:
-            return prompt_id, _scene_from_history(history)
+            return prompt_id, _scene_from_history(history, roles)
         entry = _queue_entry(client.queue(), prompt_id)
         if entry is not None:
-            return prompt_id, _scene_from_graph_candidate(entry[2] if len(entry) > 2 else None)
+            return prompt_id, _scene_from_graph_candidate(
+                entry[2] if len(entry) > 2 else None, roles
+            )
     for candidate, history in client.history_all().items():
         if _history_matches(history, prefix):
-            return str(candidate), _scene_from_history(history)
+            return str(candidate), _scene_from_history(history, roles)
     for entry in _queue_entries(client.queue()):
         if _entry_matches(entry, prefix):
             graph = entry[2] if len(entry) > 2 else None
-            return str(entry[1]), _scene_from_graph_candidate(graph)
+            return str(entry[1]), _scene_from_graph_candidate(graph, roles)
     return None
 
 
@@ -192,29 +203,6 @@ def _queue_entry(payload: dict[str, Any], prompt_id: str) -> list[Any] | None:
     for entry in _queue_entries(payload):
         if str(entry[1]) == prompt_id:
             return entry
-    return None
-
-
-def _scene_from_history(history: object) -> ScenePrompt | None:
-    """Read scene values from a ComfyUI history item's stored prompt graph."""
-    if not isinstance(history, dict):
-        return None
-    return _scene_from_graph_candidate(history.get("prompt"))
-
-
-def _scene_from_graph_candidate(value: object) -> ScenePrompt | None:
-    """Extract scene values from a graph or a ComfyUI prompt wrapper."""
-    scene = extract_scene_prompt(value)
-    if scene is not None:
-        return scene
-    if isinstance(value, list) and len(value) > 2:
-        scene = extract_scene_prompt(value[2])
-        if scene is not None:
-            return scene
-    if isinstance(value, dict):
-        nested = value.get("prompt")
-        if nested is not None and nested is not value:
-            return _scene_from_graph_candidate(nested)
     return None
 
 
@@ -288,6 +276,7 @@ def run_jobs(
     on_download: Callable[[_PlannedItem, Path], None] | None = None,
     initial: Sequence[tuple[_PlannedItem, int, str]] = (),
     start_attempts: Mapping[int, int] | None = None,
+    roles: Mapping[str, Any] | None = None,
 ) -> tuple[_JobResult, ...]:
     """Generate every planned video on one server, two jobs in flight.
 
@@ -340,7 +329,7 @@ def run_jobs(
     health = _HealthProbe(client, health_interval, health_fail_limit, clock, started_at)
     while state.queue or state.running:
         health.check(state)
-        _fill(client, build, state, attempts, clock, on_submit)
+        _fill(client, build, state, attempts, clock, on_submit, roles)
         if not state.running:
             continue
         ready = _ready(client, state.running)
@@ -351,7 +340,7 @@ def run_jobs(
             continue
         prompt_id, history = ready
         job = state.running.pop(prompt_id)
-        _fill(client, build, state, attempts, clock, on_submit)
+        _fill(client, build, state, attempts, clock, on_submit, roles)
         _download(
             client,
             history,
@@ -446,6 +435,7 @@ def run_server(
     on_download: _DownloadHook | None = None,
     initial: Sequence[tuple[_PlannedItem, int, str]] = (),
     start_attempts: Mapping[int, int] | None = None,
+    roles: Mapping[str, Any] | None = None,
 ) -> tuple[ServerInfo, tuple[_JobResult, ...]]:
     """Rent one server, generate every item and destroy it before returning.
 
@@ -489,6 +479,7 @@ def run_server(
             on_download,
             initial,
             start_attempts,
+            roles,
         )
     except Exception as ex:  # noqa: BLE001 — teardown must run before re-raising
         _log_chunk(0, items, info, str(ex), type(ex).__name__)
@@ -601,6 +592,7 @@ def _run_chunk(
                 verify,
                 on_submit,
                 on_download,
+                roles=_roles_from(profile, None),
             )
         finally:
             _destroy(session, profile.name)
@@ -626,6 +618,7 @@ def _generate(
     on_download: _DownloadHook | None = None,
     initial: Sequence[tuple[_PlannedItem, int, str]] = (),
     start_attempts: Mapping[int, int] | None = None,
+    roles: Mapping[str, Any] | None = None,
 ) -> tuple[_JobResult, ...]:
     """Run one chunk on a ready server and close its HTTP client."""
     client = client_factory(info.connection)
@@ -661,6 +654,7 @@ def _generate(
             on_download=on_download,
             initial=initial,
             start_attempts=start_attempts,
+            roles=roles,
         )
     finally:
         client.close()
@@ -803,13 +797,14 @@ def _fill(
     attempts: int,
     clock: Callable[[], float],
     on_submit: Callable[..., None] | None = None,
+    roles: Mapping[str, Any] | None = None,
 ) -> None:
     """Submit prompts until two are in flight or the queue is empty."""
     while state.queue and len(state.running) < _MAX_IN_FLIGHT:
         item, attempt = state.queue.popleft()
         try:
             graph = build(item, attempt)
-            scene = extract_scene_prompt(graph)
+            scene = extract_scene_prompt(graph, roles)
             prompt_id = client.submit(graph)
         except GeneratorError as ex:
             _retry(item, attempt, ex, state, attempts, "постановка")

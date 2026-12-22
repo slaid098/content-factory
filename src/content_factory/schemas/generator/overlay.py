@@ -74,6 +74,7 @@ class OverlayProfile:
     min_density: float
     negative_prompt: str | None = None
     cfg: float | None = None
+    workflow_roles: Mapping[str, str] | None = None
 
     @property
     def seconds(self) -> float:

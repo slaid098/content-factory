@@ -1,0 +1,19 @@
+{
+  "video": {
+    "video_latent": "5",
+    "audio_latent": "6",
+    "prompt": "8",
+    "negative": "9",
+    "conditioning": "10",
+    "sampler": "11",
+    "output": "15"
+  },
+  "overlay": {
+    "video_latent": "5",
+    "prompt": "8",
+    "negative": "9",
+    "conditioning": "10",
+    "sampler": "11",
+    "output": "15"
+  }
+}

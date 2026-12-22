@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -103,7 +103,100 @@ def read_variants(
         )
         for variant in raw
     ]
+    _validate_variant_audio_inputs(variants, data, profile_dir)
     return tuple(variants)
+
+
+def _collect_audio_inputs(
+    variant: Any,
+) -> tuple[bool, bool, list[tuple[Any, str, object]]]:
+    """Collect audio expectations of a variant and its explicit audio inputs."""
+    needs_audio = False
+    external_audio = False
+    explicit_inputs: list[tuple[Any, str, object]] = []
+    for step in variant.steps:
+        cube = getattr(step, "cube", None)
+        config = getattr(step, "config", {})
+        if not isinstance(config, Mapping):
+            continue
+        if cube == "check":
+            video = config.get("video")
+            if isinstance(video, Mapping) and video.get("audio") == "required":
+                needs_audio = True
+        if cube == "overlay" and config.get("audio_input"):
+            name = config["audio_input"]
+            inputs = getattr(step, "inputs", {})
+            raw = inputs.get(name) if isinstance(inputs, Mapping) else None
+            if isinstance(raw, Mapping):
+                needs_audio = True
+                external_audio = True
+                continue
+            explicit_inputs.append((step, name, raw))
+            needs_audio = True
+    return needs_audio, external_audio, explicit_inputs
+
+
+def _canonicalize_audio_inputs(
+    variant: Any,
+    explicit_inputs: list[tuple[Any, str, object]],
+    profile_dir: Path,
+    base: Path,
+) -> None:
+    """Validate explicit audio paths and replace them with absolute paths."""
+    changed: dict[int, Any] = {}
+    for step, name, raw in explicit_inputs:
+        if not isinstance(raw, str) or not raw:
+            raise ProfileError(f"вариант {variant.id}: не задан путь аудиодорожки")
+        path = (profile_dir / raw).resolve()
+        try:
+            path.relative_to(base)
+        except ValueError as exc:
+            raise ProfileError(f"вариант {variant.id}: аудио вне каталога профиля") from exc
+        if path.suffix.lower() not in {".mp3", ".wav"} or not path.is_file():
+            raise ProfileError(f"вариант {variant.id}: нет аудиодорожки {raw}")
+        changed[id(step)] = replace(step, inputs={**step.inputs, name: str(path)})
+    steps = tuple(changed.get(id(step), step) for step in variant.steps)
+    object.__setattr__(variant, "steps", steps)
+
+
+def _require_audio_dir(
+    variant: Any,
+    data: Mapping[str, Any],
+    profile_dir: Path,
+) -> None:
+    """Require an mp3/wav track in the configured audio directory."""
+    audio_dir = str(data.get("audio_dir") or "audio")
+    folder = profile_dir / audio_dir
+    tracks = (
+        [
+            item
+            for item in sorted(folder.iterdir())
+            if item.is_file() and item.suffix.lower() in {".mp3", ".wav"}
+        ]
+        if folder.is_dir()
+        else []
+    )
+    if not tracks:
+        raise ProfileError(f"вариант {variant.id}: нет аудиодорожки в {audio_dir} (.mp3/.wav)")
+
+
+def _validate_variant_audio_inputs(
+    variants: list[Any],
+    data: Mapping[str, Any],
+    profile_dir: Path,
+) -> None:
+    """Validate audio inputs and canonicalize relative tracks to absolute paths."""
+    base = profile_dir.resolve()
+    for variant in variants:
+        needs_audio, external_audio, explicit_inputs = _collect_audio_inputs(variant)
+        if not needs_audio:
+            continue
+        if explicit_inputs:
+            _canonicalize_audio_inputs(variant, explicit_inputs, profile_dir, base)
+            continue
+        if external_audio:
+            continue
+        _require_audio_dir(variant, data, profile_dir)
 
 
 def _read_variants_block(data: Mapping[str, Any]) -> Mapping[Any, Any] | None:

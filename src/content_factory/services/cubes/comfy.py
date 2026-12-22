@@ -32,7 +32,11 @@ from content_factory.services.cubes._shared import (
     resolve_client,
 )
 from content_factory.services.cubes.adoption import adopt_server, probe_ref_health
-from content_factory.services.cubes.comfy_config import _parse_options, _parse_stages
+from content_factory.services.cubes.comfy_config import (
+    _parse_graph,
+    _parse_options,
+    _parse_stages,
+)
 from content_factory.services.cubes.comfy_stage import (
     _Options,
     _Stage,
@@ -351,11 +355,29 @@ class ComfyCube:
         item_state = load_state(item)
         outputs: dict[str, Any] = {}
         for index, stage in enumerate(stages, start=1):
+            runtime_stage = stage
+            if stage.graph_input is not None:
+                raw_graph = item.inputs.get(stage.graph_input)
+                try:
+                    graph = _parse_graph(raw_graph, index)
+                except CubePermanentError as ex:
+                    return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
+                for output_name, node_id in stage.outputs:
+                    if node_id not in graph:
+                        return _outcome(
+                            item,
+                            CubeOutcomeStatus.FAILED,
+                            reason=(
+                                f"стадия {index}: выход {output_name!r} ссылается "
+                                f"на отсутствующий узел {node_id!r}"
+                            ),
+                        )
+                runtime_stage = _Stage(graph=graph, outputs=stage.outputs)
             if durable:
                 outcome = self._run_stage_durable(
                     item,
                     client,
-                    stage,
+                    runtime_stage,
                     index,
                     options,
                     context,
@@ -364,7 +386,7 @@ class ComfyCube:
                     taken if taken is not None else set(),
                 )
             else:
-                outcome = self._run_stage(client, stage, index, options)
+                outcome = self._run_stage(client, runtime_stage, index, options)
             if outcome.status is not CubeOutcomeStatus.OK:
                 return _outcome(item, outcome.status, reason=outcome.reason)
             for name, artifact in outcome.outputs.items():

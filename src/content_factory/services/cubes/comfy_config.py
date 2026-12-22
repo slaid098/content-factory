@@ -10,7 +10,7 @@ from content_factory.exceptions.cubes import CubePermanentError
 from content_factory.services.cubes._shared import is_finite_number
 from content_factory.services.cubes.comfy_stage import _Options, _Stage
 
-_STAGE_KEYS = frozenset({"graph", "outputs"})
+_STAGE_KEYS = frozenset({"graph", "graph_input", "outputs"})
 
 
 def _node_id(raw: object, label: str) -> str:
@@ -52,11 +52,16 @@ def _parse_stage(raw: object, index: int) -> _Stage:
     unknown = sorted(str(key) for key in raw if key not in _STAGE_KEYS)
     if unknown:
         raise CubePermanentError(f"стадия {index}: неизвестные ключи {', '.join(unknown)}")
-    if "graph" not in raw:
+    raw_graph_input = raw.get("graph_input")
+    if raw_graph_input is not None and (
+        not isinstance(raw_graph_input, str) or not raw_graph_input.strip()
+    ):
+        raise CubePermanentError(f"стадия {index}: graph_input должен быть непустой строкой")
+    if "graph" not in raw and raw_graph_input is None:
         raise CubePermanentError(f"стадия {index}: нет ключа graph")
     if "outputs" not in raw:
         raise CubePermanentError(f"стадия {index}: нет ключа outputs")
-    graph = _parse_graph(raw.get("graph"), index)
+    graph = _parse_graph(raw.get("graph"), index) if "graph" in raw else {}
     raw_outputs = raw.get("outputs")
     if not isinstance(raw_outputs, Mapping) or not raw_outputs:
         raise CubePermanentError(f"стадия {index}: outputs должен быть непустым словарём")
@@ -65,12 +70,16 @@ def _parse_stage(raw: object, index: int) -> _Stage:
         if not isinstance(raw_name, str) or not raw_name.strip():
             raise CubePermanentError(f"стадия {index}: имя выхода должно быть непустой строкой")
         node_id = _node_id(raw_node_id, f"стадия {index}: outputs {raw_name!r}")
-        if node_id not in graph:
+        if graph and node_id not in graph:
             raise CubePermanentError(
                 f"стадия {index}: выход {raw_name!r} ссылается на отсутствующий узел {node_id!r}"
             )
         declared.append((raw_name, node_id))
-    return _Stage(graph=graph, outputs=tuple(declared))
+    return _Stage(
+        graph=graph,
+        outputs=tuple(declared),
+        graph_input=raw_graph_input,
+    )
 
 
 def _parse_stages(config: Mapping[str, Any]) -> tuple[_Stage, ...]:

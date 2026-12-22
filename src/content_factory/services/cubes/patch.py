@@ -218,9 +218,45 @@ def _rule_value(rule: _Rule, item: CubeItem, index: int) -> Any:
     return rule.minimum + offset
 
 
-def _patch_item(item: CubeItem, rules: tuple[_Rule, ...]) -> Any:
+def _resolve_role_paths(rules: tuple[_Rule, ...], roles: Mapping[str, Any]) -> tuple[_Rule, ...]:
+    """Replace ``@role`` path segments with node IDs from *roles*."""
+    resolved: list[_Rule] = []
+    for rule in rules:
+        path: list[_PATH_SEGMENT] = []
+        for segment in rule.path:
+            if isinstance(segment, str) and segment.startswith("@"):
+                node = roles.get(segment[1:])
+                if not isinstance(node, str) or not node:
+                    raise _PatchError(f"в roles нет роли {segment[1:]!r}")
+                path.append(node)
+            else:
+                path.append(segment)
+        resolved.append(
+            _Rule(
+                path=tuple(path),
+                op=rule.op,
+                value=rule.value,
+                minimum=rule.minimum,
+                maximum=rule.maximum,
+                step=rule.step,
+                options=rule.options,
+                template=rule.template,
+            )
+        )
+    return tuple(resolved)
+
+
+def _patch_item(item: CubeItem, rules: tuple[_Rule, ...], unpack: str | None = None) -> Any:
     """Clone the item document and apply every rule in order."""
     document = item.inputs.get("document")
+    if unpack is not None:
+        if not isinstance(document, Mapping) or unpack not in document:
+            raise _PatchError(f"в документе нет поля {unpack!r}")
+        roles = document.get("roles")
+        if not isinstance(roles, Mapping):
+            raise _PatchError("для ролей в документе нужен объект roles")
+        rules = _resolve_role_paths(rules, roles)
+        document = document[unpack]
     if not isinstance(document, (Mapping, list)):
         raise _PatchError("document должен быть mapping или списком")
     if not _is_json_value(document):
@@ -258,10 +294,13 @@ class PatchCube:
         if not isinstance(config, Mapping):
             raise CubePermanentError("config кубика patch должен быть словарём")
         rules = _parse_rules(config)
+        unpack = config.get("unpack")
+        if unpack is not None and (not isinstance(unpack, str) or not unpack):
+            raise CubePermanentError("config кубика patch: unpack должен быть строкой")
         outcomes: list[CubeOutcome] = []
         for item in items:
             try:
-                document = _patch_item(item, rules)
+                document = _patch_item(item, rules, unpack)
             except (_PatchError, _TemplateError) as ex:
                 outcomes.append(
                     CubeOutcome(
