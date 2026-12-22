@@ -51,6 +51,7 @@ def test_builtins_are_available_in_sorted_order() -> None:
         "server",
         "sidecar",
         "stash",
+        "uniq",
     )
     assert resolve("prompts").passport.work_type is WorkType.LOCAL
     assert resolve("patch").passport.name == "patch"
@@ -70,6 +71,7 @@ def test_builtins_are_available_in_sorted_order() -> None:
         "publish",
         "stash",
         "claim",
+        "uniq",
     ):
         assert resolve(name).passport.name == name
         assert resolve(name).passport.work_type is WorkType.LOCAL
@@ -140,6 +142,7 @@ def test_global_register_and_reset_restore_builtins() -> None:
         "server",
         "sidecar",
         "stash",
+        "uniq",
     )
     with pytest.raises(CubeError):
         resolve("extra")
