@@ -46,7 +46,6 @@ from content_factory.services.profiles.prompts import (
     write_text_prompt,
 )
 from content_factory.services.profiles.recipe import recipe_view
-from content_factory.services.profiles.refill import decide_refill
 from content_factory.services.profiles.registry import (
     get_profile,
     is_safe_profile_id,
@@ -442,7 +441,6 @@ def _ready_counts(
 
 
 __all__ = [
-    "decide_refill",
     "get_profile",
     "get_profile_detail",
     "get_profile_view",
