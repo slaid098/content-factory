@@ -8,8 +8,13 @@ supplier with a ``background -> stash`` recipe and a recipe-only profile with
 legacy ``programmatic`` video profile (``production.producer: script``)
 becomes a ``background -> procedural_video -> stash`` supplier and a
 ``claim -> [llm -> prompts -> prompts] -> overlay -> [llm] -> sidecar ->
-publish`` profile. Generation and uniqueization are rejected with an explicit
-per-profile error until their own work orders extend this script.
+publish`` profile. A legacy ``uniqueization`` profile imports its sources into
+the raw pool and becomes a ``claim -> uniq -> uniq_qc -> [llm] -> sidecar ->
+publish`` recipe: the original ``profile.yaml`` is kept next to it as
+``uniq_engine.yaml``, ``supplier.yaml`` is never written and no step changes
+the media, because the uniqueization publish checks the ``copy_sha256`` of the
+``uniq_qc`` result. Generation is rejected with an explicit per-profile error
+until its own work order extends this script.
 
 Run inside the api container:
 
@@ -38,11 +43,13 @@ import hashlib
 import math
 import os
 import re
+import shutil
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, fields
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -56,8 +63,10 @@ from content_factory.constants import (
     SOURCES_DIR,
     SUPPLIERS_DIR,
 )
-from content_factory.db.connection import connect_readonly, db_exists
+from content_factory.db import raw_pool as raw_pool_db
+from content_factory.db.connection import connect, connect_readonly, db_exists
 from content_factory.db.steps import get_settings
+from content_factory.exceptions.errors import DatabaseError
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.cubes.overlay import LegacyCardStyle
@@ -86,6 +95,9 @@ _SHARED_DIR = "_shared"
 _RESERVED_DIRS = frozenset({_SHARED_DIR, "supplier"})
 _SOURCES_PREFIX = "sources"
 _SUPPLIER_PREFIX = "sup"
+_RAW_DIR = "raw"
+_RAW_VARIANT = "main"
+_ENGINE_FILENAME = "uniq_engine.yaml"
 _MAX_SUPPLIER_ID = 64
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _HEX_COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}")
@@ -95,6 +107,32 @@ _VIDEO_QA = ("clef", "mp4")
 _BACKGROUND_STYLES = frozenset({"night_glass", "velvet", "graphite"})
 _BACKGROUND_PALETTE = ("top", "bottom", "glow", "accent")
 _AUDIO_SUFFIXES = (".mp3", ".wav")
+_VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".mpeg", ".mpg"})
+_UNIQ_PROFILE_CUBES = frozenset({"claim", "uniq", "uniq_qc", "llm", "sidecar", "publish"})
+_UNIQ_QC_KEYS = frozenset({"content_id", "content_id_bin", "timeout_s"})
+_UNIQ_CONTENT_ID_KEYS = frozenset({"max_similarity", "allow_unchecked_content_id"})
+_UNIQ_UNSUPPORTED_QC_KEYS = ("max_copy_similarity", "max_similarity", "ffprobe")
+_UNIQ_MEDIA_KEYS = (
+    "overlay",
+    "style",
+    "format",
+    "width",
+    "height",
+    "fps",
+    "frames",
+    "crop",
+    "audio",
+    "audio_dir",
+    "music",
+    "keep_audio",
+    "assembly",
+    "looks",
+    "look_overrides",
+    "workflow",
+    "prompt_template",
+    "negative_prompt",
+)
+_UNIQ_GENERATOR_KEYS = ("production", "generator")
 _TEXT_JSON_PROMPT = (
     "Верни строго JSON-объект без пояснений и без markdown. "
     'Поля: "block1" — первый блок карточки, "block2" — второй блок или CTA '
@@ -253,6 +291,19 @@ class _FileWrite:
     path: Path
     payload: bytes
     detail: str = ""
+    source: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _RawItemWrite:
+    """One ``raw_items`` row imported from a legacy sources directory."""
+
+    raw_id: str
+    supplier_id: str
+    variant_id: str
+    content_type: str
+    path: str
+    meta: Mapping[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,6 +315,7 @@ class _ProfilePlan:
     supplier_id: str | None
     writes: tuple[_FileWrite, ...]
     actions: tuple[MigrationAction, ...]
+    raw_items: tuple[_RawItemWrite, ...] = ()
 
 
 @dataclass(slots=True)
@@ -275,16 +327,20 @@ class _RunState:
     args_target: int | None
     args_refill_at: int | None
     connection: Any = None
+    write_connection: Any = None
     config_goal: GeneratorConfig | None = None
     config_error: str | None = None
     config_loaded: bool = False
     claimed_suppliers: dict[str, str] = field(default_factory=dict)
 
     def close(self) -> None:
-        """Close the optional read-only database connection."""
+        """Close the optional database connections."""
         if self.connection is not None:
             self.connection.close()
             self.connection = None
+        if self.write_connection is not None:
+            self.write_connection.close()
+            self.write_connection = None
 
 
 def migrate_profiles_to_suppliers(
@@ -320,19 +376,19 @@ def migrate_profiles_to_suppliers(
     """
     layout = _resolve_layout(data_dir, profiles_dir, sources_dir)
     discovered, discovery_errors = _discover_profiles(layout.profiles_dir)
+    args_error = _args_error(target, refill_at)
     state = _RunState(
         layout=layout,
         apply=apply,
         args_target=target,
         args_refill_at=refill_at,
-        connection=_open_readonly(layout),
+        connection=_open_database(layout),
     )
     try:
         selected = _selected_ids(
             tuple(sorted({*discovered, *discovery_errors})),
             profile_ids,
         )
-        args_error = _args_error(target, refill_at)
         if args_error is not None:
             results = [_failed(profile_id, args_error) for profile_id in selected]
         else:
@@ -411,12 +467,26 @@ def _inside(path: Path, root: Path, label: str) -> Path:
     return resolved
 
 
-def _open_readonly(layout: _Layout) -> Any:
-    """Open the operational database read-only when it exists."""
+def _open_database(layout: _Layout) -> Any:
+    """Open the operational database read-only when it already exists."""
     db_path = layout.data_dir / DB_DIR / DB_FILENAME
     if not db_exists(db_path):
         return None
-    return connect_readonly(db_path)
+    try:
+        return connect_readonly(db_path)
+    except (DatabaseError, OSError) as ex:
+        raise MigrationError(f"не удалось открыть БД {db_path}: {ex}") from ex
+
+
+def _write_connection(state: _RunState) -> Any:
+    """Open the writable database lazily, only when raw items must be inserted."""
+    if state.write_connection is None:
+        db_path = state.layout.data_dir / DB_DIR / DB_FILENAME
+        try:
+            state.write_connection = connect(db_path)
+        except (DatabaseError, OSError) as ex:
+            raise _ProfileError(f"не удалось открыть БД {db_path}: {ex}") from ex
+    return state.write_connection
 
 
 def _selected_ids(
@@ -481,7 +551,7 @@ def _migrate_one(
             status="applied" if state.apply else "planned",
             actions=plan.actions,
         )
-    except (_ProfileError, ProfileError, MigrationError, OSError, ValueError) as ex:
+    except (_ProfileError, ProfileError, MigrationError, DatabaseError, OSError, ValueError) as ex:
         return _failed(profile_id, str(ex), method=method)
 
 
@@ -498,6 +568,18 @@ def _build_plan(
 ) -> _ProfilePlan:
     """Validate one profile and build its complete write plan."""
     identity = read_profile_identity(data, profile_id)
+    if identity.method is ProductionMethod.UNIQUEIZATION:
+        supplier_id = _supplier_id(profile_id, identity.method)
+        plan = _plan_uniqueization(
+            state,
+            profile_id=profile_id,
+            directory=directory,
+            data=data,
+            identity_pipeline=identity.pipeline,
+            supplier_id=supplier_id,
+        )
+        _claim_supplier(state, supplier_id, profile_id)
+        return plan
     if identity.method is ProductionMethod.PROGRAMMATIC:
         supplier_id = _supplier_id(profile_id, identity.method)
         goal = _goal_for_profile(state, profile_id)
@@ -525,9 +607,9 @@ def _build_plan(
         return plan
     raise _ProfileError(
         f"метод {identity.method.value}/{identity.profile_type.value} "
-        "не поддержан этим срезом миграции: сейчас переносятся только "
-        "programmatic/photo (production.producer: card) и "
-        "programmatic/video (production.producer: script)"
+        "не поддержан этим срезом миграции: переносятся programmatic/photo "
+        "(production.producer: card), programmatic/video "
+        "(production.producer: script) и uniqueization"
     )
 
 
@@ -857,6 +939,565 @@ def _plan_video(
         writes=tuple(writes),
         actions=_actions(writes, actions),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _SourceFile:
+    """One legacy uniqueization source file with its stable identity."""
+
+    key: str
+    path: Path
+    digest: str
+
+
+def _plan_uniqueization(
+    state: _RunState,
+    *,
+    profile_id: str,
+    directory: Path,
+    data: Mapping[str, Any],
+    identity_pipeline: Sequence[PipelineBlock],
+    supplier_id: str,
+) -> _ProfilePlan:
+    """Build the raw pool import and the claim-first uniqueization recipe."""
+    present = [key for key in _UNIQ_GENERATOR_KEYS if key in data]
+    if present:
+        raise _ProfileError(
+            f"профиль {profile_id}: uniqueization запрещает legacy-поля {', '.join(present)}"
+        )
+    theme = read_profile_theme(data, profile_id)
+    language = _explicit_language(data, profile_id)
+    publish_profile = _publish_profile_id(data, profile_id)
+    _reject_uniq_media_mutation(directory, data, profile_id)
+    wants_text = PipelineBlock.TEXT in identity_pipeline
+    text_asset = _uniq_text_asset(
+        directory,
+        data,
+        profile_id,
+        state.layout.profiles_dir,
+        wants_text,
+    )
+    engine_path = directory / _ENGINE_FILENAME
+    engine_profile = engine_path.relative_to(state.layout.data_dir).as_posix()
+    sources = _uniq_sources(state.layout, language, profile_id)
+    raw_items, raw_writes = _uniq_raw_plan(
+        state,
+        profile_id=profile_id,
+        supplier_id=supplier_id,
+        language=language,
+        sources=sources,
+    )
+    profile_payload = _uniq_profile_payload(
+        data,
+        profile_id=profile_id,
+        supplier_id=supplier_id,
+        engine_profile=engine_profile,
+        content_id=_uniq_content_id(data, profile_id),
+        theme=theme,
+        language=language,
+        publish_profile=publish_profile,
+        text_asset=text_asset,
+    )
+    _validate_uniq_profile(profile_id, directory, profile_payload)
+
+    writes = list(raw_writes)
+    if text_asset is not None:
+        writes.append(
+            _FileWrite(
+                kind="asset",
+                path=directory / "recipe" / "text_prompt.txt",
+                payload=text_asset.prompt.encode("utf-8"),
+                detail="текстовый промпт",
+            )
+        )
+        if text_asset.copy_to is not None:
+            writes.append(
+                _FileWrite(
+                    kind="asset",
+                    path=text_asset.copy_to,
+                    payload=text_asset.payload,
+                    detail=f"шрифт {text_asset.copy_to.name}",
+                )
+            )
+    writes.append(
+        _FileWrite(
+            kind="engine",
+            path=engine_path,
+            payload=_read_regular_bytes(
+                directory / PROFILE_FILENAME,
+                state.layout.data_dir,
+                profile_id,
+            ),
+            detail=f"legacy engine profile {engine_profile}",
+        )
+    )
+    writes.append(
+        _FileWrite(
+            kind="profile",
+            path=directory / PROFILE_FILENAME,
+            payload=_dump_yaml(profile_payload),
+            detail="recipe-only профиль",
+        )
+    )
+    changes = _check_conflicts(writes, directory, state.layout.data_dir)
+    return _ProfilePlan(
+        profile_id=profile_id,
+        method=ProductionMethod.UNIQUEIZATION.value,
+        supplier_id=supplier_id,
+        writes=tuple(writes),
+        actions=_actions(writes, changes),
+        raw_items=tuple(raw_items),
+    )
+
+
+def _uniq_sources(
+    layout: _Layout,
+    language: str,
+    profile_id: str,
+) -> tuple[_SourceFile, ...]:
+    """Collect every regular video file of ``sources/<language>/<slug>``."""
+    directory = layout.sources_dir / language / profile_id.replace("/", "_")
+    for candidate in (layout.sources_dir / language, directory):
+        if candidate.is_symlink():
+            raise _ProfileError(f"каталог источников {candidate} не может быть symlink")
+    if not directory.is_dir():
+        raise _ProfileError(f"профиль {profile_id}: каталог источников не найден: {directory}")
+    resolved_directory = directory.resolve()
+    if not resolved_directory.is_relative_to(layout.data_dir):
+        raise _ProfileError(f"каталог источников {directory} выходит за data_dir")
+    files: list[_SourceFile] = []
+    stack: list[Path] = [resolved_directory]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = sorted(current.iterdir(), key=lambda item: item.name)
+        except OSError as ex:
+            raise _ProfileError(f"не удалось прочитать {current}: {ex}") from ex
+        for entry in entries:
+            if entry.is_symlink():
+                raise _ProfileError(f"источник {entry} не может быть symlink")
+            if entry.is_dir():
+                stack.append(entry)
+                continue
+            if not entry.is_file():
+                raise _ProfileError(f"источник {entry} не является обычным файлом")
+            if entry.suffix.lower() not in _VIDEO_SUFFIXES:
+                continue
+            resolved = entry.resolve()
+            if not resolved.is_relative_to(layout.data_dir):
+                raise _ProfileError(f"источник {entry} выходит за data_dir")
+            relative = entry.relative_to(resolved_directory).as_posix()
+            files.append(
+                _SourceFile(
+                    key=relative,
+                    path=resolved,
+                    digest=_sha256_file(resolved, profile_id),
+                )
+            )
+    if not files:
+        raise _ProfileError(
+            f"профиль {profile_id}: в каталоге источников нет видеофайлов: {directory}"
+        )
+    return tuple(sorted(files, key=lambda item: item.key))
+
+
+def _uniq_raw_plan(
+    state: _RunState,
+    *,
+    profile_id: str,
+    supplier_id: str,
+    language: str,
+    sources: Sequence[_SourceFile],
+) -> tuple[list[_RawItemWrite], list[_FileWrite]]:
+    """Build the raw file writes and rows of every imported source."""
+    rows: list[_RawItemWrite] = []
+    writes: list[_FileWrite] = []
+    slug = profile_id.replace("/", "_")
+    for source in sources:
+        raw_id = hashlib.sha256(f"{supplier_id}:{_RAW_VARIANT}:{source.key}".encode()).hexdigest()
+        relative = f"{_RAW_DIR}/{supplier_id}/{_RAW_VARIANT}/{raw_id}{source.path.suffix}"
+        target = state.layout.data_dir / relative
+        meta = {
+            "language": language,
+            "slug": slug,
+            "path": source.key,
+            "name": source.path.name,
+            "sha256": source.digest,
+        }
+        if state.connection is not None:
+            existing = raw_pool_db.get_raw_item(state.connection, raw_id)
+            if existing is not None:
+                _check_raw_item(existing, supplier_id, relative, meta, profile_id, target, source)
+        rows.append(
+            _RawItemWrite(
+                raw_id=raw_id,
+                supplier_id=supplier_id,
+                variant_id=_RAW_VARIANT,
+                content_type="video",
+                path=relative,
+                meta=meta,
+            )
+        )
+        writes.append(
+            _FileWrite(
+                kind="raw",
+                path=target,
+                payload=b"",
+                detail=f"источник {source.key}",
+                source=source.path,
+            )
+        )
+    return rows, writes
+
+
+def _check_raw_item(
+    existing: Any,
+    supplier_id: str,
+    relative: str,
+    meta: Mapping[str, Any],
+    profile_id: str,
+    target: Path,
+    source: _SourceFile,
+) -> None:
+    """Reject a stored raw item that disagrees with the imported source."""
+    fields_match = (
+        existing.supplier_id == supplier_id
+        and existing.variant_id == _RAW_VARIANT
+        and existing.content_type == "video"
+        and existing.path == relative
+    )
+    if not fields_match or dict(existing.meta) != dict(meta):
+        raise _ProfileError(
+            f"профиль {profile_id}: raw_id {existing.raw_id} уже занят другими данными"
+        )
+    if target.is_symlink() or not target.is_file():
+        raise _ProfileError(
+            f"профиль {profile_id}: raw-файл {target} отсутствует или является symlink"
+        )
+    if _sha256_file(target, profile_id) != source.digest:
+        raise _ProfileError(
+            f"профиль {profile_id}: raw-файл {target} уже существует с другим содержимым"
+        )
+
+
+def _uniq_content_id(data: Mapping[str, Any], profile_id: str) -> Mapping[str, Any]:
+    """Map the legacy ``content_id`` block onto the thin uniq_qc config."""
+    unsupported = [key for key in _UNIQ_UNSUPPORTED_QC_KEYS if key in data]
+    if unsupported:
+        raise _ProfileError(
+            f"профиль {profile_id}: неподдерживаемые legacy-настройки QC: {', '.join(unsupported)}"
+        )
+    checks = data.get("checks")
+    if _has_value(checks):
+        raise _ProfileError(f"профиль {profile_id}: неподдерживаемые legacy-настройки QC: checks")
+    jade = data.get("jade")
+    if _has_value(jade):
+        raise _ProfileError(f"профиль {profile_id}: неподдерживаемые legacy-настройки QC: jade")
+    raw = data.get("content_id")
+    if not isinstance(raw, Mapping):
+        raise _ProfileError(f"профиль {profile_id}: content_id обязателен и должен быть словарём")
+    unknown = sorted(str(key) for key in raw if key not in _UNIQ_CONTENT_ID_KEYS)
+    if unknown:
+        raise _ProfileError(
+            f"профиль {profile_id}: неподдерживаемые legacy-настройки QC: {', '.join(unknown)}"
+        )
+    max_similarity = raw.get("max_similarity")
+    if isinstance(max_similarity, bool) or not isinstance(max_similarity, (int, float)):
+        raise _ProfileError(
+            f"профиль {profile_id}: content_id.max_similarity обязателен и должен быть числом"
+        )
+    if not math.isfinite(max_similarity) or not 0 <= max_similarity <= 1:
+        raise _ProfileError(
+            f"профиль {profile_id}: content_id.max_similarity должен быть в диапазоне 0..1"
+        )
+    content_id: dict[str, Any] = {"max_similarity": float(max_similarity)}
+    if "allow_unchecked_content_id" in raw:
+        allow_unchecked = raw["allow_unchecked_content_id"]
+        if not isinstance(allow_unchecked, bool):
+            raise _ProfileError(
+                f"профиль {profile_id}: content_id.allow_unchecked_content_id должен быть bool"
+            )
+        content_id["allow_unchecked_content_id"] = allow_unchecked
+    return {"content_id": content_id}
+
+
+def _reject_uniq_media_mutation(
+    directory: Path,
+    data: Mapping[str, Any],
+    profile_id: str,
+) -> None:
+    """Reject legacy post-processing that would break the uniq_qc sha256."""
+    found = [key for key in _UNIQ_MEDIA_KEYS if key in data and _has_value(data[key])]
+    assets = sorted(
+        entry.name
+        for entry in directory.iterdir()
+        if entry.is_file() and (entry.name == "looks.yaml" or entry.name.startswith("workflow"))
+    )
+    if found or assets:
+        details = ", ".join([*found, *assets])
+        raise _ProfileError(
+            f"профиль {profile_id}: unsupported legacy overlay/assembly: {details}; "
+            "uniqueization не перекодирует медиа"
+        )
+
+
+def _has_value(value: Any) -> bool:
+    """Return whether a legacy setting asks for any behaviour."""
+    if value is None or value is False:
+        return False
+    if isinstance(value, (int, float)) and value == 0:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (Mapping, Sequence, set, frozenset)):
+        return bool(value)
+    return True
+
+
+def _uniq_text_asset(
+    directory: Path,
+    data: Mapping[str, Any],
+    profile_id: str,
+    profiles_root: Path,
+    wants_text: bool,
+) -> _TextAsset | None:
+    """Read the legacy text prompt, model and font of a uniqueization profile."""
+    if not wants_text:
+        return None
+    prompt = _read_text_prompt(directory, profile_id)
+    raw_model = data.get("text_model")
+    if not isinstance(raw_model, str) or not raw_model.strip():
+        raise _ProfileError(f"у профиля {profile_id} нет text_model для шага llm")
+    model = raw_model.strip()
+    copy_to: Path | None = None
+    payload = b""
+    font = ""
+    raw_font = data.get("font")
+    if raw_font is not None:
+        if not isinstance(raw_font, str) or not raw_font.strip():
+            raise _ProfileError(f"у профиля {profile_id} неверный font")
+        font_path = _resolve_font(directory, raw_font, profiles_root, profile_id)
+        _reject_separate_footer_font(data, directory, profiles_root, profile_id, font_path)
+        font = str(font_path)
+        if not font_path.is_relative_to(directory):
+            copy_to = directory / "fonts" / font_path.name
+            payload = _read_regular_bytes(font_path, profiles_root.parent, profile_id)
+    return _TextAsset(
+        prompt=prompt,
+        model=model,
+        font=font,
+        config={
+            "role": "generate",
+            "model": model,
+            "system": prompt,
+            "prompt": _VIDEO_TEXT_JSON_PROMPT,
+            "schema": {name: dict(spec) for name, spec in _VIDEO_TEXT_SCHEMA.items()},
+        },
+        copy_to=copy_to,
+        payload=payload,
+    )
+
+
+def _uniq_profile_payload(
+    data: Mapping[str, Any],
+    *,
+    profile_id: str,
+    supplier_id: str,
+    engine_profile: str,
+    content_id: Mapping[str, Any],
+    theme: str,
+    language: str,
+    publish_profile: str,
+    text_asset: _TextAsset | None,
+) -> dict[str, Any]:
+    """Build the recipe-only profile YAML content of a uniqueization profile."""
+    payload = _kept_profile(data, theme=theme, language=language, publish_profile=publish_profile)
+    payload["recipe"] = {
+        "variants": {
+            _RAW_VARIANT: {
+                "type": "video",
+                "steps": _uniq_steps(
+                    supplier_id=supplier_id,
+                    engine_profile=engine_profile,
+                    content_id=content_id,
+                    theme=theme,
+                    language=language,
+                    publish_profile=publish_profile,
+                    text_asset=text_asset,
+                ),
+            }
+        }
+    }
+    return payload
+
+
+def _uniq_steps(
+    *,
+    supplier_id: str,
+    engine_profile: str,
+    content_id: Mapping[str, Any],
+    theme: str,
+    language: str,
+    publish_profile: str,
+    text_asset: _TextAsset | None,
+) -> list[dict[str, Any]]:
+    """Build the claim -> uniq -> uniq_qc -> [llm] -> sidecar -> publish chain."""
+    steps: list[dict[str, Any]] = [
+        {
+            "id": "claim",
+            "cube": "claim",
+            "config": {"supplier": supplier_id, "variant": _RAW_VARIANT},
+        },
+        {
+            "id": "uniq",
+            "cube": "uniq",
+            "inputs": {
+                "media": {"$step": "claim", "output": "media"},
+                "raw_id": {"$step": "claim", "output": "raw_id"},
+                "copy_index": {"$step": "claim", "output": "claim_index"},
+            },
+            "config": {"engine_profile": engine_profile, "max_attempts": 3},
+        },
+        {
+            "id": "uniq_qc",
+            "cube": "uniq_qc",
+            "inputs": {
+                "media": {"$step": "uniq", "output": "media"},
+                "source": {"$step": "uniq", "output": "source"},
+                "result": {"$step": "uniq", "output": "result"},
+                "metadata": {"$step": "uniq", "output": "metadata"},
+            },
+            "config": dict(content_id),
+        },
+    ]
+    sidecar_inputs: dict[str, Any] = {"media": {"$step": "uniq_qc", "output": "media"}}
+    if text_asset is not None:
+        steps.append({"id": "text", "cube": "llm", "config": dict(text_asset.config)})
+        sidecar_inputs["payload"] = {"$step": "text", "output": "data"}
+    steps.append(
+        {
+            "id": "sidecar",
+            "cube": "sidecar",
+            "inputs": sidecar_inputs,
+            "config": {"fields": {"type": "video", "language": language}},
+        }
+    )
+    steps.append(
+        {
+            "id": "publish",
+            "cube": "publish",
+            "inputs": {
+                "media": {"$step": "uniq_qc", "output": "media"},
+                "sidecar": {"$step": "sidecar", "output": "sidecar"},
+                "uniq": {"$step": "uniq_qc", "output": "metadata"},
+            },
+            "config": {
+                "type": "video",
+                "niche": theme,
+                "language": language,
+                "profile_id": publish_profile,
+                "origin": "uniqueization",
+                "uniq_input": "uniq",
+            },
+        }
+    )
+    return steps
+
+
+def _validate_uniq_profile(
+    profile_id: str,
+    directory: Path,
+    payload: Mapping[str, Any],
+) -> None:
+    """Validate the identity and the uniqueization recipe of the new profile."""
+    read_profile_identity(payload, profile_id)
+    read_profile_delivery(payload, profile_id)
+    read_profile_title(payload, profile_id)
+    read_profile_summary(payload, profile_id)
+    read_profile_theme(payload, profile_id)
+    read_profile_language(payload, profile_id)
+    try:
+        variants = read_variants(payload, directory)
+    except ProfileError as ex:
+        raise _ProfileError(f"профиль {profile_id}: неверный рецепт: {ex}") from ex
+    if not variants:
+        raise _ProfileError(f"профиль {profile_id}: recipe.variants пуст")
+    plan_variants(variants)
+    for variant in variants:
+        cubes = [step.cube for step in variant.steps]
+        if variant.type != "video":
+            raise _ProfileError(
+                f"профиль {profile_id}: вариант {variant.id!r} должен иметь type: video"
+            )
+        if cubes[0] != "claim" or cubes[-1] != "publish":
+            raise _ProfileError(
+                f"профиль {profile_id}: вариант {variant.id!r} должен начинаться с claim "
+                "и заканчиваться publish"
+            )
+        if any(cube not in _UNIQ_PROFILE_CUBES for cube in cubes):
+            raise _ProfileError(
+                f"профиль {profile_id}: uniqueization не перекодирует медиа: "
+                "в рецепте допустимы только claim, uniq, uniq_qc, llm, sidecar, publish"
+            )
+        if not {"uniq", "uniq_qc", "sidecar"} <= set(cubes):
+            raise _ProfileError(
+                f"профиль {profile_id}: в варианте {variant.id!r} нет uniq, uniq_qc или sidecar"
+            )
+        _validate_uniq_steps(profile_id, variant)
+
+
+def _validate_uniq_steps(profile_id: str, variant: Any) -> None:
+    """Check the exact config contract of uniq, uniq_qc and publish."""
+    for step in variant.steps:
+        if step.cube == "uniq":
+            unknown = sorted(
+                key for key in step.config if key not in {"engine_profile", "max_attempts"}
+            )
+            if unknown or step.config.get("max_attempts") != 3:
+                raise _ProfileError(
+                    f"профиль {profile_id}: uniq должен задавать engine_profile и max_attempts: 3"
+                )
+        elif step.cube == "uniq_qc":
+            unknown = sorted(key for key in step.config if key not in _UNIQ_QC_KEYS)
+            content_id = step.config.get("content_id")
+            if unknown or not isinstance(content_id, Mapping):
+                raise _ProfileError(
+                    f"профиль {profile_id}: uniq_qc принимает только content_id, "
+                    "content_id_bin и timeout_s"
+                )
+            inner = sorted(key for key in content_id if key not in _UNIQ_CONTENT_ID_KEYS)
+            if inner:
+                raise _ProfileError(
+                    f"профиль {profile_id}: неподдерживаемые ключи content_id: {', '.join(inner)}"
+                )
+            max_similarity = content_id.get("max_similarity")
+            if (
+                isinstance(max_similarity, bool)
+                or not isinstance(max_similarity, (int, float))
+                or not 0 <= max_similarity <= 1
+            ):
+                raise _ProfileError(
+                    f"профиль {profile_id}: content_id.max_similarity должен быть в 0..1"
+                )
+        elif step.cube == "publish":
+            if step.config.get("origin") != "uniqueization":
+                raise _ProfileError(
+                    f"профиль {profile_id}: publish uniqueization должен иметь origin уникализации"
+                )
+            if step.config.get("type") != "video":
+                raise _ProfileError(f"профиль {profile_id}: publish должен иметь type: video")
+
+
+def _sha256_file(path: Path, profile_id: str) -> str:
+    """Return the sha256 hex digest of one regular file."""
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError as ex:
+        raise _ProfileError(f"не удалось прочитать {path} профиля {profile_id}: {ex}") from ex
+    return digest.hexdigest()
 
 
 def _video_params(
@@ -2028,8 +2669,7 @@ def _check_conflicts(
             continue
         if not write.path.is_file():
             raise _ProfileError(f"{write.path} существует и не является обычным файлом")
-        current = write.path.read_bytes()
-        if current == write.payload:
+        if _write_matches(write):
             changes.append("unchanged")
             continue
         if write.path == target:
@@ -2039,6 +2679,15 @@ def _check_conflicts(
             f"{write.path} уже существует с другим содержимым: файл не перезаписывается"
         )
     return tuple(changes)
+
+
+def _write_matches(write: _FileWrite) -> bool:
+    """Return whether the target already holds exactly the planned bytes."""
+    if not write.path.is_file():
+        return False
+    if write.source is None:
+        return write.path.read_bytes() == write.payload
+    return _sha256_file(write.path, "миграция") == _sha256_file(write.source, "миграция")
 
 
 def _reject_symlink_chain(path: Path, root: Path) -> None:
@@ -2066,17 +2715,44 @@ def _apply_plan(state: _RunState, plan: _ProfilePlan) -> None:
     created: list[Path] = []
     try:
         for write in plan.writes:
-            if write.path.is_file() and write.path.read_bytes() == write.payload:
+            if _write_matches(write):
                 continue
             _ensure_directory(write.path.parent, state.layout.data_dir, created)
             previous = write.path.read_bytes() if write.path.exists() else None
-            _atomic_write_bytes(write.path, write.payload)
+            if write.source is not None:
+                _atomic_copy_file(write.source, write.path)
+            else:
+                _atomic_write_bytes(write.path, write.payload)
             backups.append((write.path, previous))
-        if plan.supplier_id is not None:
+        _insert_raw_items(state, plan)
+        if any(write.kind == "supplier" for write in plan.writes):
+            assert plan.supplier_id is not None
             get_supplier(state.layout.data_dir, plan.supplier_id)
     except BaseException:
+        if plan.raw_items and state.write_connection is not None:
+            state.write_connection.rollback()
         _rollback(backups, created)
         raise
+
+
+def _insert_raw_items(state: _RunState, plan: _ProfilePlan) -> None:
+    """Insert every planned raw item in one transaction."""
+    if not plan.raw_items:
+        return
+    connection = _write_connection(state)
+    now = datetime.now(UTC)
+    for row in plan.raw_items:
+        raw_pool_db.insert_raw_item(
+            connection,
+            raw_id=row.raw_id,
+            supplier_id=row.supplier_id,
+            variant_id=row.variant_id,
+            content_type=row.content_type,
+            path=row.path,
+            meta=row.meta,
+            now=now,
+        )
+    connection.commit()
 
 
 def _ensure_directory(path: Path, root: Path, created: list[Path]) -> None:
@@ -2107,6 +2783,23 @@ def _atomic_write_bytes(path: Path, payload: bytes) -> None:
     try:
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        Path(temp_name).replace(path)
+    except BaseException:
+        with suppress(OSError):
+            Path(temp_name).unlink()
+        raise
+
+
+def _atomic_copy_file(source: Path, path: Path) -> None:
+    """Copy *source* through a temp file in the target directory and rename."""
+    descriptor, temp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as handle, source.open("rb") as origin:
+            shutil.copyfileobj(origin, handle, 1024 * 1024)
             handle.flush()
             os.fsync(handle.fileno())
         Path(temp_name).replace(path)
@@ -2177,7 +2870,11 @@ def _is_migrated(data: Mapping[str, Any]) -> bool:
             return False
         if steps[0].get("cube") != "claim":
             return False
-        if any(step.get("cube") in _FORBIDDEN_PROFILE_CUBES for step in steps):
+        cubes = {step.get("cube") for step in steps}
+        if cubes & {"uniq", "uniq_qc"}:
+            if not cubes <= _UNIQ_PROFILE_CUBES:
+                return False
+        elif cubes & _FORBIDDEN_PROFILE_CUBES:
             return False
     if "production" in data or "generator" in data:
         return False
