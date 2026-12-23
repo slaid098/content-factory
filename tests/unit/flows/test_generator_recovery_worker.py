@@ -6,13 +6,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from content_factory.db import generator_servers
+from content_factory.db import generator_runs, generator_servers
 from content_factory.db import production_items as queue
 from content_factory.db.connection import connect
 from content_factory.exceptions.generator import RentError
 from content_factory.flows.generator_recovery.recovery import recover
 from content_factory.services.cubes.server_tracker import WORKER_RUN_ID
-from content_factory.services.generator import GENERATOR_LABEL
+from content_factory.services.generator.vast import GENERATOR_LABEL
 
 _NOW = 1_800_000_000.0
 _NOW_DT = datetime.fromtimestamp(_NOW, UTC)
@@ -317,6 +317,37 @@ def test_partner_manual_and_foreign_servers_are_never_touched(tmp_path: Path) ->
         assert set(provider.instances) == {"cp", "cm", "cf"}
         assert _status(connection, "partner") == generator_servers.READY
         assert _status(connection, "manual") == generator_servers.READY
+    finally:
+        connection.close()
+
+
+def test_legacy_run_is_drained_while_active_recipe_server_is_kept(tmp_path: Path) -> None:
+    connection = _db(tmp_path)
+    try:
+        created = _iso(_NOW - 11 * 60)
+        generator_runs.insert_run(
+            connection,
+            run_id="20260101T000000Z",
+            profiles=["dating/profile_1"],
+            count=1,
+            content_type="video",
+            now=created,
+        )
+        connection.commit()
+        _seed_row(connection, server_id="legacy", contract_id="cl", run_id="20260101T000000Z")
+        _seed_row(connection, server_id="recipe", contract_id="cr")
+        _seed_item(connection, contract_id="cr", lease_ttl=timedelta(hours=1), claim_now=_NOW_DT)
+        provider = _Provider([_instance("cl", age_minutes=30), _instance("cr", age_minutes=30)])
+
+        outcome = recover(connection, provider, now=_NOW)
+
+        assert outcome.destroyed == 1
+        assert provider.destroyed == ["cl"]
+        assert _status(connection, "legacy") == generator_servers.DESTROYED
+        assert _status(connection, "recipe") == generator_servers.READY
+        run = generator_runs.get_run(connection, "20260101T000000Z")
+        assert run is not None
+        assert run.status == "failed"
     finally:
         connection.close()
 

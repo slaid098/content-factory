@@ -29,7 +29,7 @@ from content_factory.services.cubes.service import (
     resolve_default_journal,
     resolve_default_provider,
 )
-from content_factory.services.generator import GENERATOR_LABEL
+from content_factory.services.generator.vast import GENERATOR_LABEL
 from content_factory.services.steps.recipe_tick import run_recipe_tick
 from content_factory.services.steps.supplier_tick import (
     build_supplier_cube_context,

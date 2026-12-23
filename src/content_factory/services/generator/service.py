@@ -308,19 +308,6 @@ def tick(
     )
 
 
-_PERMANENT_RENT_MARKERS = (
-    "unauthorized",
-    "forbidden",
-    "permission denied",
-    "invalid api key",
-    "invalid token",
-    "неверный токен",
-    "нет доступа",
-    "http 401",
-    "http 403",
-)
-
-
 def build_comfy_client(connection: Any) -> Any:
     """Build the production ComfyUI client of *connection*."""
     from content_factory.services.generator.comfy_client import ComfyClient
@@ -404,21 +391,6 @@ def parse_vast_connection(contract_id: str, instance: Any) -> Any:
     return connection_from_instance(contract_id, instance)
 
 
-def is_permanent_vast_rent_error(error: Exception) -> bool:
-    """Return whether *error* is an unrecoverable Vast.ai rental refusal."""
-    from content_factory.services.generator.vast_cli import (
-        _VastFatal,
-        _VastInsufficientBalance,
-    )
-
-    if isinstance(error, _VastInsufficientBalance):
-        return False
-    if isinstance(error, _VastFatal):
-        return True
-    message = str(error).lower()
-    return any(marker in message for marker in _PERMANENT_RENT_MARKERS)
-
-
 __all__ = [
     "PlannedItem",
     "ScriptProducer",
@@ -428,7 +400,6 @@ __all__ = [
     "check_vast_health",
     "destroy_verified",
     "generate_batch",
-    "is_permanent_vast_rent_error",
     "make_output_file",
     "open_server_journal",
     "parse_vast_connection",

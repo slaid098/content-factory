@@ -52,6 +52,17 @@ _GONE_MARKERS = (
 )
 _NOISE_PREFIXES = ("DEPRECATED", "Sent key from", "Unset the VAST_API_KEY")
 _FAILED_RE = re.compile(r"failed with error (\d{3})\s*:?\s*(.*)", re.IGNORECASE)
+_PERMANENT_RENT_MARKERS = (
+    "unauthorized",
+    "forbidden",
+    "permission denied",
+    "invalid api key",
+    "invalid token",
+    "неверный токен",
+    "нет доступа",
+    "http 401",
+    "http 403",
+)
 
 
 class _VastFatal(RentError):
@@ -362,3 +373,17 @@ def _already_gone(text: str) -> bool:
     """Return whether the error means the instance no longer exists."""
     low = text.lower()
     return any(marker in low for marker in _GONE_MARKERS)
+
+
+def is_permanent_vast_rent_error(error: Exception) -> bool:
+    """Return whether *error* is an unrecoverable Vast.ai rental refusal.
+
+    An exhausted balance is a pause, not a permanent refusal: the rental
+    resumes when the account is topped up.
+    """
+    if isinstance(error, _VastInsufficientBalance):
+        return False
+    if isinstance(error, _VastFatal):
+        return True
+    message = str(error).lower()
+    return any(marker in message for marker in _PERMANENT_RENT_MARKERS)

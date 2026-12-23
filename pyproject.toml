@@ -952,3 +952,35 @@ reason = "независимый порт рендера фона: импорт 
 check_id = "duplicate_code"
 path = "src/content_factory/services/cubes/procedural_video.py"
 reason = "тривиальный конструктор локального кубика: два поля, общий базовый класс не оправдан (#364)"
+
+# Порты кубиков обязаны обращаться к сохраняемым модулям капсулы генератора
+# (comfy_client, session_factory, vast, vast_cli, health) напрямую: дверь
+# services.generator сейчас тянет удаляемый service.py, а импорт на уровне
+# модуля замыкает цикл cubes ↔ generator. После #368 дверь очистится, но
+# контракт портов остаётся прежним (#391).
+[[tool.audit.ignore]]
+check_id = "capsule_door"
+path = "src/content_factory/services/cubes/generator_ports.py"
+reason = "порты кубиков связывают сохраняемые модули генератора; дверь тянет удаляемый service.py, модульный импорт даёт цикл cubes ↔ generator (#391, #368)"
+
+# Recovery берёт метку и уничтожение серверов из сохраняемых vast/vast_cli, а
+# не из двери services.generator: дверь импортирует удаляемый service.py, и
+# после #368 recovery не должен от него зависеть (#391).
+[[tool.audit.ignore]]
+check_id = "capsule_door"
+path = "src/content_factory/flows/generator_recovery/recovery.py"
+reason = "recovery использует сохраняемые vast/vast_cli напрямую; дверь генератора тянет удаляемый service.py (#391, #368)"
+
+# Провайдер Vast.ai для recovery строится из сохраняемого vast_cli, а не из
+# двери services.generator с удаляемым service.py (#391, #368).
+[[tool.audit.ignore]]
+check_id = "capsule_door"
+path = "src/content_factory/flows/generator_recovery/flow.py"
+reason = "провайдер Vast.ai строится из сохраняемого vast_cli, а не из двери с удаляемым service.py (#391, #368)"
+
+# Метка запуска остаётся в сохраняемом vast.py: тик берёт её прямым импортом,
+# чтобы не тянуть дверь services.generator с удаляемым service.py (#391, #368).
+[[tool.audit.ignore]]
+check_id = "capsule_door"
+path = "src/content_factory/services/steps/generate_tick.py"
+reason = "GENERATOR_LABEL берётся из сохраняемого vast.py, дверь тянет удаляемый service.py (#391, #368)"
