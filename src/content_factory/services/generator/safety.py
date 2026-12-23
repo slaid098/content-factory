@@ -34,18 +34,6 @@ class _PlannedSource(Protocol):
     filename: str
 
 
-class _Checker(Protocol):
-    """Safety port of the generation queue."""
-
-    def preflight(self) -> None:
-        """Fail before rent when Clef cannot answer one synthetic frame."""
-        ...
-
-    def verify(self, item: _PlannedSource, source: Path, attempt: int) -> str | None:
-        """Return the defect reason of *source*, or ``None`` when it is safe."""
-        ...
-
-
 class FrameChecker:
     """Clef check of every downloaded source before the text card is drawn."""
 

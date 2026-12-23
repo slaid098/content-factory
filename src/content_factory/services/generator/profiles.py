@@ -34,11 +34,6 @@ from content_factory.schemas.profiles.registry import (
 from content_factory.services import production
 from content_factory.services.cubes import read_variants
 from content_factory.services.generator.profile_jade import read_jade
-from content_factory.services.production.recipe import (
-    CARD_PRODUCER,
-    SCRIPT_PRODUCER,
-    VAST_PRODUCER,
-)
 from content_factory.utils.profiles import (
     read_profile_checks,
     read_profile_identity,
@@ -252,7 +247,7 @@ def _read_media_assets(
     height = read_profile_positive_int(data, "height", name) if "height" in data else 0
     if width and height:
         _validate_image_size(name, width, height)
-    video_source = VAST_PRODUCER in producers or SCRIPT_PRODUCER in producers
+    video_source = production.VAST_PRODUCER in producers or production.SCRIPT_PRODUCER in producers
     return font, footer_font, width, height, video_source
 
 
@@ -330,9 +325,9 @@ def _load_legacy_profile(
         renderer=renderer,
         looks=_read_looks(directory) if video_source else (),
         audio_tracks=_method_audio(directory, data, generation),
-        workflow=_read_workflow(directory, root) if VAST_PRODUCER in producers else {},
+        workflow=_read_workflow(directory, root) if production.VAST_PRODUCER in producers else {},
         workflow_roles=(
-            _read_workflow_roles(directory, root) if VAST_PRODUCER in producers else None
+            _read_workflow_roles(directory, root) if production.VAST_PRODUCER in producers else None
         ),
         production=recipe.layers,
         checks=() if text_from_db else read_profile_checks(data, name, directory=directory),
@@ -354,7 +349,7 @@ def _check_legacy_prompts(
     text_from_db: bool,
 ) -> None:
     """Ensure prompt files needed by a legacy profile are readable."""
-    if VAST_PRODUCER in producers:
+    if production.VAST_PRODUCER in producers:
         prompt_template(profile)
     if wants_text and not text_from_db:
         text_prompt(profile)
@@ -422,12 +417,12 @@ def _require_method_fields(
         if missing:
             raise ProfileError(f"в профиле {name} нет обязательных ключей: {missing}")
         return
-    if SCRIPT_PRODUCER in producers:
+    if production.SCRIPT_PRODUCER in producers:
         missing = [key for key in ("width", "height", "frames", "fps") if key not in data]
         if missing:
             raise ProfileError(f"в профиле {name} нет обязательных ключей script: {missing}")
         return
-    if CARD_PRODUCER in producers:
+    if production.CARD_PRODUCER in producers:
         missing = [key for key in ("width", "height") if key not in data]
         if missing:
             raise ProfileError(f"в профиле {name} нет обязательных ключей card: {missing}")
@@ -556,9 +551,9 @@ def vast_layer(profile: _Profile) -> Layer:
         ProfileError: The recipe has no Vast layer.
     """
     for layer in profile.production:
-        if layer.producer == VAST_PRODUCER:
+        if layer.producer == production.VAST_PRODUCER:
             return layer
-    raise ProfileError(f"у профиля {profile.name} нет слоя {VAST_PRODUCER!r}")
+    raise ProfileError(f"у профиля {profile.name} нет слоя {production.VAST_PRODUCER!r}")
 
 
 def prompt_template(profile: _Profile) -> str:
