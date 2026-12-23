@@ -13,7 +13,6 @@ from tests.unit.common.profile_helpers import (
     add_profile,
     add_profile_photo,
     add_profile_video,
-    make_uniq_profile,
     set_profile_step,
 )
 
@@ -507,20 +506,6 @@ def test_profile_mode_requires_every_pipeline_step_to_be_auto(tmp_path: Path) ->
     assert _views(tmp_path)[0].mode is StepMode.MANUAL
 
 
-def test_uniq_profile_mode_aggregates_uniq_qc_and_assembly(tmp_path: Path) -> None:
-    make_uniq_profile(tmp_path, "uniq", "shorts_ru")
-
-    view = _views(tmp_path)[0]
-    assert view.mode is StepMode.MANUAL
-
-    for step in (StepName.UNIQ, StepName.UNIQ_QC, StepName.ASSEMBLY):
-        _set_step(tmp_path, "uniq/shorts_ru", step, StepMode.AUTO)
-    assert _views(tmp_path)[0].mode is StepMode.AUTO
-
-    _set_step(tmp_path, "uniq/shorts_ru", StepName.UNIQ_QC, StepMode.MANUAL)
-    assert _views(tmp_path)[0].mode is StepMode.MANUAL
-
-
 def test_profile_trip_reason_comes_from_any_pipeline_step(tmp_path: Path) -> None:
     add_profile(tmp_path)
     _set_step(tmp_path, "dating/profile_1", StepName.GENERATION, StepMode.AUTO)
@@ -622,20 +607,13 @@ def test_update_stores_the_step_pair(tmp_path: Path) -> None:
     assert view.refill_at == 4
 
 
-def test_profile_views_expose_content_id_thresholds(tmp_path: Path) -> None:
+def test_recipe_profile_views_have_no_legacy_content_id(tmp_path: Path) -> None:
     add_profile(tmp_path, "dating", "profile_1")
-    make_uniq_profile(
-        tmp_path,
-        "uniq",
-        "shorts_ru",
-        content_id={"max_similarity": 0.4, "max_copy_similarity": 0.3},
-    )
+    add_profile(tmp_path, "dating", "profile_2")
 
     views = _views(tmp_path)
 
     assert len(views) == 2
-    by_method = {view.method.value: view for view in views}
-    assert by_method["generation"].content_id.max_similarity is None
-    assert by_method["generation"].content_id.max_copy_similarity is None
-    assert by_method["uniqueization"].content_id.max_similarity == 0.4
-    assert by_method["uniqueization"].content_id.max_copy_similarity == 0.3
+    for view in views:
+        assert view.content_id.max_similarity is None
+        assert view.content_id.max_copy_similarity is None

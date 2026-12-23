@@ -35,8 +35,8 @@ from content_factory.schemas.steps.settings import (
     StepState,
     default_settings,
 )
-from content_factory.services.generator import load_profile, load_uniq_profile
-from content_factory.services.production import metadata as production_metadata
+from content_factory.services.generator import load_profile
+from content_factory.services.production.metadata_pipeline import profile_pipeline
 from content_factory.services.profiles.preview import profile_preview
 from content_factory.services.profiles.prompt_store import load_profile_checks
 from content_factory.services.profiles.prompts import (
@@ -46,7 +46,6 @@ from content_factory.services.profiles.prompts import (
     write_text_prompt,
 )
 from content_factory.services.profiles.recipe import recipe_view
-from content_factory.services.profiles.refill import decide_refill
 from content_factory.services.profiles.registry import (
     get_profile,
     is_safe_profile_id,
@@ -82,7 +81,6 @@ def list_profile_views(
     data_dir: Path,
     *,
     output_dir: Path,
-    uniq_output_dir: Path | None = None,
     global_config: GeneratorConfig,
     language: str | None = None,
     niche: str | None = None,
@@ -94,8 +92,6 @@ def list_profile_views(
     Args:
         data_dir: Root of the runtime data directory, usually ``app_data``.
         output_dir: ``generator.output_dir`` of the generator settings.
-        uniq_output_dir: ``generator.uniq_output_dir``; falls back to
-            *output_dir*.
         global_config: Global target and refill threshold.
         language: Exact language code to keep, or ``None`` for every profile.
         niche: Exact niche to keep, or ``None`` for every profile.
@@ -115,7 +111,6 @@ def list_profile_views(
         states,
         _cards(selected),
         output_dir=output_dir,
-        uniq_output_dir=uniq_output_dir or output_dir,
         global_config=global_config,
     )
 
@@ -124,7 +119,6 @@ def list_profiles_response(
     data_dir: Path,
     *,
     output_dir: Path,
-    uniq_output_dir: Path | None = None,
     global_config: GeneratorConfig,
     language: str | None = None,
     niche: str | None = None,
@@ -140,8 +134,6 @@ def list_profiles_response(
     Args:
         data_dir: Root of the runtime data directory, usually ``app_data``.
         output_dir: ``generator.output_dir`` of the generator settings.
-        uniq_output_dir: ``generator.uniq_output_dir``; falls back to
-            *output_dir*.
         global_config: Global target and refill threshold.
         language: Exact language code to keep, or ``None`` for every profile.
         niche: Exact niche to keep, or ``None`` for every profile.
@@ -162,7 +154,6 @@ def list_profiles_response(
             states,
             _cards(selected),
             output_dir=output_dir,
-            uniq_output_dir=uniq_output_dir or output_dir,
             global_config=global_config,
         ),
         languages=_language_options(profiles),
@@ -176,7 +167,6 @@ def get_profile_view(
     profile_id: str,
     *,
     output_dir: Path,
-    uniq_output_dir: Path | None = None,
     global_config: GeneratorConfig,
 ) -> ProfileResponse:
     """Return one profile with stock and method step settings.
@@ -185,8 +175,6 @@ def get_profile_view(
         data_dir: Root of the runtime data directory, usually ``app_data``.
         profile_id: Profile identifier such as ``dating/profile_2``.
         output_dir: ``generator.output_dir`` of the generator settings.
-        uniq_output_dir: ``generator.uniq_output_dir``; falls back to
-            *output_dir*.
         global_config: Global target and refill threshold.
 
     Raises:
@@ -201,7 +189,6 @@ def get_profile_view(
         states.get(profile.id, EMPTY_STATE),
         _card_count(profile),
         output_dir,
-        uniq_output_dir or output_dir,
     )
 
 
@@ -210,7 +197,6 @@ def get_profile_detail(
     profile_id: str,
     *,
     output_dir: Path,
-    uniq_output_dir: Path | None = None,
     global_config: GeneratorConfig,
 ) -> ProfileDetailResponse:
     """Return one profile with its stock, recipe and safe settings.
@@ -219,8 +205,6 @@ def get_profile_detail(
         data_dir: Root of the runtime data directory, usually ``app_data``.
         profile_id: Profile identifier such as ``dating/profile_2``.
         output_dir: ``generator.output_dir`` of the generator settings.
-        uniq_output_dir: ``generator.uniq_output_dir``; falls back to
-            *output_dir*.
         global_config: Global target and refill threshold.
 
     Returns:
@@ -238,12 +222,11 @@ def get_profile_detail(
         states.get(info.id, EMPTY_STATE),
         _card_count(info),
         output_dir,
-        uniq_output_dir or output_dir,
     )
     loaded = _load_profile(info, data_dir)
     step_map = _profile_step_map(info, data_dir, global_config)
     db_checks = load_profile_checks(data_dir, info.canonical_id or info.id)
-    stages = production_metadata.profile_pipeline(
+    stages = profile_pipeline(
         info,
         loaded,
         step_map,
@@ -271,7 +254,6 @@ def update_profile_settings(
     payload: ProfileUpdateRequest,
     *,
     output_dir: Path,
-    uniq_output_dir: Path | None = None,
     global_config: GeneratorConfig,
     now: datetime | None = None,
 ) -> ProfileResponse:
@@ -286,8 +268,6 @@ def update_profile_settings(
         profile_id: Profile identifier such as ``dating/profile_2``.
         payload: Fields to change; absent fields stay untouched.
         output_dir: ``generator.output_dir`` of the generator settings.
-        uniq_output_dir: ``generator.uniq_output_dir``; falls back to
-            *output_dir*.
         global_config: Global target and refill threshold.
         now: Moment of the change; defaults to UTC now.
 
@@ -312,7 +292,6 @@ def update_profile_settings(
         states.get(profile.id, EMPTY_STATE),
         _card_count(profile),
         output_dir,
-        uniq_output_dir or output_dir,
     )
 
 
@@ -359,11 +338,8 @@ def _profile_step_map(
 
 
 def _load_profile(info: ProfileInfo, data_dir: Path) -> object:
-    """Load a profile with the loader of its method."""
-    root = data_dir / PROFILES_DIR
-    if info.method is ProductionMethod.UNIQUEIZATION:
-        return load_uniq_profile(info.id, root)
-    return load_profile(info.id, root)
+    """Load a recipe-only profile."""
+    return load_profile(info.id, data_dir / PROFILES_DIR)
 
 
 def _counters(
@@ -460,7 +436,6 @@ def _ready_counts(
 
 
 __all__ = [
-    "decide_refill",
     "get_profile",
     "get_profile_detail",
     "get_profile_view",

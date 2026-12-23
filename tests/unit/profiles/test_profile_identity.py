@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from tests.unit.generator.helpers import make_profile
+from tests.unit.common.profile_helpers import add_profile
 
 from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR
 from content_factory.db.connection import connect
@@ -16,7 +16,6 @@ from content_factory.schemas.profiles.registry import (
     allocate_canonical_id,
     is_canonical_profile_id,
 )
-from content_factory.services.generator.profiles import load_profile
 from content_factory.services.profiles.registry import (
     get_profile,
     get_profile_aliases,
@@ -38,10 +37,9 @@ def test_canonical_id_format_and_allocation() -> None:
 
 
 def test_registry_assigns_canonical_ids_and_resolves_legacy_aliases(tmp_path: Path) -> None:
-    root = tmp_path / PROFILES_DIR
-    make_profile(root, "dating/profile_1", extra={"title": "Человеческое название"})
-    make_profile(root, "dating/profile_2")
-    make_profile(root, "psychology/profile_9")
+    add_profile(tmp_path, "dating", "profile_1", title="Человеческое название")
+    add_profile(tmp_path, "dating", "profile_2")
+    add_profile(tmp_path, "psychology", "profile_9")
 
     first = get_profile(tmp_path, "dating/profile_1")
     second = get_profile(tmp_path, "dating/profile_2")
@@ -73,9 +71,8 @@ def test_registry_assigns_canonical_ids_and_resolves_legacy_aliases(tmp_path: Pa
 
 
 def test_canonical_assignment_skips_an_already_used_name(tmp_path: Path) -> None:
-    root = tmp_path / PROFILES_DIR
-    make_profile(root, "auto/profile_2")
-    make_profile(root, "dating/profile_2")
+    add_profile(tmp_path, "auto", "profile_2")
+    add_profile(tmp_path, "dating", "profile_2")
 
     first = get_profile(tmp_path, "auto/profile_2")
     second = get_profile(tmp_path, "dating/profile_2")
@@ -87,7 +84,7 @@ def test_canonical_assignment_skips_an_already_used_name(tmp_path: Path) -> None
 
 
 def test_unknown_and_unsafe_profile_ids_raise_clear_errors(tmp_path: Path) -> None:
-    make_profile(tmp_path / PROFILES_DIR, "dating/profile_1")
+    add_profile(tmp_path, "dating", "profile_1")
 
     with pytest.raises(ProfileError, match="профиль не найден: profile_999"):
         get_profile(tmp_path, "profile_999")
@@ -156,7 +153,7 @@ def test_migration_backfills_canonical_ids_and_aliases_idempotently(tmp_path: Pa
         connection.close()
 
 
-def test_old_profile_yaml_without_new_fields_is_readable(tmp_path: Path) -> None:
+def test_legacy_profile_yaml_is_not_indexed(tmp_path: Path) -> None:
     directory = tmp_path / PROFILES_DIR / "legacy" / "old_profile"
     directory.mkdir(parents=True)
     (directory / "profile.yaml").write_text(
@@ -176,34 +173,23 @@ def test_old_profile_yaml_without_new_fields_is_readable(tmp_path: Path) -> None
         encoding="utf-8",
     )
 
-    indexed = index_profile(tmp_path, "legacy/old_profile")
-    loaded = get_profile(tmp_path, indexed.canonical_id)
-
-    assert indexed.public_id == "profile_1"
-    assert loaded.id == "legacy/old_profile"
-    assert loaded.public_id == "profile_1"
-    assert loaded.title is None
-    assert loaded.profile_type.value == "shorts"
-    assert loaded.pipeline[0].value == "generation"
+    with pytest.raises(ProfileError, match="recipe.variants"):
+        index_profile(tmp_path, "legacy/old_profile")
 
 
-def test_audio_true_reads_default_and_custom_audio_dir(tmp_path: Path) -> None:
-    root = tmp_path / PROFILES_DIR
-    make_profile(root, "dating/profile_1", audio=True)
-    custom = make_profile(root, "dating/profile_2", audio=True, extra={"audio_dir": "music"})
-    (custom / "audio").rename(custom / "music")
+def test_recipe_profile_keeps_audio_flag(tmp_path: Path) -> None:
+    add_profile(tmp_path, "dating", "profile_1", audio=True)
+    add_profile(tmp_path, "dating", "profile_2", audio=False, audio_dir="music")
 
-    default_tracks = load_profile("dating/profile_1", root).audio_tracks
-    custom_tracks = load_profile("dating/profile_2", root).audio_tracks
+    first = get_profile(tmp_path, "dating/profile_1")
+    second = get_profile(tmp_path, "dating/profile_2")
 
-    assert [path.name for path in default_tracks] == ["neutral_1.mp3"]
-    assert default_tracks[0].parent.name == "audio"
-    assert [path.name for path in custom_tracks] == ["neutral_1.mp3"]
-    assert custom_tracks[0].parent.name == "music"
+    assert first.audio is True
+    assert second.audio is False
 
 
 def test_remove_profile_accepts_canonical_id_and_drops_aliases(tmp_path: Path) -> None:
-    make_profile(tmp_path / PROFILES_DIR, "dating/profile_1")
+    add_profile(tmp_path, "dating", "profile_1")
 
     assert remove_profile(tmp_path, "profile_1") is True
 

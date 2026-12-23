@@ -1,9 +1,9 @@
 """Atomic creation of a profile from the API contract.
 
-The client describes the profile and its text assets; the server derives the
-``production`` recipe from the declared type and method, so a request can never
-inject a producer, an effect, a seed or another recipe key of the external uniq
-engine.
+The client describes the profile and its text assets; the server accepts only
+an explicit ``recipe.variants`` plan and validates it through the cube recipe
+loader. Legacy ``production``, generator fields and the uniqueization method
+are rejected.
 
 The profile is assembled in a staging directory under the profiles root. Only a
 fully loaded profile is moved to its final place with :func:`os.replace`; any
@@ -33,26 +33,15 @@ from content_factory.exceptions.errors import (
 )
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.profiles.api import ProfileCreateDelivery, ProfileCreateRequest
-from content_factory.schemas.profiles.registry import (
-    PipelineBlock,
-    ProductionMethod,
-    ProfileInfo,
-    ProfileType,
-)
-from content_factory.services import production
+from content_factory.schemas.profiles.registry import ProductionMethod, ProfileInfo
 from content_factory.services.catalog import validate_values
-from content_factory.services.generator import (
-    load_profile,
-    load_uniq_profile,
-    validate_background,
-)
+from content_factory.services.generator import load_profile
 from content_factory.services.profiles.registry import (
     get_profile,
     index_profile,
     is_storage_profile_id,
 )
 from content_factory.utils.profiles import (
-    read_profile_content_id,
     read_profile_delivery,
     read_profile_identity,
     read_profile_summary,
@@ -74,56 +63,24 @@ _TEXT_PROMPT_FILENAME = "text_prompt.txt"
 _NEGATIVE_PROMPT_FILENAME = "negative_prompt.txt"
 _WORKFLOW_FILENAME = "workflow.json"
 
-_RECIPES: Mapping[tuple[ProfileType, ProductionMethod], tuple[str, str, tuple[str, ...]]] = {
-    (ProfileType.SHORTS, ProductionMethod.GENERATION): (
-        production.VAST_PRODUCER,
-        "video",
-        ("clef", "mp4"),
-    ),
-    (ProfileType.SHORTS, ProductionMethod.PROGRAMMATIC): (
-        production.SCRIPT_PRODUCER,
-        "video",
-        ("mp4",),
-    ),
-    (ProfileType.POSTS, ProductionMethod.PROGRAMMATIC): (
-        production.CARD_PRODUCER,
-        "photo",
-        ("image",),
-    ),
-}
-"""The server-owned recipe of every supported type and method pair."""
-
-_UNIQ_FORBIDDEN = (
+_LEGACY_FIELDS = (
+    "engine_profile",
+    "content_id",
     "count",
-    "width",
-    "height",
     "frames",
     "frames_jitter",
     "fps",
     "image",
     "gpu",
     "max_cost",
-    "audio",
-    "looks",
-    "look_overrides",
-    "workflow",
-    "prompt_template",
-    "negative_prompt",
 )
-"""Generator fields that a uniqueization profile never accepts."""
+"""Legacy generator fields a recipe-only profile never accepts."""
 
 _SCALAR_FIELDS = (
     "title",
     "summary",
-    "count",
     "width",
     "height",
-    "frames",
-    "frames_jitter",
-    "fps",
-    "image",
-    "gpu",
-    "max_cost",
 )
 
 
@@ -206,47 +163,39 @@ def _require_catalog(data_dir: Path, request: ProfileCreateRequest) -> None:
 
 
 def _profile_data(request: ProfileCreateRequest, profile_id: str) -> dict[str, Any]:
-    """Build the ``profile.yaml`` mapping and validate its contract.
+    """Build the ``profile.yaml`` mapping of a recipe-only profile.
 
     Raises:
-        ProfileValidationError: The identity, the method fields or the
-            delivery policy do not belong to the declared profile.
+        ProfileValidationError: The method is uniqueization, a legacy
+            generator field is present, the recipe is missing or malformed, or
+            the delivery policy does not belong to the declared profile.
     """
+    if request.method is ProductionMethod.UNIQUEIZATION:
+        raise ProfileValidationError(
+            f"в профиле {profile_id} method=uniqueization не поддерживается: нужен recipe"
+        )
+    legacy = [name for name in _LEGACY_FIELDS if _provided(request, name)]
+    if legacy:
+        raise ProfileValidationError(
+            f"в профиле {profile_id} запрещены legacy-поля: {', '.join(legacy)}"
+        )
+    recipe = request.recipe
+    if recipe is None or not isinstance(recipe.get("variants"), Mapping) or not recipe["variants"]:
+        raise ProfileValidationError(f"в профиле {profile_id} обязателен непустой recipe.variants")
     data: dict[str, Any] = {
         "profile_type": request.profile_type.value,
         "method": request.method.value,
         "pipeline": [block.value for block in request.pipeline],
         "language": request.language,
         "niche": request.theme,
+        "recipe": dict(recipe),
     }
     try:
-        identity = read_profile_identity(data, profile_id)
+        read_profile_identity(data, profile_id)
     except ProfileError as ex:
         raise ProfileValidationError(str(ex)) from ex
-    if identity.method is ProductionMethod.UNIQUEIZATION:
-        _check_uniq(request, identity.pipeline, profile_id)
-        if request.engine_profile is not None:
-            data["engine_profile"] = request.engine_profile
-        if request.content_id is not None:
-            content_id: dict[str, Any] = {}
-            if request.content_id.max_similarity is not None:
-                content_id["max_similarity"] = request.content_id.max_similarity
-            if request.content_id.max_copy_similarity is not None:
-                content_id["max_copy_similarity"] = request.content_id.max_copy_similarity
-            if content_id:
-                data["content_id"] = content_id
-    else:
-        if request.engine_profile is not None:
-            raise ProfileValidationError(
-                f"в профиле {profile_id} engine_profile допустим только для uniqueization"
-            )
-        if request.content_id is not None:
-            raise ProfileValidationError(
-                f"в профиле {profile_id} content_id допустим только для uniqueization"
-            )
-        producer, content_type, checks = _RECIPES[(identity.profile_type, identity.method)]
-        data["production"] = [{"producer": producer, "type": content_type, "qa": list(checks)}]
-        data["audio"] = request.audio if request.audio is not None else False
+    if request.audio is not None:
+        data["audio"] = request.audio
     if request.checks is not None:
         data["checks"] = [dict(check) for check in request.checks]
     for field in _SCALAR_FIELDS:
@@ -264,40 +213,9 @@ def _profile_data(request: ProfileCreateRequest, profile_id: str) -> dict[str, A
     return data
 
 
-def _check_uniq(
-    request: ProfileCreateRequest,
-    pipeline: tuple[PipelineBlock, ...],
-    profile_id: str,
-) -> None:
-    """Reject generator assets and require the engine identity of a uniq profile.
-
-    Raises:
-        ProfileValidationError: The request names a generator field, misses
-            ``engine_profile``, or sends text assets without a text block.
-    """
-    found = [name for name in _UNIQ_FORBIDDEN if _provided(request, name)]
-    if found:
-        raise ProfileValidationError(
-            f"в uniq-профиле {profile_id} запрещены поля: {', '.join(found)}"
-        )
-    if request.engine_profile is None:
-        raise ProfileValidationError(f"в профиле {profile_id} обязателен engine_profile")
-    if PipelineBlock.TEXT not in pipeline:
-        text_fields = [
-            name for name in ("font", "footer_font", "text_prompt") if _provided(request, name)
-        ]
-        if text_fields:
-            raise ProfileValidationError(
-                f"в uniq-профиле {profile_id} без text-блока запрещены поля: "
-                f"{', '.join(text_fields)}"
-            )
-
-
 def _provided(request: ProfileCreateRequest, name: str) -> bool:
     """Return whether the client sent *name*, including an explicit ``false``."""
-    if name == "audio":
-        return name in request.model_fields_set
-    return getattr(request, name) is not None
+    return name in request.model_fields_set
 
 
 def _delivery_data(delivery: ProfileCreateDelivery) -> dict[str, Any]:
@@ -328,8 +246,6 @@ def _validate_document(
     """
     try:
         read_profile_identity(data, profile_id)
-        production.read_recipe(data, profile_id, directory=directory)
-        read_profile_content_id(data, profile_id)
         read_profile_delivery(data, profile_id)
         read_profile_title(data, profile_id)
         read_profile_summary(data, profile_id)
@@ -452,13 +368,7 @@ def _load_staged(
             background is invalid.
     """
     try:
-        if request.method is ProductionMethod.UNIQUEIZATION:
-            load_uniq_profile(staged_name, profiles_root)
-        else:
-            loaded = load_profile(staged_name, profiles_root)
-            if production.SCRIPT_PRODUCER in {layer.producer for layer in loaded.production}:
-                for look in loaded.looks:
-                    validate_background(look)
+        load_profile(staged_name, profiles_root)
     except ProfileError as ex:
         raise ProfileValidationError(
             _clean_message(ex, staged_name, staging_profile, profiles_root, profile_id)

@@ -20,7 +20,7 @@ from typing import Any
 from loguru import logger
 
 from content_factory.config.settings import GeneratorSettings, load_generator_settings
-from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR
+from content_factory.constants import DB_DIR, DB_FILENAME
 from content_factory.db import uniq, uniq_qc
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
@@ -50,7 +50,6 @@ from content_factory.schemas.steps.settings import (
     step_value,
 )
 from content_factory.services.generator import (
-    load_uniq_profile,
     parse_names,
 )
 from content_factory.services.generator import probe as probe_media
@@ -58,7 +57,6 @@ from content_factory.services.production.profile_checks import (
     CheckRun,
     check_context,
     run_profile_checks,
-    selected_checks,
 )
 from content_factory.services.production.uniq import claim_source_path
 from content_factory.services.production.uniq_content_id import (
@@ -607,21 +605,8 @@ def _profile_checks(
     gate: _ContentIdGate,
     now: datetime,
 ) -> tuple[CheckRun | None, str | None]:
-    """Run selected profile checks after the base gate and Content ID."""
-    try:
-        loaded = load_uniq_profile(qc.profile_id, context.data_dir / PROFILES_DIR)
-    except ProfileError as ex:
-        reason = f"профиль проверок не читается: {ex}"
-        return None, _profile_permanent(connection, qc, claim, reason, now, gate, None)
-    checks = selected_checks(loaded.checks)
-    if not checks:
-        return None, None
-    run = _execute_profile_checks(
-        connection, context, qc, claim, loaded, checks, output=output, now=now
-    )
-    if run.passed:
-        return run, None
-    return run, _profile_failure(connection, context, qc, claim, run, gate=gate, now=now)
+    """Return no profile checks: the recipe path owns them in its own steps."""
+    return None, None
 
 
 def _execute_profile_checks(

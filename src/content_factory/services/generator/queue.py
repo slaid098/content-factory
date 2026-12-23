@@ -24,7 +24,6 @@ from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.generator.journal import RUN_KIND_UNIQ
 from content_factory.schemas.generator.queue import QueueItem, TickReport
-from content_factory.schemas.profiles.registry import ProductionMethod
 from content_factory.schemas.steps.settings import (
     StepMode,
     StepName,
@@ -37,8 +36,6 @@ from content_factory.services.generator.postprocess import MissingSource
 from content_factory.services.generator.profiles import (
     _Profile,
     load_profile,
-    load_uniq_profile,
-    profile_identity,
     profile_slug,
 )
 from content_factory.utils.run_id import profile_run_dir
@@ -495,9 +492,6 @@ def load_step_profile(profile_id: str, data_dir: Path) -> _Profile | None:
     """Load one profile for a local queue step without reading legacy text files."""
     root = data_dir / PROFILES_DIR
     try:
-        identity = profile_identity(profile_id, root)
-        if identity.method is ProductionMethod.UNIQUEIZATION:
-            return load_uniq_profile(profile_id, root, text_from_db=True)
         return load_profile(profile_id, root, text_from_db=True)
     except (GeneratorError, OSError, ValueError) as ex:
         logger.bind(

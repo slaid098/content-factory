@@ -6,7 +6,6 @@ import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 import yaml
@@ -19,7 +18,6 @@ from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.generator.jade import PASS_SCORE
 from content_factory.schemas.profiles.api import (
     LanguageOption,
-    ProductionCheck,
     ProductionStep,
     ProfileContentIdSettings,
     ProfileDeliverySettings,
@@ -87,10 +85,8 @@ def _card_count(profile: ProfileInfo) -> int | None:
 
 
 def _settings_step(profile: ProfileInfo) -> StepName:
-    """Return the step that owns the goal of a profile."""
-    return (
-        StepName.UNIQ if profile.method is ProductionMethod.UNIQUEIZATION else StepName.GENERATION
-    )
+    """Return the step that owns the goal of a recipe profile."""
+    return StepName.GENERATION
 
 
 def profile_steps(profile: ProfileInfo) -> tuple[StepName, ...]:
@@ -162,7 +158,6 @@ def _views(
     cards: dict[str, int | None],
     *,
     output_dir: Path,
-    uniq_output_dir: Path,
     global_config: GeneratorConfig,
 ) -> tuple[ProfileResponse, ...]:
     """Build API responses for the selected profiles, in id order."""
@@ -174,7 +169,6 @@ def _views(
             states.get(profile.id, EMPTY_STATE),
             cards.get(profile.id),
             output_dir,
-            uniq_output_dir,
         )
         for profile in profiles
     )
@@ -245,18 +239,6 @@ def _raw_profile_data(profile: ProfileInfo) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _raw_producer(raw: Mapping[str, Any]) -> str | None:
-    """Return the first declared production producer, if any."""
-    production = raw.get("production")
-    if not isinstance(production, list) or not production:
-        return None
-    first = production[0]
-    if not isinstance(first, dict):
-        return None
-    producer = first.get("producer")
-    return str(producer) if isinstance(producer, str) and producer else None
-
-
 def _prompt_counts(profile: ProfileInfo) -> dict[str, int]:
     """Count prompt role cards with the same database builder as the prompts API."""
     data_dir = profile.dir.parents[2]
@@ -298,57 +280,14 @@ class _CheckContext:
 
 
 def _load_profile_for_view(profile: ProfileInfo) -> Any | None:
-    """Load a profile for its recipe view, falling back to safe raw YAML."""
+    """Load a recipe profile for its view, falling back to safe raw YAML."""
     root = profile.dir.parent.parent
     try:
-        if profile.method is ProductionMethod.UNIQUEIZATION:
-            from content_factory.services.generator import load_uniq_profile
-
-            return load_uniq_profile(profile.id, root)
         from content_factory.services.generator import load_profile
 
         return load_profile(profile.id, root)
     except Exception:
         return None
-
-
-def _raw_layer_checks(raw: Mapping[str, Any]) -> tuple[str, ...]:
-    """Return declared QA names of raw production layers in order."""
-    production_raw = raw.get("production")
-    if not isinstance(production_raw, list):
-        return ()
-    names: list[str] = []
-    for item in production_raw:
-        if not isinstance(item, Mapping):
-            continue
-        qa = item.get("qa")
-        if not isinstance(qa, list):
-            continue
-        for name in qa:
-            if isinstance(name, str) and name.strip():
-                names.append(name.strip())
-    return tuple(names)
-
-
-def _raw_jade(raw: Mapping[str, Any]) -> Any | None:
-    """Return safe Jade overrides from raw profile.yaml when loading failed."""
-    value = raw.get("jade")
-    if not isinstance(value, Mapping):
-        return None
-    pass_score = value.get("pass_score")
-    if (
-        isinstance(pass_score, bool)
-        or not isinstance(pass_score, int)
-        or not 0 <= pass_score <= 100
-    ):
-        pass_score = PASS_SCORE
-    floors = value.get("floors")
-    return SimpleNamespace(
-        pass_score=pass_score,
-        floors=floors if isinstance(floors, Mapping) else {},
-        model=None,
-        rubric=None,
-    )
 
 
 def _stored_declared_checks(profile: ProfileInfo) -> tuple[_DeclaredCheck, ...]:
@@ -375,23 +314,10 @@ def _check_context(profile: ProfileInfo) -> tuple[Mapping[str, Any], _CheckConte
     raw = _raw_profile_data(profile)
     loaded = _load_profile_for_view(profile)
     stored = _stored_declared_checks(profile)
-    if loaded is None:
-        return raw, _CheckContext(
-            layer_qa=_raw_layer_checks(raw),
-            checks=stored,
-            jade=_raw_jade(raw),
-        )
-    layers = getattr(loaded, "production", ()) or ()
-    layer_qa = tuple(
-        str(name).strip()
-        for layer in layers
-        for name in (getattr(layer, "checks", ()) or ())
-        if str(name).strip()
-    )
     return raw, _CheckContext(
-        layer_qa=layer_qa,
+        layer_qa=(),
         checks=stored,
-        jade=getattr(loaded, "jade", None),
+        jade=None if loaded is None else getattr(loaded, "jade", None),
     )
 
 
@@ -491,24 +417,6 @@ def _append_declared_checks(
             _append_check(seen, short, detail, check.id.lower(), check.id, check.name)
 
 
-def _append_uniq_qc(
-    profile: ProfileInfo,
-    seen: set[str],
-    short: list[str],
-    detail: list[str],
-) -> None:
-    """Append the uniq QC engine contract when a uniq profile reaches QC."""
-    if profile.method is not ProductionMethod.UNIQUEIZATION or "uniq_qc" in seen:
-        return
-    try:
-        contract = production.metadata.check_contract("uniq_qc", with_context=False)
-    except ProfileError:
-        return
-    seen.add("uniq_qc")
-    short.extend((contract.id, contract.engine or "ffprobe"))
-    detail.append("uniq_qc (контракт, sha256, ffprobe, lease)")
-
-
 def _check_lines(
     profile: ProfileInfo,
     context: _CheckContext,
@@ -525,17 +433,14 @@ def _check_lines(
         elif block is PipelineBlock.TEXT:
             _append_check(seen, short, detail, "jade", "Jade", jade_detail)
         elif block is PipelineBlock.ASSEMBLY:
-            if profile.method is not ProductionMethod.UNIQUEIZATION:
-                _append_layer_checks(
-                    context,
-                    production.QA_FINAL,
-                    jade_detail,
-                    seen,
-                    short,
-                    detail,
-                )
-        elif block is PipelineBlock.QC:
-            _append_uniq_qc(profile, seen, short, detail)
+            _append_layer_checks(
+                context,
+                production.QA_FINAL,
+                jade_detail,
+                seen,
+                short,
+                detail,
+            )
         _append_declared_checks(context, block, seen, short, detail)
     return short, detail
 
@@ -550,8 +455,6 @@ def _detail_prompt_summary(profile: ProfileInfo, counts: Mapping[str, int]) -> s
     """Join prompt counts of every applicable role for the detail overview."""
     if profile.profile_type is ProfileType.POSTS:
         roles: tuple[str, ...] = ("text", "image", "qa")
-    elif profile.method is ProductionMethod.UNIQUEIZATION:
-        roles = ("text", "qa")
     else:
         roles = ("video", "text", "qa")
     return " · ".join(f"{_ROLE_NAMES_LOWER[role]} {counts.get(role, 0)}" for role in roles)
@@ -615,17 +518,6 @@ def _has_photo_check(context: _CheckContext) -> bool:
 def _flow(profile: ProfileInfo, context: _CheckContext) -> tuple[str, ...]:
     """Build the honest pipeline flow of the profile from its real checks."""
     steps: list[str] = []
-    if profile.method is ProductionMethod.UNIQUEIZATION:
-        for block in profile.pipeline:
-            if block is PipelineBlock.UNIQ:
-                steps.append("Уникализация")
-            elif block is PipelineBlock.QC:
-                steps.append("QC копии")
-            elif block is PipelineBlock.TEXT:
-                steps.extend(("Текст", "QA текста (Jade)"))
-            elif block is PipelineBlock.ASSEMBLY:
-                steps.append("Сборка")
-        return tuple(steps)
     for block in profile.pipeline:
         if block is PipelineBlock.GENERATION:
             if profile.profile_type is ProfileType.POSTS:
@@ -650,9 +542,7 @@ def _flow(profile: ProfileInfo, context: _CheckContext) -> tuple[str, ...]:
 
 
 def _audio_label(profile: ProfileInfo, raw: Mapping[str, Any]) -> str:
-    """Describe where audio comes from: profile assets, source or none."""
-    if profile.method is ProductionMethod.UNIQUEIZATION:
-        return "из исходника"
+    """Describe where audio comes from: profile assets or none."""
     if not profile.audio:
         return "нет"
     if str(raw.get("audio_dir") or "") == "audio_approved":
@@ -661,18 +551,8 @@ def _audio_label(profile: ProfileInfo, raw: Mapping[str, Any]) -> str:
 
 
 def _method_fact(profile: ProfileInfo, raw: Mapping[str, Any]) -> str:
-    """Describe the production method together with its engine or producer."""
-    base = _METHOD_NAMES[profile.method]
-    if profile.method is ProductionMethod.GENERATION:
-        producer = _raw_producer(raw)
-        return f"{base} · {'Vast' if producer in (None, 'vast') else producer}"
-    if profile.method is ProductionMethod.PROGRAMMATIC:
-        producer = _raw_producer(raw)
-        if producer == "card" and profile.profile_type is ProfileType.POSTS:
-            producer = "card/photo"
-        default_producer = "script" if profile.profile_type is ProfileType.SHORTS else "card/photo"
-        return f"{base} · {producer or default_producer}"
-    return f"{base} · {profile.engine_profile or 'uniq'}"
+    """Describe the production method of a recipe-only profile."""
+    return f"{_METHOD_NAMES[profile.method]} · recipe"
 
 
 def _facts(
@@ -762,7 +642,6 @@ def _view(
     state: StepState,
     cards: int | None,
     output_dir: Path,
-    uniq_output_dir: Path,
 ) -> ProfileResponse:
     """Build the API response of one profile."""
     public_id = profile.public_id
@@ -801,30 +680,14 @@ def _view(
         mode=settings.mode,
         trip_reason=state.trip_reason,
         preview_url=f"/api/v1/content/profiles/{public_id}/preview",
-        last_run=latest_run(output_dir, profile, uniq_output_dir),
+        last_run=latest_run(output_dir, profile),
         **_extras(profile, stock, settings, cards),
     )
 
 
 def _production(profile: Any) -> tuple[ProductionStep, ...]:
-    """Build the recipe view in declaration order with resolved QA stages."""
-    return tuple(
-        ProductionStep(
-            producer=layer.producer,
-            type=cast(Literal["video", "photo"], layer.output.value),
-            checks=tuple(
-                ProductionCheck(
-                    name=name,
-                    stage=cast(
-                        Literal["source", "final"],
-                        production.qa.resolve(name).stage,
-                    ),
-                )
-                for name in layer.checks
-            ),
-        )
-        for layer in profile.production
-    )
+    """Return no legacy production steps: recipe variants own the plan."""
+    return ()
 
 
 def _settings(profile: Any, info: ProfileInfo) -> ProfileSettings:

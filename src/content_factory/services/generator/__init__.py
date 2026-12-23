@@ -9,7 +9,7 @@ from content_factory.services.generator.profile_checks import (
     check_context, run_profile_checks, selected_checks)  # fmt: skip
 from content_factory.services.generator.postprocess import make_assembly_handler, make_text_handler
 from content_factory.services.generator.profiles import (
-    choose_run_id, load_profile, load_uniq_profile, parse_names, profile_identity,
+    choose_run_id, load_profile, parse_names, profile_identity,
     profile_slug)  # fmt: skip
 from content_factory.services.generator.profiles_batch import load_generation_profiles
 from content_factory.services.generator.publish import publish_photo
@@ -23,7 +23,7 @@ from content_factory.services.generator.vast_cli import VastProvider
 __all__ = (
     "GENERATOR_LABEL", "TextClient", "VastProvider", "check_context", "check_image",
     "check_video", "choose_run_id", "destroy_verified", "generate_batch", "generate_overlay",
-    "generate_overlays", "load_generation_profiles", "load_profile", "load_uniq_profile",
+    "generate_overlays", "load_generation_profiles", "load_profile",
     "make_assembly_handler", "make_text_handler", "overlay_main", "parse_names", "plan_batch",
     "profile_identity", "profile_slug", "publish_photo", "read_profile_cursor",
     "run_profile_checks", "selected_checks", "tick", "validate_background",

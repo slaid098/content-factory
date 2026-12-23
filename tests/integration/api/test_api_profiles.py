@@ -22,8 +22,6 @@ from tests.unit.common.profile_helpers import (
     add_profile_photo,
     add_profile_video,
     add_recipe_profile,
-    make_programmatic_profile,
-    make_uniq_profile,
     set_profile_step,
     write_run_report,
 )
@@ -34,7 +32,6 @@ from tests.unit.common.profile_text_helpers import (
     seed_check,
     seed_text_prompt,
 )
-from tests.unit.generator.helpers import make_profile
 
 from content_factory.api.app import create_app
 from content_factory.config.settings import get_settings as config_settings
@@ -192,21 +189,20 @@ def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path)
         "audio_label": "да",
         "stock_summary": "1 / 20",
         "prompt_summary": "",
-        "check_summary": "Clef · Jade · check_video",
+        "check_summary": "Jade",
         "pipeline_summary": "Генерация → Текст → Сборка",
         "facts": [
             {"label": "Тип", "value": "Шортсы · видео"},
-            {"label": "Способ", "value": "Генерация · Vast"},
+            {"label": "Способ", "value": "Генерация · recipe"},
             {"label": "Язык", "value": "Английский (EN)"},
             {"label": "Тематика", "value": "Auto"},
             {"label": "Аудио", "value": "да"},
             {"label": "Выдача", "value": "title: generated · hashtags: 0"},
             {"label": "Промпты", "value": "видео 0 · текст 0 · QA 0"},
-            {"label": "Проверки", "value": "Clef FrameChecker · Jade ≥ 80 · check_video"},
+            {"label": "Проверки", "value": "Jade ≥ 80"},
         ],
         "flow": [
             "Генерация",
-            "QA видео (Clef)",
             "Текст",
             "QA текста (Jade)",
             "Сборка",
@@ -292,8 +288,27 @@ def test_list_combines_language_and_niche_filters(data_dir: Path) -> None:
 
 def test_list_filters_by_profile_type_and_method(data_dir: Path) -> None:
     add_profile(data_dir, "dating", "profile_1")
-    make_programmatic_profile(data_dir, "script", "posts_ru", profile_type="posts")
-    make_uniq_profile(data_dir, "uniq", "shorts_ru")
+    add_recipe_profile(
+        data_dir,
+        "script",
+        "posts_ru",
+        values={
+            "profile_type": "posts",
+            "method": "programmatic",
+            "pipeline": ["generation", "text", "assembly"],
+            "niche": "script",
+        },
+    )
+    add_recipe_profile(
+        data_dir,
+        "script",
+        "shorts_ru",
+        values={
+            "method": "programmatic",
+            "pipeline": ["generation", "assembly"],
+            "niche": "script",
+        },
+    )
 
     catalog = _get(_client(), _PREFIX).json()
     assert [profile["id"] for profile in catalog["profiles"]] == [
@@ -306,8 +321,8 @@ def test_list_filters_by_profile_type_and_method(data_dir: Path) -> None:
 
     for query, expected in (
         ("profile_type=posts", ["profile_2"]),
-        ("method=uniqueization", ["profile_3"]),
-        ("profile_type=shorts&method=uniqueization", ["profile_3"]),
+        ("method=programmatic", ["profile_2", "profile_3"]),
+        ("profile_type=shorts&method=programmatic", ["profile_3"]),
         ("profile_type=shorts", ["profile_1", "profile_3"]),
     ):
         response = _get(_client(), f"{_PREFIX}?{query}")
@@ -329,10 +344,8 @@ def test_list_and_detail_use_the_real_jade_threshold(data_dir: Path) -> None:
     profile = _get(client, _PREFIX).json()["profiles"][0]
     detail = _get(client, f"{_PREFIX}/dating/profile_1").json()
 
-    assert profile["check_summary"] == "Clef · Jade · check_video"
-    assert {"label": "Проверки", "value": "Clef FrameChecker · Jade ≥ 88 · check_video"} in profile[
-        "facts"
-    ]
+    assert profile["check_summary"] == "Jade"
+    assert {"label": "Проверки", "value": "Jade ≥ 88"} in profile["facts"]
     assert detail["check_summary"] == profile["check_summary"]
     assert detail["facts"] == profile["facts"]
 
@@ -347,8 +360,8 @@ def test_list_script_profile_omits_clef_and_unused_jade(data_dir: Path) -> None:
 
     profile = _get(_client(), _PREFIX).json()["profiles"][0]
 
-    assert profile["check_summary"] == "check_video"
-    assert {"label": "Проверки", "value": "check_video"} in profile["facts"]
+    assert profile["check_summary"] == ""
+    assert {"label": "Проверки", "value": "—"} in profile["facts"]
     assert profile["flow"] == ["Генерация", "Сборка", "Названия"]
 
 
@@ -361,11 +374,10 @@ def test_list_recipe_without_check_video_and_fixed_title_omits_them(data_dir: Pa
 
     profile = _get(_client(), _PREFIX).json()["profiles"][0]
 
-    assert profile["check_summary"] == "Clef · Jade"
-    assert {"label": "Проверки", "value": "Clef FrameChecker · Jade ≥ 80"} in profile["facts"]
+    assert profile["check_summary"] == "Jade"
+    assert {"label": "Проверки", "value": "Jade ≥ 80"} in profile["facts"]
     assert profile["flow"] == [
         "Генерация",
-        "QA видео (Clef)",
         "Текст",
         "QA текста (Jade)",
         "Сборка",
@@ -410,16 +422,16 @@ def test_list_omits_disabled_declarative_checks_from_summary_and_qa_count(
     loaded = next(item for item in profiles if item["id"] == "profile_1")
     fallback = next(item for item in profiles if item["id"] == "profile_2")
 
-    assert loaded["check_summary"] == "Clef · Jade · judge_on · check_video"
+    assert loaded["check_summary"] == "Jade · judge_on"
     assert {
         "label": "Проверки",
-        "value": "Clef FrameChecker · Jade ≥ 80 · Судья · check_video",
+        "value": "Jade ≥ 80 · Судья",
     } in loaded["facts"]
     assert loaded["prompt_summary"] == "видео 3 · текст 1 · QA 2"
-    assert fallback["check_summary"] == "Clef · Jade · judge_on · check_video"
+    assert fallback["check_summary"] == "Jade · judge_on"
     assert {
         "label": "Проверки",
-        "value": "Clef FrameChecker · Jade ≥ 80 · Судья · check_video",
+        "value": "Jade ≥ 80 · Судья",
     } in fallback["facts"]
     assert fallback["prompt_summary"] == "QA 2"
 
@@ -968,13 +980,12 @@ def test_profile_with_audio_dir_loads_detail_prompts_and_preview(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    directory = make_profile(
-        data_dir / PROFILES_DIR,
+    directory = _full_profile(
+        data_dir,
         "psychology/profile_9",
         audio_dir="audio_approved",
         extra={"niche": "psychology"},
     )
-    index_profile(data_dir, "psychology/profile_9")
     assert (directory / "audio_approved" / "neutral_1.mp3").is_file()
     assert not (directory / "audio").exists()
     add_profile_video(
@@ -1013,12 +1024,7 @@ def test_preview_isolates_same_name_profiles_across_categories(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for profile_id in ("psychology/profile_9", "dating/profile_9"):
-        make_profile(
-            data_dir / PROFILES_DIR,
-            profile_id,
-            extra={"niche": "common"},
-        )
-        index_profile(data_dir, profile_id)
+        _full_profile(data_dir, profile_id, extra={"niche": "common"})
     psychology_source = add_profile_video(
         data_dir,
         "psychology",
@@ -1148,9 +1154,92 @@ def _full_profile(
     name: str = "profile_1",
     **kwargs: Any,
 ) -> Path:
-    """Create a fully valid profile under the runtime profiles root."""
-    directory = make_profile(data_dir / PROFILES_DIR, f"dating/{name}", **kwargs)
-    index_profile(data_dir, f"dating/{name}")
+    """Create a recipe-only profile with the text assets the API exposes."""
+    profile_id = name if "/" in name else f"dating/{name}"
+    category, short = profile_id.split("/", 1)
+    extra = dict(kwargs.pop("extra", None) or {})
+    production = kwargs.pop("production", None) or extra.pop("production", None)
+    variants = kwargs.pop("variants", None)
+    checks = kwargs.pop("checks", None)
+    profile_type = str(kwargs.pop("profile_type", "shorts"))
+    values: dict[str, Any] = {
+        "profile_type": profile_type,
+        "method": str(kwargs.pop("method", "generation")),
+        "pipeline": kwargs.pop("pipeline", ["generation", "text", "assembly"]),
+        "width": kwargs.pop("width", 512),
+        "height": kwargs.pop("height", 896),
+        "audio": kwargs.pop("audio", True),
+        "font": "arialbd.ttf",
+        "size": 0.06,
+        "block1_y": 0.62,
+        "block2_y": 0.78,
+        "gap": 0.05,
+        "text_bg_color": "#FFF1DC",
+        "text_color": "#3B2A20",
+        "text_bg_alpha": 215,
+        "block2_bg": "#A9552F",
+        "block2_text": "#FFF8EF",
+        "block2_alpha": 240,
+        "delivery": {
+            "title": {
+                "mode": "generated",
+                "model": "profile-titles-model",
+                "rules": "- Describe only what is visible in the frames.",
+            }
+        },
+    }
+    values.update(kwargs)
+    values.update(extra)
+    if variants is None:
+        content_type = "photo" if profile_type == "posts" else "video"
+        if production:
+            first = production[0]
+            if isinstance(first, dict) and first.get("type") in {"photo", "video"}:
+                content_type = str(first["type"])
+        variants = {
+            "main": {
+                "type": content_type,
+                "steps": [{"id": "llm_step", "cube": "llm"}],
+            }
+        }
+    directory = add_recipe_profile(
+        data_dir,
+        category,
+        short,
+        variants=variants,
+        checks=checks,
+        values=values,
+    )
+    (directory / "prompt_template.txt").write_text(
+        "A {age}-year-old woman, {hair_color_text}, {pose_text}.",
+        encoding="utf-8",
+    )
+    (directory / "text_prompt.txt").write_text("Сгенерируй текст карточки.", encoding="utf-8")
+    (directory / "negative_prompt.txt").write_text("blurry, low quality", encoding="utf-8")
+    (directory / "looks.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "looks": [
+                    {
+                        "id": f"c{index:02d}",
+                        "age": 25 + index,
+                        "hair_color_text": "dark brown",
+                        "pose_text": "standing still",
+                    }
+                    for index in range(1, 4)
+                ]
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    if values.get("audio"):
+        audio_dir = directory / str(values.get("audio_dir") or "audio")
+        audio_dir.mkdir(parents=True, exist_ok=True)
+        (audio_dir / "neutral_1.mp3").write_bytes(b"track")
+    fonts = data_dir / PROFILES_DIR / "_shared" / "fonts"
+    fonts.mkdir(parents=True, exist_ok=True)
+    (fonts / "arialbd.ttf").write_bytes(b"font")
     return directory
 
 
@@ -1181,28 +1270,22 @@ def test_get_detail_returns_outputs_recipe_and_safe_settings(data_dir: Path) -> 
     assert body["legacy_id"] == "dating/profile_1"
     assert body["cards"] == 3
     assert body["outputs"] == ["video"]
-    assert body["production"] == [
-        {
-            "producer": "vast",
-            "type": "video",
-            "checks": [{"name": "clef", "stage": "source"}],
-        },
-    ]
-    assert body["recipe"] is None
+    assert body["production"] == []
+    assert [variant["id"] for variant in body["recipe"]["variants"]] == ["main"]
     settings = body["settings"]
     assert settings["video"] == {
         "width": 544,
         "height": 960,
-        "frames": 121,
+        "frames": 0,
         "frames_jitter": 0,
-        "fps": 25,
+        "fps": 0,
         "renderer": "default",
-        "image": "video-gen:test",
+        "image": "",
         "audio_tracks": 1,
     }
     assert settings["rent"] == {
-        "gpu": "RTX 4090",
-        "max_cost": 0.35,
+        "gpu": "",
+        "max_cost": 0.0,
         "disk_space": 80,
         "gpu_ram": 30,
         "inet_down": 500,
@@ -1238,8 +1321,8 @@ def test_get_detail_uses_the_registry_recipe_of_a_posts_profile(
     body = _get(_client(), f"{_PREFIX}/dating/profile_1").json()
 
     assert body["outputs"] == ["photo"]
-    assert [step["producer"] for step in body["production"]] == ["card"]
-    assert body["recipe"] is None
+    assert body["production"] == []
+    assert [variant["type"] for variant in body["recipe"]["variants"]] == ["photo"]
 
 
 def test_get_detail_exposes_read_only_recipe_variants_and_checks(data_dir: Path) -> None:

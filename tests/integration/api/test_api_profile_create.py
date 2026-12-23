@@ -1,4 +1,4 @@
-"""Profile creation API: 201, conflict, validation and uniq multiplicity."""
+"""Profile creation API: recipe-only contract, 201, conflict and validation."""
 
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ def _post(
 
 
 def _shared_assets(data_dir: Path) -> None:
-    """Create the shared font and workflow the loaders resolve."""
+    """Create the shared font the asset writer resolves."""
     fonts = data_dir / "profiles" / "_shared" / "fonts"
     fonts.mkdir(parents=True, exist_ok=True)
     (fonts / "arialbd.ttf").write_bytes(b"font")
@@ -77,8 +77,20 @@ def _shared_assets(data_dir: Path) -> None:
     )
 
 
+def _video_recipe() -> dict[str, Any]:
+    """Return a minimal valid video recipe."""
+    return {
+        "variants": {
+            "main": {
+                "type": "video",
+                "steps": [{"id": "llm_step", "cube": "llm"}],
+            }
+        }
+    }
+
+
 def _generation_payload(**overrides: Any) -> dict[str, Any]:
-    """Return a valid shorts/generation request."""
+    """Return a valid recipe-only shorts request."""
     payload: dict[str, Any] = {
         "profile_id": _GENERATION_ID,
         "profile_type": "shorts",
@@ -86,14 +98,9 @@ def _generation_payload(**overrides: Any) -> dict[str, Any]:
         "pipeline": ["generation", "text", "assembly"],
         "language": "ru",
         "theme": "psychology",
-        "count": 5,
+        "recipe": _video_recipe(),
         "width": 512,
         "height": 896,
-        "frames": 119,
-        "fps": 24,
-        "image": "ghcr.io/slaid099/video-gen-2:ltx-2.5",
-        "gpu": "L40S",
-        "max_cost": 1.0,
         "looks": [
             {
                 "id": "c01",
@@ -109,20 +116,6 @@ def _generation_payload(**overrides: Any) -> dict[str, Any]:
     }
     payload.update(overrides)
     return payload
-
-
-def _uniq_payload(name: str) -> dict[str, Any]:
-    """Return a valid shorts/uniqueization request."""
-    return {
-        "category": "uniq",
-        "name": name,
-        "profile_type": "shorts",
-        "method": "uniqueization",
-        "pipeline": ["uniq", "qc", "assembly"],
-        "language": "ru",
-        "theme": "uniq",
-        "engine_profile": "uniq/segment-speed-v1",
-    }
 
 
 def _profile_dir(data_dir: Path, profile_id: str) -> Path:
@@ -149,7 +142,7 @@ def _registry_rows(data_dir: Path) -> tuple[set[str], set[str], set[str]]:
     return themes, languages, profiles
 
 
-def test_create_generation_profile_returns_201_and_derived_recipe(data_dir: Path) -> None:
+def test_create_recipe_profile_returns_201_and_variants(data_dir: Path) -> None:
     _shared_assets(data_dir)
 
     response = _post(_client(), _generation_payload())
@@ -175,20 +168,12 @@ def test_create_generation_profile_returns_201_and_derived_recipe(data_dir: Path
 
     detail = _client().get(f"{_PREFIX}/{_GENERATION_ID}", headers=_headers())
     assert detail.status_code == 200
-    assert detail.json()["production"] == [
-        {
-            "producer": "vast",
-            "type": "video",
-            "checks": [
-                {"name": "clef", "stage": "source"},
-                {"name": "mp4", "stage": "final"},
-            ],
-        }
-    ]
+    assert detail.json()["production"] == []
     assert detail.json()["settings"]["text"]["font"] == "arialbd.ttf"
     profile = load_profile(_GENERATION_ID, data_dir / "profiles")
     assert profile.niche == "psychology"
-    assert [layer.producer for layer in profile.production] == ["vast"]
+    assert [variant.id for variant in profile.recipe_variants] == ["main"]
+    assert profile.recipe_variants[0].type.value == "video"
 
 
 def test_created_profile_appears_in_filters_without_stock(data_dir: Path) -> None:
@@ -331,46 +316,94 @@ def test_create_returns_503_when_delivery_is_disabled(
     assert response.status_code == 503
 
 
-def test_create_several_uniqueization_profiles(data_dir: Path) -> None:
+def test_create_several_recipe_profiles(data_dir: Path) -> None:
+    _shared_assets(data_dir)
     client = _client()
 
-    first = _post(client, _uniq_payload("first"))
-    second = _post(client, _uniq_payload("second"))
+    first = _post(client, _generation_payload(profile_id="psychology/first"))
+    second = _post(client, _generation_payload(profile_id="psychology/second"))
 
     assert first.status_code == 201
     assert second.status_code == 201
-    assert first.json()["theme"] == second.json()["theme"] == "uniq"
-    assert first.json()["pipeline"] == ["uniq", "qc", "assembly"]
+    assert first.json()["theme"] == second.json()["theme"] == "psychology"
+    assert first.json()["pipeline"] == ["generation", "text", "assembly"]
     listing = client.get(_PREFIX, headers=_headers())
     assert [item["id"] for item in listing.json()["profiles"]] == [
         "profile_1",
         "profile_2",
     ]
     for name in ("first", "second"):
-        assert client.get(f"{_PREFIX}/uniq/{name}", headers=_headers()).status_code == 200
+        assert client.get(f"{_PREFIX}/psychology/{name}", headers=_headers()).status_code == 200
 
 
-@pytest.mark.parametrize(
-    "content_id",
-    [
-        {"max_similarity": True},
-        {"max_similarity": False},
-        {"max_copy_similarity": True},
-        {"max_copy_similarity": False},
-    ],
-)
-def test_create_rejects_bool_content_id_thresholds(
-    data_dir: Path,
-    content_id: dict[str, Any],
-) -> None:
-    payload = _uniq_payload("bad_bool")
-    payload["content_id"] = content_id
+@pytest.mark.parametrize("field", ["production", "generator", "params", "seed"])
+def test_create_rejects_legacy_and_engine_blocks(data_dir: Path, field: str) -> None:
+    _shared_assets(data_dir)
+    payload = _generation_payload(**{field: [{"producer": "vast", "type": "video"}]})
 
     response = _post(_client(), payload)
 
     assert response.status_code == 422
-    assert "порог content_id" in response.text
-    assert not _profile_dir(data_dir, "uniq/bad_bool").exists()
+    assert field in response.text
+    assert not _profile_dir(data_dir, _GENERATION_ID).exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("engine_profile", "uniq/segment-speed-v1"),
+        ("content_id", {"max_similarity": 0.4}),
+        ("count", 5),
+        ("frames", 119),
+        ("frames_jitter", 4),
+        ("fps", 24),
+        ("image", "ghcr.io/slaid099/video-gen-2:ltx-2.5"),
+        ("gpu", "L40S"),
+        ("max_cost", 1.0),
+    ],
+)
+def test_create_rejects_legacy_generator_fields(
+    data_dir: Path,
+    field: str,
+    value: Any,
+) -> None:
+    _shared_assets(data_dir)
+
+    response = _post(_client(), _generation_payload(**{field: value}))
+
+    assert response.status_code == 422
+    assert "legacy" in response.text
+    assert not _profile_dir(data_dir, _GENERATION_ID).exists()
+
+
+def test_create_rejects_the_uniqueization_method(data_dir: Path) -> None:
+    _shared_assets(data_dir)
+    payload = _generation_payload(
+        profile_id="uniq/profile_new",
+        method="uniqueization",
+        pipeline=["uniq", "qc", "assembly"],
+        theme="uniq",
+    )
+
+    response = _post(_client(), payload)
+
+    assert response.status_code == 422
+    assert "uniqueization" in response.text
+    assert not _profile_dir(data_dir, "uniq/profile_new").exists()
+
+
+@pytest.mark.parametrize("recipe", [None, {"variants": {}}, {"variants": []}])
+def test_create_rejects_a_missing_or_empty_recipe(
+    data_dir: Path,
+    recipe: dict[str, Any] | None,
+) -> None:
+    _shared_assets(data_dir)
+
+    response = _post(_client(), _generation_payload(recipe=recipe))
+
+    assert response.status_code == 422
+    assert "recipe.variants" in response.text
+    assert not _profile_dir(data_dir, _GENERATION_ID).exists()
 
 
 @pytest.mark.parametrize(
@@ -383,14 +416,6 @@ def test_create_rejects_bool_content_id_thresholds(
         (
             _generation_payload(profile_id="_shared/new_profile"),
             "зарезервирован",
-        ),
-        (
-            _generation_payload(production=[{"producer": "vast"}]),
-            "production",
-        ),
-        (
-            _generation_payload(effects={"speed": 2}),
-            "effects",
         ),
         (
             _generation_payload(font="../arialbd.ttf"),
@@ -425,30 +450,6 @@ def test_create_rejects_invalid_contract_without_a_directory(
     assert not [
         path for path in (data_dir / "profiles").iterdir() if path.name.startswith(".staging-")
     ]
-
-
-def test_create_rejects_a_broken_script_background(data_dir: Path) -> None:
-    _shared_assets(data_dir)
-    payload = {
-        "profile_id": "script/profile_new",
-        "profile_type": "shorts",
-        "method": "programmatic",
-        "pipeline": ["generation", "assembly"],
-        "language": "ru",
-        "theme": "script",
-        "width": 512,
-        "height": 896,
-        "frames": 60,
-        "fps": 24,
-        "looks": [{"id": "look-1", "age": 30}],
-        "audio": False,
-    }
-
-    response = _post(_client(), payload)
-
-    assert response.status_code == 422
-    assert "style" in response.text
-    assert not _profile_dir(data_dir, "script/profile_new").exists()
 
 
 def test_create_rejects_an_invalid_title_policy(data_dir: Path) -> None:

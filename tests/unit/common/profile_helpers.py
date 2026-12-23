@@ -44,14 +44,18 @@ def add_profile(
     checks: list[dict[str, Any]] | None = None,
     **values: Any,
 ) -> Path:
-    """Create ``profiles/<category>/<name>/profile.yaml``."""
+    """Create a recipe-only ``profiles/<category>/<name>/profile.yaml``.
+
+    A legacy ``production`` argument is accepted for older fixtures: only its
+    content type is kept and translated into a one-step cube recipe.
+    """
     directory = data_dir / PROFILES_DIR / category / name
     directory.mkdir(parents=True, exist_ok=True)
+    legacy_production = values.pop("production", None)
     data: dict[str, Any] = {
         "profile_type": "shorts",
         "method": "generation",
         "pipeline": ["generation", "text", "assembly"],
-        "production": [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}],
         "language": "ru",
         "niche": category,
         "width": 544,
@@ -70,6 +74,22 @@ def add_profile(
     if checks is not None:
         data["checks"] = checks
     data.update(values)
+    content_type = "photo" if data.get("profile_type") == "posts" else "video"
+    if legacy_production:
+        first = legacy_production[0]
+        if isinstance(first, dict) and first.get("type") in {"photo", "video"}:
+            content_type = str(first["type"])
+    data.setdefault(
+        "recipe",
+        {
+            "variants": {
+                "main": {
+                    "type": content_type,
+                    "steps": [{"id": "llm_step", "cube": "llm"}],
+                }
+            }
+        },
+    )
     (directory / "profile.yaml").write_text(
         yaml.safe_dump(data, allow_unicode=True),
         encoding="utf-8",

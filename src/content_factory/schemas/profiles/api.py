@@ -550,9 +550,8 @@ class ProfileCreateRequest(BaseModel):
     and is stored in the existing ``niche`` field of ``profile.yaml``; it is
     never derived from the identifier.
 
-    The method parameters stay flat on purpose: a nested ``params`` block is
-    the recipe language of the external uniq engine and is rejected together
-    with ``production``, ``producer`` and every other unknown field.
+    ``recipe`` carries the cube variant plan of a recipe-only profile; legacy
+    ``production``, ``generator`` and every other unknown field are rejected.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -590,6 +589,7 @@ class ProfileCreateRequest(BaseModel):
     look_overrides: dict[str, str] | None = None
     workflow: dict[str, Any] | None = None
     checks: tuple[dict[str, Any], ...] | None = None
+    recipe: dict[str, Any] | None = None
 
     @model_validator(mode="after")
     def _check_identifier(self) -> ProfileCreateRequest:

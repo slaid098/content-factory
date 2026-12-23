@@ -9,23 +9,22 @@ from urllib.parse import quote
 
 import httpx
 import pytest
+import yaml
 from fastapi.testclient import TestClient
-from tests.unit.common.profile_helpers import add_profile
+from tests.unit.common.profile_helpers import add_profile, add_recipe_profile
 from tests.unit.common.profile_text_helpers import (
     profile_db_id,
     seed_check,
     set_raw_reasoning_effort,
 )
-from tests.unit.generator.helpers import make_profile, make_uniq_profile
 
 from content_factory.api.app import create_app
 from content_factory.constants import PROFILES_DIR
 from content_factory.schemas.generator.pipeline import ArtifactKind
-from content_factory.services.generator.profiles import load_profile, load_uniq_profile
+from content_factory.services.generator.profiles import load_profile
 from content_factory.services.production import metadata
 from content_factory.services.production import qa as production_qa
 from content_factory.services.production import registry as producer_registry
-from content_factory.services.profiles.registry import index_profile
 from content_factory.services.settings import overview as settings_overview
 
 _TOKEN = "delivery-secret"
@@ -76,8 +75,77 @@ def _full_profile(
     name: str = "dating/profile_1",
     **kwargs: Any,
 ) -> Path:
-    directory = make_profile(data_dir / PROFILES_DIR, name, **kwargs)
-    index_profile(data_dir, name)
+    """Create a recipe-only profile with the text assets the API exposes."""
+    category, short = name.split("/", 1)
+    extra = dict(kwargs.pop("extra", None) or {})
+    production = kwargs.pop("production", None)
+    variants = kwargs.pop("variants", None)
+    checks = kwargs.pop("checks", None)
+    profile_type = str(kwargs.pop("profile_type", "shorts"))
+    values: dict[str, Any] = {
+        "profile_type": profile_type,
+        "method": str(kwargs.pop("method", "generation")),
+        "pipeline": kwargs.pop("pipeline", ["generation", "text", "assembly"]),
+        "width": kwargs.pop("width", 512),
+        "height": kwargs.pop("height", 896),
+        "audio": kwargs.pop("audio", True),
+        "delivery": {
+            "title": {
+                "mode": "generated",
+                "model": "profile-titles-model",
+                "rules": "- Describe only what is visible in the frames.",
+            }
+        },
+    }
+    values.update(kwargs)
+    values.update(extra)
+    if variants is None:
+        content_type = "photo" if profile_type == "posts" else "video"
+        if production:
+            first = production[0]
+            if isinstance(first, dict) and first.get("type") in {"photo", "video"}:
+                content_type = str(first["type"])
+        variants = {
+            "main": {
+                "type": content_type,
+                "steps": [{"id": "llm_step", "cube": "llm"}],
+            }
+        }
+    directory = add_recipe_profile(
+        data_dir,
+        category,
+        short,
+        variants=variants,
+        checks=checks,
+        values=values,
+    )
+    (directory / "prompt_template.txt").write_text(
+        "A {age}-year-old woman, {hair_color_text}, {pose_text}.",
+        encoding="utf-8",
+    )
+    (directory / "text_prompt.txt").write_text("Сгенерируй текст карточки.", encoding="utf-8")
+    (directory / "negative_prompt.txt").write_text("blurry, low quality", encoding="utf-8")
+    (directory / "looks.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "looks": [
+                    {
+                        "id": f"c{index:02d}",
+                        "age": 25 + index,
+                        "hair_color_text": "dark brown",
+                        "pose_text": "standing still",
+                    }
+                    for index in range(1, 4)
+                ]
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    if values.get("audio"):
+        audio_dir = directory / str(values.get("audio_dir") or "audio")
+        audio_dir.mkdir(parents=True, exist_ok=True)
+        (audio_dir / "neutral_1.mp3").write_bytes(b"track")
     return directory
 
 
@@ -135,32 +203,22 @@ def test_detail_exposes_ordered_pipeline_stages_and_checks_for_shorts(
         assert stage["schedule"]
         assert stage["tick"]
         assert stage["schedule_status"] == "known"
-        assert stage["rules"]
+        assert isinstance(stage["rules"], list)
         assert "prompt_links" in stage
         assert "rubric_links" in stage
 
     generation = _stage(body["stages"], "generation")
-    assert generation["producer"] == "vast"
+    assert generation["producer"] is None
+    assert generation["producers"] == []
+    assert generation["producer_metadata"] is None
     assert generation["flow"] == "profile_refill"
     assert generation["schedule"] == "*/15 * * * *"
     assert generation["mode"] == "manual"
-    assert generation["prompts"] == [
-        "prompt_template.txt",
-        "looks.yaml",
-        "negative_prompt.txt",
-    ]
-    clef = generation["checks"][0]
-    assert clef["id"] == "clef"
-    assert clef["name"] == "Clef FrameChecker"
-    assert clef["questions"]
-    assert clef["frames"] == 12
-    assert clef["threshold"] == 0.5
-    assert clef["nude_threshold"] == 0.3
-    assert clef["preflight"] is True
-    assert clef["flow"] == generation["flow"]
-    assert clef["schedule"] == generation["schedule"]
-    assert clef["schedule_status"] == "known"
-    assert clef["mode"] == generation["mode"]
+    assert generation["prompts"] == []
+    assert generation["checks"] == []
+    assert generation["thresholds"]["width"] == 512
+    assert generation["thresholds"]["height"] == 896
+    assert generation["thresholds"]["audio_tracks"] == 1
 
     text = _stage(body["stages"], "text")
     assert text["flow"] == "text_batch"
@@ -172,9 +230,7 @@ def test_detail_exposes_ordered_pipeline_stages_and_checks_for_shorts(
     assert assembly["flow"] == "assembly_batch"
     assert assembly["schedule"] == "*/10 * * * *"
     checks = {check["id"]: check for check in assembly["checks"]}
-    assert checks["check_video"]["min_kib"] == 10
-    assert checks["check_video"]["duration_tolerance"]["min_seconds"] == 0.75
-    assert checks["check_video"]["duration_tolerance"]["ratio"] == 0.15
+    assert set(checks) == {"titles"}
     assert checks["titles"]["min_length"] == 15
     assert checks["titles"]["max_length"] == 70
     assert checks["titles"]["min_words"] == 2
@@ -187,6 +243,14 @@ def test_detail_exposes_ordered_pipeline_stages_and_checks_for_shorts(
     assert checks["titles"]["tick"] == "*/10 * * * *"
     assert checks["titles"]["mode"] == "auto"
     assert checks["titles"]["schedule_status"] == "known"
+
+    assert body["production"] == []
+    recipe = body["recipe"]
+    assert [variant["id"] for variant in recipe["variants"]] == ["main"]
+    assert recipe["variants"][0]["type"] == "video"
+    assert [(step["id"], step["cube"]) for step in recipe["variants"][0]["steps"]] == [
+        ("llm_step", "llm")
+    ]
 
 
 def test_titles_metadata_uses_own_flow_and_schedule_when_assembly_is_manual(
@@ -206,7 +270,7 @@ def test_titles_metadata_uses_own_flow_and_schedule_when_assembly_is_manual(
     assert response.status_code == 200
     body = response.json()
     assembly = _stage(body["stages"], "assembly")
-    assert assembly["mode"] == "manual"
+    assert assembly["mode"] == "auto"
     assert assembly["flow"] == "assembly_batch"
     checks = {check["id"]: check for check in assembly["checks"]}
     titles = checks["titles"]
@@ -216,8 +280,6 @@ def test_titles_metadata_uses_own_flow_and_schedule_when_assembly_is_manual(
     assert titles["tick"] == "*/10 * * * *"
     assert titles["mode"] == "auto"
     assert titles["schedule_status"] == "known"
-    assert checks["check_video"]["flow"] == "assembly_batch"
-    assert checks["check_video"]["mode"] == "manual"
 
 
 def test_titles_check_keeps_unknown_schedule_when_its_deployment_is_missing(
@@ -317,16 +379,10 @@ def test_posts_profile_pipeline_has_no_image_prompts_or_vision_qa(
     assert body["id"] == "profile_1"
     assert body["outputs"] == ["photo"]
     assert body["pipeline"] == ["generation", "text", "assembly"]
-    assert [stage["id"] for stage in body["stages"]] == [
-        "generation",
-        "text",
-        "assembly",
-    ]
     generation = _stage(body["stages"], "generation")
-    assert generation["producer"] == "card"
+    assert generation["producer"] is None
     assert generation["prompts"] == []
-    assert generation["producer_metadata"]["outputs"] == ["photo"]
-    assert generation["producer_metadata"]["prompts"] == []
+    assert generation["producer_metadata"] is None
     assert generation["checks"] == []
 
     text = _stage(body["stages"], "text")
@@ -334,13 +390,11 @@ def test_posts_profile_pipeline_has_no_image_prompts_or_vision_qa(
 
     assembly = _stage(body["stages"], "assembly")
     checks = {check["id"]: check for check in assembly["checks"]}
-    assert "check_image" in checks
+    assert "check_image" not in checks
     assert "sidecar" in checks
-    assert checks["check_image"]["vision"] is False
-    assert checks["check_image"]["vision_checks"] is False
-    assert checks["check_image"]["prompts"] == []
+    assert checks["sidecar"]["vision"] is False
     assert all(check["vision"] is False for stage in body["stages"] for check in stage["checks"])
-    assert "image" not in {check["id"] for check in assembly["checks"]}
+    assert [variant["type"] for variant in body["recipe"]["variants"]] == ["photo"]
 
 
 @pytest.mark.parametrize("name", ["prompts", "preview"])
@@ -406,17 +460,14 @@ def test_preview_without_media_returns_404_for_canonical_and_legacy_ids(
 
 def test_audio_true_with_default_and_custom_audio_dir(data_dir: Path) -> None:
     _full_profile(data_dir, "dating/profile_1")
-    custom = _full_profile(
-        data_dir,
-        "dating/profile_2",
-        extra={"audio_dir": "music"},
-    )
-    (custom / "audio").rename(custom / "music")
+    _full_profile(data_dir, "dating/profile_2", extra={"audio_dir": "music"})
     client = _client()
 
     default_body = _get(client, f"{_PREFIX}/profile_1").json()
     custom_body = _get(client, f"{_PREFIX}/profile_2").json()
 
+    assert default_body["audio"] is True
+    assert custom_body["audio"] is True
     assert default_body["settings"]["video"]["audio_tracks"] == 1
     assert custom_body["settings"]["video"]["audio_tracks"] == 1
     assert _stage(default_body["stages"], "generation")["thresholds"]["audio_tracks"] == 1
@@ -449,19 +500,23 @@ def test_dynamic_registered_stage_and_check_appear_in_profile_api(
         )
         assert "smoke_check" in metadata.all_checks_metadata()
         assert "smoke_producer" in metadata.all_producers_metadata()
-        _full_profile(
+        _full_profile(data_dir, "dating/profile_1", audio=False)
+        profile_id = profile_db_id(data_dir, "dating/profile_1")
+        seed_check(
             data_dir,
-            "dating/profile_1",
-            audio=False,
-            extra={
-                "production": [
-                    {
-                        "producer": "smoke_producer",
-                        "type": "video",
-                        "qa": ["clef", "mp4", "smoke_check"],
-                    }
-                ]
-            },
+            profile_id,
+            check_id="smoke_check",
+            kind="clef",
+            stage="source",
+            position=0,
+            name="Smoke check",
+            description="Smoke QA check metadata",
+            model="smoke-model",
+            reasoning_effort=None,
+            prompt="Проверь кадры.",
+            thresholds={"smoke": 1.0},
+            frames=3,
+            pass_score=None,
         )
 
         response = _get(_client(), f"{_PREFIX}/profile_1")
@@ -469,19 +524,17 @@ def test_dynamic_registered_stage_and_check_appear_in_profile_api(
         assert response.status_code == 200
         body = response.json()
         generation = _stage(body["stages"], "generation")
-        assert generation["producer"] == "smoke_producer"
-        assert generation["producer_metadata"]["id"] == "smoke_producer"
-        assert [check["id"] for check in generation["checks"]] == ["clef", "smoke_check"]
-        smoke = generation["checks"][1]
-        assert smoke["id"] == "smoke_check"
+        assert [check["id"] for check in generation["checks"]] == ["smoke_check"]
+        smoke = generation["checks"][0]
         assert smoke["name"] == "Smoke check"
         assert smoke["description"] == "Smoke QA check metadata"
         assert smoke["stage"] == "source"
         assert smoke["flow"] == generation["flow"]
         assert smoke["schedule"] == generation["schedule"]
         assert smoke["mode"] == generation["mode"]
-        assembly = _stage(body["stages"], "assembly")
-        assert "check_video" in {check["id"] for check in assembly["checks"]}
+        overview = _get(_client(), f"{_SETTINGS_PREFIX}/readonly").json()
+        assert "smoke_producer" in overview["producers"]
+        assert "smoke_check" in overview["checks"]
     finally:
         production_qa.reset()
         producer_registry.reset()
@@ -759,243 +812,23 @@ def test_current_frontend_profile_urls_work_without_redirects(data_dir: Path) ->
     )
 
 
-def test_uniqueization_detail_assigns_uniq_only_to_uniq_and_qc_stages(
-    data_dir: Path,
-) -> None:
-    make_uniq_profile(data_dir / PROFILES_DIR, "uniq/profile_1", text=True)
-    index_profile(data_dir, "uniq/profile_1")
-    client = _client()
-
-    response = _get(client, f"{_PREFIX}/profile_1")
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["pipeline"] == ["uniq", "qc", "text", "assembly"]
-    stages = {stage["id"]: stage for stage in body["stages"]}
-    assert [stage["id"] for stage in body["stages"]] == body["pipeline"]
-    for stage_id in ("uniq", "qc"):
-        stage = stages[stage_id]
-        assert stage["producer"] == "uniq"
-        assert stage["producers"] == ["uniq"]
-        assert stage["producer_metadata"]["id"] == "uniq"
-    assert [check["id"] for check in stages["uniq"]["checks"]] == []
-    assert [check["id"] for check in stages["qc"]["checks"]] == ["uniq_qc"]
-    for stage_id in ("text", "assembly"):
-        stage = stages[stage_id]
-        assert stage["producer"] is None
-        assert stage["producers"] == []
-        assert stage["producer_metadata"] is None
-    assert stages["text"]["checks"] == []
-    assert stages["assembly"]["checks"] == []
-
-
-def test_generation_recipe_producers_apply_only_to_generation_stage(data_dir: Path) -> None:
-    _full_profile(
-        data_dir,
-        "dating/profile_1",
-        production=[{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}],
-    )
+def test_recipe_variants_are_exposed_without_legacy_production(data_dir: Path) -> None:
+    _full_profile(data_dir, "dating/profile_1")
 
     response = _get(_client(), f"{_PREFIX}/profile_1")
 
     assert response.status_code == 200
     body = response.json()
-    stages = {stage["id"]: stage for stage in body["stages"]}
-    generation = stages["generation"]
-    assert generation["producer"] == "vast"
-    assert generation["producers"] == ["vast"]
-    assert generation["producer_metadata"]["id"] == "vast"
-    assert generation["checks"]
-    assert all(check["producer"] == "vast" for check in generation["checks"])
-    assert all(check["producers"] == ["vast"] for check in generation["checks"])
-    for stage_id in ("text", "assembly"):
-        stage = stages[stage_id]
-        assert stage["producer"] is None
-        assert stage["producers"] == []
-        assert stage["producer_metadata"] is None
-        assert all(check["producer"] is None for check in stage["checks"])
-        assert all(check["producers"] == [] for check in stage["checks"])
-    assert stages["text"]["checks"] == []
-    assert stages["assembly"]["checks"]
-
-
-def test_jade_custom_rubric_links_stay_on_stage_without_db_check(data_dir: Path) -> None:
-    directory = _full_profile(
-        data_dir,
-        "dating/profile_1",
-        audio=False,
-        extra={"jade": {"rubric": "jade_rubric.txt"}},
-    )
-    (directory / "jade_rubric.txt").write_text("Моя рубрика для оценки.", encoding="utf-8")
-
-    response = _get(_client(), f"{_PREFIX}/profile_1")
-
-    assert response.status_code == 200
-    body = response.json()
-    stages = {stage["id"]: stage for stage in body["stages"]}
-    text_stage = stages["text"]
-    assert text_stage["prompts"] == ["text_prompt.txt", "profile:jade.rubric"]
-    assert text_stage["prompt_links"] == ["text_prompt.txt", "profile:jade.rubric"]
-    assert text_stage["rubric_links"] == ["profile:jade.rubric"]
-    assert text_stage["checks"] == []
-
-
-def test_uniqueization_detail_and_prompts_expose_profile_checks_without_secrets(
-    data_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-super-secret-key")
-    make_uniq_profile(
-        data_dir / PROFILES_DIR,
-        "uniq/profile_1",
-        extra={
-            "checks": [
-                {
-                    "id": "clef_profile",
-                    "kind": "clef",
-                    "stage": "qc",
-                    "questions": {"glitch": "YAML вопрос"},
-                    "thresholds": {"glitch": 0.9},
-                },
-                {
-                    "id": "judge_profile",
-                    "kind": "llm",
-                    "stage": "qc",
-                    "rubric": "YAML РУБРИКА",
-                    "criteria": ("clarity",),
-                },
-                {
-                    "id": "yaml_only",
-                    "kind": "llm",
-                    "stage": "qc",
-                    "prompt": "YAML ONLY",
-                    "criteria": ("clarity",),
-                },
-            ]
-        },
-    )
-    index_profile(data_dir, "uniq/profile_1")
-    profile_id = profile_db_id(data_dir, "uniq/profile_1")
-    seed_check(
-        data_dir,
-        profile_id,
-        check_id="clef_profile",
-        kind="clef",
-        stage="qc",
-        position=0,
-        name="Профильный Clef",
-        description="Проверка копии",
-        model="clef-x",
-        reasoning_effort=None,
-        prompt="Проверь артефакты кадра.",
-        thresholds={"glitch": 0.4},
-        frames=4,
-        pass_score=None,
-    )
-    seed_check(
-        data_dir,
-        profile_id,
-        check_id="judge_profile",
-        kind="llm",
-        stage="qc",
-        position=1,
-        name="Профильный судья",
-        description="Судья копии",
-        model="judge-x",
-        reasoning_effort="high",
-        prompt="ПОЛНЫЙ ТЕКСТ РУБРИКИ",
-        criteria=("clarity", "branding"),
-        floors={"clarity": 7},
-        pass_score=80,
-        artifact="video",
-    )
-    client = _client()
-
-    detail = _get(client, f"{_PREFIX}/profile_1")
-    prompts = _get(client, f"{_PREFIX}/profile_1/prompts")
-
-    assert detail.status_code == 200 and prompts.status_code == 200
-    body = detail.json()
-    qc = _stage(body["stages"], "qc")
-    assert [check["id"] for check in qc["checks"]] == [
-        "uniq_qc",
-        "clef_profile",
-        "judge_profile",
+    assert body["production"] == []
+    recipe = body["recipe"]
+    assert [variant["id"] for variant in recipe["variants"]] == ["main"]
+    assert [(step["id"], step["cube"]) for step in recipe["variants"][0]["steps"]] == [
+        ("llm_step", "llm")
     ]
-    clef = qc["checks"][1]
-    assert clef["questions"] == {}
-    assert clef["prompt"] == "Проверь артефакты кадра."
-    assert clef["thresholds"]["glitch"] == 0.4
-    assert clef["model"] == "clef-x" and clef["frames"] == 4
-    assert "profile.yaml#checks.clef_profile.prompt" in clef["prompt_links"]
-    assert clef["vision"] is True
-    judge = qc["checks"][2]
-    assert judge["prompt"] == "ПОЛНЫЙ ТЕКСТ РУБРИКИ"
-    assert judge["rubric"] is None
-    assert judge["criteria"] == ["clarity", "branding"]
-    assert judge["floors"] == {"clarity": 7}
-    assert judge["pass_score"] == 80
-    assert judge["model"] == "judge-x"
-    assert judge["reasoning_effort"] == "high"
-    assert judge["artifact"] == "video"
-    assert judge["vision"] is True
-    assert "profile.yaml#checks.judge_profile.prompt" in judge["prompt_links"]
-    assert "profile.yaml#checks.judge_profile.criteria" in judge["prompt_links"]
-    assert any("clef_profile" in link for link in qc["prompts"])
-    assert "yaml_only" not in json.dumps(body)
-    prompt_body = prompts.json()
-    assert set(prompt_body["roles"]) == {"text", "video", "image", "qa"}
-    checks = {check["id"]: check for check in prompt_body["checks"]}
-    assert set(checks) == {"clef_profile", "judge_profile"}
-    assert checks["clef_profile"]["questions"] == {}
-    assert checks["clef_profile"]["prompt"] == "Проверь артефакты кадра."
-    assert checks["judge_profile"]["prompt"] == "ПОЛНЫЙ ТЕКСТ РУБРИКИ"
-    assert checks["judge_profile"]["rubric"] is None
-    assert checks["judge_profile"]["criteria_link"] == "profile.yaml#checks.judge_profile.criteria"
-    assert checks["judge_profile"]["reasoning_effort"] == "high"
-    assert checks["judge_profile"]["artifact"] == "video"
-    assert "profile.yaml#checks.judge_profile.criteria" in checks["judge_profile"]["prompt_links"]
-    assert "sk-super-secret-key" not in json.dumps(body)
-    assert "sk-super-secret-key" not in json.dumps(prompt_body)
-
-
-def test_uniqueization_detail_prompt_only_llm_check_has_no_rubric_links(
-    data_dir: Path,
-) -> None:
-    make_uniq_profile(
-        data_dir / PROFILES_DIR,
-        "uniq/profile_1",
-    )
-    index_profile(data_dir, "uniq/profile_1")
-    profile_id = profile_db_id(data_dir, "uniq/profile_1")
-    seed_check(
-        data_dir,
-        profile_id,
-        check_id="judge_prompt",
-        kind="llm",
-        stage="qc",
-        position=0,
-        name=None,
-        description=None,
-        model=None,
-        reasoning_effort=None,
-        prompt="Оцени только промпт",
-        criteria=("clarity",),
-        floors={},
-        pass_score=70,
-    )
-    client = _client()
-
-    response = _get(client, f"{_PREFIX}/profile_1")
-
-    assert response.status_code == 200
-    qc = _stage(response.json()["stages"], "qc")
-    judge = next(check for check in qc["checks"] if check["id"] == "judge_prompt")
-    assert judge["rubric"] is None
-    assert judge["rubric_links"] == []
-    assert judge["prompt"] == "Оцени только промпт"
-    assert "profile.yaml#checks.judge_prompt.prompt" in judge["prompt_links"]
-    assert "profile.yaml#checks.judge_prompt.criteria" in judge["prompt_links"]
+    generation = _stage(body["stages"], "generation")
+    assert generation["producer"] is None
+    assert generation["producers"] == []
+    assert generation["producer_metadata"] is None
 
 
 def test_detail_reads_profile_checks_from_database_with_reasoning_effort(
@@ -1089,20 +922,18 @@ def test_detail_reads_profile_checks_from_database_with_reasoning_effort(
 def test_profile_without_db_checks_ignores_yaml_and_returns_recipe_checks(
     data_dir: Path,
 ) -> None:
-    make_uniq_profile(
-        data_dir / PROFILES_DIR,
-        "uniq/profile_1",
-        extra={
-            "checks": [
-                {
-                    "id": "yaml_only",
-                    "kind": "llm",
-                    "stage": "qc",
-                    "prompt": "YAML ONLY",
-                    "criteria": ("clarity",),
-                }
-            ]
-        },
+    _full_profile(
+        data_dir,
+        "dating/profile_1",
+        checks=[
+            {
+                "id": "yaml_only",
+                "kind": "llm",
+                "stage": "text",
+                "prompt": "YAML ONLY",
+                "criteria": ["clarity"],
+            }
+        ],
     )
     client = _client()
 
@@ -1110,8 +941,10 @@ def test_profile_without_db_checks_ignores_yaml_and_returns_recipe_checks(
     prompts = _get(client, f"{_PREFIX}/profile_1/prompts")
 
     assert detail.status_code == 200 and prompts.status_code == 200
-    qc = _stage(detail.json()["stages"], "qc")
-    assert [check["id"] for check in qc["checks"]] == ["uniq_qc"]
+    body = detail.json()
+    assert [check["id"] for check in body["recipe"]["checks"]] == ["yaml_only"]
+    text = _stage(body["stages"], "text")
+    assert text["checks"] == []
     prompt_body = prompts.json()
     assert prompt_body["checks"] == []
     assert prompt_body["roles"]["qa"]["count"] == 0
@@ -1159,20 +992,27 @@ def test_create_profile_accepts_checks_and_rejects_engine_keys_in_checks(
 ) -> None:
     from tests.unit.common.profile_helpers import seed_catalog
 
-    seed_catalog(data_dir, themes=("uniq",), languages=("ru",))
+    seed_catalog(data_dir, themes=("psychology",), languages=("ru",))
     payload: dict[str, Any] = {
-        "profile_id": "uniq/profile_new",
+        "profile_id": "psychology/profile_new",
         "profile_type": "shorts",
-        "method": "uniqueization",
-        "pipeline": ["uniq", "qc", "assembly"],
+        "method": "generation",
+        "pipeline": ["generation", "text", "assembly"],
         "language": "ru",
-        "theme": "uniq",
-        "engine_profile": "uniq/segment-speed-v1",
+        "theme": "psychology",
+        "recipe": {
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [{"id": "llm_step", "cube": "llm"}],
+                }
+            }
+        },
         "checks": [
             {
                 "id": "clef_profile",
                 "kind": "clef",
-                "stage": "qc",
+                "stage": "source",
                 "questions": {"glitch": "видны артефакты"},
                 "thresholds": {"glitch": 0.4},
             }
@@ -1182,25 +1022,26 @@ def test_create_profile_accepts_checks_and_rejects_engine_keys_in_checks(
 
     created = client.post(_PREFIX, json=payload, headers=_headers())
     assert created.status_code == 201, created.text
-    loaded = load_uniq_profile("uniq/profile_new", data_dir / PROFILES_DIR)
+    loaded = load_profile("psychology/profile_new", data_dir / PROFILES_DIR)
     assert [check.id for check in loaded.checks] == ["clef_profile"]
     detail = _get(client, f"{_PREFIX}/profile_1")
-    qc = _stage(detail.json()["stages"], "qc")
-    assert [check["id"] for check in qc["checks"]] == ["uniq_qc"]
+    assert [check["id"] for check in detail.json()["recipe"]["checks"]] == ["clef_profile"]
+    generation = _stage(detail.json()["stages"], "generation")
+    assert generation["checks"] == []
 
-    bad = dict(payload, profile_id="uniq/profile_bad")
+    bad = dict(payload, profile_id="psychology/profile_bad")
     bad["checks"] = [
         {
             "id": "clef_profile",
             "kind": "clef",
-            "stage": "qc",
+            "stage": "source",
             "params": {"seed": 42},
         }
     ]
     rejected = client.post(_PREFIX, json=bad, headers=_headers())
     assert rejected.status_code == 422
 
-    bad_stage = dict(payload, profile_id="uniq/profile_bad_stage")
+    bad_stage = dict(payload, profile_id="psychology/profile_bad_stage")
     bad_stage["checks"] = [
         {
             "id": "clef_profile",
@@ -1231,6 +1072,14 @@ def test_create_profile_checks_resolve_files_written_by_request(data_dir: Path) 
         "height": 1350,
         "font": "arialbd.ttf",
         "text_prompt": "Сгенерируй текст поста.",
+        "recipe": {
+            "variants": {
+                "main": {
+                    "type": "photo",
+                    "steps": [{"id": "llm_step", "cube": "llm"}],
+                }
+            }
+        },
         "checks": [
             {
                 "id": "judge_file",
@@ -1283,14 +1132,21 @@ def test_profile_check_secrets_in_params_thresholds_and_model_are_rejected(
 
     secret = "sk-api-param-secret"
     monkeypatch.setenv("OPENAI_API_KEY", secret)
-    seed_catalog(data_dir, themes=("uniq",), languages=("ru",))
+    seed_catalog(data_dir, themes=("psychology",), languages=("ru",))
     base: dict[str, Any] = {
         "profile_type": "shorts",
-        "method": "uniqueization",
-        "pipeline": ["uniq", "qc", "assembly"],
+        "method": "generation",
+        "pipeline": ["generation", "text", "assembly"],
         "language": "ru",
-        "theme": "uniq",
-        "engine_profile": "uniq/segment-speed-v1",
+        "theme": "psychology",
+        "recipe": {
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [{"id": "llm_step", "cube": "llm"}],
+                }
+            }
+        },
     }
     cases: tuple[dict[str, Any], ...] = (
         {"params": {"meta": {"token": secret}}},
@@ -1302,17 +1158,17 @@ def test_profile_check_secrets_in_params_thresholds_and_model_are_rejected(
     client = _client()
 
     for index, fields in enumerate(cases):
-        profile_id = f"uniq/profile_secret_{index}"
+        profile_id = f"psychology/profile_secret_{index}"
         payload = dict(
             base,
             profile_id=profile_id,
-            checks=[{"id": "clef_profile", "kind": "clef", "stage": "qc"} | fields],
+            checks=[{"id": "clef_profile", "kind": "clef", "stage": "source"} | fields],
         )
         response = client.post(_PREFIX, json=payload, headers=_headers())
 
         assert response.status_code == 422
         assert secret not in response.text
-        detail = _get(client, f"{_PREFIX}/uniq/profile_secret_{index}")
+        detail = _get(client, f"{_PREFIX}/psychology/profile_secret_{index}")
         assert detail.status_code == 404
         assert secret not in detail.text
 
@@ -1326,14 +1182,21 @@ def test_profile_check_secrets_in_fields_and_path_like_texts_do_not_leak(
 
     secret = "sk-field-secret-123"
     monkeypatch.setenv("OPENAI_API_KEY", secret)
-    seed_catalog(data_dir, themes=("uniq",), languages=("ru",))
+    seed_catalog(data_dir, themes=("psychology",), languages=("ru",))
     base: dict[str, Any] = {
         "profile_type": "shorts",
-        "method": "uniqueization",
-        "pipeline": ["uniq", "qc", "assembly"],
+        "method": "generation",
+        "pipeline": ["generation", "text", "assembly"],
         "language": "ru",
-        "theme": "uniq",
-        "engine_profile": "uniq/segment-speed-v1",
+        "theme": "psychology",
+        "recipe": {
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [{"id": "llm_step", "cube": "llm"}],
+                }
+            }
+        },
     }
     cases: tuple[dict[str, Any], ...] = (
         {"rubric": f"/v1 {secret}"},
@@ -1347,13 +1210,13 @@ def test_profile_check_secrets_in_fields_and_path_like_texts_do_not_leak(
     client = _client()
 
     for index, fields in enumerate(cases):
-        check = {"id": "clef_profile", "kind": "clef", "stage": "qc"} | fields
-        payload = dict(base, profile_id=f"uniq/profile_leak_{index}", checks=[check])
+        check = {"id": "clef_profile", "kind": "clef", "stage": "source"} | fields
+        payload = dict(base, profile_id=f"psychology/profile_leak_{index}", checks=[check])
         response = client.post(_PREFIX, json=payload, headers=_headers())
 
         assert response.status_code == 422
         assert secret not in response.text
-        detail = _get(client, f"{_PREFIX}/uniq/profile_leak_{index}")
+        detail = _get(client, f"{_PREFIX}/psychology/profile_leak_{index}")
         assert detail.status_code == 404
         assert secret not in detail.text
     logged = "\n".join(
