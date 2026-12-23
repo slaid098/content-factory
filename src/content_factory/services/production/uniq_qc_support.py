@@ -17,6 +17,7 @@ from content_factory.db import generator_runs, uniq, uniq_qc
 from content_factory.db.sources import get_source
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.generator.qc_tick_report import QcTickReport
+from content_factory.schemas.generator.uniq import ContentIdConfig
 from content_factory.schemas.profiles.registry import PipelineBlock, ProfileInfo
 from content_factory.schemas.steps.settings import StepName
 from content_factory.services.generator import probe as probe_media
@@ -26,7 +27,7 @@ from content_factory.services.production.uniq_content_id import CONTENT_ID_NOT_C
 from content_factory.services.production.uniq_engine import sha256_file
 from content_factory.services.steps import pause_step
 from content_factory.utils.filesystem import read_yaml_mapping
-from content_factory.utils.profiles import ContentIdConfig, read_profile_content_id
+from content_factory.utils.profiles import read_profile_content_id
 
 if TYPE_CHECKING:
     from content_factory.schemas.database.port import Connection

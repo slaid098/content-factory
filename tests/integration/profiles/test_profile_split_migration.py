@@ -352,10 +352,10 @@ def test_apply_types_active_profiles_and_archives_unused(tmp_path: Path) -> None
         ).fetchone()
         assert (stock[0], stock[1]) == (video_rel, "dating/profile_1")
         assert (data_dir / "profiles" / "dating/profile_1/text_prompt.txt").is_file()
-        assert profiles["uniq/shorts_ru"].engine_profile == "uniq/segment-speed-v1"
         uniq_yaml = yaml.safe_load(
             (data_dir / "profiles" / "uniq/shorts_ru/profile.yaml").read_text(encoding="utf-8")
         )
+        assert uniq_yaml["engine_profile"] == "uniq/segment-speed-v1"
         assert "production" not in uniq_yaml
         assert "font" not in uniq_yaml
         assert not (data_dir / "profiles" / "uniq/shorts_ru/text_prompt.txt").exists()

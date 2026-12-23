@@ -31,7 +31,7 @@ from content_factory.schemas.profiles.registry import (
     ProfileInfo,
 )
 from content_factory.schemas.steps.settings import StepName, StepSettings, TickOutcome
-from content_factory.services.profiles.refill import decide_refill
+from content_factory.services.profiles.service import decide_refill
 from content_factory.services.stock import sync_stock
 
 

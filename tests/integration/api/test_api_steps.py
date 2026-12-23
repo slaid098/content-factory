@@ -14,7 +14,6 @@ from fastapi.testclient import TestClient
 from tests.unit.common.profile_helpers import (
     add_profile,
     add_recipe_profile,
-    make_uniq_profile,
     set_profile_step,
 )
 
@@ -42,6 +41,32 @@ _TOKEN = "delivery-secret"
 _PREFIX = "/api/v1/production/steps"
 _NOW = "2026-11-24T12:00:00+00:00"
 _CONFIG = GeneratorConfig(target=20, refill_at=2)
+
+
+def _add_uniq_recipe_profile(
+    data_dir: Path,
+    category: str = "uniq",
+    name: str = "shorts_ru",
+) -> Path:
+    """Create a recipe-only uniqueization profile for step API tests."""
+    return add_recipe_profile(
+        data_dir,
+        category,
+        name,
+        method="uniqueization",
+        pipeline=["uniq", "qc", "assembly"],
+        recipe={
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [
+                        {"id": "uniq", "cube": "uniq"},
+                        {"id": "uniq_qc", "cube": "uniq_qc"},
+                    ],
+                }
+            }
+        },
+    )
 
 
 @pytest.fixture
@@ -183,8 +208,9 @@ def test_put_switches_the_mode_and_keeps_the_settings(data_dir: Path) -> None:
 
 
 def test_put_switches_only_the_selected_uniq_profile(data_dir: Path) -> None:
-    make_uniq_profile(data_dir, "uniq", "shorts_ru")
-    make_uniq_profile(data_dir, "uniq", "shorts_en")
+    _add_uniq_recipe_profile(data_dir, "uniq", "shorts_ru")
+    _add_uniq_recipe_profile(data_dir, "uniq", "shorts_en")
+    _set_uniq_step(data_dir, "uniq/shorts_en", mode=StepMode.MANUAL)
 
     response = _put(
         _client(),
@@ -195,28 +221,17 @@ def test_put_switches_only_the_selected_uniq_profile(data_dir: Path) -> None:
     assert response.status_code == 200
     assert response.json()["step"] == "uniq"
     assert response.json()["mode"] == "auto"
-    modes = {
-        (item["profile_id"], item["step"]): item["mode"] for item in _get(_client()).json()["steps"]
-    }
-    assert modes["profile_1", "uniq"] == "auto"
-    assert modes["profile_2", "uniq"] == "manual"
-
-
-def test_put_uniq_auto_requires_a_positive_effective_target(data_dir: Path) -> None:
-    make_uniq_profile(data_dir, "uniq", "shorts_ru")
-
-    response = _put(
-        _client(),
-        f"{_PREFIX}/uniq/shorts_ru/uniq",
-        {"mode": "auto"},
-    )
-
-    assert response.status_code == 422
-    assert "цели больше нуля" in response.json()["detail"]
+    assert response.json()["target"] == 3
+    selected = response.json()["profile_id"]
+    uniq_steps = [item for item in _get(_client()).json()["steps"] if item["step"] == "uniq"]
+    assert len(uniq_steps) == 2
+    modes = {item["profile_id"]: item["mode"] for item in uniq_steps}
+    assert modes[selected] == "auto"
+    assert [mode for profile_id, mode in modes.items() if profile_id != selected] == ["manual"]
 
 
 def test_put_uniq_auto_accepts_a_stored_target(data_dir: Path) -> None:
-    make_uniq_profile(data_dir, "uniq", "shorts_ru")
+    _add_uniq_recipe_profile(data_dir, "uniq", "shorts_ru")
     _set_uniq_step(data_dir, "uniq/shorts_ru", mode=StepMode.MANUAL, target=4)
 
     response = _put(
@@ -231,7 +246,7 @@ def test_put_uniq_auto_accepts_a_stored_target(data_dir: Path) -> None:
 
 
 def test_put_uniq_target_keeps_the_other_stored_fields(data_dir: Path) -> None:
-    make_uniq_profile(data_dir, "uniq", "shorts_ru")
+    _add_uniq_recipe_profile(data_dir, "uniq", "shorts_ru")
     _set_uniq_step(data_dir, "uniq/shorts_ru", mode=StepMode.MANUAL, target=1, refill_at=1)
 
     response = _put(
@@ -258,7 +273,7 @@ def test_put_uniq_target_keeps_the_other_stored_fields(data_dir: Path) -> None:
 
 @pytest.mark.parametrize("target", [-1])
 def test_put_rejects_a_negative_target(data_dir: Path, target: int) -> None:
-    make_uniq_profile(data_dir, "uniq", "shorts_ru")
+    _add_uniq_recipe_profile(data_dir, "uniq", "shorts_ru")
 
     response = _put(
         _client(),
@@ -298,8 +313,9 @@ def test_put_profile_mode_switches_every_pipeline_step(data_dir: Path) -> None:
     assert modes["profile_1", "assembly"] == "auto"
 
 
-def test_put_profile_mode_auto_for_uniq_requires_a_positive_target(data_dir: Path) -> None:
-    make_uniq_profile(data_dir, "uniq", "shorts_ru")
+def test_put_profile_mode_auto_switches_uniq_recipe_steps(data_dir: Path) -> None:
+    _add_uniq_recipe_profile(data_dir, "uniq", "shorts_ru")
+    _set_uniq_step(data_dir, "uniq/shorts_ru", mode=StepMode.MANUAL)
 
     response = _put(
         _client(),
@@ -307,23 +323,10 @@ def test_put_profile_mode_auto_for_uniq_requires_a_positive_target(data_dir: Pat
         {"mode": "auto"},
     )
 
-    assert response.status_code == 422
-    assert "цели больше нуля" in response.json()["detail"]
-
-
-def test_put_profile_mode_auto_for_uniq_accepts_a_target(data_dir: Path) -> None:
-    make_uniq_profile(data_dir, "uniq", "shorts_ru")
-
-    response = _put(
-        _client(),
-        "/api/v1/production/profiles/uniq/shorts_ru/mode",
-        {"mode": "auto", "target": 2},
-    )
-
     assert response.status_code == 200
-    uniq = next(item for item in response.json()["steps"] if item["step"] == "uniq")
-    assert uniq["mode"] == "auto"
-    assert uniq["target"] == 2
+    steps = response.json()["steps"]
+    assert [item["step"] for item in steps] == ["uniq", "uniq_qc"]
+    assert all(item["mode"] == "auto" for item in steps)
 
 
 def test_put_profile_mode_keeps_a_step_outside_the_pipeline(data_dir: Path) -> None:
@@ -417,8 +420,10 @@ def test_profile_reset_clears_every_pipeline_step(data_dir: Path) -> None:
         connection.close()
 
 
-def test_profile_reset_keeps_uniq_manual_and_clears_qc(data_dir: Path) -> None:
-    make_uniq_profile(data_dir, "uniq", "shorts_ru")
+def test_profile_reset_returns_uniq_recipe_steps_to_auto_and_clears_qc(
+    data_dir: Path,
+) -> None:
+    _add_uniq_recipe_profile(data_dir, "uniq", "shorts_ru")
     _set_uniq_step(data_dir, "uniq/shorts_ru", mode=StepMode.AUTO)
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
@@ -437,10 +442,10 @@ def test_profile_reset_keeps_uniq_manual_and_clears_qc(data_dir: Path) -> None:
 
     assert response.status_code == 200
     steps = {item["step"]: item for item in response.json()["steps"]}
-    assert steps["uniq"]["mode"] == "manual"
-    assert steps["uniq_qc"]["mode"] == "manual"
+    assert set(steps) == {"uniq", "uniq_qc"}
+    assert steps["uniq"]["mode"] == "auto"
+    assert steps["uniq_qc"]["mode"] == "auto"
     assert steps["uniq_qc"]["trip_reason"] is None
-    assert steps["assembly"]["mode"] == "auto"
 
 
 def test_put_unknown_step_returns_422(data_dir: Path) -> None:
@@ -524,8 +529,8 @@ def test_reset_returns_the_step_to_auto_and_clears_the_guard(data_dir: Path) -> 
         connection.close()
 
 
-def test_reset_uniq_returns_manual_and_clears_the_guard(data_dir: Path) -> None:
-    make_uniq_profile(data_dir, "uniq", "shorts_ru")
+def test_reset_uniq_recipe_step_returns_auto_and_clears_the_guard(data_dir: Path) -> None:
+    _add_uniq_recipe_profile(data_dir, "uniq", "shorts_ru")
     _set_uniq_step(data_dir, "uniq/shorts_ru", mode=StepMode.MANUAL)
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
@@ -544,7 +549,7 @@ def test_reset_uniq_returns_manual_and_clears_the_guard(data_dir: Path) -> None:
 
     assert response.status_code == 200
     body = response.json()
-    assert body["mode"] == "manual"
+    assert body["mode"] == "auto"
     assert body["step"] == "uniq"
     assert body["error_streak"] == 0
     assert body["idle_ticks"] == 0
