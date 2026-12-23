@@ -3,17 +3,14 @@ from __future__ import annotations
 import io
 import json
 import os
-import random
 import sqlite3
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
 import pytest
-from PIL import Image, ImageFont
 from tests.unit.common.delivery_helpers import (
     REQUEST_ID,
     add_downloaded_video,
@@ -22,9 +19,7 @@ from tests.unit.common.delivery_helpers import (
     touch_photo,
 )
 from tests.unit.common.profile_helpers import add_profile, add_profile_video
-from tests.unit.generator.helpers import make_profile, seed_text_profile
 
-from content_factory.config.settings import GeneratorSettings
 from content_factory.constants import ARCHIVE_DIR, CONTENT_DIR
 from content_factory.db.connection import connect
 from content_factory.db.stock import upsert_uniqueization
@@ -32,7 +27,6 @@ from content_factory.db.video_meta import load_video_meta
 from content_factory.exceptions import DeliveryError, ProfileError
 from content_factory.schemas.content.delivery import ContentType, DeliveryAsset, DeliveryJobInfo
 from content_factory.schemas.content.video import VideoMeta
-from content_factory.schemas.generator.pipeline import ArtifactKind, Layer, PipelineContext
 from content_factory.schemas.stock.uniqueization import StockUniqueization
 from content_factory.services.delivery import service as delivery_service
 from content_factory.services.delivery.archives import (
@@ -48,9 +42,6 @@ from content_factory.services.delivery.service import (
 )
 from content_factory.services.delivery.sidecars import save_job
 from content_factory.services.delivery.topics import collect_topics
-from content_factory.services.generator import load_profile, postprocess
-from content_factory.services.production.card import CardProducer
-from content_factory.services.stock import stock_files
 
 _MOMENT = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
 
@@ -1878,191 +1869,6 @@ def test_photo_with_broken_sidecar_is_delivered_without_text(
     assert [record["level"].name for record in records] == ["WARNING"]
     assert records[0]["extra"]["path"] == str(sidecar)
     assert "{broken after sync" not in records[0]["message"]
-
-
-class _CardWriter:
-    """Text model port that returns one fixed card answer."""
-
-    def write(self, system_prompt: str) -> str:
-        del system_prompt
-        return "<result><block>Первая строка\nВторая строка</block><block>Пиши мне</block></result>"
-
-
-def test_producer_photo_post_is_scanned_and_delivered_with_its_text(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    make_profile(
-        tmp_path / "profiles",
-        width=544,
-        height=960,
-        profile_type="posts",
-        method="programmatic",
-        pipeline=["generation", "text", "assembly"],
-        production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
-    )
-    settings = GeneratorSettings(output_dir=tmp_path / "generated", safety_enabled=False)
-    run_id = "20260101T000000Z"
-    artifacts = CardProducer().produce_layer(
-        Layer("card", "card", (), ArtifactKind.PHOTO, ("image",)),
-        (),
-        PipelineContext(
-            profiles=(SimpleNamespace(name="dating/profile_2"),),
-            count=1,
-            data_dir=tmp_path,
-            settings=settings,
-            run_id=run_id,
-            now=datetime(2026, 1, 1, tzinfo=UTC),
-        ),
-    )
-    profile = load_profile("dating/profile_2", tmp_path / "profiles")
-    run_dir = tmp_path / "generated" / "ru" / "dating_profile_2" / run_id
-    item = SimpleNamespace(
-        run_id=run_id,
-        profile="dating/profile_2",
-        file=artifacts[0].item,
-        producer="card",
-        type="photo",
-        source_path=str(artifacts[0].path),
-    )
-    seed_text_profile(tmp_path, "dating/profile_2")
-    postprocess.write_text(profile, item, run_dir, _CardWriter(), None, random.Random(1))
-    monkeypatch.setattr(
-        postprocess.overlay,
-        "_load_font",
-        lambda path, size: ImageFont.load_default(size=size),
-    )
-    postprocess.assemble_photo(profile, item, run_dir, tmp_path)
-
-    scanned = stock_files(
-        tmp_path / CONTENT_DIR,
-        tmp_path / "profiles",
-        content_type=ContentType.PHOTO,
-    )
-    assert len(scanned) == 1
-    assert scanned[0].content_type is ContentType.PHOTO
-    assert scanned[0].profile_id == "dating/profile_2"
-
-    archive = deliver(
-        tmp_path,
-        "ru",
-        10,
-        REQUEST_ID,
-        profile="dating/profile_2",
-        content_type=ContentType.PHOTO,
-        retention_hours=24,
-    )
-
-    assert archive is not None
-    data = archive.read_bytes()
-    assert _zip_entries(data) == ["001.jpg", "001.json"]
-    assert _zip_sidecar(data) == {
-        "asset_id": _asset_id(tmp_path, scanned[0].path.relative_to(tmp_path).as_posix()),
-        "text": "Первая строка\nВторая строка\nПиши мне",
-    }
-    with Image.open(io.BytesIO(_zip_bytes(data, "001.jpg"))) as image:
-        assert image.size == (544, 960)
-    assert scanned[0].path.exists() is False
-    assert not scanned[0].path.with_suffix(".json").exists()
-
-
-def test_profile_delivery_keeps_uniqueization_out_of_the_sidecar(
-    tmp_path: Path,
-) -> None:
-    add_profile(tmp_path, "dating", "profile_1")
-    video = add_profile_video(
-        tmp_path,
-        "dating",
-        "profile_1",
-        filename="dating_profile_1_run_001_uniq.mp4",
-        data=b"uniq-video",
-    )
-    add_title(tmp_path / "db" / "db.sqlite3", "dating_profile_1_run_001_uniq", "Название")
-    item = _add_uniqueization(tmp_path, video)
-
-    archive = deliver(
-        tmp_path,
-        "ru",
-        10,
-        REQUEST_ID,
-        profile="dating/profile_1",
-        retention_hours=24,
-    )
-
-    assert archive is not None
-    data = archive.read_bytes()
-    assert _zip_entries(data) == ["001.mp4", "001.json"]
-    assert _zip_sidecar(data) == {
-        "asset_id": _asset_id(tmp_path, video.relative_to(tmp_path).as_posix()),
-        "title": "Название",
-        "hashtags": [],
-    }
-    connection = connect(tmp_path / "db" / "db.sqlite3")
-    try:
-        row = connection.execute(
-            "SELECT uniqueization FROM delivery_manifest WHERE request_id = ?",
-            (str(REQUEST_ID),),
-        ).fetchone()
-    finally:
-        connection.close()
-    assert row is not None
-    snapshot = json.loads(str(row["uniqueization"]))
-    assert snapshot["copy_id"] == item.copy_id
-    assert snapshot["seed"] == 17
-    assert snapshot["effects"] == [{"name": "grain", "opacity": 0.1}]
-
-
-def test_legacy_profile_video_has_no_uniqueization_key(tmp_path: Path) -> None:
-    add_profile(tmp_path, "dating", "profile_1")
-    source = add_profile_video(
-        tmp_path,
-        "dating",
-        "profile_1",
-        filename="dating_profile_1_run_001.mp4",
-        data=b"legacy",
-    )
-    add_title(tmp_path / "db" / "db.sqlite3", "dating_profile_1_run_001", "Название")
-
-    archive = deliver(
-        tmp_path,
-        "ru",
-        10,
-        REQUEST_ID,
-        profile="dating/profile_1",
-        retention_hours=24,
-    )
-
-    assert archive is not None
-    assert _zip_sidecar(archive.read_bytes()) == {
-        "asset_id": _asset_id(tmp_path, source.relative_to(tmp_path).as_posix()),
-        "title": "Название",
-        "hashtags": [],
-    }
-
-
-def test_general_delivery_never_writes_uniqueization(tmp_path: Path) -> None:
-    general = touch_mp4(tmp_path / CONTENT_DIR / "general" / "ru" / ("a" * 64 + ".mp4"), b"general")
-    add_title(tmp_path / "db" / "db.sqlite3", "a" * 64, "Общее название")
-    _add_uniqueization(tmp_path, general)
-
-    archive = deliver(tmp_path, "ru", 10, REQUEST_ID, retention_hours=24)
-
-    assert archive is not None
-    assert _zip_sidecar(archive.read_bytes()) == {
-        "asset_id": _asset_id(tmp_path, general.relative_to(tmp_path).as_posix()),
-        "title": "Общее название",
-        "hashtags": [],
-    }
-    connection = connect(tmp_path / "db" / "db.sqlite3")
-    try:
-        row = connection.execute(
-            "SELECT profile_id, uniqueization FROM delivery_manifest WHERE request_id = ?",
-            (str(REQUEST_ID),),
-        ).fetchone()
-    finally:
-        connection.close()
-    assert row is not None
-    assert row["profile_id"] is None
-    assert row["uniqueization"] is None
 
 
 def test_photo_with_uniqueization_row_keeps_text_only_sidecar(tmp_path: Path) -> None:

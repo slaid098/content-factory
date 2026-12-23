@@ -16,7 +16,6 @@ from content_factory.exceptions.generator import GeneratorError, SafetyError
 from content_factory.services.clef import _ClefTransport
 from content_factory.services.generator import media
 from content_factory.services.generator.clef import ClefClient
-from content_factory.services.generator.plan import _PlannedItem
 
 _FIRST_FRAME_RATIO = 0.02
 _LAST_FRAME_RATIO = 0.98
@@ -29,6 +28,12 @@ _SYNTHETIC_SIZE = 64
 _SYNTHETIC_COLOR = (127, 127, 127)
 
 
+class _PlannedSource(Protocol):
+    """Planned item context of the safety check: only its file label."""
+
+    filename: str
+
+
 class _Checker(Protocol):
     """Safety port of the generation queue."""
 
@@ -36,7 +41,7 @@ class _Checker(Protocol):
         """Fail before rent when Clef cannot answer one synthetic frame."""
         ...
 
-    def verify(self, item: _PlannedItem, source: Path, attempt: int) -> str | None:
+    def verify(self, item: _PlannedSource, source: Path, attempt: int) -> str | None:
         """Return the defect reason of *source*, or ``None`` when it is safe."""
         ...
 
@@ -64,7 +69,7 @@ class FrameChecker:
         self._client.scores(_synthetic_frame())
         logger.bind(stage="preflight").info("Preflight Clef пройден")
 
-    def verify(self, item: _PlannedItem, source: Path, attempt: int) -> str | None:
+    def verify(self, item: _PlannedSource, source: Path, attempt: int) -> str | None:
         """Return the defect reason of *source*, or ``None`` when it is safe.
 
         Raises:
@@ -148,7 +153,7 @@ def frame_reason(
 def verify_source(
     client: _ClefTransport,
     settings: GeneratorSettings,
-    item: _PlannedItem,
+    item: _PlannedSource,
     source: Path,
     attempt: int,
 ) -> str | None:

@@ -642,10 +642,10 @@ def all_producers_metadata() -> dict[str, PipelineCheckContract]:
     """Return metadata of every producer that still owns production metadata."""
     from content_factory.services.production import registry
 
-    # The legacy uniq producer stays in the process registry for its remaining
-    # consumers, but it no longer carries production metadata.
+    # Producer metadata is static until the profile-model slice; the process
+    # registry may still hold test injections.
     names: set[str] = set(_PRODUCER_BUILDERS)
-    names.update(set(registry.available()) - {registry.UNIQ_PRODUCER})
+    names.update(registry.available())
     names.update(_CUSTOM_PRODUCERS)
     return {name: producer_contract(name) for name in sorted(names)}
 

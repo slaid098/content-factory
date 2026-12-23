@@ -37,10 +37,15 @@ _PHOTO_QA = ("image",)
 _VIDEO_ONLY_QA = frozenset({"clef", "mp4"})
 _PHOTO_ONLY_QA = frozenset({"image"})
 
+VAST_PRODUCER = "vast"
+SCRIPT_PRODUCER = "script"
+CARD_PRODUCER = "card"
+UNIQ_PRODUCER = "uniq"
+
 _PRODUCERS: Mapping[tuple[ProfileType, ProductionMethod], frozenset[str]] = {
-    (ProfileType.SHORTS, ProductionMethod.GENERATION): frozenset({registry.VAST_PRODUCER}),
-    (ProfileType.SHORTS, ProductionMethod.PROGRAMMATIC): frozenset({registry.SCRIPT_PRODUCER}),
-    (ProfileType.POSTS, ProductionMethod.PROGRAMMATIC): frozenset({registry.CARD_PRODUCER}),
+    (ProfileType.SHORTS, ProductionMethod.GENERATION): frozenset({VAST_PRODUCER}),
+    (ProfileType.SHORTS, ProductionMethod.PROGRAMMATIC): frozenset({SCRIPT_PRODUCER}),
+    (ProfileType.POSTS, ProductionMethod.PROGRAMMATIC): frozenset({CARD_PRODUCER}),
 }
 
 # Keys that belong to the uniq engine recipe, not to the CF profile. Keeping
@@ -51,8 +56,8 @@ _ENGINE_KEYS = frozenset(
 
 DEFAULT_RECIPE: tuple[Layer, ...] = (
     Layer(
-        name=registry.VAST_PRODUCER,
-        producer=registry.VAST_PRODUCER,
+        name=VAST_PRODUCER,
+        producer=VAST_PRODUCER,
         inputs=(),
         output=ArtifactKind.VIDEO,
         checks=("clef", "mp4"),
@@ -175,7 +180,7 @@ def read_recipe(
         )
     expected_type = content_type_of(identity.profile_type)
     if "production" not in data:
-        if registry.VAST_PRODUCER in allowed_producers and expected_type is ContentType.VIDEO:
+        if VAST_PRODUCER in allowed_producers and expected_type is ContentType.VIDEO:
             return ProfileRecipe(
                 layers=DEFAULT_RECIPE,
                 profile_type=identity.profile_type,
@@ -229,7 +234,7 @@ def _read_layer(
     producer = str(item.get("producer") or "").strip()
     if not producer:
         raise ProfileError(f"у шага production {index} в профиле {name} нет producer")
-    if producer == registry.UNIQ_PRODUCER:
+    if producer == UNIQ_PRODUCER:
         raise ProfileError(
             f"producer {producer!r} в профиле {name} — независимый шаг: "
             "его нельзя объявлять в production"
@@ -242,11 +247,11 @@ def _read_layer(
             f"неизвестный producer {producer!r} в профиле {name} для "
             f"{identity.profile_type.value}/{identity.method.value}: допустимы {allowed}"
         )
-    engine = registry.resolve(producer)
+    engine = _supported_outputs(producer)
     content_type = _content_type(item.get("type"), name, expected_type)
     output = artifact_kind(content_type)
-    if output not in engine.supported_outputs:
-        supported = ", ".join(sorted(kind.value for kind in engine.supported_outputs))
+    if output not in engine:
+        supported = ", ".join(sorted(kind.value for kind in engine))
         raise ProfileError(
             f"producer {producer!r} в профиле {name} не производит "
             f"type={content_type.value!r}: поддержаны {supported}"
@@ -261,13 +266,28 @@ def _read_layer(
     )
 
 
+_BUILTIN_OUTPUTS: Mapping[str, frozenset[ArtifactKind]] = {
+    VAST_PRODUCER: frozenset({ArtifactKind.VIDEO}),
+    SCRIPT_PRODUCER: frozenset({ArtifactKind.VIDEO}),
+    CARD_PRODUCER: frozenset({ArtifactKind.PHOTO}),
+}
+
+
+def _supported_outputs(producer: str) -> frozenset[ArtifactKind]:
+    """Return the output kinds of a builtin or explicitly registered producer."""
+    builtin = _BUILTIN_OUTPUTS.get(producer)
+    if builtin is not None:
+        return builtin
+    return registry.resolve(producer).supported_outputs
+
+
 def _custom_producer_allowed(producer: str) -> bool:
     """Allow a newly registered producer while keeping builtin pairs fixed."""
     builtins = {
-        registry.VAST_PRODUCER,
-        registry.SCRIPT_PRODUCER,
-        registry.CARD_PRODUCER,
-        registry.UNIQ_PRODUCER,
+        VAST_PRODUCER,
+        SCRIPT_PRODUCER,
+        CARD_PRODUCER,
+        UNIQ_PRODUCER,
     }
     return producer not in builtins and producer in registry.available()
 
