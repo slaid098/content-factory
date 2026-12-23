@@ -874,8 +874,30 @@ def _video_params(
     frames = _generator_int(data, "frames", profile_id)
     if frames < 2:
         raise _ProfileError(f"генератор {profile_id}: frames должен быть целым >= 2")
+    _reject_frames_jitter(data, profile_id)
     fps = _generator_int(data, "fps", profile_id)
     return width, height, frames, fps
+
+
+def _reject_frames_jitter(data: Mapping[str, Any], profile_id: str) -> None:
+    """Reject legacy frame-count variation the fixed recipe cannot express."""
+    value = data.get("frames_jitter")
+    if value is None:
+        block = data.get("generator")
+        if isinstance(block, Mapping):
+            value = block.get("frames_jitter")
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _ProfileError(
+            f"генератор {profile_id}: frames_jitter должен быть целым 0: "
+            "вариация числа кадров не выражается рецептом procedural_video"
+        )
+    if value != 0:
+        raise _ProfileError(
+            f"генератор {profile_id}: frames_jitter={value} не выражается рецептом "
+            "procedural_video: число кадров в рецепте фиксировано"
+        )
 
 
 def _video_production(data: Mapping[str, Any], profile_id: str) -> None:
@@ -975,9 +997,13 @@ def _video_audio(directory: Path, data: Mapping[str, Any], profile_id: str) -> s
         raise _ProfileError(
             f"audio_dir профиля {profile_id} должен быть путём внутри профиля: {folder_name!r}"
         )
-    folder = directory / relative
-    if folder.is_symlink():
-        raise _ProfileError(f"audio_dir профиля {profile_id} не может быть symlink: {folder}")
+    folder = directory
+    for part in relative.parts:
+        folder = folder / part
+        if folder.is_symlink():
+            raise _ProfileError(
+                f"audio_dir профиля {profile_id} не может проходить через symlink: {folder}"
+            )
     if not folder.is_dir():
         raise _ProfileError(f"audio_dir профиля {profile_id} не найден: {folder}")
     if not folder.resolve().is_relative_to(directory.resolve()):
@@ -1066,6 +1092,10 @@ def _video_grain(value: Any, look_id: str, profile_id: str) -> float | None:
         )
     try:
         number = float(value)
+    except OverflowError as ex:
+        raise _ProfileError(
+            f"looks.yaml профиля {profile_id}: grain look {look_id!r} должен быть конечным числом"
+        ) from ex
     except ValueError as ex:
         raise _ProfileError(
             f"looks.yaml профиля {profile_id}: grain look {look_id!r} должен быть числом"

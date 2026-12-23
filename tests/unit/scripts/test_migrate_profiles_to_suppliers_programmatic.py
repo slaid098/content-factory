@@ -542,6 +542,7 @@ def test_unexpressible_look_style_fails(cli: ModuleType, tmp_path: Path) -> None
         ({"id": "velvet", "top": "red"}, "цветом"),
         ({"id": "velvet", "grain": "many"}, "числом"),
         ({"id": "velvet", "grain": True}, "числом"),
+        ({"id": "velvet", "grain": 10**400}, "конечным"),
     ],
 )
 def test_invalid_look_background_fails(
@@ -578,6 +579,11 @@ def test_look_variant_ids_collide(cli: ModuleType, tmp_path: Path) -> None:
         ({"width": 1}, "чётным"),
         ({"width": None}, "width"),
         ({"height": None}, "height"),
+        ({"frames_jitter": 11}, "frames_jitter"),
+        ({"frames_jitter": -1}, "frames_jitter"),
+        ({"frames_jitter": "0"}, "frames_jitter"),
+        ({"frames_jitter": True}, "frames_jitter"),
+        ({"generator": {"frames_jitter": 4}}, "frames_jitter"),
     ],
 )
 def test_invalid_video_params_fail(
@@ -590,6 +596,12 @@ def test_invalid_video_params_fail(
     assert report.exit_code == 1
     assert message in report.results[0].errors[0]
     assert _snapshot(tmp_path) == before
+
+
+def test_zero_frames_jitter_is_accepted(cli: ModuleType, tmp_path: Path) -> None:
+    """A zero frame-count variation keeps the fixed legacy length."""
+    _write_profile(tmp_path, data=_legacy_video(frames_jitter=0))
+    assert _run(cli, tmp_path, apply=True).errors == ()
 
 
 @pytest.mark.parametrize(
@@ -847,6 +859,21 @@ def test_symlinked_audio_dir_fails(cli: ModuleType, tmp_path: Path) -> None:
     outside.mkdir()
     (outside / "loop.mp3").write_bytes(b"audio-bytes")
     (directory / "audio").symlink_to(outside)
+    report = _run(cli, tmp_path, apply=True)
+    assert report.exit_code == 1
+    assert "symlink" in report.results[0].errors[0]
+
+
+def test_intermediate_symlinked_audio_dir_fails(cli: ModuleType, tmp_path: Path) -> None:
+    """A symlink above the music folder escapes the profile assets."""
+    directory = _write_profile(
+        tmp_path,
+        data=_legacy_video(audio=True, audio_dir="music/sub"),
+    )
+    real = directory / "real"
+    (real / "sub").mkdir(parents=True)
+    (real / "sub" / "loop.mp3").write_bytes(b"audio-bytes")
+    (directory / "music").symlink_to(real)
     report = _run(cli, tmp_path, apply=True)
     assert report.exit_code == 1
     assert "symlink" in report.results[0].errors[0]
