@@ -36,11 +36,7 @@ from content_factory.schemas.profiles.registry import (
     ProductionMethod,
     ProfileType,
 )
-from content_factory.services.generator import (
-    load_profile,
-    load_uniq_profile,
-    profile_identity,
-)
+from content_factory.services.generator import load_profile
 from content_factory.services.profiles.prompt_store import load_prompt_rows, store_text_prompt
 from content_factory.services.profiles.prompt_view import decorate_roles, role_order
 from content_factory.services.profiles.registry import get_profile
@@ -350,7 +346,6 @@ def read_profile_prompts(
     profile_id: str,
     *,
     output_dir: Path | None = None,
-    uniq_output_dir: Path | None = None,
     connection: Connection | None = None,
 ) -> ProfilePrompts:
     """Build the prompt view of one profile with all four roles.
@@ -365,7 +360,6 @@ def read_profile_prompts(
         data_dir: Root of the runtime data directory, usually ``app_data``.
         profile_id: Profile identifier such as ``dating/profile_2``.
         output_dir: Root of generated runs for the video rotation cursor.
-        uniq_output_dir: Root of uniq runs for a uniq profile cursor.
         connection: Existing database connection; opened and closed when omitted.
 
     Returns:
@@ -394,7 +388,6 @@ def read_profile_prompts(
                 _text_cards(text_records),
                 _qa_cards(profile, check_records),
                 output_dir,
-                uniq_output_dir,
             ),
             check_records,
         ),
@@ -634,11 +627,10 @@ def _roles(
     text_cards: tuple[LibraryCard, ...],
     qa_cards: tuple[LibraryCard, ...],
     output_dir: Path | None,
-    uniq_output_dir: Path | None,
 ) -> dict[str, PromptLibraryRole]:
     """Build the four prompt roles with count, rotation and next pointer."""
     image_cards = _image_cards(profile.dir)
-    root = _cursor_root(profile, output_dir, uniq_output_dir)
+    root = output_dir
     text_next = _text_next(text_cards, profile, root)
     video_last = _video_last(profile, root)
     video_next = next_card_id(tuple(card.id for card in video_cards), video_last)
@@ -820,17 +812,6 @@ def profile_prompt_counts(
     }
 
 
-def _cursor_root(
-    profile: _PromptProfile,
-    output_dir: Path | None,
-    uniq_output_dir: Path | None,
-) -> Path | None:
-    """Return the output root that owns the rotation cursor of a profile."""
-    if profile.method is ProductionMethod.UNIQUEIZATION and uniq_output_dir is not None:
-        return uniq_output_dir
-    return output_dir
-
-
 def _text_next(
     cards: Sequence[LibraryCard],
     profile: _PromptProfile,
@@ -950,13 +931,9 @@ def _image_cards(directory: Path) -> tuple[LibraryCard, ...]:
 
 
 def _load_profile(data_dir: Path, profile_id: str) -> _PromptProfile:
-    """Resolve a canonical or legacy id and load the profile of its method."""
+    """Resolve a canonical or legacy id and load the profile through the shared loader."""
     storage_id = get_profile(data_dir, profile_id).id
-    root = data_dir / PROFILES_DIR
-    identity = profile_identity(storage_id, root)
-    if identity.method is ProductionMethod.UNIQUEIZATION:
-        return load_uniq_profile(storage_id, root)
-    return load_profile(storage_id, root)
+    return load_profile(storage_id, data_dir / PROFILES_DIR)
 
 
 def _card_prompt(profile: _PromptProfile, look: _PromptLook) -> str:

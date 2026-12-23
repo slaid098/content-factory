@@ -50,7 +50,6 @@ from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.cubes.recipe import RecipeVariant
 from content_factory.schemas.profiles.recipe import ProfileRecipe
 from content_factory.schemas.profiles.registry import (
-    ContentIdConfig,
     LanguageEntry,
     ProductionMethod,
     ProfileInfo,
@@ -62,9 +61,7 @@ from content_factory.services import production
 from content_factory.services.cubes import read_variants
 from content_factory.utils.filesystem import read_yaml_mapping
 from content_factory.utils.profiles import (
-    read_profile_content_id,
     read_profile_delivery,
-    read_profile_engine_profile,
     read_profile_identity,
     read_profile_language,
     read_profile_positive_int,
@@ -382,7 +379,6 @@ def _read_info(data_dir: Path, row: RegistryProfile, language_title: str) -> Pro
         reject_uniq_generator_keys(data, row.profile_id)
     variants = read_variants(data, directory)
     recipe_only = bool(variants)
-    legacy_uniq = uniq and not recipe_only
     if recipe_only:
         read_profile_identity(data, row.profile_id)
         outputs = _outputs_of_variants(variants)
@@ -406,20 +402,7 @@ def _read_info(data_dir: Path, row: RegistryProfile, language_title: str) -> Pro
         summary=read_profile_summary(data, row.profile_id),
         width=width,
         height=height,
-        audio=(
-            False
-            if legacy_uniq
-            else bool(
-                data.get(
-                    "audio",
-                    row.method is ProductionMethod.GENERATION,
-                )
-            )
-        ),
-        engine_profile=read_profile_engine_profile(data, row.profile_id) if legacy_uniq else None,
-        content_id=(
-            read_profile_content_id(data, row.profile_id) if legacy_uniq else ContentIdConfig()
-        ),
+        audio=bool(data.get("audio", row.method is ProductionMethod.GENERATION)),
         deliverable=row.deliverable,
         multi_channel=row.multi_channel,
         language_title=language_title,

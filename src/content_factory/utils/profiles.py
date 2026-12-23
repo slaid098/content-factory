@@ -6,6 +6,7 @@ import math
 import re
 import unicodedata
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,6 @@ from content_factory.schemas.profiles.delivery import (
     TitleMode,
 )
 from content_factory.schemas.profiles.registry import (
-    ContentIdConfig,
     PipelineBlock,
     ProductionMethod,
     ProfileIdentity,
@@ -208,6 +208,25 @@ def read_profile_identity(data: Mapping[str, Any], label: str) -> ProfileIdentit
     method = read_profile_method(data, label)
     pipeline = read_profile_pipeline(data, label, profile_type, method)
     return ProfileIdentity(profile_type=profile_type, method=method, pipeline=pipeline)
+
+
+@dataclass(frozen=True, slots=True)
+class ContentIdConfig:
+    """Content ID thresholds of a legacy uniqueization profile.
+
+    Both thresholds are optional in the YAML contract, but a checked copy is
+    accepted only when both are declared: without them the gate is
+    fail-closed and only the explicit canary flag accepts a ``not_checked``
+    copy. The type lives here until the legacy loader is removed by R37.
+    """
+
+    max_similarity: float | None = None
+    max_copy_similarity: float | None = None
+
+    @property
+    def configured(self) -> bool:
+        """Return whether both similarity thresholds are declared."""
+        return self.max_similarity is not None and self.max_copy_similarity is not None
 
 
 def read_profile_engine_profile(data: Mapping[str, Any], label: str) -> str:
@@ -582,9 +601,11 @@ def _read_hashtag(raw: object, label: str) -> str:
 
 
 __all__ = [
+    "ContentIdConfig",
     "has_recipe_variants",
     "profile_declares_recipe",
     "read_profile_checks",
+    "read_profile_content_id",
     "read_profile_delivery",
     "read_profile_engine_profile",
     "read_profile_identity",

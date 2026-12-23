@@ -18,6 +18,8 @@ from content_factory.db.sources import count_available_sources
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.profiles.registry import ProfileInfo
 from content_factory.services.production import preflight
+from content_factory.utils.filesystem import read_yaml_mapping
+from content_factory.utils.profiles import read_profile_engine_profile
 
 
 def require_engine_profile(profile: ProfileInfo) -> str:
@@ -28,10 +30,11 @@ def require_engine_profile(profile: ProfileInfo) -> str:
             CF id or a hard-coded default is forbidden: the engine knows only
             its own profile ids.
     """
-    engine = (profile.engine_profile or "").strip()
-    if not engine:
-        raise ProfileError(f"у uniq-профиля {profile.id} нет engine_profile")
-    return engine
+    try:
+        data = read_yaml_mapping(profile.dir / "profile.yaml", "profile.yaml")
+        return read_profile_engine_profile(data, profile.id)
+    except (ProfileError, ValueError) as ex:
+        raise ProfileError(f"у uniq-профиля {profile.id} нет engine_profile") from ex
 
 
 def preflight_reason(

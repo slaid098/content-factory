@@ -50,13 +50,13 @@ from content_factory.schemas.generator.uniq import (
     supports_schema_version,
 )
 from content_factory.schemas.generator.uniqueizer import SourceCandidate
+from content_factory.services.generator import load_uniq_profile
 from content_factory.services.generator import publish as generator_publish
 from content_factory.services.production import uniq as uniq_production
 from content_factory.services.production.recipe import read_recipe
 from content_factory.services.production.reports import build_report
 from content_factory.services.production.uniq import UniqProducer
 from content_factory.services.production.uniq_engine import classify_status, sha256_file
-from content_factory.services.profiles import get_profile
 
 _PROFILE = "uniq/shorts_ru"
 _SLUG = "uniq_shorts_ru"
@@ -1146,7 +1146,7 @@ def test_unknown_profile_is_a_permanent_error(tmp_path: Path, data_dir: Path) ->
 def test_profile_without_engine_profile_is_a_permanent_error(tmp_path: Path) -> None:
     make_uniq_profile(tmp_path / PROFILES_DIR, _PROFILE, engine_profile="")
     with pytest.raises(ProfileError):
-        get_profile(tmp_path, _PROFILE)
+        load_uniq_profile(_PROFILE, tmp_path / PROFILES_DIR)
     with pytest.raises(UniqPermanentError, match="engine_profile"):
         uniq_production._render_copy(
             _settings(tmp_path, _engine(tmp_path, "success")),

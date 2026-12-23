@@ -26,7 +26,6 @@ from content_factory.schemas.generator.pipeline import Layer, RecipeProfile
 from content_factory.schemas.generator.server import RentOptions as _RentOptions
 from content_factory.schemas.profiles.checks import ProfileCheck
 from content_factory.schemas.profiles.registry import (
-    ContentIdConfig,
     PipelineBlock,
     ProductionMethod,
     ProfileIdentity,
@@ -36,6 +35,7 @@ from content_factory.services import production
 from content_factory.services.cubes import read_variants
 from content_factory.services.generator.profile_jade import read_jade
 from content_factory.utils.profiles import (
+    ContentIdConfig,
     read_profile_checks,
     read_profile_content_id,
     read_profile_engine_profile,

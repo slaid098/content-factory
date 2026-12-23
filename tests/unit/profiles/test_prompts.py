@@ -8,13 +8,14 @@ from pathlib import Path
 
 import pytest
 import yaml
+from tests.unit.common.profile_helpers import add_recipe_profile
 from tests.unit.common.profile_text_helpers import (
     profile_db_id,
     seed_check,
     seed_text_prompt,
     set_raw_reasoning_effort,
 )
-from tests.unit.generator.helpers import make_profile, make_uniq_profile
+from tests.unit.generator.helpers import make_profile
 
 from content_factory.constants import PROFILES_DIR
 from content_factory.exceptions.errors import ProfileStorageError, ProfileValidationError
@@ -27,6 +28,39 @@ from content_factory.utils import prompts
 
 def _profile_dir(tmp_path: Path) -> Path:
     return make_profile(tmp_path / "profiles")
+
+
+def _uniq_profile(
+    tmp_path: Path,
+    name: str = "shorts_ru",
+    *,
+    pipeline: list[str] | None = None,
+    checks: list[dict[str, object]] | None = None,
+    text: bool = False,
+) -> Path:
+    """Create and index a recipe-only uniqueization profile."""
+    blocks = pipeline or (
+        ["uniq", "qc", "text", "assembly"] if text else ["uniq", "qc", "assembly"]
+    )
+    return add_recipe_profile(
+        tmp_path,
+        "uniq",
+        name,
+        method="uniqueization",
+        pipeline=blocks,
+        checks=checks,
+        recipe={
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [
+                        {"id": "uniq_step", "cube": "uniq"},
+                        {"id": "qc_step", "cube": "uniq_qc"},
+                    ],
+                }
+            }
+        },
+    )
 
 
 def test_template_falls_back_to_legacy_video_prompt(tmp_path: Path) -> None:
@@ -49,7 +83,7 @@ def test_empty_template_is_rejected(tmp_path: Path) -> None:
 
 
 def test_uniq_profile_has_no_template_or_card_prompts(tmp_path: Path) -> None:
-    make_uniq_profile(tmp_path / PROFILES_DIR, "uniq/shorts_ru")
+    _uniq_profile(tmp_path)
 
     result = read_profile_prompts(tmp_path, "uniq/shorts_ru")
 
@@ -166,9 +200,8 @@ def test_render_prompt_fills_placeholders_and_spin_options() -> None:
 
 
 def test_prompt_view_exposes_check_prompts_without_changing_legacy_roles(tmp_path: Path) -> None:
-    make_uniq_profile(
-        tmp_path / PROFILES_DIR,
-        "uniq/shorts_ru",
+    _uniq_profile(
+        tmp_path,
         checks=[
             {
                 "id": "yaml_only",
@@ -278,7 +311,7 @@ def test_prompt_view_exposes_check_prompts_without_changing_legacy_roles(tmp_pat
 
 
 def test_qa_check_card_includes_pass_score_and_full_criteria_prompts(tmp_path: Path) -> None:
-    make_uniq_profile(tmp_path / PROFILES_DIR, "uniq/shorts_ru")
+    _uniq_profile(tmp_path)
     profile_id = profile_db_id(tmp_path, "uniq/shorts_ru")
     seed_check(
         tmp_path,
@@ -331,7 +364,7 @@ def test_qa_check_card_includes_pass_score_and_full_criteria_prompts(tmp_path: P
 
 
 def test_qa_count_matches_explicit_library_cards_and_custom_checks(tmp_path: Path) -> None:
-    directory = make_uniq_profile(tmp_path / PROFILES_DIR, "uniq/shorts_ru")
+    directory = _uniq_profile(tmp_path)
     profile_id = profile_db_id(tmp_path, "uniq/shorts_ru")
     seed_check(
         tmp_path,
@@ -376,7 +409,7 @@ def test_qa_count_matches_explicit_library_cards_and_custom_checks(tmp_path: Pat
 
 
 def test_profile_view_prompt_summary_matches_prompt_api_cards(tmp_path: Path) -> None:
-    make_uniq_profile(tmp_path / PROFILES_DIR, "uniq/shorts_ru", text=True)
+    _uniq_profile(tmp_path, text=True)
     profile_id = profile_db_id(tmp_path, "uniq/shorts_ru")
     seed_text_prompt(tmp_path, profile_id, "Текст из БД.")
     seed_check(
@@ -457,11 +490,7 @@ def test_script_profile_without_clef_has_an_honest_qa_note(tmp_path: Path) -> No
 
 
 def test_uniq_profile_without_text_describes_only_its_real_qa_work(tmp_path: Path) -> None:
-    make_uniq_profile(
-        tmp_path / PROFILES_DIR,
-        "uniq/plain",
-        pipeline=["uniq", "qc", "assembly"],
-    )
+    _uniq_profile(tmp_path, "plain", pipeline=["uniq", "qc", "assembly"])
 
     result = read_profile_prompts(tmp_path, "uniq/plain")
 

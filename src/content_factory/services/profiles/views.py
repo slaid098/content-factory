@@ -21,7 +21,6 @@ from content_factory.schemas.profiles.api import (
     LanguageOption,
     ProductionCheck,
     ProductionStep,
-    ProfileContentIdSettings,
     ProfileDeliverySettings,
     ProfileFact,
     ProfileFormatOptions,
@@ -52,7 +51,6 @@ from content_factory.services import production
 from content_factory.services.profiles.prompt_store import load_profile_checks
 from content_factory.services.profiles.prompts import profile_prompt_counts
 from content_factory.services.profiles.reports import latest_run
-from content_factory.utils.profiles import profile_declares_recipe
 
 _LOOKS_FILENAME = "looks.yaml"
 
@@ -163,7 +161,6 @@ def _views(
     cards: dict[str, int | None],
     *,
     output_dir: Path,
-    uniq_output_dir: Path,
     global_config: GeneratorConfig,
 ) -> tuple[ProfileResponse, ...]:
     """Build API responses for the selected profiles, in id order."""
@@ -175,7 +172,6 @@ def _views(
             states.get(profile.id, EMPTY_STATE),
             cards.get(profile.id),
             output_dir,
-            uniq_output_dir,
         )
         for profile in profiles
     )
@@ -299,22 +295,14 @@ class _CheckContext:
 
 
 def _load_profile_for_view(profile: ProfileInfo) -> Any | None:
-    """Load a profile for its recipe view, falling back to safe raw YAML.
+    """Load a recipe or legacy profile for its recipe view.
 
-    A recipe profile loads through ``load_profile`` before any method-based
-    dispatch: a recipe-only uniqueization profile has no legacy
-    ``engine_profile`` and ``load_uniq_profile`` would reject it. Legacy
-    uniqueization profiles keep their own loader.
+    Recipe profiles take the recipe branch of ``load_profile``, and legacy
+    generator and card profiles keep their legacy branch there. A profile the
+    shared loader rejects yields ``None`` so the list keeps safe raw YAML.
     """
     root = profile.dir.parent.parent
     try:
-        if (
-            not profile_declares_recipe(profile.dir)
-            and profile.method is ProductionMethod.UNIQUEIZATION
-        ):
-            from content_factory.services.generator import load_uniq_profile
-
-            return load_uniq_profile(profile.id, root)
         from content_factory.services.generator import load_profile
 
         return load_profile(profile.id, root)
@@ -501,22 +489,9 @@ def _append_declared_checks(
             _append_check(seen, short, detail, check.id.lower(), check.id, check.name)
 
 
-def _append_uniq_qc(
-    profile: ProfileInfo,
-    seen: set[str],
-    short: list[str],
-    detail: list[str],
-) -> None:
-    """Append the uniq QC engine contract when a uniq profile reaches QC."""
-    if profile.method is not ProductionMethod.UNIQUEIZATION or "uniq_qc" in seen:
-        return
-    try:
-        contract = production.metadata.check_contract("uniq_qc", with_context=False)
-    except ProfileError:
-        return
-    seen.add("uniq_qc")
-    short.extend((contract.id, contract.engine or "ffprobe"))
-    detail.append("uniq_qc (контракт, sha256, ffprobe, lease)")
+def _has_final_checks(profile: ProfileInfo) -> bool:
+    """Return whether the assembly block runs recipe QA instead of copy QC."""
+    return profile.method is not ProductionMethod.UNIQUEIZATION
 
 
 def _check_lines(
@@ -534,18 +509,15 @@ def _check_lines(
             _append_layer_checks(context, stage, jade_detail, seen, short, detail)
         elif block is PipelineBlock.TEXT:
             _append_check(seen, short, detail, "jade", "Jade", jade_detail)
-        elif block is PipelineBlock.ASSEMBLY:
-            if profile.method is not ProductionMethod.UNIQUEIZATION:
-                _append_layer_checks(
-                    context,
-                    production.QA_FINAL,
-                    jade_detail,
-                    seen,
-                    short,
-                    detail,
-                )
-        elif block is PipelineBlock.QC:
-            _append_uniq_qc(profile, seen, short, detail)
+        elif block is PipelineBlock.ASSEMBLY and _has_final_checks(profile):
+            _append_layer_checks(
+                context,
+                production.QA_FINAL,
+                jade_detail,
+                seen,
+                short,
+                detail,
+            )
         _append_declared_checks(context, block, seen, short, detail)
     return short, detail
 
@@ -682,7 +654,7 @@ def _method_fact(profile: ProfileInfo, raw: Mapping[str, Any]) -> str:
             producer = "card/photo"
         default_producer = "script" if profile.profile_type is ProfileType.SHORTS else "card/photo"
         return f"{base} · {producer or default_producer}"
-    return f"{base} · {profile.engine_profile or 'uniq'}"
+    return base
 
 
 def _facts(
@@ -772,7 +744,6 @@ def _view(
     state: StepState,
     cards: int | None,
     output_dir: Path,
-    uniq_output_dir: Path,
 ) -> ProfileResponse:
     """Build the API response of one profile."""
     public_id = profile.public_id
@@ -796,10 +767,6 @@ def _view(
         height=profile.height,
         audio=profile.audio,
         multi_channel=profile.multi_channel,
-        content_id=ProfileContentIdSettings(
-            max_similarity=profile.content_id.max_similarity,
-            max_copy_similarity=profile.content_id.max_copy_similarity,
-        ),
         outputs=tuple(
             cast(Literal["video", "photo"], content_type.value)
             for content_type in (ContentType.VIDEO, ContentType.PHOTO)
@@ -811,7 +778,7 @@ def _view(
         mode=settings.mode,
         trip_reason=state.trip_reason,
         preview_url=f"/api/v1/content/profiles/{public_id}/preview",
-        last_run=latest_run(output_dir, profile, uniq_output_dir),
+        last_run=latest_run(output_dir, profile),
         **_extras(profile, stock, settings, cards),
     )
 

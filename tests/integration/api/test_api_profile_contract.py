@@ -10,13 +10,13 @@ from urllib.parse import quote
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from tests.unit.common.profile_helpers import add_profile
+from tests.unit.common.profile_helpers import add_profile, add_recipe_profile
 from tests.unit.common.profile_text_helpers import (
     profile_db_id,
     seed_check,
     set_raw_reasoning_effort,
 )
-from tests.unit.generator.helpers import make_profile, make_uniq_profile
+from tests.unit.generator.helpers import make_profile
 
 from content_factory.api.app import create_app
 from content_factory.constants import PROFILES_DIR
@@ -30,6 +30,34 @@ from content_factory.services.settings import overview as settings_overview
 _TOKEN = "delivery-secret"
 _PREFIX = "/api/v1/content/profiles"
 _SETTINGS_PREFIX = "/api/v1/content/settings"
+
+
+def _recipe_uniq_profile(
+    data_dir: Path,
+    *,
+    pipeline: tuple[str, ...] = ("uniq", "qc", "assembly"),
+    checks: list[dict[str, Any]] | None = None,
+) -> Path:
+    """Create and index a recipe-only uniqueization profile without legacy keys."""
+    return add_recipe_profile(
+        data_dir,
+        "uniq",
+        "profile_1",
+        method="uniqueization",
+        pipeline=list(pipeline),
+        checks=checks,
+        recipe={
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [
+                        {"id": "uniq_step", "cube": "uniq"},
+                        {"id": "qc_step", "cube": "uniq_qc"},
+                    ],
+                }
+            }
+        },
+    )
 
 
 @pytest.fixture
@@ -761,8 +789,7 @@ def test_current_frontend_profile_urls_work_without_redirects(data_dir: Path) ->
 def test_uniqueization_detail_assigns_uniq_only_to_uniq_and_qc_stages(
     data_dir: Path,
 ) -> None:
-    make_uniq_profile(data_dir / PROFILES_DIR, "uniq/profile_1", text=True)
-    index_profile(data_dir, "uniq/profile_1")
+    _recipe_uniq_profile(data_dir, pipeline=("uniq", "qc", "text", "assembly"))
     client = _client()
 
     response = _get(client, f"{_PREFIX}/profile_1")
@@ -844,36 +871,32 @@ def test_uniqueization_detail_and_prompts_expose_profile_checks_without_secrets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "sk-super-secret-key")
-    make_uniq_profile(
-        data_dir / PROFILES_DIR,
-        "uniq/profile_1",
-        extra={
-            "checks": [
-                {
-                    "id": "clef_profile",
-                    "kind": "clef",
-                    "stage": "qc",
-                    "questions": {"glitch": "YAML вопрос"},
-                    "thresholds": {"glitch": 0.9},
-                },
-                {
-                    "id": "judge_profile",
-                    "kind": "llm",
-                    "stage": "qc",
-                    "rubric": "YAML РУБРИКА",
-                    "criteria": ("clarity",),
-                },
-                {
-                    "id": "yaml_only",
-                    "kind": "llm",
-                    "stage": "qc",
-                    "prompt": "YAML ONLY",
-                    "criteria": ("clarity",),
-                },
-            ]
-        },
+    _recipe_uniq_profile(
+        data_dir,
+        checks=[
+            {
+                "id": "clef_profile",
+                "kind": "clef",
+                "stage": "qc",
+                "questions": {"glitch": "YAML вопрос"},
+                "thresholds": {"glitch": 0.9},
+            },
+            {
+                "id": "judge_profile",
+                "kind": "llm",
+                "stage": "qc",
+                "rubric": "YAML РУБРИКА",
+                "criteria": ("clarity",),
+            },
+            {
+                "id": "yaml_only",
+                "kind": "llm",
+                "stage": "qc",
+                "prompt": "YAML ONLY",
+                "criteria": ("clarity",),
+            },
+        ],
     )
-    index_profile(data_dir, "uniq/profile_1")
     profile_id = profile_db_id(data_dir, "uniq/profile_1")
     seed_check(
         data_dir,
@@ -941,7 +964,9 @@ def test_uniqueization_detail_and_prompts_expose_profile_checks_without_secrets(
     assert "profile.yaml#checks.judge_profile.prompt" in judge["prompt_links"]
     assert "profile.yaml#checks.judge_profile.criteria" in judge["prompt_links"]
     assert any("clef_profile" in link for link in qc["prompts"])
-    assert "yaml_only" not in json.dumps(body)
+    recipe_checks = {check["id"] for check in body["recipe"]["checks"]}
+    assert {"clef_profile", "judge_profile", "yaml_only"} <= recipe_checks
+    assert "YAML ONLY" not in json.dumps(body)
     prompt_body = prompts.json()
     assert set(prompt_body["roles"]) == {"text", "video", "image", "qa"}
     checks = {check["id"]: check for check in prompt_body["checks"]}
@@ -961,11 +986,7 @@ def test_uniqueization_detail_and_prompts_expose_profile_checks_without_secrets(
 def test_uniqueization_detail_prompt_only_llm_check_has_no_rubric_links(
     data_dir: Path,
 ) -> None:
-    make_uniq_profile(
-        data_dir / PROFILES_DIR,
-        "uniq/profile_1",
-    )
-    index_profile(data_dir, "uniq/profile_1")
+    _recipe_uniq_profile(data_dir)
     profile_id = profile_db_id(data_dir, "uniq/profile_1")
     seed_check(
         data_dir,
@@ -1085,24 +1106,10 @@ def test_detail_reads_profile_checks_from_database_with_reasoning_effort(
     assert prompt_body["roles"]["qa"]["cards"][0]["body"] == "РУБРИКА JADE ИЗ БД"
 
 
-def test_profile_without_db_checks_ignores_yaml_and_returns_recipe_checks(
+def test_profile_without_db_checks_returns_recipe_checks(
     data_dir: Path,
 ) -> None:
-    make_uniq_profile(
-        data_dir / PROFILES_DIR,
-        "uniq/profile_1",
-        extra={
-            "checks": [
-                {
-                    "id": "yaml_only",
-                    "kind": "llm",
-                    "stage": "qc",
-                    "prompt": "YAML ONLY",
-                    "criteria": ("clarity",),
-                }
-            ]
-        },
-    )
+    _recipe_uniq_profile(data_dir)
     client = _client()
 
     detail = _get(client, f"{_PREFIX}/profile_1")
