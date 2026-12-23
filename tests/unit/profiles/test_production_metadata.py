@@ -109,20 +109,33 @@ def test_every_registered_check_and_producer_has_metadata() -> None:
         assert name in checks
     for name in production_qa.default_checks().available():
         assert name in checks
-    for name in producer_registry.available():
+    for name in set(producer_registry.available()) - {"uniq"}:
         assert name in producers
-    for name in ("clef", "jade", "check_video", "check_image", "uniq_qc", "titles", "sidecar"):
+    for name in ("clef", "jade", "check_video", "check_image", "titles", "sidecar"):
         check = checks[name]
         assert check.id == name
         assert check.name
         assert check.description
         assert check.kind in {"check", "gate", "artifact"}
-    for name in ("vast", "script", "card", "uniq"):
+    for name in ("vast", "script", "card"):
         producer = producers[name]
         assert producer.id == name
         assert producer.name
         assert producer.description
         assert producer.kind == "producer"
+
+
+def test_retired_uniq_metadata_is_not_exposed() -> None:
+    producers = metadata.all_producers_metadata()
+    checks = metadata.all_checks_metadata()
+
+    assert "uniq" not in producers
+    assert "uniq_qc" not in checks
+    with pytest.raises(ProfileError, match="нет метаданных producer 'uniq'"):
+        metadata.producer_contract("uniq")
+    with pytest.raises(ProfileError, match="нет метаданных проверки 'uniq_qc'"):
+        metadata.check_contract("uniq_qc")
+    assert "uniq" in producer_registry.available()
 
 
 def test_clef_metadata_matches_the_frame_checker_source() -> None:
@@ -188,31 +201,10 @@ def test_media_checks_metadata_matches_generator_qa() -> None:
     assert image.vision_checks is False
 
 
-def test_uniq_qc_titles_and_sidecar_metadata() -> None:
-    qc = metadata.check_contract("uniq_qc")
+def test_titles_and_sidecar_metadata() -> None:
     titles = metadata.check_contract("titles")
     sidecar = metadata.check_contract("sidecar")
     card = metadata.producer_contract("card")
-
-    assert qc.result_contract is True
-    assert qc.artifact_hash is True
-    assert qc.ffprobe is True
-    assert qc.queue_lease == {"seconds": 600, "limit": 50}
-    assert qc.lease_seconds == 600
-    assert qc.queue_limit == 50
-    assert qc.step_guard == {
-        "max_errors": 3,
-        "errors": 3,
-        "idle": 6,
-        "max_idle_ticks": 6,
-    }
-    assert {item["id"] for item in qc.subchecks} == {
-        "result_contract",
-        "artifact_hash",
-        "ffprobe",
-        "queue_lease",
-        "step_guard",
-    }
 
     assert titles.min_length == titles.min_chars == 15
     assert titles.max_length == titles.max_chars == 70
@@ -371,7 +363,7 @@ def test_static_check_keeps_explicit_unknown_and_none_context() -> None:
             engine="python",
             rules=["keeps explicit unknown schedule"],
             thresholds={"limit": 1},
-            flow="profile_refill",
+            flow="titles",
             mode="manual",
             schedule=None,
             cron=None,
@@ -379,12 +371,12 @@ def test_static_check_keeps_explicit_unknown_and_none_context() -> None:
             active=None,
             schedule_active=None,
             schedule_status="unknown",
-            prefect_deployment="profile_refill",
+            prefect_deployment="titles",
         )
 
         check = metadata.check_contract("static_unknown")
 
-        assert check.flow == "profile_refill"
+        assert check.flow == "titles"
         assert check.mode is StepMode.MANUAL
         assert check.schedule is None
         assert check.cron is None
@@ -392,7 +384,7 @@ def test_static_check_keeps_explicit_unknown_and_none_context() -> None:
         assert check.active is None
         assert check.schedule_active is None
         assert check.schedule_status == "unknown"
-        assert check.prefect_deployment == "profile_refill"
+        assert check.prefect_deployment == "titles"
     finally:
         production_qa.reset()
 
@@ -400,13 +392,12 @@ def test_static_check_keeps_explicit_unknown_and_none_context() -> None:
 def test_prefect_schedule_reader_handles_manual_missing_and_unknown(tmp_path: Path) -> None:
     deployments = metadata.load_prefect_deployments()
     assert deployments is not None
-    assert deployments["profile_refill"]["schedule"] == "*/15 * * * *"
+    assert deployments
     assert deployments["titles"]["schedule"] == "*/10 * * * *"
-    assert deployments["generate_batch"]["schedule"] == "manual"
 
-    known = metadata.deployment_view("profile_refill")
+    known = metadata.deployment_view("titles")
     assert known["schedule_status"] == "known"
-    assert known["tick"] == "*/15 * * * *"
+    assert known["tick"] == "*/10 * * * *"
 
     unknown = metadata.deployment_view("absent_deployment")
     assert unknown["schedule_status"] == "unknown"
@@ -435,6 +426,13 @@ def test_static_stage_metadata_covers_every_block() -> None:
     assert all(
         isinstance(check, PipelineCheckContract) for stage in stages for check in stage.checks
     )
+    by_block = {stage.id: stage for stage in stages}
+    assert [check.id for check in by_block["qc"].checks] == []
+    assert by_block["generation"].flow == "generate_tick"
+    assert by_block["text"].flow == "llm_tick"
+    assert by_block["assembly"].flow == "local_tick"
+    assert by_block["uniq"].flow == "local_tick"
+    assert by_block["qc"].flow == "local_tick"
 
 
 def test_every_registered_check_has_complete_static_metadata() -> None:
@@ -542,8 +540,8 @@ def test_profile_detail_exposes_selected_declarative_checks_with_full_texts(
 
     stages = {stage.id: stage for stage in detail.stages}
     qc = stages[PipelineBlock.QC.value]
-    assert [check.id for check in qc.checks] == ["uniq_qc", "clef_profile", "judge_profile"]
-    clef = qc.checks[1]
+    assert [check.id for check in qc.checks] == ["clef_profile", "judge_profile"]
+    clef = qc.checks[0]
     assert clef.questions == {}
     assert clef.prompt == "Проверь артефакты кадра."
     assert clef.thresholds["glitch"] == 0.4
@@ -551,7 +549,7 @@ def test_profile_detail_exposes_selected_declarative_checks_with_full_texts(
     assert clef.description == "Профильный Clef"
     assert "profile.yaml#checks.clef_profile.prompt" in clef.prompt_links
     assert clef.vision is True
-    judge = qc.checks[2]
+    judge = qc.checks[1]
     assert judge.prompt == "ПОЛНЫЙ ТЕКСТ РУБРИКИ"
     assert judge.rubric is None
     assert judge.criteria == ("clarity", "branding")
@@ -698,7 +696,7 @@ def test_profile_detail_keeps_prompt_only_llm_check_out_of_rubric(tmp_path: Path
 
     stages = {stage.id: stage for stage in detail.stages}
     qc = stages[PipelineBlock.QC.value]
-    judge = qc.checks[1]
+    judge = qc.checks[0]
     assert judge.rubric is None
     assert judge.rubric_links == ()
     assert judge.prompt == "Оцени только промпт"

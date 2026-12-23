@@ -110,12 +110,22 @@ def test_defaults_are_safe_and_do_not_create_files(
         assert settings["guard"] == {"max_errors": 3, "max_idle_ticks": 6}
 
     assert result.prefect["available"] is True
-    assert result.schedules["profile_refill"]["schedule"] == "*/15 * * * *"
     assert result.schedules["titles"]["schedule"] == "*/10 * * * *"
-    assert result.schedules["generate_batch"]["schedule"] == "manual"
-    assert "profile_refill" in result.prefect["by_tick"]["*/15 * * * *"]
+    assert result.schedules["supplier_refill"]["schedule"] == "*/15 * * * *"
+    assert result.schedules["recipe_refill"]["schedule"] == "*/15 * * * *"
+    assert result.schedules["llm_tick"]["schedule"] == "*/10 * * * *"
+    assert result.schedules["local_tick"]["schedule"] == "*/10 * * * *"
+    assert result.schedules["generate_tick"]["schedule"] == "*/10 * * * *"
     assert "titles" in result.prefect["by_tick"]["*/10 * * * *"]
-    assert "generate_batch" in result.prefect["by_tick"]["manual"]
+    assert "generate_tick" in result.prefect["by_tick"]["*/10 * * * *"]
+    steps_guard = {row.key: row for row in groups["steps_guard"].rows}
+    assert "uniq_qc" not in steps_guard
+    prefect_rows = {row.key: row for row in groups["prefect"].rows}
+    assert set(prefect_rows) == {
+        "collect / filter / download / queries / titles",
+        "supplier_refill / recipe_refill",
+        "llm_tick / local_tick / generate_tick",
+    }
     assert result.profile_steps == []
     assert list(tmp_path.iterdir()) == []
 

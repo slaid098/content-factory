@@ -37,9 +37,9 @@ _KNOWN_CHECK_IDS = (
     "jade",
     "titles",
     "sidecar",
-    "uniq_qc",
 )
-_KNOWN_PRODUCERS = ("vast", "script", "card", "uniq")
+_KNOWN_PRODUCERS = ("vast", "script", "card")
+_MAX_CAPTION_BYTES = 4096
 _CUSTOM_CHECKS: dict[str, dict[str, Any]] = {}
 _CUSTOM_PRODUCERS: dict[str, dict[str, Any]] = {}
 
@@ -352,9 +352,7 @@ def _titles_contract() -> dict[str, Any]:
 
 
 def _sidecar_contract() -> dict[str, Any]:
-    """Build the post caption sidecar metadata from postprocess."""
-    from content_factory.services.generator import postprocess
-
+    """Build the post caption sidecar metadata without legacy modules."""
     return {
         "id": "sidecar",
         "name": "Sidecar подписи",
@@ -362,115 +360,22 @@ def _sidecar_contract() -> dict[str, Any]:
         "kind": "artifact",
         "stage": "assembly",
         "engine": "json",
-        "implementation": "assemble_photo",
-        "source": _source("generator.postprocess"),
+        "implementation": "SidecarCube",
+        "source": _source("cubes.sidecar"),
         "vision": False,
         "rules": [
             "финальный JPEG + JSON sidecar с ключом text",
-            f"подпись не больше {postprocess._MAX_CAPTION_BYTES} байт UTF-8",
+            f"подпись не больше {_MAX_CAPTION_BYTES} байт UTF-8",
             "текст sidecar совпадает с текстом на карточке",
         ],
-        "thresholds": {"max_caption_bytes": postprocess._MAX_CAPTION_BYTES},
+        "thresholds": {"max_caption_bytes": _MAX_CAPTION_BYTES},
         "prompts": ["text_prompt.txt"],
         "prompt_links": ["text_prompt.txt"],
         "rubric_links": [],
         "sidecar": True,
         "format": "json",
-        "function": "assemble_photo",
+        "function": "SidecarCube",
         "prompt": "text_prompt.txt",
-    }
-
-
-def _uniq_qc_subchecks(
-    lease: int,
-    limit: int,
-    max_errors: int,
-    max_idle_ticks: int,
-) -> list[dict[str, Any]]:
-    """Return the uniq_qc subcheck list with its thresholds."""
-    return [
-        {"id": "result_contract", "name": "Контракт результата", "rules": ["result.json"]},
-        {"id": "artifact_hash", "name": "Хеш артефакта", "rules": ["SHA-256"]},
-        {"id": "ffprobe", "name": "ffprobe", "engine": "ffprobe"},
-        {
-            "id": "queue_lease",
-            "name": "Аренда очереди",
-            "thresholds": {
-                "seconds": lease,
-                "lease_seconds": lease,
-                "limit": limit,
-            },
-        },
-        {
-            "id": "step_guard",
-            "name": "Предохранитель шага",
-            "thresholds": {
-                "max_errors": max_errors,
-                "errors": max_errors,
-                "idle": max_idle_ticks,
-                "max_idle_ticks": max_idle_ticks,
-            },
-        },
-    ]
-
-
-def _uniq_qc_contract() -> dict[str, Any]:
-    """Build the uniq_qc metadata from the QC module constants."""
-    from content_factory.schemas.steps.settings import (
-        DEFAULT_MAX_ERRORS,
-        DEFAULT_MAX_IDLE_TICKS,
-    )
-    from content_factory.services.production import uniq_qc
-
-    lease = uniq_qc.QC_LEASE_SECONDS
-    limit = uniq_qc._QUEUE_LIMIT
-    subchecks = _uniq_qc_subchecks(
-        lease,
-        limit,
-        DEFAULT_MAX_ERRORS,
-        DEFAULT_MAX_IDLE_TICKS,
-    )
-    return {
-        "id": "uniq_qc",
-        "name": "QC уникализации",
-        "description": "Независимая проверка копии uniq перед локальными очередями",
-        "kind": "check",
-        "stage": "qc",
-        "engine": "ffprobe",
-        "implementation": "run_qc",
-        "source": _source("production.uniq_qc"),
-        "vision": False,
-        "rules": [
-            "result_contract: контракт результата движка",
-            "artifact_hash: точный SHA-256 копии и result.json",
-            "ffprobe: копия читается как видео",
-            "queue_lease: аренда строки очереди",
-            "step_guard: предохранитель шага qc",
-        ],
-        "result_contract": True,
-        "artifact_hash": True,
-        "ffprobe": True,
-        "lease_seconds": lease,
-        "queue_limit": limit,
-        "queue_lease": {"seconds": lease, "limit": limit},
-        "step_guard": {
-            "max_errors": DEFAULT_MAX_ERRORS,
-            "errors": DEFAULT_MAX_ERRORS,
-            "idle": DEFAULT_MAX_IDLE_TICKS,
-            "max_idle_ticks": DEFAULT_MAX_IDLE_TICKS,
-        },
-        "thresholds": {
-            "lease_seconds": lease,
-            "queue_limit": limit,
-            "max_errors": DEFAULT_MAX_ERRORS,
-            "idle": DEFAULT_MAX_IDLE_TICKS,
-            "max_idle_ticks": DEFAULT_MAX_IDLE_TICKS,
-        },
-        "subchecks": subchecks,
-        "function": "run_qc",
-        "prompts": [],
-        "prompt_links": [],
-        "rubric_links": [],
     }
 
 
@@ -483,7 +388,6 @@ _CHECK_BUILDERS = {
     "jade": _jade_contract,
     "titles": _titles_contract,
     "sidecar": _sidecar_contract,
-    "uniq_qc": _uniq_qc_contract,
 }
 
 
@@ -659,28 +563,10 @@ def _card_producer() -> dict[str, Any]:
     }
 
 
-def _uniq_producer() -> dict[str, Any]:
-    """Return metadata of the uniq producer."""
-    return {
-        "id": "uniq",
-        "name": "Uniq",
-        "description": "Рендер копий внешним движком video-uniq-engine",
-        "kind": "producer",
-        "engine": "video-uniq-engine",
-        "outputs": ["video"],
-        "rules": [
-            "независимый шаг с внешним движком",
-            "эффекты, seed, диапазоны и QC принадлежат движку",
-        ],
-        "prompts": ["profile.yaml#engine_profile"],
-    }
-
-
 _PRODUCER_BUILDERS = {
     "vast": _vast_producer,
     "script": _script_producer,
     "card": _card_producer,
-    "uniq": _uniq_producer,
 }
 
 
@@ -753,61 +639,15 @@ def all_checks_metadata() -> dict[str, PipelineCheckContract]:
 
 
 def all_producers_metadata() -> dict[str, PipelineCheckContract]:
-    """Return metadata of every registered producer."""
+    """Return metadata of every producer that still owns production metadata."""
     from content_factory.services.production import registry
 
-    names: set[str] = set(_KNOWN_PRODUCERS)
-    names.update(registry.available())
+    # The legacy uniq producer stays in the process registry for its remaining
+    # consumers, but it no longer carries production metadata.
+    names: set[str] = set(_PRODUCER_BUILDERS)
+    names.update(set(registry.available()) - {registry.UNIQ_PRODUCER})
     names.update(_CUSTOM_PRODUCERS)
     return {name: producer_contract(name) for name in sorted(names)}
-
-
-def _stage_schedule(
-    block: PipelineBlock,
-    is_uniq: bool,
-    path: Path | None = None,
-) -> dict[str, Any]:
-    """Resolve the Prefect deployment of one pipeline block."""
-    if block is PipelineBlock.GENERATION:
-        deployment = "profile_refill"
-        producer_flow = "generate_batch"
-    elif block is PipelineBlock.TEXT:
-        deployment = "uniq_text_batch" if is_uniq else "text_batch"
-        producer_flow = deployment
-    elif block is PipelineBlock.ASSEMBLY:
-        deployment = "uniq_assembly_batch" if is_uniq else "assembly_batch"
-        producer_flow = deployment
-    elif block is PipelineBlock.UNIQ:
-        deployment = "uniq_batch"
-        producer_flow = deployment
-    elif block is PipelineBlock.QC:
-        deployment = "uniq_qc"
-        producer_flow = deployment
-    else:  # pragma: no cover - enum is closed
-        deployment = ""
-        producer_flow = ""
-    view = deployment_view(deployment, path)
-    producer_view = deployment_view(producer_flow, path) if producer_flow else None
-    result: dict[str, Any] = {
-        "flow": deployment,
-        "producer_flow": producer_flow,
-        "flows": tuple(item for item in (deployment, producer_flow) if item),
-        "prefect_deployment": deployment,
-        "schedule": view.get("schedule"),
-        "cron": view.get("cron"),
-        "timezone": view.get("timezone"),
-        "schedule_active": view.get("schedule_active"),
-        "active": view.get("active"),
-        "tick": view.get("tick"),
-        "schedule_status": view.get("schedule_status", "unknown"),
-        "entrypoint": view.get("entrypoint"),
-        "deployment": view,
-    }
-    if producer_view is not None and producer_flow != deployment:
-        result["producer_flow_info"] = producer_view
-        result["producer_flow_schedule"] = producer_view.get("schedule")
-        result["producer_flow_active"] = producer_view.get("active")
-    return result
 
 
 def profile_pipeline(

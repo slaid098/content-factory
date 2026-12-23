@@ -502,6 +502,25 @@ def test_cleanup_is_idempotent(tmp_path: Path) -> None:
     assert cleanup(db_path, _NOW) == 0
 
 
+def test_cleanup_leaves_legacy_uniq_attempts_untouched(tmp_path: Path) -> None:
+    def fill(connection: Connection) -> None:
+        connection.execute(
+            """
+            INSERT INTO uniq_attempts (
+                profile_id, source_path, copy_index, attempt, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            ("profile_1", "source.mp4", 1, 1, "passed", _ago(30)),
+        )
+
+    db_path = _seed(tmp_path, fill)
+
+    cleanup(db_path, _NOW)
+
+    assert _count(db_path, "uniq_attempts") == 1
+    assert not hasattr(retention, "uniq_retention")
+
+
 def test_cleanup_if_due_skips_the_same_day(tmp_path: Path) -> None:
     db_path = _seed(tmp_path, lambda connection: None)
 
