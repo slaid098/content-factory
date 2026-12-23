@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Migrate legacy profiles to a supplier plus a recipe-only profile.
 
-The core of the migration and the first method slice live here: a legacy
+The core of the migration and the method slices live here. A legacy
 ``programmatic`` photo profile (``production.producer: card``) becomes one
 supplier with a ``background -> stash`` recipe and a recipe-only profile with
-``claim -> [llm -> prompts -> prompts] -> overlay -> sidecar -> publish``.
-Generation, programmatic
-video and uniqueization are rejected with an explicit per-profile error until
-their own work orders extend this script.
+``claim -> [llm -> prompts -> prompts] -> overlay -> sidecar -> publish``. A
+legacy ``programmatic`` video profile (``production.producer: script``)
+becomes a ``background -> procedural_video -> stash`` supplier and a
+``claim -> [llm -> prompts -> prompts] -> overlay -> [llm] -> sidecar ->
+publish`` profile. Generation and uniqueization are rejected with an explicit
+per-profile error until their own work orders extend this script.
 
 Run inside the api container:
 
@@ -59,6 +61,7 @@ from content_factory.db.steps import get_settings
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.cubes.overlay import LegacyCardStyle
+from content_factory.schemas.profiles.delivery import TitleMode
 from content_factory.schemas.profiles.registry import PipelineBlock, ProductionMethod, ProfileType
 from content_factory.services.cubes import plan_variants, read_variants
 from content_factory.services.profiles.registry import is_safe_profile_id, is_storage_profile_id
@@ -88,6 +91,10 @@ _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _HEX_COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}")
 _PROMPT_PLACEHOLDER_RE = re.compile(r"\{[\w.-]+\}")
 _CARD_QA = ("image",)
+_VIDEO_QA = ("clef", "mp4")
+_BACKGROUND_STYLES = frozenset({"night_glass", "velvet", "graphite"})
+_BACKGROUND_PALETTE = ("top", "bottom", "glow", "accent")
+_AUDIO_SUFFIXES = (".mp3", ".wav")
 _TEXT_JSON_PROMPT = (
     "Верни строго JSON-объект без пояснений и без markdown. "
     'Поля: "block1" — первый блок карточки, "block2" — второй блок или CTA '
@@ -99,6 +106,21 @@ _TEXT_SCHEMA: Mapping[str, Mapping[str, str]] = {
     "block2": {"type": "string"},
     "text": {"type": "string"},
 }
+_VIDEO_TEXT_JSON_PROMPT = (
+    "Верни строго JSON-объект без пояснений и без markdown. "
+    'Поля: "block1" — первый блок текста ролика, "block2" — второй блок '
+    "(пустая строка, если второго блока нет). "
+    "Не используй старую разметку <result><block>."
+)
+_VIDEO_TEXT_SCHEMA: Mapping[str, Mapping[str, str]] = {
+    "block1": {"type": "string"},
+    "block2": {"type": "string"},
+}
+_TITLE_JSON_PROMPT = (
+    "Верни строго JSON-объект без пояснений и без markdown. "
+    'Поле: "title" — короткое непустое название ролика на языке профиля.'
+)
+_TITLE_SCHEMA: Mapping[str, Mapping[str, str]] = {"title": {"type": "string"}}
 _LEGACY_STYLE_KEYS = frozenset(item.name for item in fields(LegacyCardStyle))
 _STYLE_COLORS = frozenset(
     {"text_color", "text_bg_color", "block2_bg", "block2_text", "footer_color", "footer_accent"}
@@ -476,27 +498,36 @@ def _build_plan(
 ) -> _ProfilePlan:
     """Validate one profile and build its complete write plan."""
     identity = read_profile_identity(data, profile_id)
-    if (
-        identity.profile_type is ProfileType.POSTS
-        and identity.method is ProductionMethod.PROGRAMMATIC
-    ):
+    if identity.method is ProductionMethod.PROGRAMMATIC:
         supplier_id = _supplier_id(profile_id, identity.method)
         goal = _goal_for_profile(state, profile_id)
-        plan = _plan_photo(
-            state,
-            profile_id=profile_id,
-            directory=directory,
-            data=data,
-            identity_pipeline=identity.pipeline,
-            supplier_id=supplier_id,
-            goal=goal,
-        )
+        if identity.profile_type is ProfileType.POSTS:
+            plan = _plan_photo(
+                state,
+                profile_id=profile_id,
+                directory=directory,
+                data=data,
+                identity_pipeline=identity.pipeline,
+                supplier_id=supplier_id,
+                goal=goal,
+            )
+        else:
+            plan = _plan_video(
+                state,
+                profile_id=profile_id,
+                directory=directory,
+                data=data,
+                identity_pipeline=identity.pipeline,
+                supplier_id=supplier_id,
+                goal=goal,
+            )
         _claim_supplier(state, supplier_id, profile_id)
         return plan
     raise _ProfileError(
         f"метод {identity.method.value}/{identity.profile_type.value} "
-        "не поддержан этим срезом миграции: сейчас переносится только "
-        "programmatic/photo (production.producer: card)"
+        "не поддержан этим срезом миграции: сейчас переносятся только "
+        "programmatic/photo (production.producer: card) и "
+        "programmatic/video (production.producer: script)"
     )
 
 
@@ -631,7 +662,13 @@ def _plan_photo(
     supplier_payload = _supplier_payload(
         goal, profile_id, supplier_id, supplier_variants, width, height
     )
-    _validate_supplier(supplier_id, supplier_payload, state.layout)
+    _validate_supplier(
+        supplier_id,
+        supplier_payload,
+        state.layout,
+        content_type="photo",
+        cubes=("background", "stash"),
+    )
 
     profile_payload = _profile_payload(
         data,
@@ -695,6 +732,587 @@ def _plan_photo(
 
 
 @dataclass(frozen=True, slots=True)
+class _TitleSource:
+    """Legacy source of the non-empty video title: fixed value or LLM step."""
+
+    fixed: str | None = None
+    config: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _VideoLook:
+    """One legacy look that becomes a separate background variant."""
+
+    variant: str
+    style: Mapping[str, Any]
+
+
+def _plan_video(
+    state: _RunState,
+    *,
+    profile_id: str,
+    directory: Path,
+    data: Mapping[str, Any],
+    identity_pipeline: Sequence[PipelineBlock],
+    supplier_id: str,
+    goal: GeneratorConfig,
+) -> _ProfilePlan:
+    """Build the supplier and the recipe-only profile of a video profile."""
+    width, height, frames, fps = _video_params(data, profile_id)
+    _video_production(data, profile_id)
+    _reject_legacy_quality(directory, data, profile_id)
+    style = _legacy_style(data, profile_id)
+    theme = read_profile_theme(data, profile_id)
+    language = _explicit_language(data, profile_id)
+    publish_profile = _publish_profile_id(data, profile_id)
+    title = _video_title(data, profile_id)
+    wants_text = PipelineBlock.TEXT in identity_pipeline
+    text_asset = _text_asset(
+        directory,
+        data,
+        profile_id,
+        state.layout.profiles_dir,
+        wants_text,
+        content_type="video",
+    )
+    audio = _video_audio(directory, data, profile_id)
+    looks = _video_looks(directory, profile_id)
+    supplier_variants = {look.variant: look.style for look in looks}
+    supplier_payload = _video_supplier_payload(
+        goal,
+        profile_id,
+        supplier_id,
+        supplier_variants,
+        width=width,
+        height=height,
+        frames=frames,
+        fps=fps,
+    )
+    _validate_supplier(
+        supplier_id,
+        supplier_payload,
+        state.layout,
+        content_type="video",
+        cubes=("background", "procedural_video", "stash"),
+    )
+
+    profile_payload = _video_profile_payload(
+        data,
+        profile_id=profile_id,
+        supplier_id=supplier_id,
+        variants=tuple(supplier_variants),
+        style=style,
+        width=width,
+        height=height,
+        crop=_crop(data, profile_id),
+        fps=fps,
+        theme=theme,
+        language=language,
+        publish_profile=publish_profile,
+        audio=audio,
+        text_asset=text_asset,
+        title=title,
+    )
+    _validate_profile(profile_id, directory, profile_payload)
+
+    writes = [
+        _FileWrite(
+            kind="supplier",
+            path=state.layout.data_dir / SUPPLIERS_DIR / supplier_id / SUPPLIER_FILENAME,
+            payload=_dump_yaml(supplier_payload),
+            detail=f"поставщик {supplier_id}",
+        )
+    ]
+    if text_asset is not None:
+        writes.append(
+            _FileWrite(
+                kind="asset",
+                path=directory / "recipe" / "text_prompt.txt",
+                payload=text_asset.prompt.encode("utf-8"),
+                detail="текстовый промпт",
+            )
+        )
+    if text_asset is not None and text_asset.copy_to is not None:
+        writes.append(
+            _FileWrite(
+                kind="asset",
+                path=text_asset.copy_to,
+                payload=text_asset.payload,
+                detail=f"шрифт {text_asset.copy_to.name}",
+            )
+        )
+    writes.append(
+        _FileWrite(
+            kind="profile",
+            path=directory / PROFILE_FILENAME,
+            payload=_dump_yaml(profile_payload),
+            detail="recipe-only профиль",
+        )
+    )
+    actions = _check_conflicts(writes, directory, state.layout.data_dir)
+    return _ProfilePlan(
+        profile_id=profile_id,
+        method=ProductionMethod.PROGRAMMATIC.value,
+        supplier_id=supplier_id,
+        writes=tuple(writes),
+        actions=_actions(writes, actions),
+    )
+
+
+def _video_params(
+    data: Mapping[str, Any],
+    profile_id: str,
+) -> tuple[int, int, int, int]:
+    """Read the even size, frame count and frame rate of the video source."""
+    width = _generator_int(data, "width", profile_id)
+    height = _generator_int(data, "height", profile_id)
+    for value, label in ((width, "width"), (height, "height")):
+        if not 2 <= value <= 8192 or value % 2:
+            raise _ProfileError(
+                f"генератор {profile_id}: {label} должен быть чётным целым в диапазоне 2..8192"
+            )
+    frames = _generator_int(data, "frames", profile_id)
+    if frames < 2:
+        raise _ProfileError(f"генератор {profile_id}: frames должен быть целым >= 2")
+    _reject_frames_jitter(data, profile_id)
+    fps = _generator_int(data, "fps", profile_id)
+    return width, height, frames, fps
+
+
+def _reject_frames_jitter(data: Mapping[str, Any], profile_id: str) -> None:
+    """Reject legacy frame-count variation the fixed recipe cannot express."""
+    value = data.get("frames_jitter")
+    if value is None:
+        block = data.get("generator")
+        if isinstance(block, Mapping):
+            value = block.get("frames_jitter")
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _ProfileError(
+            f"генератор {profile_id}: frames_jitter должен быть целым 0: "
+            "вариация числа кадров не выражается рецептом procedural_video"
+        )
+    if value != 0:
+        raise _ProfileError(
+            f"генератор {profile_id}: frames_jitter={value} не выражается рецептом "
+            "procedural_video: число кадров в рецепте фиксировано"
+        )
+
+
+def _video_production(data: Mapping[str, Any], profile_id: str) -> None:
+    """Validate the single ``script``/``video`` production step of a video profile."""
+    raw = data.get("production")
+    if raw is None:
+        raise _ProfileError(f"у профиля {profile_id} нет production")
+    if isinstance(raw, Mapping):
+        steps: list[Any] = [raw]
+    elif isinstance(raw, (list, tuple)):
+        steps = list(raw)
+    else:
+        raise _ProfileError(f"production профиля {profile_id} должен быть словарём или списком")
+    if len(steps) != 1:
+        raise _ProfileError(
+            f"programmatic/video {profile_id}: production должен содержать ровно один шаг"
+        )
+    step = steps[0]
+    if not isinstance(step, Mapping):
+        raise _ProfileError(f"шаг production профиля {profile_id} должен быть словарём")
+    extra = sorted(str(key) for key in step if key not in {"producer", "type", "qa"})
+    if extra:
+        raise _ProfileError(f"production профиля {profile_id}: лишние ключи {', '.join(extra)}")
+    if step.get("producer") != "script":
+        raise _ProfileError(
+            f"programmatic/video {profile_id}: producer должен быть script, "
+            f"получено {step.get('producer')!r}"
+        )
+    kind = step.get("type", "video")
+    if kind != "video":
+        raise _ProfileError(
+            f"programmatic/video {profile_id}: producer script несовместим с type {kind!r}"
+        )
+    qa = step.get("qa", list(_VIDEO_QA))
+    if not isinstance(qa, (list, tuple)) or tuple(qa) != _VIDEO_QA:
+        raise _ProfileError(
+            f"QA профиля {profile_id} не выражается рецептом: ожидалось {list(_VIDEO_QA)}, "
+            f"получено {qa!r}"
+        )
+
+
+def _video_title(data: Mapping[str, Any], profile_id: str) -> _TitleSource:
+    """Read the legacy title source that keeps a non-empty sidecar title."""
+    delivery = read_profile_delivery(data, profile_id)
+    title = delivery.title
+    if title.mode is TitleMode.GENERATED:
+        if title.model is None or title.rules is None:  # pragma: no cover - reader validates
+            raise _ProfileError(f"у профиля {profile_id} неполный delivery.title generated")
+        return _TitleSource(
+            config={
+                "role": "generate",
+                "model": title.model,
+                "system": title.rules,
+                "prompt": _TITLE_JSON_PROMPT,
+                "schema": {name: dict(spec) for name, spec in _TITLE_SCHEMA.items()},
+            }
+        )
+    if title.mode is TitleMode.FIXED:
+        if title.value is None:  # pragma: no cover - reader validates
+            raise _ProfileError(f"у профиля {profile_id} пустой delivery.title fixed")
+        return _TitleSource(fixed=title.value)
+    raise _ProfileError(
+        f"у профиля {profile_id} нет источника непустого title для видео: "
+        "нужен delivery.title режима fixed или generated"
+    )
+
+
+def _video_audio(directory: Path, data: Mapping[str, Any], profile_id: str) -> str | None:
+    """Return the single legacy music track or ``None`` for a silent final.
+
+    A programmatic source video is silent and legacy music is off by default,
+    so the audio-off final is ``silent``; the overlay ``keep`` mode has no
+    legacy programmatic equivalent. Several tracks rotate in the legacy
+    producer, and an overlay plays one track, so that setting is rejected.
+    """
+    raw = data.get("audio")
+    if raw is None or raw is False:
+        return None
+    if not isinstance(raw, bool):
+        raise _ProfileError(
+            f"audio профиля {profile_id} должен быть bool: "
+            f"legacy-семантика {raw!r} не выражается конфигом overlay"
+        )
+    name = data.get("audio_dir")
+    if name is None:
+        folder_name = "audio"
+    elif isinstance(name, str) and name.strip():
+        folder_name = name.strip()
+    else:
+        raise _ProfileError(f"audio_dir профиля {profile_id} должен быть непустой строкой")
+    relative = Path(folder_name)
+    if (
+        relative.is_absolute()
+        or "\\" in folder_name
+        or any(part in {"", ".", ".."} for part in relative.parts)
+    ):
+        raise _ProfileError(
+            f"audio_dir профиля {profile_id} должен быть путём внутри профиля: {folder_name!r}"
+        )
+    folder = directory
+    for part in relative.parts:
+        folder = folder / part
+        if folder.is_symlink():
+            raise _ProfileError(
+                f"audio_dir профиля {profile_id} не может проходить через symlink: {folder}"
+            )
+    if not folder.is_dir():
+        raise _ProfileError(f"audio_dir профиля {profile_id} не найден: {folder}")
+    if not folder.resolve().is_relative_to(directory.resolve()):
+        raise _ProfileError(f"audio_dir профиля {profile_id} выходит за профиль: {folder}")
+    tracks = sorted(
+        entry
+        for entry in folder.iterdir()
+        if entry.is_file() and entry.suffix.lower() in _AUDIO_SUFFIXES
+    )
+    if not tracks:
+        raise _ProfileError(f"audio профиля {profile_id} включён, но в {folder} нет файлов mp3/wav")
+    if len(tracks) > 1:
+        raise _ProfileError(
+            f"у профиля {profile_id} несколько аудиотреков: overlay играет один трек, "
+            "ротация музыки не выражается конфигом"
+        )
+    track = tracks[0]
+    if track.is_symlink():
+        raise _ProfileError(f"аудиотрек профиля {profile_id} не может быть symlink: {track}")
+    return (relative / track.name).as_posix()
+
+
+def _video_looks(directory: Path, profile_id: str) -> tuple[_VideoLook, ...]:
+    """Read the background looks or fall back to one ``night_glass`` variant."""
+    raw_looks = _look_items(directory, profile_id)
+    if raw_looks is None:
+        return (_VideoLook(variant="main", style={"name": "night_glass"}),)
+    looks: list[_VideoLook] = []
+    seen: set[str] = set()
+    for index, raw in enumerate(raw_looks, start=1):
+        if not isinstance(raw, Mapping):
+            raise _ProfileError(f"looks.yaml профиля {profile_id}: look {index} не словарь")
+        raw_id = str(raw.get("id") or "").strip()
+        variant = _slug(raw_id)
+        if not raw_id or not variant:
+            raise _ProfileError(
+                f"looks.yaml профиля {profile_id}: у look {index} нет безопасного id"
+            )
+        if variant in seen:
+            raise _ProfileError(f"looks.yaml профиля {profile_id}: повтор id {variant!r}")
+        seen.add(variant)
+        looks.append(_VideoLook(variant=variant, style=_video_look_style(raw, raw_id, profile_id)))
+    return tuple(looks)
+
+
+def _video_look_style(raw: Mapping[str, Any], look_id: str, profile_id: str) -> Mapping[str, Any]:
+    """Translate one look card into a ``background`` style or reject it."""
+    raw_style = raw.get("style")
+    if raw_style is None:
+        raw_style = look_id
+    if not isinstance(raw_style, str) or not raw_style.strip():
+        raise _ProfileError(
+            f"looks.yaml профиля {profile_id}: style look {look_id!r} должен быть непустой строкой"
+        )
+    name = raw_style.strip().lower()
+    if name not in _BACKGROUND_STYLES:
+        allowed = ", ".join(sorted(_BACKGROUND_STYLES))
+        raise _ProfileError(
+            f"лук {look_id!r} профиля {profile_id} не выражается конфигом background: "
+            f"стиль {name!r} не входит в {allowed}"
+        )
+    style: dict[str, Any] = {"name": name}
+    for key in _BACKGROUND_PALETTE:
+        value = raw.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str) or _HEX_COLOR_RE.fullmatch(value) is None:
+            raise _ProfileError(
+                f"looks.yaml профиля {profile_id}: {key} look {look_id!r} "
+                "должен быть цветом #RRGGBB"
+            )
+        style[key] = value
+    grain = _video_grain(raw.get("grain"), look_id, profile_id)
+    if grain is not None:
+        style["grain"] = grain
+    return style
+
+
+def _video_grain(value: Any, look_id: str, profile_id: str) -> float | None:
+    """Validate one legacy grain value and clamp it like the background cube."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise _ProfileError(
+            f"looks.yaml профиля {profile_id}: grain look {look_id!r} должен быть числом"
+        )
+    try:
+        number = float(value)
+    except OverflowError as ex:
+        raise _ProfileError(
+            f"looks.yaml профиля {profile_id}: grain look {look_id!r} должен быть конечным числом"
+        ) from ex
+    except ValueError as ex:
+        raise _ProfileError(
+            f"looks.yaml профиля {profile_id}: grain look {look_id!r} должен быть числом"
+        ) from ex
+    if not math.isfinite(number):
+        raise _ProfileError(
+            f"looks.yaml профиля {profile_id}: grain look {look_id!r} должен быть конечным числом"
+        )
+    return max(0.0, min(1.0, number))
+
+
+def _video_supplier_payload(
+    goal: GeneratorConfig,
+    profile_id: str,
+    supplier_id: str,
+    variants: Mapping[str, Mapping[str, Any]],
+    *,
+    width: int,
+    height: int,
+    frames: int,
+    fps: int,
+) -> dict[str, Any]:
+    """Build the strict supplier YAML content of the video method."""
+    recipe_variants: dict[str, Any] = {}
+    for variant_id, style in variants.items():
+        recipe_variants[variant_id] = {
+            "type": "video",
+            "steps": [
+                {
+                    "id": "background",
+                    "cube": "background",
+                    "config": {
+                        "style": dict(style),
+                        "width": width,
+                        "height": height,
+                    },
+                },
+                {
+                    "id": "video",
+                    "cube": "procedural_video",
+                    "inputs": {"media": {"$step": "background", "output": "media"}},
+                    "config": {
+                        "frames": frames,
+                        "fps": fps,
+                        "width": width,
+                        "height": height,
+                    },
+                },
+                {
+                    "id": "stash",
+                    "cube": "stash",
+                    "inputs": {"media": {"$step": "video", "output": "media"}},
+                    "config": {"supplier_id": supplier_id, "type": "video"},
+                },
+            ],
+        }
+    return {
+        "target": goal.target,
+        "refill_at": goal.refill_at,
+        "description": f"Мигрировано из legacy-профиля {profile_id} (programmatic/video).",
+        "recipe": {"variants": recipe_variants},
+    }
+
+
+def _video_profile_payload(
+    data: Mapping[str, Any],
+    *,
+    profile_id: str,
+    supplier_id: str,
+    variants: Sequence[str],
+    style: Mapping[str, Any],
+    width: int,
+    height: int,
+    crop: str,
+    fps: int,
+    theme: str,
+    language: str,
+    publish_profile: str,
+    audio: str | None,
+    text_asset: _TextAsset | None,
+    title: _TitleSource,
+) -> dict[str, Any]:
+    """Build the recipe-only profile YAML content of a video profile."""
+    payload = _kept_profile(data, theme=theme, language=language, publish_profile=publish_profile)
+    recipe_variants: dict[str, Any] = {}
+    for variant in variants:
+        recipe_variants[variant] = {
+            "type": "video",
+            "steps": _video_steps(
+                profile_id=profile_id,
+                supplier_id=supplier_id,
+                variant=variant,
+                style=style,
+                width=width,
+                height=height,
+                crop=crop,
+                fps=fps,
+                theme=theme,
+                language=language,
+                publish_profile=publish_profile,
+                audio=audio,
+                text_asset=text_asset,
+                title=title,
+            ),
+        }
+    payload["recipe"] = {"variants": recipe_variants}
+    return payload
+
+
+def _video_steps(
+    *,
+    profile_id: str,
+    supplier_id: str,
+    variant: str,
+    style: Mapping[str, Any],
+    width: int,
+    height: int,
+    crop: str,
+    fps: int,
+    theme: str,
+    language: str,
+    publish_profile: str,
+    audio: str | None,
+    text_asset: _TextAsset | None,
+    title: _TitleSource,
+) -> list[dict[str, Any]]:
+    """Build the claim-first recipe steps of one video variant."""
+    steps: list[dict[str, Any]] = [
+        {
+            "id": "claim",
+            "cube": "claim",
+            "config": {"supplier": supplier_id, "variant": variant},
+        }
+    ]
+    overlay_inputs: dict[str, Any] = {"media": {"$step": "claim", "output": "media"}}
+    if text_asset is not None:
+        steps.append(
+            {
+                "id": "text",
+                "cube": "llm",
+                "config": dict(text_asset.config),
+            }
+        )
+        values = {"$step": "text", "output": "data"}
+        for block in ("block1", "block2"):
+            step_id = f"text_{block}"
+            steps.append(
+                {
+                    "id": step_id,
+                    "cube": "prompts",
+                    "inputs": {"template": "{" + block + "}", "values": values},
+                }
+            )
+            overlay_inputs[block] = {"$step": step_id, "output": "prompt"}
+    overlay_style = dict(style)
+    if text_asset is not None:
+        overlay_style["font"] = text_asset.font
+    overlay_config: dict[str, Any] = {
+        "output": f"{_media_stem(profile_id, variant)}.mp4",
+        "style": overlay_style,
+        "format": {"width": width, "height": height, "crop": crop, "fps": fps},
+        "audio": {"mode": "silent"},
+    }
+    if audio is not None:
+        overlay_config["audio"] = {"mode": "music"}
+        overlay_config["audio_input"] = "music"
+        overlay_inputs["music"] = audio
+    steps.append(
+        {
+            "id": "overlay",
+            "cube": "overlay",
+            "inputs": overlay_inputs,
+            "config": overlay_config,
+        }
+    )
+    sidecar_inputs: dict[str, Any] = {"media": {"$step": "overlay", "output": "media"}}
+    sidecar_fields: dict[str, Any] = {"type": "video", "language": language}
+    if title.fixed is not None:
+        sidecar_fields["title"] = title.fixed
+    if title.config is not None:
+        steps.append(
+            {
+                "id": "title",
+                "cube": "llm",
+                "config": dict(title.config),
+            }
+        )
+        sidecar_inputs["payload"] = {"$step": "title", "output": "data"}
+    steps.append(
+        {
+            "id": "sidecar",
+            "cube": "sidecar",
+            "inputs": sidecar_inputs,
+            "config": {"fields": sidecar_fields},
+        }
+    )
+    steps.append(
+        {
+            "id": "publish",
+            "cube": "publish",
+            "inputs": {
+                "media": {"$step": "overlay", "output": "media"},
+                "sidecar": {"$step": "sidecar", "output": "sidecar"},
+            },
+            "config": {
+                "type": "video",
+                "niche": theme,
+                "language": language,
+                "profile_id": publish_profile,
+                "origin": "generation",
+            },
+        }
+    )
+    return steps
+
+
+@dataclass(frozen=True, slots=True)
 class _TextAsset:
     """Resolved text prompt, model, font and LLM config of a photo card profile."""
 
@@ -712,10 +1330,13 @@ def _text_asset(
     profile_id: str,
     profiles_root: Path,
     wants_text: bool,
+    *,
+    content_type: str = "photo",
 ) -> _TextAsset | None:
     """Read the legacy text prompt, model and font or reject the profile."""
     if not wants_text:
         return None
+    video = content_type == "video"
     prompt = _read_text_prompt(directory, profile_id)
     raw_model = data.get("text_model")
     if not isinstance(raw_model, str) or not raw_model.strip():
@@ -740,8 +1361,11 @@ def _text_asset(
             "role": "generate",
             "model": model,
             "system": prompt,
-            "prompt": _TEXT_JSON_PROMPT,
-            "schema": {name: dict(spec) for name, spec in _TEXT_SCHEMA.items()},
+            "prompt": _VIDEO_TEXT_JSON_PROMPT if video else _TEXT_JSON_PROMPT,
+            "schema": {
+                name: dict(spec)
+                for name, spec in (_VIDEO_TEXT_SCHEMA if video else _TEXT_SCHEMA).items()
+            },
         },
         copy_to=copy_to,
         payload=payload,
@@ -1016,29 +1640,9 @@ class _Look:
 
 def _read_looks(directory: Path, profile_id: str) -> tuple[_Look, ...]:
     """Read optional looks that split the supplier into several backgrounds."""
-    path = directory / "looks.yaml"
-    if path.is_symlink():
-        raise _ProfileError(f"looks.yaml профиля {profile_id} не может быть symlink")
-    if not path.exists():
+    raw_looks = _look_items(directory, profile_id)
+    if raw_looks is None:
         return ()
-    if not path.is_file():
-        raise _ProfileError(f"looks.yaml профиля {profile_id} должен быть обычным файлом")
-    try:
-        payload: Any = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as ex:
-        raise _ProfileError(f"не удалось прочитать looks.yaml профиля {profile_id}: {ex}") from ex
-    if isinstance(payload, Mapping):
-        raw_looks = payload.get("looks")
-    elif isinstance(payload, list):
-        raw_looks = payload
-    else:
-        raise _ProfileError(
-            f"looks.yaml профиля {profile_id} должен быть словарём или списком looks"
-        )
-    if not isinstance(raw_looks, list):
-        raise _ProfileError(f"looks.yaml профиля {profile_id} должен содержать список looks")
-    if not raw_looks:
-        raise _ProfileError(f"looks.yaml профиля {profile_id} не содержит карточек")
     looks: list[_Look] = []
     seen: set[str] = set()
     for index, raw in enumerate(raw_looks, start=1):
@@ -1062,6 +1666,34 @@ def _read_looks(directory: Path, profile_id: str) -> tuple[_Look, ...]:
             )
         looks.append(_Look(variant=variant, color=color))
     return tuple(looks)
+
+
+def _look_items(directory: Path, profile_id: str) -> list[Any] | None:
+    """Read the optional ``looks.yaml`` list without parsing one method's fields."""
+    path = directory / "looks.yaml"
+    if path.is_symlink():
+        raise _ProfileError(f"looks.yaml профиля {profile_id} не может быть symlink")
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise _ProfileError(f"looks.yaml профиля {profile_id} должен быть обычным файлом")
+    try:
+        payload: Any = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as ex:
+        raise _ProfileError(f"не удалось прочитать looks.yaml профиля {profile_id}: {ex}") from ex
+    if isinstance(payload, Mapping):
+        raw_looks = payload.get("looks")
+    elif isinstance(payload, list):
+        raw_looks = payload
+    else:
+        raise _ProfileError(
+            f"looks.yaml профиля {profile_id} должен быть словарём или списком looks"
+        )
+    if not isinstance(raw_looks, list):
+        raise _ProfileError(f"looks.yaml профиля {profile_id} должен содержать список looks")
+    if not raw_looks:
+        raise _ProfileError(f"looks.yaml профиля {profile_id} не содержит карточек")
+    return raw_looks
 
 
 def _supplier_variants(
@@ -1138,15 +1770,7 @@ def _profile_payload(
     text_asset: _TextAsset | None,
 ) -> dict[str, Any]:
     """Build the recipe-only profile YAML content."""
-    payload: dict[str, Any] = {
-        key: data[key]
-        for key in _KEPT_PROFILE_KEYS
-        if key in data and data[key] is not None and key != "niche"
-    }
-    payload["theme"] = theme
-    payload["niche"] = theme
-    payload["language"] = language
-    payload["profile_id"] = publish_profile
+    payload = _kept_profile(data, theme=theme, language=language, publish_profile=publish_profile)
     recipe_variants: dict[str, Any] = {}
     for variant in variants:
         recipe_variants[variant] = {
@@ -1166,6 +1790,26 @@ def _profile_payload(
             ),
         }
     payload["recipe"] = {"variants": recipe_variants}
+    return payload
+
+
+def _kept_profile(
+    data: Mapping[str, Any],
+    *,
+    theme: str,
+    language: str,
+    publish_profile: str,
+) -> dict[str, Any]:
+    """Keep the non-legacy identity fields and drop generation settings."""
+    payload: dict[str, Any] = {
+        key: data[key]
+        for key in _KEPT_PROFILE_KEYS
+        if key in data and data[key] is not None and key != "niche"
+    }
+    payload["theme"] = theme
+    payload["niche"] = theme
+    payload["language"] = language
+    payload["profile_id"] = publish_profile
     return payload
 
 
@@ -1266,6 +1910,9 @@ def _validate_supplier(
     supplier_id: str,
     payload: Mapping[str, Any],
     layout: _Layout,
+    *,
+    content_type: str,
+    cubes: Sequence[str],
 ) -> None:
     """Validate the strict supplier contract and its recipe without writing."""
     if "production" in payload:
@@ -1295,15 +1942,16 @@ def _validate_supplier(
         raise _ProfileError(f"поставщик {supplier_id}: recipe.variants пуст")
     plan_variants(variants)
     for variant in variants:
-        last = variant.steps[-1]
-        if last.cube != "stash":
+        if tuple(step.cube for step in variant.steps) != tuple(cubes):
             raise _ProfileError(
-                f"поставщик {supplier_id}: последний шаг варианта {variant.id!r} должен быть stash"
+                f"поставщик {supplier_id}: шаги варианта {variant.id!r} должны быть "
+                f"{', '.join(cubes)}"
             )
-        if last.config.get("supplier_id") != supplier_id or last.config.get("type") != "photo":
+        last = variant.steps[-1]
+        if last.config.get("supplier_id") != supplier_id or last.config.get("type") != content_type:
             raise _ProfileError(
                 f"поставщик {supplier_id}: stash варианта {variant.id!r} должен ссылаться "
-                "на этот поставщик и тип photo"
+                f"на этот поставщик и тип {content_type}"
             )
 
 
