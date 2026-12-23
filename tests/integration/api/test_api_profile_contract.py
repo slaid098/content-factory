@@ -21,7 +21,6 @@ from tests.unit.generator.helpers import make_profile, make_uniq_profile
 from content_factory.api.app import create_app
 from content_factory.constants import PROFILES_DIR
 from content_factory.schemas.generator.pipeline import ArtifactKind
-from content_factory.services.generator.profiles import load_profile, load_uniq_profile
 from content_factory.services.production import metadata
 from content_factory.services.production import qa as production_qa
 from content_factory.services.production import registry as producer_registry
@@ -1154,21 +1153,36 @@ def test_text_stage_without_db_checks_has_no_file_jade_check(data_dir: Path) -> 
     assert prompts.json()["checks"] == []
 
 
-def test_create_profile_accepts_checks_and_rejects_engine_keys_in_checks(
+def _recipe_creation_payload(**overrides: Any) -> dict[str, Any]:
+    """Return a valid shorts/generation recipe-only creation body."""
+    payload: dict[str, Any] = {
+        "profile_id": "psychology/profile_new",
+        "profile_type": "shorts",
+        "method": "generation",
+        "pipeline": ["generation", "assembly"],
+        "language": "ru",
+        "theme": "psychology",
+        "recipe": {
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [{"id": "gen", "cube": "prompts"}],
+                }
+            }
+        },
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_create_recipe_profile_accepts_checks_and_rejects_engine_keys_in_checks(
     data_dir: Path,
 ) -> None:
     from tests.unit.common.profile_helpers import seed_catalog
 
-    seed_catalog(data_dir, themes=("uniq",), languages=("ru",))
-    payload: dict[str, Any] = {
-        "profile_id": "uniq/profile_new",
-        "profile_type": "shorts",
-        "method": "uniqueization",
-        "pipeline": ["uniq", "qc", "assembly"],
-        "language": "ru",
-        "theme": "uniq",
-        "engine_profile": "uniq/segment-speed-v1",
-        "checks": [
+    seed_catalog(data_dir, themes=("psychology",), languages=("ru",))
+    payload = _recipe_creation_payload(
+        checks=[
             {
                 "id": "clef_profile",
                 "kind": "clef",
@@ -1176,19 +1190,19 @@ def test_create_profile_accepts_checks_and_rejects_engine_keys_in_checks(
                 "questions": {"glitch": "видны артефакты"},
                 "thresholds": {"glitch": 0.4},
             }
-        ],
-    }
+        ]
+    )
     client = _client()
 
     created = client.post(_PREFIX, json=payload, headers=_headers())
     assert created.status_code == 201, created.text
-    loaded = load_uniq_profile("uniq/profile_new", data_dir / PROFILES_DIR)
-    assert [check.id for check in loaded.checks] == ["clef_profile"]
     detail = _get(client, f"{_PREFIX}/profile_1")
-    qc = _stage(detail.json()["stages"], "qc")
-    assert [check["id"] for check in qc["checks"]] == ["uniq_qc"]
+    assert detail.status_code == 200
+    checks = {check["id"]: check for check in detail.json()["recipe"]["checks"]}
+    assert checks["clef_profile"]["kind"] == "clef"
+    assert checks["clef_profile"]["stage"] == "qc"
 
-    bad = dict(payload, profile_id="uniq/profile_bad")
+    bad = dict(payload, profile_id="psychology/profile_bad")
     bad["checks"] = [
         {
             "id": "clef_profile",
@@ -1200,7 +1214,7 @@ def test_create_profile_accepts_checks_and_rejects_engine_keys_in_checks(
     rejected = client.post(_PREFIX, json=bad, headers=_headers())
     assert rejected.status_code == 422
 
-    bad_stage = dict(payload, profile_id="uniq/profile_bad_stage")
+    bad_stage = dict(payload, profile_id="psychology/profile_bad_stage")
     bad_stage["checks"] = [
         {
             "id": "clef_profile",
@@ -1213,25 +1227,12 @@ def test_create_profile_accepts_checks_and_rejects_engine_keys_in_checks(
     assert rejected_stage.status_code == 422
 
 
-def test_create_profile_checks_resolve_files_written_by_request(data_dir: Path) -> None:
+def test_create_profile_rejects_a_missing_check_prompt_file(data_dir: Path) -> None:
     from tests.unit.common.profile_helpers import seed_catalog
 
-    seed_catalog(data_dir, themes=("posts",), languages=("ru",))
-    fonts = data_dir / PROFILES_DIR / "_shared" / "fonts"
-    fonts.mkdir(parents=True, exist_ok=True)
-    (fonts / "arialbd.ttf").write_bytes(b"font")
-    payload: dict[str, Any] = {
-        "profile_id": "posts/profile_files",
-        "profile_type": "posts",
-        "method": "programmatic",
-        "pipeline": ["generation", "text", "assembly"],
-        "language": "ru",
-        "theme": "posts",
-        "width": 1080,
-        "height": 1350,
-        "font": "arialbd.ttf",
-        "text_prompt": "Сгенерируй текст поста.",
-        "checks": [
+    seed_catalog(data_dir, themes=("psychology",), languages=("ru",))
+    payload = _recipe_creation_payload(
+        checks=[
             {
                 "id": "judge_file",
                 "kind": "llm",
@@ -1241,38 +1242,15 @@ def test_create_profile_checks_resolve_files_written_by_request(data_dir: Path) 
                 "criteria": ["clarity"],
                 "pass_score": 70,
             }
-        ],
-    }
+        ]
+    )
     client = _client()
 
     created = client.post(_PREFIX, json=payload, headers=_headers())
-    assert created.status_code == 201, created.text
-    loaded = load_profile("posts/profile_files", data_dir / PROFILES_DIR)
-    judge = next(check for check in loaded.checks if check.id == "judge_file")
-    assert judge.prompt == "Сгенерируй текст поста."
-    assert judge.rubric == "Сгенерируй текст поста."
-    assert "text_prompt.txt" in judge.prompt_links
-    detail = _get(client, f"{_PREFIX}/{created.json()['id']}")
-    assert detail.status_code == 200
-    assembly = _stage(detail.json()["stages"], "assembly")
-    assert all(check["id"] != "judge_file" for check in assembly["checks"])
 
-    missing = dict(
-        payload,
-        profile_id="posts/profile_missing",
-        checks=[
-            {
-                "id": "judge_missing",
-                "kind": "llm",
-                "stage": "assembly",
-                "rubric": "missing_rubric.md",
-                "criteria": ["clarity"],
-                "pass_score": 70,
-            }
-        ],
-    )
-    rejected = client.post(_PREFIX, json=missing, headers=_headers())
-    assert rejected.status_code == 422
+    assert created.status_code == 422
+    assert "нет файла prompt" in created.text
+    assert _get(client, f"{_PREFIX}/psychology/profile_new").status_code == 404
 
 
 def test_profile_check_secrets_in_params_thresholds_and_model_are_rejected(
@@ -1283,15 +1261,7 @@ def test_profile_check_secrets_in_params_thresholds_and_model_are_rejected(
 
     secret = "sk-api-param-secret"
     monkeypatch.setenv("OPENAI_API_KEY", secret)
-    seed_catalog(data_dir, themes=("uniq",), languages=("ru",))
-    base: dict[str, Any] = {
-        "profile_type": "shorts",
-        "method": "uniqueization",
-        "pipeline": ["uniq", "qc", "assembly"],
-        "language": "ru",
-        "theme": "uniq",
-        "engine_profile": "uniq/segment-speed-v1",
-    }
+    seed_catalog(data_dir, themes=("psychology",), languages=("ru",))
     cases: tuple[dict[str, Any], ...] = (
         {"params": {"meta": {"token": secret}}},
         {"params": {secret: "value"}},
@@ -1302,9 +1272,8 @@ def test_profile_check_secrets_in_params_thresholds_and_model_are_rejected(
     client = _client()
 
     for index, fields in enumerate(cases):
-        profile_id = f"uniq/profile_secret_{index}"
-        payload = dict(
-            base,
+        profile_id = f"psychology/profile_secret_{index}"
+        payload = _recipe_creation_payload(
             profile_id=profile_id,
             checks=[{"id": "clef_profile", "kind": "clef", "stage": "qc"} | fields],
         )
@@ -1312,7 +1281,7 @@ def test_profile_check_secrets_in_params_thresholds_and_model_are_rejected(
 
         assert response.status_code == 422
         assert secret not in response.text
-        detail = _get(client, f"{_PREFIX}/uniq/profile_secret_{index}")
+        detail = _get(client, f"{_PREFIX}/{profile_id}")
         assert detail.status_code == 404
         assert secret not in detail.text
 
@@ -1326,15 +1295,7 @@ def test_profile_check_secrets_in_fields_and_path_like_texts_do_not_leak(
 
     secret = "sk-field-secret-123"
     monkeypatch.setenv("OPENAI_API_KEY", secret)
-    seed_catalog(data_dir, themes=("uniq",), languages=("ru",))
-    base: dict[str, Any] = {
-        "profile_type": "shorts",
-        "method": "uniqueization",
-        "pipeline": ["uniq", "qc", "assembly"],
-        "language": "ru",
-        "theme": "uniq",
-        "engine_profile": "uniq/segment-speed-v1",
-    }
+    seed_catalog(data_dir, themes=("psychology",), languages=("ru",))
     cases: tuple[dict[str, Any], ...] = (
         {"rubric": f"/v1 {secret}"},
         {"prompt": f"{secret}.txt"},
@@ -1348,12 +1309,16 @@ def test_profile_check_secrets_in_fields_and_path_like_texts_do_not_leak(
 
     for index, fields in enumerate(cases):
         check = {"id": "clef_profile", "kind": "clef", "stage": "qc"} | fields
-        payload = dict(base, profile_id=f"uniq/profile_leak_{index}", checks=[check])
+        profile_id = f"psychology/profile_leak_{index}"
+        payload = _recipe_creation_payload(
+            profile_id=profile_id,
+            checks=[check],
+        )
         response = client.post(_PREFIX, json=payload, headers=_headers())
 
         assert response.status_code == 422
         assert secret not in response.text
-        detail = _get(client, f"{_PREFIX}/uniq/profile_leak_{index}")
+        detail = _get(client, f"{_PREFIX}/{profile_id}")
         assert detail.status_code == 404
         assert secret not in detail.text
     logged = "\n".join(

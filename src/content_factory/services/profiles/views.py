@@ -52,6 +52,7 @@ from content_factory.services import production
 from content_factory.services.profiles.prompt_store import load_profile_checks
 from content_factory.services.profiles.prompts import profile_prompt_counts
 from content_factory.services.profiles.reports import latest_run
+from content_factory.utils.profiles import profile_declares_recipe
 
 _LOOKS_FILENAME = "looks.yaml"
 
@@ -298,10 +299,19 @@ class _CheckContext:
 
 
 def _load_profile_for_view(profile: ProfileInfo) -> Any | None:
-    """Load a profile for its recipe view, falling back to safe raw YAML."""
+    """Load a profile for its recipe view, falling back to safe raw YAML.
+
+    A recipe profile loads through ``load_profile`` before any method-based
+    dispatch: a recipe-only uniqueization profile has no legacy
+    ``engine_profile`` and ``load_uniq_profile`` would reject it. Legacy
+    uniqueization profiles keep their own loader.
+    """
     root = profile.dir.parent.parent
     try:
-        if profile.method is ProductionMethod.UNIQUEIZATION:
+        if (
+            not profile_declares_recipe(profile.dir)
+            and profile.method is ProductionMethod.UNIQUEIZATION
+        ):
             from content_factory.services.generator import load_uniq_profile
 
             return load_uniq_profile(profile.id, root)

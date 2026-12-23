@@ -6,6 +6,7 @@ import math
 import re
 import unicodedata
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from content_factory.constants import LANGUAGE_CODE_RE, NICHE_CODE_RE
@@ -24,6 +25,7 @@ from content_factory.schemas.profiles.registry import (
     ProfileIdentity,
     ProfileType,
 )
+from content_factory.utils.filesystem import read_yaml_mapping
 from content_factory.utils.profile_checks import read_profile_checks
 
 _PIPELINES: Mapping[tuple[ProfileType, ProductionMethod], tuple[tuple[PipelineBlock, ...], ...]] = {
@@ -66,6 +68,9 @@ _UNIQ_FORBIDDEN_KEYS = frozenset(
     }
 )
 """Keys that belong to a generation profile and never to a uniq one."""
+
+_LEGACY_RECIPE_KEYS = frozenset({"content_id", "engine_profile", "generator", "production"})
+"""Legacy-only keys that a recipe profile never declares alongside its variants."""
 
 _HASHTAG_RE = re.compile(r"[\w][\w-]*")
 _TITLE_KEYS = frozenset({"mode", "value", "model", "rules"})
@@ -265,6 +270,47 @@ def reject_uniq_generator_keys(data: Mapping[str, Any], label: str) -> None:
         raise ProfileError(
             f"в uniq-профиле {label} запрещены генераторные ключи: {', '.join(found)}"
         )
+
+
+def reject_legacy_profile_keys(data: Mapping[str, Any], label: str) -> None:
+    """Reject legacy-only keys of a recipe profile.
+
+    A profile that declares ``recipe.variants`` is produced by cubes only: the
+    legacy ``production`` recipe, the ``generator`` assets, the external engine
+    identity and the Content ID thresholds belong to the legacy loaders and
+    must never reach the registry or the delivery list. A legacy profile
+    without ``recipe.variants`` keeps its old behaviour.
+
+    Raises:
+        ProfileError: A recipe profile declares a legacy-only key.
+    """
+    if not has_recipe_variants(data):
+        return
+    found = sorted(_LEGACY_RECIPE_KEYS.intersection(data))
+    if found:
+        raise ProfileError(f"в recipe-профиле {label} запрещены legacy-ключи: {', '.join(found)}")
+
+
+def has_recipe_variants(data: Mapping[str, Any]) -> bool:
+    """Return whether a profile declares a non-empty ``recipe.variants`` block."""
+    recipe = data.get("recipe")
+    if not isinstance(recipe, Mapping):
+        return False
+    variants = recipe.get("variants")
+    return isinstance(variants, Mapping) and bool(variants)
+
+
+def profile_declares_recipe(directory: Path) -> bool:
+    """Return whether ``profile.yaml`` of a profile directory declares variants.
+
+    A missing or unreadable file reports ``False``: the caller keeps the
+    legacy dispatch and the loader itself reports the real error.
+    """
+    try:
+        data = read_yaml_mapping(directory / "profile.yaml", "profile.yaml")
+    except ValueError:
+        return False
+    return has_recipe_variants(data)
 
 
 def _read_enum[E: ProfileType | ProductionMethod](
@@ -536,6 +582,8 @@ def _read_hashtag(raw: object, label: str) -> str:
 
 
 __all__ = [
+    "has_recipe_variants",
+    "profile_declares_recipe",
     "read_profile_checks",
     "read_profile_delivery",
     "read_profile_engine_profile",
@@ -549,5 +597,6 @@ __all__ = [
     "read_profile_theme",
     "read_profile_title",
     "read_profile_type",
+    "reject_legacy_profile_keys",
     "reject_uniq_generator_keys",
 ]

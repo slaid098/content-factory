@@ -13,7 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from tests.unit.common.profile_helpers import make_uniq_profile
+from tests.unit.common.profile_helpers import add_recipe_profile
 
 from content_factory.config.settings import get_settings
 from content_factory.constants import CONTENT_DIR, DB_DIR, DB_FILENAME
@@ -220,13 +220,13 @@ def _setup_recipe(
     recipe["variants"][_VARIANT]["steps"][2]["config"]["content_id"][
         "allow_unchecked_content_id"
     ] = allow_unchecked
-    make_uniq_profile(
+    add_recipe_profile(
         data_dir,
         "dating",
         "profile_1",
-        engine_profile="engine/profile.yaml",
+        method="uniqueization",
+        pipeline=["uniq", "qc", "assembly"],
         recipe=recipe,
-        content_id={"max_similarity": _MAX_SIMILARITY},
     )
 
     source = data_dir / "raw" / _SUPPLIER / _VARIANT / "source.mp4"
