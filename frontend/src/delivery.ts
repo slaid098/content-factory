@@ -394,10 +394,7 @@ export function createDeliveryView(
   function archiveSource(item: ArchiveItem): { title: string; subtitle: string } {
     if (item.profile !== null && item.profile !== "") {
       const profile = data?.profiles.find(
-        (entry) =>
-          entry.id === item.profile ||
-          entry.canonicalId === item.profile ||
-          entry.legacyId === item.profile,
+        (entry) => entry.id === item.profile || entry.canonicalId === item.profile,
       );
       if (profile) {
         const title =

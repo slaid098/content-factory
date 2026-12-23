@@ -244,8 +244,7 @@ export function startApp(): () => void {
     }
     return (
       state.profiles.find(
-        (profile) =>
-          profile.id === trimmed || profile.canonicalId === trimmed || profile.legacyId === trimmed,
+        (profile) => profile.id === trimmed || profile.canonicalId === trimmed,
       ) ?? null
     );
   }

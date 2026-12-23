@@ -338,7 +338,7 @@ test("opens detail from the card body without flash, focus jump or duplicate fet
   expect(countCalls(api.calls, "/api/v1/content/profiles/profile_1")).toBe(1);
 });
 
-test("supports keyboard open, browser history, legacy and unknown deep links", async ({ page }) => {
+test("supports keyboard open, browser history and canonical deep links", async ({ page }) => {
   await page.clock.setFixedTime(FROZEN_MS);
   const api = await mockApi(page);
   await page.goto("/");
@@ -366,12 +366,20 @@ test("supports keyboard open, browser history, legacy and unknown deep links", a
   expect(countCalls(api.calls, "/api/v1/content/profiles/profile_1")).toBe(2);
   expect(countCalls(api.calls, "/api/v1/content/profiles/profile_1/prompts")).toBe(2);
 
-  await page.goto("/?profile=dating/profile_2");
+  await page.goto("/?profile=profile_2");
   await expect(page.locator("#detail")).not.toHaveClass(/hidden/);
   await expect(page.locator("#d-title")).toHaveText("Давай знакомиться");
   expect(new URL(page.url()).search).toBe("?profile=profile_2");
   expect(countCalls(api.calls, "/api/v1/content/profiles/profile_2")).toBe(1);
   expect(countCalls(api.calls, "/api/v1/content/profiles/profile_2/prompts")).toBe(1);
+  expect(countCalls(api.calls, "/api/v1/content/profiles/dating/profile_2")).toBe(0);
+
+  await page.goto("/?profile=dating/profile_2");
+  await expect(page.locator("#toast")).toHaveText("Профиль не найден.");
+  await expect(page.locator("#toast")).toHaveClass(/show/);
+  expect(new URL(page.url()).search).toBe("");
+  await expect(page.locator("#detail")).toHaveClass(/hidden/);
+  await expect(page.locator("#catalog")).not.toHaveClass(/hidden/);
   expect(countCalls(api.calls, "/api/v1/content/profiles/dating/profile_2")).toBe(0);
 
   await page.goto("/?profile=profile_999");

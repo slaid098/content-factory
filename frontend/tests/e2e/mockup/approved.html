@@ -283,7 +283,7 @@ body{margin:0}
       <div class="set-list">
         <div class="set-row"><div><div class="set-key">generation</div><div class="set-desc">Ручной дорогой шаг; план need + запас на брак</div></div><div class="set-val">manual · target 20 · refill 2 · limit 1 <span class="src">БД</span></div></div>
         <div class="set-row"><div><div class="set-key">text / assembly</div><div class="set-desc">Дешёвые шаги работают автоматически</div></div><div class="set-val">auto · limit 5 <span class="src">БД</span></div></div>
-        <div class="set-row"><div><div class="set-key">uniq_qc</div><div class="set-desc">QC копий уникализации; cron */10 приостановлен</div></div><div class="set-val">manual <span class="src">БД</span></div></div>
+        <div class="set-row"><div><div class="set-key">QC копии</div><div class="set-desc">QC копий уникализации; cron */10 приостановлен</div></div><div class="set-val">manual <span class="src">БД</span></div></div>
         <div class="set-row"><div><div class="set-key">guard</div><div class="set-desc">Предохранитель: ошибки подряд и простой без прогресса</div></div><div class="set-val">errors 3 · idle 6 <span class="src">БД</span></div></div>
       </div>
     </details>
@@ -293,7 +293,7 @@ body{margin:0}
       <div class="set-list">
         <div class="set-row"><div><div class="set-key">collect / filter / download / queries / refill</div><div class="set-desc">Тики сбора, фильтра, скачивания и добора</div></div><div class="set-val">*/15 мин <span class="src">prefect</span></div></div>
         <div class="set-row"><div><div class="set-key">titles / text / assembly</div><div class="set-desc">Тики названий, текста и сборки</div></div><div class="set-val">*/10 мин <span class="src">prefect</span></div></div>
-        <div class="set-row"><div><div class="set-key">generation / overlay / uniq_qc</div><div class="set-desc">Дорогие шаги; запускаются вручную</div></div><div class="set-val">manual <span class="src">prefect</span></div></div>
+        <div class="set-row"><div><div class="set-key">generation / overlay / QC копии</div><div class="set-desc">Дорогие шаги; запускаются вручную</div></div><div class="set-val">manual <span class="src">prefect</span></div></div>
       </div>
     </details>
 
@@ -337,7 +337,7 @@ body{margin:0}
   }
 
   const profiles = {
-    p9: {
+    profile_1: {
       num: 1, id: 'profile_1', title: 'Красные флаги', stock: '0 / 10',
       typeKey: 'shorts', typeLabel: 'Шортсы', methodKey: 'programmatic', methodLabel: 'Программная',
       langKey: 'ru', langLabel: 'RU', themeKey: 'psychology', themeLabel: 'Психология', audioValue: 'да',
@@ -405,7 +405,7 @@ body{margin:0}
       ]
     },
 
-    p1: {
+    profile_2: {
       num: 2, id: 'profile_2', title: 'Давай знакомиться', stock: '5 / 10',
       typeKey: 'shorts', typeLabel: 'Шортсы', methodKey: 'generation', methodLabel: 'Генерация',
       langKey: 'ru', langLabel: 'RU', themeKey: 'dating', themeLabel: 'Dating', audioValue: 'да',
@@ -468,16 +468,16 @@ body{margin:0}
       ]
     },
 
-    uniq: {
-      num: 3, id: 'profile_3', title: 'Психология: разборы', stock: '3 / 10',
+    profile_5: {
+      num: 5, id: 'profile_5', title: 'Психология: разборы', stock: '3 / 10',
       typeKey: 'shorts', typeLabel: 'Шортсы', methodKey: 'uniqueization', methodLabel: 'Уникализация',
       langKey: 'ru', langLabel: 'RU', themeKey: 'psychology', themeLabel: 'Психология', audioValue: 'из исходника',
-      promptSummary: 'текст 2 · QA 2', checkSummary: 'uniq_qc · ffprobe · Jade', pipelineSummary: 'Уникализация → QC → Сборка',
+      promptSummary: 'текст 2 · QA 2', checkSummary: 'QC копии · ffprobe · Jade', pipelineSummary: 'Уникализация → QC → Сборка',
       summary: 'Копии из исходников: внешний движок уникализации, QC каждой копии, затем текст, Jade и сборка.',
       facts: [
         ['Тип','Шортсы · видео'], ['Способ','Уникализация · uniq/segment-speed-v1'], ['Язык','Русский (RU)'], ['Тематика','Психология'],
         ['Аудио','из исходника'], ['Выдача','title: fixed · hashtags: 0'], ['Промпты','текст 2 · QA 2'],
-        ['Проверки','uniq_qc (контракт, sha256, ffprobe, lease) · Jade ≥ 80']
+        ['Проверки','QC копии (контракт, sha256, ffprobe, lease) · Jade ≥ 80']
       ],
       flow: ['Уникализация','QC копии','Текст','QA текста (Jade)','Сборка'],
       defaultRole: 'text',
@@ -496,11 +496,11 @@ body{margin:0}
         ]}
       },
       pipeline: [
-        { n: 1, name: 'Уникализация', flow: 'uniq_batch', mode: 'manual', sub: 'Внешний движок · рецепт uniq/segment-speed-v1', checks: [
+        { n: 1, name: 'Уникализация', flow: 'uniq', mode: 'manual', sub: 'Внешний движок · рецепт uniq/segment-speed-v1', checks: [
           ['engine','версия движка и рецепта; выходной файл создан'],
           ['source','исходник цел; sha256 и use_count сходятся']
         ]},
-        { n: 2, name: 'QC копии', flow: 'uniq_qc', mode: 'manual', sub: 'Проверка до очереди текста и сборки', checks: [
+        { n: 2, name: 'QC копии', flow: 'qc', mode: 'manual', sub: 'Проверка до очереди текста и сборки', checks: [
           ['result_contract','схема 1/2; status completed; qc.passed=true; output_sha256 совпадает с claim'],
           ['artifact_hash','MP4 не пуст; sha256 == claim; исходник не изменён'],
           ['ffprobe','видео, длительность, разрешение, кадры; W/H и аудио как у исходника; fps 1–240; длительность 0.25–4×'],
@@ -523,7 +523,7 @@ body{margin:0}
       ]
     },
 
-    p10: {
+    profile_4: {
       num: 4, id: 'profile_4', title: 'Цитаты', stock: '4 / 20',
       typeKey: 'posts', typeLabel: 'Посты', methodKey: 'programmatic', methodLabel: 'Программная',
       langKey: 'ru', langLabel: 'RU', themeKey: 'psychology', themeLabel: 'Психология', audioValue: 'нет',
@@ -592,7 +592,7 @@ body{margin:0}
 
   function renderCatalog(){
     const list = $('#profile-list');
-    const keys = Object.keys(profiles);
+    const keys = ['profile_1','profile_2','profile_4','profile_5'];
     list.innerHTML = keys.map(key => {
       const p = profiles[key];
       return `<button class="card" type="button" data-key="${key}" data-type="${p.typeKey}" data-method="${p.methodKey}" data-lang="${p.langKey}" data-theme="${p.themeKey}" data-search="${esc((p.id + ' ' + p.title + ' профиль ' + p.num).toLowerCase())}">

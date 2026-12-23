@@ -38,7 +38,6 @@ export interface ProfileYouTubeBinding {
 export interface ProfileSummary {
   id: string;
   canonicalId: string;
-  legacyId: string;
   category: string;
   name: string;
   language: string;
@@ -290,15 +289,11 @@ export function profilePromptsUrl(id: string): string {
 /** Pick the ``category/name`` identifier accepted by production routes. */
 export function profileRouteId(profile: {
   id: string;
-  legacyId: string;
   category: string;
   name: string;
 }): string {
   if (profile.category !== "" && profile.name !== "") {
     return `${profile.category}/${profile.name}`;
-  }
-  if (profile.legacyId !== "") {
-    return profile.legacyId;
   }
   return profile.id;
 }
@@ -513,7 +508,6 @@ function parseStockRow(body: JsonObject): StockRow {
 function parseProfileSummary(body: JsonObject): ProfileSummary {
   const id = textValue(body.id) || textValue(body.canonical_id);
   const canonicalId = textValue(body.canonical_id) || id;
-  const legacyId = textValue(body.legacy_id);
   const number = numberValue(body.number) ?? numberFromId(id);
   const stock = numberValue(body.stock) ?? 0;
   const target = numberValue(body.target) ?? 0;
@@ -522,7 +516,6 @@ function parseProfileSummary(body: JsonObject): ProfileSummary {
   return {
     id,
     canonicalId,
-    legacyId,
     category: textValue(body.category),
     name: textValue(body.name),
     language: textValue(body.language),

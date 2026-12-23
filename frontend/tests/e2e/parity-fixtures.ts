@@ -25,6 +25,8 @@ export interface MockStage {
 export interface MockProfile {
   num: number;
   id: string;
+  category: string;
+  name: string;
   title: string;
   stock: string;
   typeKey: string;
@@ -50,9 +52,11 @@ export interface MockProfile {
 }
 
 const MOCK_PROFILES: Record<string, MockProfile> = {
-  p9: {
+  profile_1: {
     num: 1,
     id: "profile_1",
+    category: "psychology",
+    name: "profile_1",
     title: "Красные флаги",
     stock: "0 / 10",
     typeKey: "shorts",
@@ -257,9 +261,11 @@ const MOCK_PROFILES: Record<string, MockProfile> = {
     ],
   },
 
-  p1: {
+  profile_2: {
     num: 2,
     id: "profile_2",
+    category: "dating",
+    name: "profile_2",
     title: "Давай знакомиться",
     stock: "5 / 10",
     typeKey: "shorts",
@@ -439,9 +445,11 @@ const MOCK_PROFILES: Record<string, MockProfile> = {
     ],
   },
 
-  uniq: {
-    num: 3,
-    id: "profile_3",
+  profile_5: {
+    num: 5,
+    id: "profile_5",
+    category: "psychology",
+    name: "profile_5",
     title: "Психология: разборы",
     stock: "3 / 10",
     typeKey: "shorts",
@@ -454,7 +462,7 @@ const MOCK_PROFILES: Record<string, MockProfile> = {
     themeLabel: "Психология",
     audioValue: "из исходника",
     promptSummary: "текст 2 · QA 2",
-    checkSummary: "uniq_qc · ffprobe · Jade",
+    checkSummary: "QC копии · ffprobe · Jade",
     pipelineSummary: "Уникализация → QC → Сборка",
     summary:
       "Копии из исходников: внешний движок уникализации, QC каждой копии, затем текст, Jade и сборка.",
@@ -466,7 +474,7 @@ const MOCK_PROFILES: Record<string, MockProfile> = {
       ["Аудио", "из исходника"],
       ["Выдача", "title: fixed · hashtags: 0"],
       ["Промпты", "текст 2 · QA 2"],
-      ["Проверки", "uniq_qc (контракт, sha256, ffprobe, lease) · Jade ≥ 80"],
+      ["Проверки", "QC копии (контракт, sha256, ffprobe, lease) · Jade ≥ 80"],
     ],
     flow: ["Уникализация", "QC копии", "Текст", "QA текста (Jade)", "Сборка"],
     defaultRole: "text",
@@ -521,7 +529,7 @@ const MOCK_PROFILES: Record<string, MockProfile> = {
       {
         n: 1,
         name: "Уникализация",
-        flow: "uniq_batch",
+        flow: "uniq",
         mode: "manual",
         sub: "Внешний движок · рецепт uniq/segment-speed-v1",
         checks: [
@@ -532,7 +540,7 @@ const MOCK_PROFILES: Record<string, MockProfile> = {
       {
         n: 2,
         name: "QC копии",
-        flow: "uniq_qc",
+        flow: "qc",
         mode: "manual",
         sub: "Проверка до очереди текста и сборки",
         checks: [
@@ -586,9 +594,11 @@ const MOCK_PROFILES: Record<string, MockProfile> = {
     ],
   },
 
-  p10: {
+  profile_4: {
     num: 4,
     id: "profile_4",
+    category: "psychology",
+    name: "profile_4",
     title: "Цитаты",
     stock: "4 / 20",
     typeKey: "posts",
@@ -816,7 +826,7 @@ const SETTINGS_GROUPS: Array<{
         "БД",
       ],
       ["text / assembly", "Дешёвые шаги работают автоматически", "auto · limit 5", "БД"],
-      ["uniq_qc", "QC копий уникализации; cron */10 приостановлен", "manual", "БД"],
+      ["QC копии", "QC копий уникализации; cron */10 приостановлен", "manual", "БД"],
       ["guard", "Предохранитель: ошибки подряд и простой без прогресса", "errors 3 · idle 6", "БД"],
     ],
   },
@@ -833,7 +843,7 @@ const SETTINGS_GROUPS: Array<{
         "prefect",
       ],
       ["titles / text / assembly", "Тики названий, текста и сборки", "*/10 мин", "prefect"],
-      ["generation / overlay / uniq_qc", "Дорогие шаги; запускаются вручную", "manual", "prefect"],
+      ["generation / overlay / QC копии", "Дорогие шаги; запускаются вручную", "manual", "prefect"],
     ],
   },
   {
@@ -855,19 +865,7 @@ const SETTINGS_GROUPS: Array<{
   },
 ];
 
-const PROFILE_KEYS = Object.keys(MOCK_PROFILES);
-const KEY_TO_PROFILE_ID: Record<string, string> = {
-  p9: "profile_1",
-  p1: "profile_2",
-  uniq: "profile_3",
-  p10: "profile_4",
-};
-const LEGACY_IDS: Record<string, string> = {
-  profile_1: "psychology/profile_1",
-  profile_2: "dating/profile_2",
-  profile_3: "psychology/profile_3",
-  profile_4: "psychology/profile_4",
-};
+const PROFILE_KEYS = ["profile_1", "profile_2", "profile_4", "profile_5"];
 
 function profileByKey(key: string): MockProfile {
   const profile = MOCK_PROFILES[key];
@@ -877,14 +875,8 @@ function profileByKey(key: string): MockProfile {
   return profile;
 }
 
-function profileByAnyId(id: string): MockProfile | null {
-  for (const key of PROFILE_KEYS) {
-    const profile = profileByKey(key);
-    if (profile.id === id || KEY_TO_PROFILE_ID[key] === id || LEGACY_IDS[profile.id] === id) {
-      return profile;
-    }
-  }
-  return null;
+function profileById(id: string): MockProfile | null {
+  return MOCK_PROFILES[id] ?? null;
 }
 
 function stockParts(profile: MockProfile): { stock: number; target: number } {
@@ -900,9 +892,8 @@ function summaryPayload(profile: MockProfile): Record<string, unknown> {
   return {
     id: profile.id,
     canonical_id: profile.id,
-    legacy_id: LEGACY_IDS[profile.id] ?? profile.id,
-    category: (LEGACY_IDS[profile.id] ?? profile.id).split("/")[0],
-    name: (LEGACY_IDS[profile.id] ?? profile.id).split("/").at(-1),
+    category: profile.category,
+    name: profile.name,
     language: profile.langKey,
     language_label: profile.langKey === "en" ? "Английский" : "Русский",
     niche: profile.themeKey,
@@ -915,7 +906,7 @@ function summaryPayload(profile: MockProfile): Record<string, unknown> {
     stock,
     target,
     number: profile.num,
-    deliverable: profile.id !== "profile_3",
+    deliverable: profile.id !== "profile_5",
     audio_label: profile.audioValue,
     stock_summary: profile.stock,
     prompt_summary: profile.promptSummary,
@@ -961,7 +952,7 @@ export function profilesPayload(search?: URLSearchParams): Record<string, unknow
 }
 
 export function profileDetailPayload(id: string): Record<string, unknown> | null {
-  const profile = profileByAnyId(id);
+  const profile = profileById(id);
   if (profile === null) {
     return null;
   }
@@ -989,7 +980,7 @@ export function profileDetailPayload(id: string): Record<string, unknown> | null
 }
 
 export function recipeDetailPayload(id: string): Record<string, unknown> | null {
-  const profile = profileByAnyId(id);
+  const profile = profileById(id);
   if (profile === null) {
     return null;
   }
@@ -1132,7 +1123,7 @@ function stripNumber(title: string): string {
 }
 
 export function promptsPayload(id: string): Record<string, unknown> | null {
-  const profile = profileByAnyId(id);
+  const profile = profileById(id);
   if (profile === null) {
     return null;
   }
