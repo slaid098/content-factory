@@ -4,20 +4,18 @@ from __future__ import annotations
 
 import base64
 import json
-import random
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
-from tests.unit.generator.helpers import fixture_profile
 
 from content_factory.config.settings import GeneratorSettings
 from content_factory.exceptions.generator import GeneratorError, SafetyError
 from content_factory.services import clef as shared_clef
 from content_factory.services.generator import media, safety
-from content_factory.services.generator.plan import _PlannedItem, plan_batch
 
 _KEYS = ("back", "short_skirt", "cleavage", "all_skin", "nude")
 
@@ -178,9 +176,8 @@ def test_frame_reason_uses_the_nude_threshold() -> None:
     assert safety.frame_reason(safe | {"nude": 0.29}, settings) is None
 
 
-def _item(tmp_path: Path) -> _PlannedItem:
-    profile = fixture_profile(tmp_path / "profiles", looks=20)
-    return plan_batch(profile, 1, "run", rng=random.Random(1))[0]
+def _item(tmp_path: Path) -> SimpleNamespace:
+    return SimpleNamespace(filename=f"{tmp_path.name}_001.mp4")
 
 
 def test_verify_checks_twelve_frames_and_reports_the_bad_one(tmp_path: Path, monkeypatch) -> None:
@@ -461,7 +458,7 @@ def test_frame_reason_uses_custom_thresholds() -> None:
 def _check_context(tmp_path: Path):
     from datetime import UTC, datetime
 
-    from content_factory.services.production.profile_checks import CheckContext
+    from content_factory.schemas.profiles.checks import CheckContext
 
     return CheckContext(
         profile=object(),

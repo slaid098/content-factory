@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import re
 import unicodedata
 from collections.abc import Mapping
@@ -11,7 +10,6 @@ from typing import Any
 
 from content_factory.constants import LANGUAGE_CODE_RE, NICHE_CODE_RE
 from content_factory.exceptions.generator import ProfileError
-from content_factory.schemas.generator.uniq import ContentIdConfig
 from content_factory.schemas.profiles.delivery import (
     MAX_TITLE_LENGTH,
     MAX_TITLE_RULES_LENGTH,
@@ -208,54 +206,6 @@ def read_profile_identity(data: Mapping[str, Any], label: str) -> ProfileIdentit
     method = read_profile_method(data, label)
     pipeline = read_profile_pipeline(data, label, profile_type, method)
     return ProfileIdentity(profile_type=profile_type, method=method, pipeline=pipeline)
-
-
-def read_profile_engine_profile(data: Mapping[str, Any], label: str) -> str:
-    """Return the external engine profile of a uniqueization profile.
-
-    Raises:
-        ProfileError: The key is missing, not a string or blank.
-    """
-    value = data.get("engine_profile")
-    if not isinstance(value, str) or not value.strip():
-        raise ProfileError(f"в профиле {label} engine_profile должен быть непустой строкой")
-    return value.strip()
-
-
-def read_profile_content_id(data: Mapping[str, Any], label: str) -> ContentIdConfig:
-    """Return the validated Content ID thresholds of a uniq profile.
-
-    An absent block means no thresholds: the Content ID gate is fail-closed
-    for a checked copy and only the explicit canary flag may accept a
-    ``not_checked`` copy. Unknown keys inside the block are ignored so a newer
-    engine/profile schema does not break an older reader.
-
-    Raises:
-        ProfileError: The block is not a mapping, or a threshold is not a
-            finite number in ``[0, 1]``.
-    """
-    raw = data.get("content_id")
-    if raw is None:
-        return ContentIdConfig()
-    if not isinstance(raw, Mapping):
-        raise ProfileError(f"в профиле {label} content_id должен быть словарём")
-    return ContentIdConfig(
-        max_similarity=_content_id_threshold(raw, "max_similarity", label),
-        max_copy_similarity=_content_id_threshold(raw, "max_copy_similarity", label),
-    )
-
-
-def _content_id_threshold(raw: Mapping[str, Any], key: str, label: str) -> float | None:
-    """Read one optional similarity threshold in the closed range ``[0, 1]``."""
-    if key not in raw or raw[key] is None:
-        return None
-    value = raw[key]
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ProfileError(f"в профиле {label} content_id.{key} должен быть числом 0..1")
-    number = float(value)
-    if not math.isfinite(number) or not 0.0 <= number <= 1.0:
-        raise ProfileError(f"в профиле {label} content_id.{key} должен быть в диапазоне 0..1")
-    return number
 
 
 def reject_uniq_generator_keys(data: Mapping[str, Any], label: str) -> None:
@@ -585,9 +535,7 @@ __all__ = [
     "has_recipe_variants",
     "profile_declares_recipe",
     "read_profile_checks",
-    "read_profile_content_id",
     "read_profile_delivery",
-    "read_profile_engine_profile",
     "read_profile_identity",
     "read_profile_language",
     "read_profile_method",

@@ -12,7 +12,6 @@ from tests.unit.generator.helpers import (
     fixture_profile,
     make_profile,
     make_programmatic_profile,
-    make_uniq_profile,
 )
 
 from content_factory.exceptions.generator import ProfileError
@@ -28,7 +27,6 @@ from content_factory.services.generator.profiles import (
     _profile_name,
     build_prompt,
     load_profile,
-    load_uniq_profile,
     parse_names,
     profile_dir,
     prompt_template,
@@ -1340,55 +1338,6 @@ def test_invalid_profile_checks_fail_before_rent(
         load_profile("dating/profile_2", tmp_path / "profiles")
 
 
-def test_uniq_profile_llm_artifact_contract_is_validated(tmp_path: Path) -> None:
-    root = tmp_path / "profiles"
-    make_uniq_profile(
-        root,
-        "uniq/card_qc",
-        checks=[{"id": "judge", "kind": "llm", "stage": "qc", "artifact": "card"}],
-    )
-    with pytest.raises(ProfileError, match="нет артефакта card"):
-        load_uniq_profile("uniq/card_qc", root)
-
-    make_uniq_profile(
-        root,
-        "uniq/with_text",
-        text=True,
-        checks=[{"id": "judge", "kind": "llm", "stage": "qc"}],
-    )
-    with pytest.raises(ProfileError, match="шагом text"):
-        load_uniq_profile("uniq/with_text", root)
-
-    make_uniq_profile(
-        root,
-        "uniq/vision",
-        checks=[{"id": "judge", "kind": "llm", "stage": "qc", "artifact": "video"}],
-    )
-    vision = load_uniq_profile("uniq/vision", root)
-    assert vision.checks[0].artifact == "video"
-
-    make_uniq_profile(
-        root,
-        "uniq/auto",
-        checks=[{"id": "judge", "kind": "llm", "stage": "qc"}],
-    )
-    auto = load_uniq_profile("uniq/auto", root)
-    assert auto.checks[0].artifact is None
-
-
-def test_load_uniq_profile_keeps_legacy_engine_and_content_id(tmp_path: Path) -> None:
-    """The legacy loader stays available for consumers until R37."""
-    root = tmp_path / "profiles"
-    make_uniq_profile(root, "uniq/shorts_ru")
-
-    profile = load_uniq_profile("uniq/shorts_ru", root)
-
-    assert profile.engine_profile == "uniq/segment-speed-v1"
-    assert profile.content_id.configured is True
-    assert profile.content_id.max_similarity == 0.5
-    assert profile.content_id.max_copy_similarity == 0.5
-
-
 def test_profile_check_accepts_known_non_qc_stage(tmp_path: Path) -> None:
     from content_factory.services.generator import profile_checks
 
@@ -1421,29 +1370,8 @@ def test_profile_check_accepts_known_non_qc_stage(tmp_path: Path) -> None:
     assert profile_checks.selected_checks(profile.checks, stages=frozenset({"qc", "uniq"})) == ()
 
 
-@pytest.mark.parametrize(
-    ("profile_kind", "method", "pipeline", "production"),
-    [
-        (
-            "programmatic",
-            "programmatic",
-            ["generation", "assembly"],
-            [{"producer": "script", "type": "video", "qa": ["mp4"]}],
-        ),
-        (
-            "uniq",
-            "uniqueization",
-            ["uniq", "qc", "assembly"],
-            None,
-        ),
-    ],
-)
 def test_profile_check_relative_question_and_criteria_files_load_without_directory(
     tmp_path: Path,
-    profile_kind: str,
-    method: str,
-    pipeline: list[str],
-    production: list[dict[str, Any]] | None,
 ) -> None:
     root = tmp_path / "profiles"
     checks = [
@@ -1462,34 +1390,29 @@ def test_profile_check_relative_question_and_criteria_files_load_without_directo
             "floors": {"clarity": 7},
         },
     ]
-    if profile_kind == "uniq":
-        directory = make_uniq_profile(root, "uniq/shorts_ru", checks=checks)
-        name = "uniq/shorts_ru"
-    else:
-        directory = make_programmatic_profile(
-            root,
-            "script/shorts_ru",
-            checks=checks,
-            pipeline=pipeline,
-            production=production,
-        )
-        name = "script/shorts_ru"
+    directory = make_programmatic_profile(
+        root,
+        "script/shorts_ru",
+        checks=checks,
+        pipeline=["generation", "assembly"],
+        production=[{"producer": "script", "type": "video", "qa": ["mp4"]}],
+    )
+    name = "script/shorts_ru"
     (directory / "questions.yaml").write_text("glitch: видны артефакты\n", encoding="utf-8")
     (directory / "criteria.yaml").write_text("clarity: текст читается\n", encoding="utf-8")
     data = yaml.safe_load((directory / "profile.yaml").read_text(encoding="utf-8"))
     read_recipe(data, name)
     read_recipe(data, name, directory=directory)
 
-    profile = load_uniq_profile(name, root) if profile_kind == "uniq" else load_profile(name, root)
+    profile = load_profile(name, root)
     by_id = {check.id: check for check in profile.checks}
     assert dict(by_id["clef_file"].questions) == {"glitch": "видны артефакты"}
     assert by_id["clef_file"].questions_link == "questions.yaml"
     assert by_id["judge_file"].criteria == ("clarity",)
     assert by_id["judge_file"].criteria_link == "criteria.yaml"
     assert "criteria.yaml" in by_id["judge_file"].prompt_links
-    assert method == profile.method.value and tuple(pipeline) == tuple(
-        block.value for block in profile.pipeline
-    )
+    assert profile.method.value == "programmatic"
+    assert tuple(block.value for block in profile.pipeline) == ("generation", "assembly")
 
 
 def test_profile_check_declared_accepts_registered_recipe_names(tmp_path: Path) -> None:
@@ -1542,31 +1465,3 @@ def test_profile_check_prompt_path_traversal_and_symlink_are_rejected(tmp_path: 
     )
     with pytest.raises(ProfileError, match="символической"):
         load_profile("dating/profile_2", root)
-
-
-def test_uniq_profile_checks_and_legacy_jade_keep_their_meaning(tmp_path: Path) -> None:
-    from tests.unit.generator.helpers import make_uniq_profile
-
-    from content_factory.services.generator.profiles import load_uniq_profile
-
-    root = tmp_path / "profiles"
-    make_uniq_profile(
-        root,
-        extra={
-            "checks": [
-                {
-                    "id": "clef_qc",
-                    "kind": "clef",
-                    "stage": "qc",
-                    "questions": {"blur": "кадр размыт"},
-                    "thresholds": {"blur": 0.6},
-                }
-            ]
-        },
-    )
-
-    profile = load_uniq_profile("uniq/shorts_ru", root)
-
-    assert [check.id for check in profile.checks] == ["clef_qc"]
-    assert profile.jade is None
-    assert dict(profile.checks[0].questions) == {"blur": "кадр размыт"}

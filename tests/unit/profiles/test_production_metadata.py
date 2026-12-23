@@ -135,7 +135,7 @@ def test_retired_uniq_metadata_is_not_exposed() -> None:
         metadata.producer_contract("uniq")
     with pytest.raises(ProfileError, match="нет метаданных проверки 'uniq_qc'"):
         metadata.check_contract("uniq_qc")
-    assert "uniq" in producer_registry.available()
+    assert "uniq" not in producer_registry.available()
 
 
 def test_clef_metadata_matches_the_frame_checker_source() -> None:

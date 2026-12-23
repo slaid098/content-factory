@@ -24,7 +24,6 @@ from content_factory.schemas.cubes.recipe import RecipeVariant
 from content_factory.schemas.generator.jade import JadeSettings
 from content_factory.schemas.generator.pipeline import Layer, RecipeProfile
 from content_factory.schemas.generator.server import RentOptions as _RentOptions
-from content_factory.schemas.generator.uniq import ContentIdConfig
 from content_factory.schemas.profiles.checks import ProfileCheck
 from content_factory.schemas.profiles.registry import (
     PipelineBlock,
@@ -37,14 +36,11 @@ from content_factory.services.cubes import read_variants
 from content_factory.services.generator.profile_jade import read_jade
 from content_factory.utils.profiles import (
     read_profile_checks,
-    read_profile_content_id,
-    read_profile_engine_profile,
     read_profile_identity,
     read_profile_language,
     read_profile_niche,
     read_profile_positive_int,
     reject_legacy_profile_keys,
-    reject_uniq_generator_keys,
 )
 from content_factory.utils.prompt_library import read_negative_prompt, read_text_cards
 from content_factory.utils.prompts import (
@@ -145,8 +141,6 @@ class _Profile:
     workflow_roles: Mapping[str, str] | None = None
     production: tuple[Layer, ...] = ()
     variants: tuple[RecipeVariant, ...] = ()
-    engine_profile: str | None = None
-    content_id: ContentIdConfig = field(default_factory=ContentIdConfig)
     checks: tuple[ProfileCheck, ...] = ()
     jade: JadeSettings | None = None
     text_model: str | None = None
@@ -261,8 +255,7 @@ def load_profile(name: str, root: Path, *, text_from_db: bool = False) -> _Profi
     """Read and validate a generation or programmatic profile.
 
     A uniqueization profile never passes through this loader: it declares
-    neither a ``production`` block nor generator assets and is loaded by
-    :func:`load_uniq_profile`.
+    neither a ``production`` block nor generator assets.
 
     Args:
         name: Profile name, for example ``dating/profile_2``.
@@ -286,9 +279,7 @@ def load_profile(name: str, root: Path, *, text_from_db: bool = False) -> _Profi
     if variants:
         return _load_recipe_profile(name, directory, root, data, identity, variants)
     if identity.method is ProductionMethod.UNIQUEIZATION:
-        raise ProfileError(
-            f"профиль {name} — uniqueization: его загружает load_uniq_profile, не load_profile"
-        )
+        raise ProfileError(f"профиль {name} — uniqueization: этот загрузчик его не поддерживает")
     return _load_legacy_profile(name, directory, root, data, identity, text_from_db=text_from_db)
 
 
@@ -387,66 +378,6 @@ def _load_recipe_profile(
         variants=variants,
         style=_overlay_style(data),
     )
-
-
-def load_uniq_profile(name: str, root: Path, *, text_from_db: bool = False) -> _Profile:
-    """Read and validate a minimal uniqueization profile.
-
-    Such a profile declares its type, method, language, engine profile and
-    pipeline only. Geometry, a recipe, looks, a workflow, rental and audio are
-    generator-only and rejected here.
-
-    Args:
-        name: Profile name, for example ``uniq/shorts_ru``.
-        root: Directory of all profiles.
-        text_from_db: Skip file prompts, checks and Jade rubric for a DB-driven step.
-
-    Returns:
-        Frozen profile with the engine identity, font and text settings.
-
-    Raises:
-        ProfileError: The identity is not ``shorts + uniqueization``, a
-            generator key is present, ``engine_profile`` is missing, or the
-            text block has no prompt or font.
-    """
-    directory = profile_dir(name, root)
-    data = _read_yaml(directory / "profile.yaml")
-    reject_legacy_profile_keys(data, name)
-    identity = read_profile_identity(data, name)
-    if (
-        identity.profile_type is not ProfileType.SHORTS
-        or identity.method is not ProductionMethod.UNIQUEIZATION
-    ):
-        raise ProfileError(
-            f"профиль {name} не является shorts/uniqueization: "
-            f"{identity.profile_type.value}/{identity.method.value}"
-        )
-    reject_uniq_generator_keys(data, name)
-    production.read_recipe(data, name, directory=None if text_from_db else directory)
-    engine_profile = read_profile_engine_profile(data, name)
-    content_id = read_profile_content_id(data, name)
-    profile_name = _profile_name(directory, root)
-    wants_text = PipelineBlock.TEXT in identity.pipeline
-    font = _resolve_font(directory, _string(data, "font", name), root) if wants_text else None
-    profile = _Profile(
-        name=profile_name,
-        language=read_profile_language(data, name),
-        niche=read_profile_niche(data, name, profile_name.split("/", 1)[0]),
-        dir=directory,
-        profile_type=identity.profile_type,
-        method=identity.method,
-        pipeline=identity.pipeline,
-        font=font,
-        engine_profile=engine_profile,
-        content_id=content_id,
-        checks=() if text_from_db else read_profile_checks(data, name, directory=directory),
-        jade=None if text_from_db else read_jade(data.get("jade"), directory),
-        text_model=_optional_str(data.get("text_model")),
-        style=_overlay_style(data),
-    )
-    if wants_text and not text_from_db:
-        text_prompt(profile)
-    return profile
 
 
 def profile_identity(name: str, root: Path) -> ProfileIdentity:
@@ -964,7 +895,6 @@ __all__ = [
     "build_prompt",
     "choose_run_id",
     "load_profile",
-    "load_uniq_profile",
     "parse_names",
     "profile_dir",
     "profile_identity",

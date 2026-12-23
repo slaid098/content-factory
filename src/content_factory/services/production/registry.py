@@ -3,18 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, MutableMapping
-from typing import TYPE_CHECKING
 
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.generator.pipeline import LayerProducer
-
-if TYPE_CHECKING:
-    from content_factory.services.production.card import CardProducer
-
-VAST_PRODUCER = "vast"
-SCRIPT_PRODUCER = "script"
-CARD_PRODUCER = "card"
-UNIQ_PRODUCER = "uniq"
 
 _ProducerFactory = Callable[[], LayerProducer]
 
@@ -44,49 +35,6 @@ def _resolve[Port](
         allowed = ", ".join(sorted(factories)) or "нет"
         raise ProfileError(f"{unknown_error} {name!r}: допустимы {allowed}") from ex
     return factory()
-
-
-def _vast() -> LayerProducer:
-    """Build the layer adapter of the existing Vast/ComfyUI pipeline."""
-    from content_factory.services.production.vast import VastProducer
-
-    return VastProducer()
-
-
-def _card() -> LayerProducer:
-    """Build the layer producer of the photo background."""
-    from content_factory.services.production.card import CardProducer
-
-    return CardProducer()
-
-
-def _script() -> LayerProducer:
-    """Build the layer producer of short videos on the CPU."""
-    from content_factory.services.generator.service import ScriptProducer
-
-    return ScriptProducer()
-
-
-def _uniq() -> LayerProducer:
-    """Build the independent uniq copy producer."""
-    from content_factory.services.production.uniq import UniqProducer
-
-    return UniqProducer()
-
-
-def card_producer() -> CardProducer:
-    """Build a photo background producer."""
-    from content_factory.services.production.card import CardProducer
-
-    return CardProducer()
-
-
-_BUILTINS: Mapping[str, _ProducerFactory] = {
-    VAST_PRODUCER: _vast,
-    SCRIPT_PRODUCER: _script,
-    CARD_PRODUCER: _card,
-    UNIQ_PRODUCER: _uniq,
-}
 
 
 class _FactoryRegistryMixin[Port]:
@@ -139,12 +87,7 @@ class ProducerRegistry(_FactoryRegistryMixin[LayerProducer]):
         super().register(name, factory)
 
 
-_DEFAULT = ProducerRegistry(_BUILTINS)
-
-
-def default_producers() -> ProducerRegistry:
-    """Return the process registry with the built-in producers."""
-    return _DEFAULT
+_DEFAULT = ProducerRegistry()
 
 
 def register(name: str, factory: _ProducerFactory) -> None:
@@ -163,24 +106,17 @@ def available() -> tuple[str, ...]:
 
 
 def reset() -> None:
-    """Restore the process registry to the built-in producers."""
+    """Restore the process registry to an empty store."""
     from content_factory.services.production import metadata
 
-    for name in set(_DEFAULT._factories) - set(_BUILTINS):  # noqa: SLF001 — process store
+    for name in set(_DEFAULT._factories):  # noqa: SLF001 — process store
         metadata.unregister_producer_metadata(name)
     _DEFAULT.reset()
-    for name, factory in _BUILTINS.items():
-        _DEFAULT._factories[name] = factory  # noqa: SLF001 — restore builtins without hooks
 
 
 __all__ = [
-    "CARD_PRODUCER",
     "ProducerRegistry",
-    "SCRIPT_PRODUCER",
-    "UNIQ_PRODUCER",
     "available",
-    "card_producer",
-    "default_producers",
     "register",
     "reset",
     "resolve",
