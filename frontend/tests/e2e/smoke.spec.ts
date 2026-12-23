@@ -187,8 +187,8 @@ test("renders mockup catalog, controls and read-only settings without errors", a
     "Генерация → Текст → Сборка",
   ]);
   await expect(cards.nth(1).locator(".card-title")).toHaveText("Давай знакомиться");
-  await expect(cards.nth(2).locator(".type-tag")).toHaveText("Шортсы");
-  await expect(cards.nth(3).locator(".type-tag")).toHaveText("Посты");
+  await expect(cards.nth(2).locator(".type-tag")).toHaveText("Посты");
+  await expect(cards.nth(3).locator(".type-tag")).toHaveText("Шортсы");
   await expect(
     page.locator("#profiles-shorts, #profiles-posts, .profile-open, .profile-gear"),
   ).toHaveCount(0);
