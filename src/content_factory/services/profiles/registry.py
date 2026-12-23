@@ -71,6 +71,7 @@ from content_factory.utils.profiles import (
     read_profile_summary,
     read_profile_theme,
     read_profile_title,
+    reject_legacy_profile_keys,
     reject_uniq_generator_keys,
 )
 
@@ -186,6 +187,7 @@ def index_profile(
     category, name = _split_id(profile_id)
     directory = data_dir / PROFILES_DIR / category / name
     data = _read_yaml(directory / _PROFILE_FILENAME)
+    reject_legacy_profile_keys(data, profile_id)
     identity = read_profile_identity(data, profile_id)
     language = read_profile_language(data, profile_id)
     theme = read_profile_theme(data, profile_id)
@@ -374,11 +376,13 @@ def _read_info(data_dir: Path, row: RegistryProfile, language_title: str) -> Pro
     ):
         raise ProfileError(f"профиль не найден: {row.profile_id}")
     data = _read_yaml(directory / _PROFILE_FILENAME)
+    reject_legacy_profile_keys(data, row.profile_id)
     uniq = row.method is ProductionMethod.UNIQUEIZATION
     if uniq:
         reject_uniq_generator_keys(data, row.profile_id)
     variants = read_variants(data, directory)
     recipe_only = bool(variants)
+    legacy_uniq = uniq and not recipe_only
     if recipe_only:
         read_profile_identity(data, row.profile_id)
         outputs = _outputs_of_variants(variants)
@@ -404,7 +408,7 @@ def _read_info(data_dir: Path, row: RegistryProfile, language_title: str) -> Pro
         height=height,
         audio=(
             False
-            if uniq
+            if legacy_uniq
             else bool(
                 data.get(
                     "audio",
@@ -412,8 +416,10 @@ def _read_info(data_dir: Path, row: RegistryProfile, language_title: str) -> Pro
                 )
             )
         ),
-        engine_profile=read_profile_engine_profile(data, row.profile_id) if uniq else None,
-        content_id=(read_profile_content_id(data, row.profile_id) if uniq else ContentIdConfig()),
+        engine_profile=read_profile_engine_profile(data, row.profile_id) if legacy_uniq else None,
+        content_id=(
+            read_profile_content_id(data, row.profile_id) if legacy_uniq else ContentIdConfig()
+        ),
         deliverable=row.deliverable,
         multi_channel=row.multi_channel,
         language_title=language_title,

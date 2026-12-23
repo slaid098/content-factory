@@ -43,6 +43,7 @@ from content_factory.utils.profiles import (
     read_profile_language,
     read_profile_niche,
     read_profile_positive_int,
+    reject_legacy_profile_keys,
     reject_uniq_generator_keys,
 )
 from content_factory.utils.prompt_library import read_negative_prompt, read_text_cards
@@ -279,6 +280,7 @@ def load_profile(name: str, root: Path, *, text_from_db: bool = False) -> _Profi
     """
     directory = profile_dir(name, root)
     data = _read_yaml(directory / "profile.yaml")
+    reject_legacy_profile_keys(data, name)
     identity = read_profile_identity(data, name)
     if identity.method is ProductionMethod.UNIQUEIZATION:
         raise ProfileError(
@@ -409,6 +411,7 @@ def load_uniq_profile(name: str, root: Path, *, text_from_db: bool = False) -> _
     """
     directory = profile_dir(name, root)
     data = _read_yaml(directory / "profile.yaml")
+    reject_legacy_profile_keys(data, name)
     identity = read_profile_identity(data, name)
     if (
         identity.profile_type is not ProfileType.SHORTS

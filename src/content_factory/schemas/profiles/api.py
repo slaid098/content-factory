@@ -10,7 +10,6 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
-    field_validator,
     model_validator,
 )
 
@@ -36,8 +35,6 @@ _NICHE_CODE = Annotated[
 ]
 _ID_PART = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 _PROFILE_ID = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=201)]
-_NON_EMPTY = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-_ENGINE_PROFILE = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class ProfileLastRun(BaseModel):
@@ -61,21 +58,17 @@ class LanguageOption(BaseModel):
     label: str
 
 
-class ProfileCreateContentId(BaseModel):
-    """Content ID thresholds of a uniqueization profile sent by the client."""
+class ProfileCreateRecipe(BaseModel):
+    """Recipe-only production plan of a profile sent by the creation client.
+
+    Variants are validated by the cube recipe loader against the staged
+    profile directory, so a cube name, a step id or a ``$file``/``$step``
+    marker is rejected before the profile becomes visible.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    max_similarity: float | None = Field(default=None, ge=0, le=1)
-    max_copy_similarity: float | None = Field(default=None, ge=0, le=1)
-
-    @field_validator("max_similarity", "max_copy_similarity", mode="before")
-    @classmethod
-    def _reject_bool_threshold(cls, value: object) -> object:
-        """Reject booleans instead of coercing them to ``0`` or ``1``."""
-        if isinstance(value, bool):
-            raise ValueError("порог content_id должен быть числом 0..1")
-        return value
+    variants: dict[str, Any] = Field(min_length=1)
 
 
 class ProfileContentIdSettings(BaseModel):
@@ -550,9 +543,10 @@ class ProfileCreateRequest(BaseModel):
     and is stored in the existing ``niche`` field of ``profile.yaml``; it is
     never derived from the identifier.
 
-    The method parameters stay flat on purpose: a nested ``params`` block is
-    the recipe language of the external uniq engine and is rejected together
-    with ``production``, ``producer`` and every other unknown field.
+    Creation is recipe-only: the request carries ``recipe.variants`` and every
+    production detail of a variant lives inside a cube step. The legacy
+    ``production``, ``generator``, ``engine_profile`` and ``content_id`` keys
+    are unknown fields and rejected together with ``method=uniqueization``.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -565,31 +559,12 @@ class ProfileCreateRequest(BaseModel):
     pipeline: tuple[PipelineBlock, ...]
     language: _LANGUAGE_CODE
     theme: _NICHE_CODE
-    engine_profile: _ENGINE_PROFILE | None = None
-    content_id: ProfileCreateContentId | None = None
+    recipe: ProfileCreateRecipe
     title: str | None = None
     summary: str | None = None
     delivery: ProfileCreateDelivery | None = None
-    count: int | None = Field(default=None, ge=1)
-    width: int | None = Field(default=None, ge=1)
-    height: int | None = Field(default=None, ge=1)
-    frames: int | None = Field(default=None, ge=1)
-    frames_jitter: int | None = Field(default=None, ge=0)
-    fps: int | None = Field(default=None, ge=1)
-    image: _NON_EMPTY | None = None
-    gpu: _NON_EMPTY | None = None
-    max_cost: float | None = Field(default=None, gt=0)
-    audio: bool | None = None
-    multi_channel: bool = False
-    font: _NON_EMPTY | None = None
-    footer_font: _NON_EMPTY | None = None
-    prompt_template: str | None = None
-    text_prompt: str | None = None
-    negative_prompt: str | None = None
-    looks: tuple[dict[str, Any], ...] | None = None
-    look_overrides: dict[str, str] | None = None
-    workflow: dict[str, Any] | None = None
     checks: tuple[dict[str, Any], ...] | None = None
+    multi_channel: bool = False
 
     @model_validator(mode="after")
     def _check_identifier(self) -> ProfileCreateRequest:
@@ -648,8 +623,8 @@ __all__ = [
     "ProfileRecipeCheck",
     "ProfileRecipeStep",
     "ProfileRecipeVariant",
-    "ProfileCreateContentId",
     "ProfileCreateDelivery",
+    "ProfileCreateRecipe",
     "ProfileCreateRequest",
     "ProfileCreateTitle",
     "ProfileDeliverySettings",

@@ -1851,3 +1851,35 @@ def test_put_text_unknown_profile_returns_404_without_writing(data_dir: Path) ->
 
     assert legacy.status_code == 404
     assert canonical.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("production", [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}]),
+        ("generator", {"count": 5}),
+        ("engine_profile", "uniq/segment-speed-v1"),
+        ("content_id", {"max_similarity": 0.5}),
+    ],
+)
+def test_recipe_profile_with_a_legacy_key_is_hidden_from_list_and_detail(
+    data_dir: Path,
+    key: str,
+    value: object,
+) -> None:
+    add_recipe_profile(data_dir, "dating", "profile_1")
+    directory = add_recipe_profile(data_dir, "dating", "profile_2")
+    path = directory / "profile.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data[key] = value
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    client = _client()
+
+    listing = _get(client, _PREFIX)
+    detail = _get(client, f"{_PREFIX}/dating/profile_2")
+    canonical = _get(client, f"{_PREFIX}/profile_2")
+
+    assert listing.status_code == 200
+    assert [item["legacy_id"] for item in listing.json()["profiles"]] == ["dating/profile_1"]
+    assert detail.status_code == 404
+    assert canonical.status_code == 404

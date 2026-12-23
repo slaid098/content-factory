@@ -67,6 +67,9 @@ _UNIQ_FORBIDDEN_KEYS = frozenset(
 )
 """Keys that belong to a generation profile and never to a uniq one."""
 
+_LEGACY_RECIPE_KEYS = frozenset({"content_id", "engine_profile", "generator", "production"})
+"""Legacy-only keys that a recipe profile never declares alongside its variants."""
+
 _HASHTAG_RE = re.compile(r"[\w][\w-]*")
 _TITLE_KEYS = frozenset({"mode", "value", "model", "rules"})
 _MAX_HASHTAGS = 10
@@ -265,6 +268,34 @@ def reject_uniq_generator_keys(data: Mapping[str, Any], label: str) -> None:
         raise ProfileError(
             f"в uniq-профиле {label} запрещены генераторные ключи: {', '.join(found)}"
         )
+
+
+def reject_legacy_profile_keys(data: Mapping[str, Any], label: str) -> None:
+    """Reject legacy-only keys of a recipe profile.
+
+    A profile that declares ``recipe.variants`` is produced by cubes only: the
+    legacy ``production`` recipe, the ``generator`` assets, the external engine
+    identity and the Content ID thresholds belong to the legacy loaders and
+    must never reach the registry or the delivery list. A legacy profile
+    without ``recipe.variants`` keeps its old behaviour.
+
+    Raises:
+        ProfileError: A recipe profile declares a legacy-only key.
+    """
+    if not _has_recipe_variants(data):
+        return
+    found = sorted(_LEGACY_RECIPE_KEYS.intersection(data))
+    if found:
+        raise ProfileError(f"в recipe-профиле {label} запрещены legacy-ключи: {', '.join(found)}")
+
+
+def _has_recipe_variants(data: Mapping[str, Any]) -> bool:
+    """Return whether a profile declares a non-empty ``recipe.variants`` block."""
+    recipe = data.get("recipe")
+    if not isinstance(recipe, Mapping):
+        return False
+    variants = recipe.get("variants")
+    return isinstance(variants, Mapping) and bool(variants)
 
 
 def _read_enum[E: ProfileType | ProductionMethod](
@@ -549,5 +580,6 @@ __all__ = [
     "read_profile_theme",
     "read_profile_title",
     "read_profile_type",
+    "reject_legacy_profile_keys",
     "reject_uniq_generator_keys",
 ]

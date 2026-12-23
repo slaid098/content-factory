@@ -83,7 +83,11 @@ def add_recipe_profile(
     category: str = "dating",
     name: str = "profile_1",
     *,
+    profile_type: str = "shorts",
+    method: str = "generation",
+    pipeline: list[str] | None = None,
     variants: dict[str, Any] | None = None,
+    recipe: dict[str, Any] | None = None,
     checks: list[dict[str, Any]] | None = None,
     values: dict[str, Any] | None = None,
 ) -> Path:
@@ -91,12 +95,14 @@ def add_recipe_profile(
     directory = data_dir / PROFILES_DIR / category / name
     directory.mkdir(parents=True, exist_ok=True)
     data: dict[str, Any] = {
-        "profile_type": "shorts",
-        "method": "generation",
-        "pipeline": ["generation", "assembly"],
+        "profile_type": profile_type,
+        "method": method,
+        "pipeline": pipeline or ["generation", "assembly"],
         "language": "ru",
         "niche": category,
-        "recipe": {
+        "recipe": recipe
+        if recipe is not None
+        else {
             "variants": variants
             if variants is not None
             else {

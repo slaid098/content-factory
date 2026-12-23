@@ -665,14 +665,21 @@ def test_created_profile_is_registered_with_theme_as_niche(tmp_path: Path) -> No
     seed_catalog(tmp_path, themes=("psychology",), languages=("ru",))
     request = ProfileCreateRequest.model_validate(
         {
-            "category": "uniq",
-            "name": "shorts_ru",
+            "category": "psychology",
+            "name": "profile_new",
             "profile_type": "shorts",
-            "method": "uniqueization",
-            "pipeline": ["uniq", "qc", "assembly"],
+            "method": "generation",
+            "pipeline": ["generation", "assembly"],
             "language": "ru",
             "theme": "psychology",
-            "engine_profile": "uniq/segment-speed-v1",
+            "recipe": {
+                "variants": {
+                    "main": {
+                        "type": "video",
+                        "steps": [{"id": "gen", "cube": "prompts"}],
+                    }
+                }
+            },
         }
     )
 
@@ -680,15 +687,15 @@ def test_created_profile_is_registered_with_theme_as_niche(tmp_path: Path) -> No
     listed = list_profiles(tmp_path)
 
     assert created.niche == "psychology"
-    assert [profile.id for profile in listed] == ["uniq/shorts_ru"]
+    assert [profile.id for profile in listed] == ["psychology/profile_new"]
     assert listed[0].niche == "psychology"
-    assert get_profile(tmp_path, "uniq/shorts_ru").engine_profile == "uniq/segment-speed-v1"
+    assert get_profile(tmp_path, "psychology/profile_new").recipe_outputs == (ContentType.VIDEO,)
     connection = connect(tmp_path / DB_DIR / DB_FILENAME)
     try:
         rows = list_registry_profiles(connection)
     finally:
         connection.close()
-    assert rows[0].deliverable is False
+    assert rows[0].deliverable is True
 
 
 def test_multi_channel_defaults_to_false_and_ignores_yaml_key(tmp_path: Path) -> None:
@@ -865,4 +872,107 @@ def test_profile_with_production_and_variants_is_skipped(tmp_path: Path) -> None
 
     assert [profile.id for profile in list_profiles(tmp_path)] == ["dating/profile_1"]
     with pytest.raises(ProfileError, match="профиль не найден"):
+        get_profile(tmp_path, "dating/profile_2")
+
+
+def test_recipe_uniqueization_profile_is_accepted_without_legacy_keys(tmp_path: Path) -> None:
+    _make_recipe_profile(
+        tmp_path,
+        method="uniqueization",
+        pipeline=["uniq", "qc", "assembly"],
+        recipe={
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [{"id": "uniq", "cube": "prompts"}],
+                }
+            }
+        },
+    )
+
+    profile = get_profile(tmp_path, "dating/profile_2")
+
+    assert [item.id for item in list_profiles(tmp_path)] == ["dating/profile_2"]
+    assert profile.method is ProductionMethod.UNIQUEIZATION
+    assert profile.engine_profile is None
+    assert profile.content_id.configured is False
+    assert profile.deliverable is False
+
+
+def _write_recipe_yaml(root: Path, name: str, **extra: Any) -> Path:
+    """Write a recipe profile without indexing it."""
+    directory = root / "profiles" / "dating" / name
+    directory.mkdir(parents=True)
+    data: dict[str, Any] = {
+        "profile_type": "shorts",
+        "method": "generation",
+        "pipeline": ["generation", "assembly"],
+        "language": "ru",
+        "niche": "dating",
+        "recipe": {
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [{"id": "gen", "cube": "prompts"}],
+                }
+            }
+        },
+    }
+    data.update(extra)
+    (directory / "profile.yaml").write_text(
+        yaml.safe_dump(data, allow_unicode=True),
+        encoding="utf-8",
+    )
+    return directory
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("production", [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}]),
+        ("generator", {"count": 5}),
+        ("engine_profile", "uniq/segment-speed-v1"),
+        ("content_id", {"max_similarity": 0.5}),
+    ],
+)
+def test_index_profile_rejects_legacy_keys_of_a_recipe_profile(
+    tmp_path: Path,
+    key: str,
+    value: object,
+) -> None:
+    _write_recipe_yaml(tmp_path, "profile_2", **{key: value})
+
+    with pytest.raises(ProfileError, match="legacy-ключи"):
+        index_profile(tmp_path, "dating/profile_2")
+
+    assert list_profiles(tmp_path) == ()
+    connection = connect(tmp_path / DB_DIR / DB_FILENAME)
+    try:
+        assert list_registry_profiles(connection) == ()
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("production", [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}]),
+        ("generator", {"count": 5}),
+        ("engine_profile", "uniq/segment-speed-v1"),
+        ("content_id", {"max_similarity": 0.5}),
+    ],
+)
+def test_recipe_profile_with_a_legacy_key_is_hidden_from_list_and_get(
+    tmp_path: Path,
+    key: str,
+    value: object,
+) -> None:
+    _make_recipe_profile(tmp_path, "profile_1")
+    directory = _make_recipe_profile(tmp_path, "profile_2")
+    data = yaml.safe_load((directory / "profile.yaml").read_text(encoding="utf-8"))
+    data[key] = value
+    (directory / "profile.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    assert [profile.id for profile in list_profiles(tmp_path)] == ["dating/profile_1"]
+    with pytest.raises(ProfileError):
         get_profile(tmp_path, "dating/profile_2")
