@@ -287,11 +287,7 @@ export function profilePromptsUrl(id: string): string {
 }
 
 /** Pick the ``category/name`` identifier accepted by production routes. */
-export function profileRouteId(profile: {
-  id: string;
-  category: string;
-  name: string;
-}): string {
+export function profileRouteId(profile: { id: string; category: string; name: string }): string {
   if (profile.category !== "" && profile.name !== "") {
     return `${profile.category}/${profile.name}`;
   }
