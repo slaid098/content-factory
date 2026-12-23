@@ -2,22 +2,32 @@
 
 from __future__ import annotations
 
+import ast
+import inspect
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from content_factory.db.server_journal import ServerJournal
 from content_factory.exceptions.cubes import CubePermanentError
+from content_factory.exceptions.generator import RentError
 from content_factory.schemas.cubes.contract import CubeContext, CubeItem, CubeOutcomeStatus
 from content_factory.schemas.generator.server import RentOptions, ServerConnection, ServerInfo
 from content_factory.services.cubes import comfy as comfy_module
 from content_factory.services.cubes import download as download_module
+from content_factory.services.cubes import generator_ports
 from content_factory.services.cubes import server as server_module
 from content_factory.services.cubes._shared import _ServerRef
 from content_factory.services.cubes.comfy import ComfyCube
 from content_factory.services.cubes.download import DownloadCube
 from content_factory.services.cubes.server import ServerCube
+from content_factory.services.generator import comfy_client as comfy_client_module
+from content_factory.services.generator import health as health_module
+from content_factory.services.generator import vast as vast_module
+from content_factory.services.generator import vast_cli as vast_cli_module
+from content_factory.services.generator.vast import VastSession
 
 _REF = _ServerRef(contract_id="c1", ip="1.2.3.4", port=40000)
 _GRAPH = {"1": {"class_type": "Node", "inputs": {}}}
@@ -284,3 +294,61 @@ def test_comfy_validation_and_plan_errors(tmp_path: Path) -> None:
     assert comfy_module._PASSPORT is ComfyCube().passport or True
     assert download_module._PASSPORT is DownloadCube().passport or True
     assert server_module._PASSPORT is ServerCube().passport or True
+
+
+def test_generator_ports_bind_retained_generator_modules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ports reach the retained capsule directly, never the legacy batch service."""
+    source = inspect.getsource(generator_ports)
+    assert "services.generator.service" not in source
+    generator_modules = {
+        node.module
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.ImportFrom) and node.module
+        if node.module.startswith("content_factory.services.generator")
+    }
+    retained = {"comfy_client", "health", "session_factory", "vast", "vast_cli"}
+    assert generator_modules == {f"content_factory.services.generator.{name}" for name in retained}
+    client = generator_ports.default_comfy_client(_CONNECTION)
+    assert isinstance(client, comfy_client_module.ComfyClient)
+    target = generator_ports.output_file("file.png", "sub", "output")
+    assert isinstance(target, comfy_client_module._OutputFile)
+    assert (target.filename, target.subfolder, target.folder_type) == ("file.png", "sub", "output")
+    assert isinstance(generator_ports.default_server_journal(tmp_path), ServerJournal)
+    assert isinstance(generator_ports.default_vast_provider("token"), vast_cli_module.VastProvider)
+    session = generator_ports.default_vast_session(
+        SimpleNamespace(name="profile"),
+        SimpleNamespace(),
+        provider=None,
+        journal=object(),
+        run_id=None,
+        sleep=lambda _seconds: None,
+        clock=lambda: 0.0,
+        healthy=lambda _connection: True,
+    )
+    assert isinstance(session, VastSession)
+
+    calls: list[str] = []
+
+    def fake_destroy(provider: Any, contract_id: str, *, sleep: Any) -> None:
+        calls.append(contract_id)
+
+    monkeypatch.setattr(vast_module, "destroy_verified", fake_destroy)
+    generator_ports.destroy_verified(SimpleNamespace(), "c9", sleep=lambda _seconds: None)
+    assert calls == ["c9"]
+    marker = ServerConnection(contract_id="c1", ip="1.2.3.4", port=40000, gpu="L40S", image="img")
+    monkeypatch.setattr(vast_module, "connection_from_instance", lambda _contract, _data: marker)
+    assert generator_ports.connection_from_instance("c1", {}) is marker
+
+
+def test_vast_rent_error_classification_is_retained(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    check = generator_ports.is_permanent_vast_rent_error
+    assert check(vast_cli_module._VastFatal("refused")) is True
+    assert check(vast_cli_module._VastInsufficientBalance("no money")) is False
+    assert check(RentError("Vast.ai: http 401 unauthorized")) is True
+    assert check(RentError("timed out")) is False
+    monkeypatch.setattr(health_module, "_healthy", lambda _connection: 1)
+    assert generator_ports.vast_healthy(_CONNECTION) is True

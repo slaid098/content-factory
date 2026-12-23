@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import inspect
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.unit.generator.helpers import make_profile
 
 from content_factory.db import generator_runs, generator_servers
 from content_factory.db.connection import connect
@@ -346,6 +346,8 @@ def _insert_run(
             content_type="video",
             now=_iso(_NOW),
         )
+        if status != "running":
+            generator_runs.finish_run(connection, run_id, status, now=_iso(_NOW))
         if file is not None:
             generator_runs.insert_plan(
                 connection,
@@ -385,7 +387,17 @@ def _run_status(tmp_path: Path, run_id: str = _RUN_ID) -> str:
     return row.status
 
 
-def test_bound_server_of_an_unfinished_run_is_not_reaped(tmp_path: Path) -> None:
+def _run_error(tmp_path: Path, run_id: str = _RUN_ID) -> str | None:
+    connection = _db(tmp_path)
+    try:
+        row = generator_runs.get_run(connection, run_id)
+    finally:
+        connection.close()
+    assert row is not None
+    return row.error
+
+
+def test_unfinished_legacy_run_is_drained_and_its_server_reaped(tmp_path: Path) -> None:
     _insert_renting(tmp_path, minutes_old=11, ready=True)
     _insert_run(tmp_path)
     connection = _db(tmp_path)
@@ -398,25 +410,51 @@ def test_bound_server_of_an_unfinished_run_is_not_reaped(tmp_path: Path) -> None
     finally:
         connection.close()
 
+    assert (outcome.destroyed, outcome.lost, outcome.failed) == (1, 0, 0)
+    assert _row(tmp_path).status == generator_servers.DESTROYED
+    assert _run_status(tmp_path) == "failed"
+    assert "legacy" in (_run_error(tmp_path) or "")
+
+
+def test_fresh_server_of_a_drained_run_waits_for_grace(tmp_path: Path) -> None:
+    _insert_renting(tmp_path, minutes_old=5, ready=True)
+    _insert_run(tmp_path)
+    provider = _Provider([_instance(age_minutes=5)])
+    connection = _db(tmp_path)
+    try:
+        outcome = recovery_module.recover(connection, provider, now=_NOW)  # type: ignore[arg-type]
+    finally:
+        connection.close()
+
     assert (outcome.destroyed, outcome.lost, outcome.failed) == (0, 0, 0)
+    assert provider.destroyed == []
     assert _row(tmp_path).status == generator_servers.READY
+    assert _run_status(tmp_path) == "failed"
 
 
-def test_recovery_resumes_the_run_before_reaping_its_server(tmp_path: Path) -> None:
-    make_profile(tmp_path / "profiles", name="dating/profile_1")
+def test_recovery_reaps_the_server_of_a_finished_run_without_resuming_it(
+    tmp_path: Path,
+) -> None:
     _insert_run(tmp_path, status="done", file="dating_profile_1_20260101T000000Z_001.mp4")
     _insert_renting(tmp_path, minutes_old=11, ready=True)
     provider = _Provider([_instance(age_minutes=11)])
 
     outcome = _run(provider)  # type: ignore[arg-type]
 
-    assert outcome == "destroyed=0 lost=0 failed=0"
+    assert outcome == "destroyed=1 lost=0 failed=0"
     assert provider.destroyed == ["c1"]
     assert _row(tmp_path).status == generator_servers.DESTROYED
     assert _run_status(tmp_path) == "done"
 
 
-def test_busy_generator_lock_does_not_resume_the_run(tmp_path: Path) -> None:
+def test_recovery_never_resumes_legacy_runs() -> None:
+    assert not hasattr(flow_module, "resume_unfinished")
+    assert not hasattr(recovery_module, "resume_unfinished")
+    assert "resume_unfinished" not in inspect.getsource(flow_module)
+    assert "resume_unfinished" not in inspect.getsource(recovery_module)
+
+
+def test_busy_generator_lock_does_not_drain_the_run(tmp_path: Path) -> None:
     _insert_run(tmp_path)
     lock = try_acquire(lock_path(tmp_path / "db", GENERATOR_LOCK))
     assert lock is not None

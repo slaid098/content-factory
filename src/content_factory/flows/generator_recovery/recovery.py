@@ -13,7 +13,8 @@ from content_factory.db import production_items as generic_queue
 from content_factory.exceptions.generator import RentError
 from content_factory.schemas.generator.journal import WORKER_RUN_ID
 from content_factory.schemas.generator.recovery import RecoveryOutcome
-from content_factory.services.generator import GENERATOR_LABEL, VastProvider, destroy_verified
+from content_factory.services.generator.vast import GENERATOR_LABEL, destroy_verified
+from content_factory.services.generator.vast_cli import VastProvider
 
 if TYPE_CHECKING:
     from content_factory.db.connection import Connection
@@ -31,7 +32,7 @@ def recover(
     *,
     now: float,
 ) -> RecoveryOutcome:
-    """Destroy own orphaned instances and mark vanished journal rows lost.
+    """Destroy own orphaned instances and drain unfinished legacy runs.
 
     Only instances labelled ``content-factory-generator`` are ever touched.
     An instance without a journal row is destroyed after *GRACE_SECONDS*; a
@@ -40,6 +41,11 @@ def recover(
     A row whose contract id vanished from the account becomes ``lost``, as
     does a ``renting`` row that never received a contract id. A failed
     teardown keeps the row for the next tick.
+
+    Legacy generation is retired: nothing resumes its runs any more, so the
+    unfinished ones are closed and their servers follow the usual orphan
+    grace instead of staying reserved forever. Runs of the recipe/supplier
+    path live in ``production_items`` with a lease and are never closed here.
 
     Args:
         connection: Open connection to the operational database.
@@ -54,7 +60,7 @@ def recover(
         DatabaseError: A journal write fails.
     """
     rows = generator_servers.list_unfinished(connection)
-    reserved = {run.run_id for run in generator_runs.list_unfinished_runs(connection)}
+    _drain_legacy_runs(connection, now)
     active_contracts = generic_queue.active_server_contracts(connection, _moment(now))
     present = _instances(provider.list_instances())
     bound = {row.contract_id: row for row in rows if row.contract_id is not None}
@@ -79,8 +85,6 @@ def recover(
                 failed += 1
             continue
         handled.add(row.id)
-        if row.run_id in reserved:
-            continue
         if row.status == generator_servers.DESTROYING and row.run_id == WORKER_RUN_ID:
             ready = True
         else:
@@ -97,10 +101,42 @@ def recover(
         present,
         handled,
         now,
-        reserved,
         active_contracts,
     )
     return RecoveryOutcome(destroyed=destroyed, lost=lost, failed=failed)
+
+
+def _drain_legacy_runs(connection: Connection, now: float) -> int:
+    """Close unfinished legacy generation runs so their servers are released.
+
+    The legacy batch is gone and no tick resumes its runs, so an open row would
+    reserve its rented server forever. Closing the row keeps the history and
+    hands the server to the usual orphan grace; a failed teardown still keeps
+    the journal row for the next pass.
+
+    Args:
+        connection: Open connection to the operational database.
+        now: Epoch seconds used as the current moment.
+
+    Returns:
+        Number of runs closed by this pass.
+    """
+    drained = 0
+    for run in generator_runs.list_unfinished_runs(connection):
+        generator_runs.finish_run(
+            connection,
+            run.run_id,
+            generator_runs.FAILED,
+            now=_iso(now),
+            error="legacy-генерация снята: незавершённый ран не возобновляется",
+        )
+        connection.commit()
+        drained += 1
+        logger.bind(run_id=run.run_id).warning(
+            f"Восстановление: незавершённый legacy-ран {run.run_id} закрыт, "
+            f"его сервер освобождён без возобновления генерации"
+        )
+    return drained
 
 
 def _instances(instances: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -189,13 +225,12 @@ def _mark_lost(
     present: Mapping[str, Mapping[str, Any]],
     handled: set[str],
     now: float,
-    reserved: set[str],
     active_contracts: set[str],
 ) -> int:
     """Mark rows whose instance vanished, and old contract-less rentals, lost."""
     lost = 0
     for row in rows:
-        if row.id in handled or row.run_id in reserved:
+        if row.id in handled:
             continue
         if row.contract_id is not None and row.contract_id in active_contracts:
             continue
