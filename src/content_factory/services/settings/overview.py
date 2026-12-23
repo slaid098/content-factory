@@ -533,7 +533,6 @@ def _steps_group(production_payload: Mapping[str, Any]) -> SettingGroup:
     generation = _step_row("generation", steps_map, profile_steps)
     text = _step_row("text", steps_map, profile_steps)
     assembly = _step_row("assembly", steps_map, profile_steps)
-    uniq_qc = _step_row("uniq_qc", steps_map, profile_steps)
     raw_guard = generation.get("guard")
     guard: Mapping[str, Any] = raw_guard if isinstance(raw_guard, Mapping) else {}
     max_errors = guard.get("max_errors", generation.get("max_errors", "—"))
@@ -562,12 +561,6 @@ def _steps_group(production_payload: Mapping[str, Any]) -> SettingGroup:
             "text / assembly",
             "Дешёвые шаги работают автоматически",
             text_value,
-            "БД",
-        ),
-        _row(
-            "uniq_qc",
-            "QC копий уникализации; cron */10 приостановлен",
-            uniq_qc.get("mode", "—"),
             "БД",
         ),
         _row(
@@ -617,24 +610,30 @@ def _prefect_group(production_payload: Mapping[str, Any]) -> SettingGroup:
 
     rows = (
         _row(
-            "collect / filter / download / queries / refill",
-            "Тики сбора, фильтра, скачивания и добора",
-            first(("collect", "filter", "download", "queries", "profile_refill")),
+            "collect / filter / download / queries",
+            "Тики сбора, фильтра, скачивания и запросов",
+            first(("collect", "filter", "download", "queries")),
             "prefect",
         ),
         _row(
-            "titles / text / assembly",
-            "Тики названий, текста и сборки",
-            first(("titles", "text_batch", "assembly_batch")),
+            "titles",
+            "Тик названий",
+            first(("titles",)),
             "prefect",
         ),
         _row(
-            "generation / overlay / uniq_qc",
-            "Дорогие шаги; запускаются вручную",
+            "supplier_refill / recipe_refill",
+            "Добор поставщиков и рецептов профилей",
+            first(("supplier_refill", "recipe_refill")),
+            "prefect",
+        ),
+        _row(
+            "llm_tick / local_tick / generate_tick",
+            "Тики кубиков: LLM, локальные и GPU-шаги",
             " / ".join(
                 dict.fromkeys(
                     _tick_label(views.get(name))
-                    for name in ("generate_batch", "overlay_batch", "uniq_qc")
+                    for name in ("llm_tick", "local_tick", "generate_tick")
                     if name in views
                 )
             )

@@ -21,7 +21,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from content_factory.db import retention, uniq_retention
+from content_factory.db import retention
 from content_factory.db.errors import DatabaseError
 from content_factory.exceptions.errors import SupplierError
 from content_factory.schemas.database.port import Connection
@@ -257,7 +257,6 @@ def _cleanup(connection: Connection, now: datetime, db_path: Path) -> int:
     deleted += _delete_batches(connection, _OLD_CYCLES, cycles_before, MAX_BATCHES)[0]
     deleted += _delete_batches(connection, _OLD_FLOW_RUNS, runs_before, MAX_BATCHES)[0]
     deleted += _delete_batches(connection, _UNUSED_QUERIES, unused_before, MAX_BATCHES)[0]
-    deleted += uniq_retention.cleanup_in_transaction(connection, now)
     return deleted
 
 

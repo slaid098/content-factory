@@ -34,11 +34,39 @@ from content_factory.services.production.metadata import (
     _default_settings,
     _producer_dict,
     _source,
-    _stage_schedule,
     check_block_for_stage,
     check_contract,
+    deployment_view,
     load_prefect_deployments,
 )
+
+_RECIPE_TICK_FLOWS: Mapping[PipelineBlock, str] = {
+    PipelineBlock.GENERATION: "generate_tick",
+    PipelineBlock.TEXT: "llm_tick",
+    PipelineBlock.ASSEMBLY: "local_tick",
+    PipelineBlock.UNIQ: "local_tick",
+    PipelineBlock.QC: "local_tick",
+}
+
+
+def _stage_context(block: PipelineBlock, path: Path | None = None) -> dict[str, Any]:
+    """Return the recipe tick deployment that serves one pipeline block."""
+    flow = _RECIPE_TICK_FLOWS[block]
+    view = deployment_view(flow, path)
+    return {
+        "flow": flow,
+        "prefect_deployment": flow,
+        "flows": (flow,),
+        "schedule": view.get("schedule"),
+        "cron": view.get("cron"),
+        "timezone": view.get("timezone"),
+        "schedule_active": view.get("schedule_active"),
+        "active": view.get("active"),
+        "tick": view.get("tick"),
+        "schedule_status": view.get("schedule_status", "unknown"),
+        "entrypoint": view.get("entrypoint"),
+        "deployment": view,
+    }
 
 
 def _generation_stage_prompts(producer: str, loaded: Any) -> list[str]:
@@ -47,8 +75,6 @@ def _generation_stage_prompts(producer: str, loaded: Any) -> list[str]:
         return []
     if producer == "card":
         return []
-    if producer == "uniq":
-        return ["profile.yaml#engine_profile"]
     if producer == "vast":
         return ["prompt_template.txt", "looks.yaml", "negative_prompt.txt"]
     if producer == "script":
@@ -63,8 +89,6 @@ def _check_block(check_id: str, stage: str | None) -> PipelineBlock | None:
         return PipelineBlock.GENERATION
     if check_id == "jade":
         return PipelineBlock.TEXT
-    if check_id == "uniq_qc":
-        return PipelineBlock.QC
     if check_id in {"mp4", "check_video", "image", "check_image", "sidecar"}:
         return PipelineBlock.ASSEMBLY
     from content_factory.services.production.qa import QA_FINAL, QA_SOURCE
@@ -113,8 +137,7 @@ def _with_check_context(entry: Mapping[str, Any], check_id: str) -> dict[str, An
     block = _check_block(check_id, result.get("stage"))
     if block is None:
         return result
-    is_uniq = block in (PipelineBlock.UNIQ, PipelineBlock.QC)
-    schedule = _stage_schedule(block, is_uniq)
+    schedule = _stage_context(block)
     if _has_own_context(result, schedule):
         return result
     settings = default_settings("profile_0", _step_for_block(block), default_config().generator)
@@ -198,15 +221,12 @@ def _enrich_check(
 def _profile_producers(
     block: PipelineBlock,
     loaded: Any,
-    is_uniq: bool,
 ) -> tuple[str | None, tuple[str, ...]]:
     """Return the primary producer and all producers of one profile stage."""
     layers = tuple(getattr(loaded, "production", ()) or ())
     if block is PipelineBlock.GENERATION and layers:
         producers = tuple(dict.fromkeys(layer.producer for layer in layers))
         return producers[0], producers
-    if is_uniq and block in (PipelineBlock.UNIQ, PipelineBlock.QC):
-        return "uniq", ("uniq",)
     return None, ()
 
 
@@ -222,11 +242,10 @@ def _profile_stage(
 ) -> PipelineStageContract:
     """Build one ordered stage contract of a concrete profile."""
     step = _step_for_block(block)
-    is_uniq = info.method is ProductionMethod.UNIQUEIZATION
     layers = tuple(getattr(loaded, "production", ()) or ())
-    producer, producers = _profile_producers(block, loaded, is_uniq)
+    producer, producers = _profile_producers(block, loaded)
     producer_meta = _producer_dict(producer) if producer else None
-    schedule = _stage_schedule(block, is_uniq, path)
+    schedule = _stage_context(block, path)
     default = default_settings(info.id, step, global_config)
     checks = _profile_checks(block, info, loaded, layers, profile_checks)
     prompts = _profile_stage_prompts(block, producer, info, loaded, profile_checks)
@@ -276,7 +295,7 @@ def _stage_labels(block: PipelineBlock) -> tuple[str, str]:
         PipelineBlock.GENERATION: ("Генерация", "Создание исходного контента профиля"),
         PipelineBlock.TEXT: ("Текст", "Написание и проверка текстовой карточки"),
         PipelineBlock.ASSEMBLY: ("Сборка", "Финальная сборка, проверка и публикация"),
-        PipelineBlock.UNIQ: ("Уникализация", "Рендер копий внешним движком uniq"),
+        PipelineBlock.UNIQ: ("Уникализация", "Создание копий из исходников профиля"),
         PipelineBlock.QC: ("QC уникализации", "Независимая проверка копий перед очередями"),
     }
     return labels[block]
@@ -295,9 +314,9 @@ def _profile_stage_engine(block: PipelineBlock, producer: str | None, loaded: An
             return "PIL/JPEG"
         return "ffmpeg"
     if block is PipelineBlock.UNIQ:
-        return "video-uniq-engine"
+        return "local"
     if block is PipelineBlock.QC:
-        return "ffprobe"
+        return "content-id"
     return None
 
 
@@ -319,11 +338,6 @@ def _profile_stage_prompts(
             prompts.append("profile:jade.rubric")
         else:
             prompts.append("jade.rubric")
-    elif block is PipelineBlock.UNIQ:
-        engine_profile = getattr(loaded, "engine_profile", None) or getattr(
-            info, "engine_profile", None
-        )
-        prompts = [f"profile.yaml#engine_profile={engine_profile}"] if engine_profile else []
     else:
         prompts = []
     for check in checks:
@@ -371,10 +385,6 @@ def _profile_stage_rules(
             "check_video перед публикацией",
             "название по политике delivery.title",
         ]
-    if block is PipelineBlock.UNIQ:
-        return list(_producer_dict("uniq").get("rules") or [])
-    if block is PipelineBlock.QC:
-        return list(check_contract("uniq_qc").rules)
     return []
 
 
@@ -596,8 +606,6 @@ def _profile_checks(
             checks.append(
                 check_contract("titles", with_context=False).model_dump(exclude_unset=True)
             )
-    elif block is PipelineBlock.QC:
-        checks.append(check_contract("uniq_qc", with_context=False).model_dump(exclude_unset=True))
     for check in profile_checks:
         if check_block_for_stage(check.stage) is block:
             checks.append(_profile_check_descriptor(check, loaded))
@@ -635,8 +643,6 @@ def profile_pipeline(
 
 def _static_stage_producer(block: PipelineBlock) -> tuple[str | None, tuple[str, ...]]:
     """Return the generic producer list of one static stage."""
-    if block in (PipelineBlock.UNIQ, PipelineBlock.QC):
-        return "uniq", ("uniq",)
     if block is PipelineBlock.GENERATION:
         return "vast", ("vast", "script", "card")
     return None, ()
@@ -648,8 +654,6 @@ def _static_stage_checks(block: PipelineBlock) -> list[dict[str, Any]]:
         return [check_contract("clef", with_context=False).model_dump(exclude_unset=True)]
     if block is PipelineBlock.TEXT:
         return [check_contract("jade", with_context=False).model_dump(exclude_unset=True)]
-    if block is PipelineBlock.QC:
-        return [check_contract("uniq_qc", with_context=False).model_dump(exclude_unset=True)]
     if block is PipelineBlock.ASSEMBLY:
         return [
             check_contract("check_video", with_context=False).model_dump(exclude_unset=True),
@@ -668,11 +672,10 @@ def _static_stage_contract(
     """Build the generic contract of one production stage."""
     step = _step_for_block(block)
     settings = default_settings("profile_0", step, effective_config)
-    is_uniq = block in (PipelineBlock.UNIQ, PipelineBlock.QC)
     producer, producers = _static_stage_producer(block)
     name, description = _stage_labels(block)
     prompts = _static_stage_prompts(block, producer)
-    schedule = _stage_schedule(block, is_uniq, path)
+    schedule = _stage_context(block, path)
     checks = _static_stage_checks(block)
     enriched_checks = [
         _enrich_check(
@@ -739,8 +742,6 @@ def _static_stage_prompts(block: PipelineBlock, producer: str | None) -> list[st
         return _generation_stage_prompts(producer or "", None)
     if block is PipelineBlock.TEXT:
         return ["text_prompt.txt", "jade.rubric"]
-    if block is PipelineBlock.UNIQ:
-        return ["profile.yaml#engine_profile"]
     if block is PipelineBlock.ASSEMBLY:
         return ["text_prompt.txt"]
     return []

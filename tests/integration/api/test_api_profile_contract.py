@@ -157,7 +157,6 @@ def test_detail_exposes_ordered_pipeline_stages_and_checks_for_shorts(
         assert stage["name"]
         assert stage["description"]
         assert stage["flow"]
-        assert stage["producer_flow"]
         assert stage["mode"] in {"manual", "auto"}
         assert stage["schedule"]
         assert stage["tick"]
@@ -168,8 +167,8 @@ def test_detail_exposes_ordered_pipeline_stages_and_checks_for_shorts(
 
     generation = _stage(body["stages"], "generation")
     assert generation["producer"] == "vast"
-    assert generation["flow"] == "profile_refill"
-    assert generation["schedule"] == "*/15 * * * *"
+    assert generation["flow"] == "generate_tick"
+    assert generation["schedule"] == "*/10 * * * *"
     assert generation["mode"] == "manual"
     assert generation["prompts"] == [
         "prompt_template.txt",
@@ -190,13 +189,13 @@ def test_detail_exposes_ordered_pipeline_stages_and_checks_for_shorts(
     assert clef["mode"] == generation["mode"]
 
     text = _stage(body["stages"], "text")
-    assert text["flow"] == "text_batch"
+    assert text["flow"] == "llm_tick"
     assert text["schedule"] == "*/10 * * * *"
     assert text["mode"] == "auto"
     assert text["checks"] == []
 
     assembly = _stage(body["stages"], "assembly")
-    assert assembly["flow"] == "assembly_batch"
+    assert assembly["flow"] == "local_tick"
     assert assembly["schedule"] == "*/10 * * * *"
     checks = {check["id"]: check for check in assembly["checks"]}
     assert checks["check_video"]["min_kib"] == 10
@@ -234,7 +233,7 @@ def test_titles_metadata_uses_own_flow_and_schedule_when_assembly_is_manual(
     body = response.json()
     assembly = _stage(body["stages"], "assembly")
     assert assembly["mode"] == "manual"
-    assert assembly["flow"] == "assembly_batch"
+    assert assembly["flow"] == "local_tick"
     checks = {check["id"]: check for check in assembly["checks"]}
     titles = checks["titles"]
     assert titles["flow"] == "titles"
@@ -243,7 +242,7 @@ def test_titles_metadata_uses_own_flow_and_schedule_when_assembly_is_manual(
     assert titles["tick"] == "*/10 * * * *"
     assert titles["mode"] == "auto"
     assert titles["schedule_status"] == "known"
-    assert checks["check_video"]["flow"] == "assembly_batch"
+    assert checks["check_video"]["flow"] == "local_tick"
     assert checks["check_video"]["mode"] == "manual"
 
 
@@ -255,8 +254,8 @@ def test_titles_check_keeps_unknown_schedule_when_its_deployment_is_missing(
     prefect_config = data_dir / "prefect.yaml"
     prefect_config.write_text(
         "deployments:\n"
-        "  - name: assembly_batch\n"
-        "    entrypoint: src/content_factory/flows/assembly_batch/flow.py:assembly_batch\n"
+        "  - name: local_tick\n"
+        "    entrypoint: src/content_factory/flows/local_tick/flow.py:local_tick\n"
         "    schedules:\n"
         "      - slug: hourly\n"
         '        cron: "0 * * * *"\n'
@@ -271,7 +270,7 @@ def test_titles_check_keeps_unknown_schedule_when_its_deployment_is_missing(
     assert response.status_code == 200
     body = response.json()
     assembly = _stage(body["stages"], "assembly")
-    assert assembly["flow"] == "assembly_batch"
+    assert assembly["flow"] == "local_tick"
     assert assembly["schedule"] == "0 * * * *"
     assert assembly["active"] is False
     assert assembly["schedule_status"] == "known"
@@ -565,20 +564,21 @@ def test_readonly_settings_api_returns_safe_values_and_hides_secrets(
     assert body["steps"]["text"]["limit"] == 5
     assert body["steps"]["assembly"]["mode"] == "auto"
     assert body["steps"]["assembly"]["limit"] == 5
-    assert body["steps"]["uniq_qc"]["mode"] == "manual"
     assert body["steps"]["generation"]["guard"] == {
         "max_errors": 3,
         "max_idle_ticks": 6,
     }
-    assert body["schedules"]["profile_refill"]["schedule"] == "*/15 * * * *"
     assert body["schedules"]["titles"]["schedule"] == "*/10 * * * *"
-    assert body["schedules"]["generate_batch"]["schedule"] == "manual"
+    assert body["schedules"]["supplier_refill"]["schedule"] == "*/15 * * * *"
+    assert body["schedules"]["generate_tick"]["schedule"] == "*/10 * * * *"
     checks = body["checks"]
-    for check_id in ("clef", "jade", "check_video", "check_image", "uniq_qc", "titles"):
+    for check_id in ("clef", "jade", "check_video", "check_image", "titles"):
         assert check_id in checks
+    assert "uniq_qc" not in checks
     producers = body["producers"]
-    for producer_id in ("vast", "script", "card", "uniq"):
+    for producer_id in ("vast", "script", "card"):
         assert producer_id in producers
+    assert "uniq" not in producers
     assert "clef" in {check["id"] for stage in body["stages"] for check in stage["checks"]}
 
     text = response.text
@@ -786,7 +786,7 @@ def test_current_frontend_profile_urls_work_without_redirects(data_dir: Path) ->
     )
 
 
-def test_uniqueization_detail_assigns_uniq_only_to_uniq_and_qc_stages(
+def test_uniqueization_detail_has_no_legacy_uniq_producers_or_checks(
     data_dir: Path,
 ) -> None:
     _recipe_uniq_profile(data_dir, pipeline=("uniq", "qc", "text", "assembly"))
@@ -801,11 +801,11 @@ def test_uniqueization_detail_assigns_uniq_only_to_uniq_and_qc_stages(
     assert [stage["id"] for stage in body["stages"]] == body["pipeline"]
     for stage_id in ("uniq", "qc"):
         stage = stages[stage_id]
-        assert stage["producer"] == "uniq"
-        assert stage["producers"] == ["uniq"]
-        assert stage["producer_metadata"]["id"] == "uniq"
-    assert [check["id"] for check in stages["uniq"]["checks"]] == []
-    assert [check["id"] for check in stages["qc"]["checks"]] == ["uniq_qc"]
+        assert stage["producer"] is None
+        assert stage["producers"] == []
+        assert stage["producer_metadata"] is None
+        assert stage["flow"] == "local_tick"
+        assert stage["checks"] == []
     for stage_id in ("text", "assembly"):
         stage = stages[stage_id]
         assert stage["producer"] is None
@@ -940,18 +940,17 @@ def test_uniqueization_detail_and_prompts_expose_profile_checks_without_secrets(
     body = detail.json()
     qc = _stage(body["stages"], "qc")
     assert [check["id"] for check in qc["checks"]] == [
-        "uniq_qc",
         "clef_profile",
         "judge_profile",
     ]
-    clef = qc["checks"][1]
+    clef = qc["checks"][0]
     assert clef["questions"] == {}
     assert clef["prompt"] == "Проверь артефакты кадра."
     assert clef["thresholds"]["glitch"] == 0.4
     assert clef["model"] == "clef-x" and clef["frames"] == 4
     assert "profile.yaml#checks.clef_profile.prompt" in clef["prompt_links"]
     assert clef["vision"] is True
-    judge = qc["checks"][2]
+    judge = qc["checks"][1]
     assert judge["prompt"] == "ПОЛНЫЙ ТЕКСТ РУБРИКИ"
     assert judge["rubric"] is None
     assert judge["criteria"] == ["clarity", "branding"]
@@ -1117,7 +1116,7 @@ def test_profile_without_db_checks_returns_recipe_checks(
 
     assert detail.status_code == 200 and prompts.status_code == 200
     qc = _stage(detail.json()["stages"], "qc")
-    assert [check["id"] for check in qc["checks"]] == ["uniq_qc"]
+    assert qc["checks"] == []
     prompt_body = prompts.json()
     assert prompt_body["checks"] == []
     assert prompt_body["roles"]["qa"]["count"] == 0
