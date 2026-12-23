@@ -1,4 +1,4 @@
-"""Generator profile registry, API views, descriptions and refill decisions."""
+"""Generator profile registry, API views and descriptions."""
 
 # isort: skip_file
 from content_factory.services.profiles.backfill import backfill_registry
