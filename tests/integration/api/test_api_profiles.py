@@ -1883,3 +1883,38 @@ def test_recipe_profile_with_a_legacy_key_is_hidden_from_list_and_detail(
     assert [item["legacy_id"] for item in listing.json()["profiles"]] == ["dating/profile_1"]
     assert detail.status_code == 404
     assert canonical.status_code == 404
+
+
+def test_get_recipe_only_uniqueization_profile_returns_its_recipe(data_dir: Path) -> None:
+    """A recipe-only uniqueization profile is listed and opens by detail."""
+    add_recipe_profile(
+        data_dir,
+        "uniq",
+        "shorts_ru",
+        method="uniqueization",
+        pipeline=["uniq", "qc", "assembly"],
+        recipe={
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [{"id": "uniq_step", "cube": "uniq"}],
+                }
+            }
+        },
+    )
+    client = _client()
+
+    listing = _get(client, _PREFIX)
+    detail = _get(client, f"{_PREFIX}/uniq/shorts_ru")
+
+    assert listing.status_code == 200
+    assert [item["id"] for item in listing.json()["profiles"]] == ["profile_1"]
+    assert detail.status_code == 200
+    body = detail.json()
+    assert body["id"] == "profile_1"
+    assert body["method"] == "uniqueization"
+    assert body["production"] == []
+    assert [variant["id"] for variant in body["recipe"]["variants"]] == ["main"]
+    assert body["recipe"]["variants"][0]["steps"] == [
+        {"id": "uniq_step", "cube": "uniq", "work_type": "local"}
+    ]

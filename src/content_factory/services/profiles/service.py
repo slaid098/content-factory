@@ -73,6 +73,7 @@ from content_factory.services.profiles.views import (
     select_profiles,
 )
 from content_factory.services.stock import sync_stock
+from content_factory.utils.profiles import profile_declares_recipe
 
 if TYPE_CHECKING:
     from content_factory.db.connection import Connection
@@ -359,11 +360,17 @@ def _profile_step_map(
 
 
 def _load_profile(info: ProfileInfo, data_dir: Path) -> object:
-    """Load a profile with the loader of its method."""
+    """Load a profile with the loader of its kind.
+
+    Recipe profiles load through the recipe branch of ``load_profile`` before
+    any method-based dispatch: a recipe-only uniqueization profile has no
+    legacy ``engine_profile`` and would fail in ``load_uniq_profile``. Legacy
+    uniqueization profiles keep their own loader.
+    """
     root = data_dir / PROFILES_DIR
-    if info.method is ProductionMethod.UNIQUEIZATION:
-        return load_uniq_profile(info.id, root)
-    return load_profile(info.id, root)
+    if profile_declares_recipe(info.dir) or info.method is not ProductionMethod.UNIQUEIZATION:
+        return load_profile(info.id, root)
+    return load_uniq_profile(info.id, root)
 
 
 def _counters(

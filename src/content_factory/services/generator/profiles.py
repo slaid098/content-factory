@@ -282,13 +282,13 @@ def load_profile(name: str, root: Path, *, text_from_db: bool = False) -> _Profi
     data = _read_yaml(directory / "profile.yaml")
     reject_legacy_profile_keys(data, name)
     identity = read_profile_identity(data, name)
+    variants = read_variants(data, directory)
+    if variants:
+        return _load_recipe_profile(name, directory, root, data, identity, variants)
     if identity.method is ProductionMethod.UNIQUEIZATION:
         raise ProfileError(
             f"профиль {name} — uniqueization: его загружает load_uniq_profile, не load_profile"
         )
-    variants = read_variants(data, directory)
-    if variants:
-        return _load_recipe_profile(name, directory, root, data, identity, variants)
     return _load_legacy_profile(name, directory, root, data, identity, text_from_db=text_from_db)
 
 
