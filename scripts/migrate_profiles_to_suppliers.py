@@ -1952,14 +1952,14 @@ def _video_steps(
                 }
             )
             overlay_inputs[block] = {"$step": step_id, "output": "prompt"}
-    overlay_style = dict(style)
-    if text_asset is not None:
-        overlay_style["font"] = text_asset.font
     overlay_config: dict[str, Any] = {
         "output": f"{_media_stem(profile_id, variant)}.mp4",
-        "style": overlay_style,
         "audio": {"mode": "silent"},
     }
+    if text_asset is not None:
+        overlay_style = dict(style)
+        overlay_style["font"] = text_asset.font
+        overlay_config["style"] = overlay_style
     if format_spec is not None:
         overlay_config["format"] = dict(format_spec)
     if audio is not None:
@@ -2299,8 +2299,9 @@ def _rent_value(key: str, value: Any, profile_id: str) -> int | float:
     """Validate one rental filter against the ``server`` cube contract."""
     label = f"rent.{key} профиля {profile_id}"
     if key in _RENT_INT_KEYS:
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise _ProfileError(f"{label} должен быть целым >= 0")
+        minimum = 1 if key == "disk_space" else 0
+        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            raise _ProfileError(f"{label} должен быть целым >= {minimum}")
         return value
     try:
         number = float(value) if not isinstance(value, bool) else value

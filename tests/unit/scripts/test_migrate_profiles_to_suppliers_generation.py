@@ -1159,3 +1159,39 @@ def test_checks_fail(cli: ModuleType, tmp_path: Path) -> None:
     report = _run(cli, tmp_path, apply=True)
     assert report.exit_code == 1
     assert "checks" in report.results[0].errors[0]
+
+
+def test_video_without_text_pipeline_draws_no_card(cli: ModuleType, tmp_path: Path) -> None:
+    """A generation video without text keeps music but draws no text card."""
+    directory = _write_profile(
+        tmp_path,
+        data=_legacy(pipeline=["generation", "assembly"]),
+        looks=_looks("default"),
+    )
+    assert _run(cli, tmp_path, apply=True).errors == ()
+    steps = _variants(_profile_path(tmp_path))["main"]["steps"]
+    assert [step["cube"] for step in steps] == ["claim", "overlay", "sidecar", "publish"]
+    overlay = _step(steps, "overlay")
+    assert "style" not in overlay["config"]
+    assert overlay["config"]["audio"] == {"mode": "music"}
+    assert overlay["config"]["audio_input"] == "music"
+    assert overlay["inputs"] == {
+        "media": {"$step": "claim", "output": "media"},
+        "music": "audio/track.mp3",
+    }
+    plan_variants(read_variants(_yaml(_profile_path(tmp_path)), directory))
+
+
+def test_zero_disk_space_fails(cli: ModuleType, tmp_path: Path) -> None:
+    """The server cube requires disk_space >= 1, so migration rejects zero."""
+    _write_profile(
+        tmp_path,
+        data=_legacy(disk_space=0),
+        looks=_looks("default"),
+        prompts=_prompts(),
+    )
+    report = _run(cli, tmp_path, apply=True)
+    assert report.exit_code == 1
+    assert "disk_space" in report.results[0].errors[0]
+    assert ">= 1" in report.results[0].errors[0]
+    assert not _supplier_directory(tmp_path).exists()
