@@ -122,10 +122,15 @@ def test_defaults_are_safe_and_do_not_create_files(
     assert "uniq_qc" not in steps_guard
     prefect_rows = {row.key: row for row in groups["prefect"].rows}
     assert set(prefect_rows) == {
-        "collect / filter / download / queries / titles",
+        "collect / filter / download / queries",
+        "titles",
         "supplier_refill / recipe_refill",
         "llm_tick / local_tick / generate_tick",
     }
+    assert prefect_rows["collect / filter / download / queries"].value == "*/15 мин"
+    assert prefect_rows["titles"].value == "*/10 мин"
+    assert prefect_rows["supplier_refill / recipe_refill"].value == "*/15 мин"
+    assert prefect_rows["llm_tick / local_tick / generate_tick"].value == "*/10 мин"
     assert result.profile_steps == []
     assert list(tmp_path.iterdir()) == []
 

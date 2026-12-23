@@ -610,9 +610,15 @@ def _prefect_group(production_payload: Mapping[str, Any]) -> SettingGroup:
 
     rows = (
         _row(
-            "collect / filter / download / queries / titles",
-            "Тики сбора, фильтра, скачивания и названий",
-            first(("collect", "filter", "download", "queries", "titles")),
+            "collect / filter / download / queries",
+            "Тики сбора, фильтра, скачивания и запросов",
+            first(("collect", "filter", "download", "queries")),
+            "prefect",
+        ),
+        _row(
+            "titles",
+            "Тик названий",
+            first(("titles",)),
             "prefect",
         ),
         _row(
