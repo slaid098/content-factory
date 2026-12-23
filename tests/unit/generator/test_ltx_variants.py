@@ -40,7 +40,6 @@ from content_factory.services.cubes.recipe import plan_variants, read_variants
 from content_factory.services.cubes.runner import EnqueueItem, enqueue_items
 from content_factory.services.cubes.state import ItemStatePort
 from content_factory.services.generator.profiles import load_profile
-from content_factory.services.generator.workflow_roles import validate_roles
 from content_factory.services.profiles import get_profile
 from content_factory.services.profiles.registry import index_profile
 from content_factory.services.steps.catalog import profile_variants
@@ -55,8 +54,23 @@ SUPPLIER_CUBES = ["server", "patch", "comfy", "download", "stash"]
 SILENT_CUBES = ["claim", "check", "overlay", "llm", "sidecar", "publish"]
 VOICE_CUBES = ["claim", "overlay", "check", "llm", "sidecar", "publish"]
 GENERATION_CUBES = frozenset({"server", "patch", "comfy", "download", "stash"})
+_REQUIRED_ROLES = ("video_latent", "prompt", "conditioning", "sampler", "output")
+_OPTIONAL_ROLES = ("audio_latent", "negative")
 _CONFIG = GeneratorConfig(target=20, refill_at=2)
 _NOW = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+
+
+def _validate_roles(raw: object) -> dict[str, str]:
+    """Validate the node roles of an LTX template inside this test."""
+    assert isinstance(raw, dict), "карта ролей workflow должна быть объектом"
+    roles: dict[str, str] = {}
+    for role, node in raw.items():
+        if role not in (*_REQUIRED_ROLES, *_OPTIONAL_ROLES):
+            continue
+        assert isinstance(node, str) and node, f"роль {role!r} должна быть ID узла"
+        roles[role] = node
+    assert set(_REQUIRED_ROLES) <= set(roles), "в карте ролей нет обязательной роли"
+    return roles
 
 
 def _data() -> dict[str, Any]:
@@ -126,7 +140,7 @@ def test_ltx_variants_resolve_templates_by_file_marker(tmp_path: Path) -> None:
         assert [step.cube for step in variant.steps] == SUPPLIER_CUBES
         template = steps["patch"].inputs["document"]
         assert isinstance(template, dict)
-        assert validate_roles(template["roles"])["sampler"]
+        assert _validate_roles(template["roles"])["sampler"]
         assert steps["comfy"].config["stages"][0]["graph_input"] == "graph"
         assert steps["stash"].config == {"supplier_id": SUPPLIER_ID, "type": "video"}
 
@@ -138,7 +152,7 @@ def test_ltx_variants_patch_parameters_by_roles_and_unpack_graph(tmp_path: Path)
     for variant_id in ("silent", "voice"):
         steps = {step.id: step for step in supplier.variants[variant_id].steps}
         template = steps["patch"].inputs["document"]
-        roles = validate_roles(template["roles"])
+        roles = _validate_roles(template["roles"])
         config = steps["patch"].config
         rules = patch._parse_rules(config)
         item = CubeItem(key="k", inputs={"document": template})
@@ -225,7 +239,7 @@ def test_ltx_fixture_templates_have_roles_and_no_secrets(name: str) -> None:
     raw = (SUPPLIER_DIR / name).read_text(encoding="utf-8")
     assert SECRET_RE.search(raw) is None
     template = json.loads(raw)
-    roles = validate_roles(template["roles"])
+    roles = _validate_roles(template["roles"])
     assert roles["video_latent"] in template["graph"]
     assert roles["audio_latent"] in template["graph"]
 
