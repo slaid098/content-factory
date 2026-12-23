@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sqlite3
 import sys
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -12,6 +15,7 @@ from typing import Any
 import pytest
 import yaml
 
+from content_factory.config.settings import GeneratorSettings
 from content_factory.constants import (
     CONFIG_DIR,
     DB_DIR,
@@ -19,13 +23,28 @@ from content_factory.constants import (
     PROFILES_DIR,
     SUPPLIERS_DIR,
 )
+from content_factory.db.connection import connect
+from content_factory.schemas.cubes.contract import (
+    CubeContext,
+    CubeItem,
+    CubeOutcome,
+    CubeOutcomeStatus,
+    CubePassport,
+    CubeResult,
+    WorkType,
+)
 from content_factory.services.cubes import plan_variants, read_variants
+from content_factory.services.cubes.llm import LlmCube
+from content_factory.services.cubes.prompts import PromptsCube
+from content_factory.services.cubes.runner import EnqueueItem, enqueue_items, run_step_pass
+from content_factory.services.cubes.sidecar import SidecarCube
 from content_factory.services.suppliers.registry import get_supplier
 
 _SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "migrate_profiles_to_suppliers.py"
 _PROFILE = "dating/profile_1"
 _SUPPLIER = "sup-dating-profile-1"
 _POSTS = "posts"
+_NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 
 
 def _load_cli() -> ModuleType:
@@ -92,7 +111,8 @@ def _write_profile(
     data: dict[str, Any] | None = None,
     text: str | None = "Сгенерируй подпись карточки.",
     font: str | None = "local",
-    looks: dict[str, Any] | None = None,
+    looks: Any = None,
+    prompts: Mapping[str, Any] | None = None,
 ) -> Path:
     """Create a legacy profile directory with its assets."""
     category, name = profile_id.split("/", 1)
@@ -113,6 +133,10 @@ def _write_profile(
     if looks is not None:
         (directory / "looks.yaml").write_text(
             yaml.safe_dump(looks, allow_unicode=True), encoding="utf-8"
+        )
+    if prompts is not None:
+        (directory / "prompts.yaml").write_text(
+            yaml.safe_dump(prompts, allow_unicode=True), encoding="utf-8"
         )
     return directory
 
@@ -199,6 +223,130 @@ def _recipe(profile_path: Path) -> dict[str, Any]:
     return variants
 
 
+def _text_prompts(body: str) -> dict[str, Any]:
+    """Return a ``prompts.yaml`` payload with one text card."""
+    return {"text": {"cards": [{"id": "main", "body": body}]}}
+
+
+def _step(variant: Any, step_id: str) -> Any:
+    """Return one recipe step by id."""
+    return next(step for step in variant.steps if step.id == step_id)
+
+
+def _run_step(
+    connection: Any,
+    variant: Any,
+    step_id: str,
+    cube: Any,
+    context: CubeContext,
+) -> Any:
+    """Run one bounded pass of one recipe step."""
+    step = _step(variant, step_id)
+    return run_step_pass(
+        connection,
+        _PROFILE,
+        variant,
+        step,
+        cube,
+        step.config,
+        context,
+        5,
+        _NOW,
+    )
+
+
+class _ClaimCube:
+    """Fake claim cube returning one prepared source file."""
+
+    def __init__(self, source: Path) -> None:
+        self._source = source
+        self.calls: list[tuple[CubeItem, ...]] = []
+
+    @property
+    def passport(self) -> CubePassport:
+        """Return the fake claim passport."""
+        return CubePassport(name="claim", work_type=WorkType.LOCAL, description="fake")
+
+    def run(
+        self,
+        items: Sequence[CubeItem],
+        config: Mapping[str, Any],
+        *,
+        context: CubeContext,
+    ) -> CubeResult:
+        """Return the source as the claimed media of every item."""
+        self.calls.append(tuple(items))
+        return CubeResult(
+            outcomes=tuple(
+                CubeOutcome(
+                    key=item.key,
+                    status=CubeOutcomeStatus.OK,
+                    outputs={"media": str(self._source)},
+                )
+                for item in items
+            )
+        )
+
+
+class _OverlayCube:
+    """Fake overlay cube recording block inputs and writing a media file."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[tuple[CubeItem, ...], Mapping[str, Any]]] = []
+
+    @property
+    def passport(self) -> CubePassport:
+        """Return the fake overlay passport."""
+        return CubePassport(name="overlay", work_type=WorkType.LOCAL, description="fake")
+
+    def run(
+        self,
+        items: Sequence[CubeItem],
+        config: Mapping[str, Any],
+        *,
+        context: CubeContext,
+    ) -> CubeResult:
+        """Record the inputs and write a placeholder image."""
+        batch = tuple(items)
+        self.calls.append((batch, config))
+        target = context.work_dir / str(config["output"])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"overlay-bytes")
+        return CubeResult(
+            outcomes=tuple(
+                CubeOutcome(
+                    key=item.key,
+                    status=CubeOutcomeStatus.OK,
+                    outputs={"media": str(target)},
+                )
+                for item in items
+            )
+        )
+
+
+class _LlmTransport:
+    """Fake LLM transport returning one prepared answer."""
+
+    def __init__(self, answer: str) -> None:
+        self._answer = answer
+        self.payloads: list[Mapping[str, Any]] = []
+
+    def complete(self, payload: Mapping[str, Any]) -> str:
+        """Record the request and return the answer."""
+        self.payloads.append(payload)
+        return self._answer
+
+
+def _llm_settings() -> GeneratorSettings:
+    """Return settings accepted by ``LlmCube`` without a real network call."""
+    return GeneratorSettings(
+        OPENAI_BASE_URL="http://llm.test/v1",
+        OPENAI_API_KEY="fake-openai-key",
+        model="writer-model",
+        judge_model="judge-model",
+    )
+
+
 def test_dry_run_plans_and_writes_nothing(cli: ModuleType, tmp_path: Path) -> None:
     """A dry-run reports the plan and changes neither files nor the database."""
     _write_profile(tmp_path)
@@ -210,7 +358,7 @@ def test_dry_run_plans_and_writes_nothing(cli: ModuleType, tmp_path: Path) -> No
     result = report.results[0]
     assert result.status == "planned"
     assert result.supplier_id == _SUPPLIER
-    assert {action.kind for action in result.actions} == {"supplier", "profile"}
+    assert {action.kind for action in result.actions} == {"supplier", "asset", "profile"}
     assert _snapshot(tmp_path) == before
     assert not (tmp_path / SUPPLIERS_DIR).exists()
 
@@ -237,15 +385,40 @@ def test_apply_writes_supplier_and_recipe_profile(cli: ModuleType, tmp_path: Pat
     plan_variants(variants)
     assert list(_recipe(_profile_path(tmp_path))) == ["main"]
     steps = _recipe(_profile_path(tmp_path))["main"]["steps"]
-    assert [step["cube"] for step in steps] == ["claim", "llm", "overlay", "sidecar", "publish"]
+    assert [step["cube"] for step in steps] == [
+        "claim",
+        "llm",
+        "prompts",
+        "prompts",
+        "overlay",
+        "sidecar",
+        "publish",
+    ]
     assert steps[0]["config"] == {"supplier": _SUPPLIER, "variant": "main"}
-    assert steps[1]["config"]["model"] == "profile-titles-model"
-    assert steps[1]["config"]["prompt"] == "Сгенерируй подпись карточки."
-    overlay = steps[2]
+    llm = steps[1]["config"]
+    assert llm["model"] == "profile-titles-model"
+    assert llm["system"] == "Сгенерируй подпись карточки."
+    assert "JSON" in llm["prompt"]
+    assert set(llm["schema"]) == {"block1", "block2", "text"}
+    assert "image_input" not in llm
+    assert steps[2]["inputs"] == {
+        "template": "{block1}",
+        "values": {"$step": "text", "output": "data"},
+    }
+    assert steps[3]["inputs"] == {
+        "template": "{block2}",
+        "values": {"$step": "text", "output": "data"},
+    }
+    prompt_asset = directory / "recipe" / "text_prompt.txt"
+    assert prompt_asset.read_text(encoding="utf-8") == "Сгенерируй подпись карточки."
+    overlay = steps[4]
     assert overlay["config"]["format"] == {"width": 1080, "height": 1080, "crop": "crop"}
     assert overlay["config"]["style"]["text_bg_color"] == "#FFF1DC"
     assert overlay["config"]["style"]["block2_bg"] == "#A9552F"
-    assert overlay["inputs"]["block1"] == {"$step": "text", "output": "text"}
+    assert overlay["inputs"]["block1"] == {"$step": "text_block1", "output": "prompt"}
+    assert overlay["inputs"]["block2"] == {"$step": "text_block2", "output": "prompt"}
+    sidecar = steps[5]
+    assert sidecar["inputs"]["payload"] == {"$step": "text", "output": "data"}
     publish = steps[-1]["config"]
     assert publish == {
         "type": "photo",
@@ -263,6 +436,61 @@ def test_apply_writes_supplier_and_recipe_profile(cli: ModuleType, tmp_path: Pat
     assert payload["delivery"]["title"]["mode"] == "generated"
 
 
+def test_runner_builds_clean_blocks_and_sidecar(cli: ModuleType, tmp_path: Path) -> None:
+    """The migrated recipe renders block1/block2 and writes their sidecar."""
+    directory = _write_profile(tmp_path)
+    assert _run(cli, tmp_path, apply=True).errors == ()
+    variant = read_variants(_yaml(_profile_path(tmp_path)), directory)[0]
+    work = tmp_path / "work"
+    work.mkdir()
+    source = work / "source.png"
+    source.write_bytes(b"source-bytes")
+    context = CubeContext(data_dir=tmp_path, work_dir=work)
+    claim = _ClaimCube(source)
+    overlay = _OverlayCube()
+    transport = _LlmTransport(
+        json.dumps(
+            {
+                "block1": "Первый блок",
+                "block2": "Второй блок",
+                "text": "Первый блок\nВторой блок",
+            },
+            ensure_ascii=False,
+        )
+    )
+    llm = LlmCube(settings=_llm_settings(), transport=transport)
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        enqueue_items(connection, _PROFILE, [variant], [EnqueueItem("item-1", {})], _NOW)
+        _run_step(connection, variant, "claim", claim, context)
+        _run_step(connection, variant, "text", llm, context)
+        _run_step(connection, variant, "text_block1", PromptsCube(), context)
+        _run_step(connection, variant, "text_block2", PromptsCube(), context)
+        _run_step(connection, variant, "overlay", overlay, context)
+        _run_step(connection, variant, "sidecar", SidecarCube(), context)
+    finally:
+        connection.close()
+
+    assert transport.payloads
+    messages = transport.payloads[0]["messages"]
+    assert messages[0]["content"] == "Сгенерируй подпись карточки."
+    assert "block1" in messages[1]["content"]
+    assert overlay.calls
+    inputs = overlay.calls[0][0][0].inputs
+    assert inputs["block1"] == "Первый блок"
+    assert inputs["block2"] == "Второй блок"
+    assert inputs["media"] == str(source)
+    sidecar = next(work.glob("*.json"))
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert payload == {
+        "type": "photo",
+        "language": "ru",
+        "block1": "Первый блок",
+        "block2": "Второй блок",
+        "text": "Первый блок\nВторой блок",
+    }
+
+
 def test_apply_copies_shared_font(cli: ModuleType, tmp_path: Path) -> None:
     """A font from shared fonts is copied into the profile assets."""
     _write_profile(tmp_path, font="shared")
@@ -271,9 +499,10 @@ def test_apply_copies_shared_font(cli: ModuleType, tmp_path: Path) -> None:
     copied = _profile_path(tmp_path).parent / "fonts" / "arialbd.ttf"
     assert copied.read_bytes() == b"font-bytes"
     asset_actions = [action for action in report.results[0].actions if action.kind == "asset"]
-    assert len(asset_actions) == 1
-    assert asset_actions[0].change == "create"
-    style = _recipe(_profile_path(tmp_path))["main"]["steps"][2]["config"]["style"]
+    assert len(asset_actions) == 2
+    assert {action.change for action in asset_actions} == {"create"}
+    assert any(action.target.endswith("arialbd.ttf") for action in asset_actions)
+    style = _recipe(_profile_path(tmp_path))["main"]["steps"][4]["config"]["style"]
     assert style["font"] == str(copied)
 
 
@@ -282,8 +511,11 @@ def test_local_font_is_not_copied(cli: ModuleType, tmp_path: Path) -> None:
     directory = _write_profile(tmp_path)
     report = _run(cli, tmp_path, apply=True)
     assert report.errors == ()
-    assert not any(action.kind == "asset" for action in report.results[0].actions)
-    style = _recipe(_profile_path(tmp_path))["main"]["steps"][2]["config"]["style"]
+    asset_actions = [action for action in report.results[0].actions if action.kind == "asset"]
+    assert [action.target for action in asset_actions] == [
+        str(directory / "recipe" / "text_prompt.txt")
+    ]
+    style = _recipe(_profile_path(tmp_path))["main"]["steps"][4]["config"]["style"]
     assert style["font"] == str(directory / "fonts" / "arialbd.ttf")
 
 
@@ -363,6 +595,75 @@ def test_multiple_looks_create_variants(cli: ModuleType, tmp_path: Path) -> None
         assert steps[-1]["cube"] == "publish"
     payload = _yaml(_profile_path(tmp_path))
     plan_variants(read_variants(payload, _profile_path(tmp_path).parent))
+
+
+def test_top_level_looks_list_is_accepted(cli: ModuleType, tmp_path: Path) -> None:
+    """A legacy top-level looks list becomes one variant per look."""
+    _write_profile(tmp_path, looks=[{"id": "c01"}, {"id": "c02", "text_bg_color": "#112233"}])
+    report = _run(cli, tmp_path, apply=True)
+    assert report.errors == ()
+    supplier = get_supplier(tmp_path, _SUPPLIER)
+    assert list(supplier.variants) == ["c01", "c02"]
+
+
+@pytest.mark.parametrize("looks", [[], {"looks": []}])
+def test_empty_looks_fail(cli: ModuleType, tmp_path: Path, looks: Any) -> None:
+    """An explicitly empty looks list is an error, not a silent no-looks."""
+    _write_profile(tmp_path, looks=looks)
+    report = _run(cli, tmp_path, apply=True)
+    assert report.exit_code == 1
+    assert "не содержит карточек" in report.results[0].errors[0]
+    assert not _supplier_path(tmp_path).exists()
+
+
+@pytest.mark.parametrize(
+    "second_steps",
+    [
+        [
+            {"id": "background", "cube": "background", "config": {}},
+            {"id": "publish", "cube": "publish", "config": {"type": "photo"}},
+        ],
+        [
+            {"id": "claim", "cube": "claim", "config": {"supplier": "s", "variant": "v"}},
+            {"id": "stash", "cube": "stash", "config": {"supplier_id": "s", "type": "photo"}},
+            {"id": "publish", "cube": "publish", "config": {"type": "photo"}},
+        ],
+    ],
+)
+def test_recipe_with_invalid_second_variant_fails(
+    cli: ModuleType, tmp_path: Path, second_steps: list[dict[str, Any]]
+) -> None:
+    """Every variant of a recipe-only profile must be in migrated form."""
+    category, name = _PROFILE.split("/", 1)
+    directory = tmp_path / PROFILES_DIR / category / name
+    directory.mkdir(parents=True)
+    payload = {
+        "profile_type": _POSTS,
+        "method": "programmatic",
+        "pipeline": ["generation", "text", "assembly"],
+        "language": "ru",
+        "niche": "dating",
+        "recipe": {
+            "variants": {
+                "main": {
+                    "type": "photo",
+                    "steps": [
+                        {"id": "claim", "cube": "claim", "config": {"supplier": "h3"}},
+                        {"id": "publish", "cube": "publish", "config": {"type": "photo"}},
+                    ],
+                },
+                "other": {"type": "photo", "steps": second_steps},
+            }
+        },
+    }
+    profile_path = directory / "profile.yaml"
+    profile_path.write_text(yaml.safe_dump(payload, allow_unicode=True), encoding="utf-8")
+    before = profile_path.read_bytes()
+    report = _run(cli, tmp_path, apply=True)
+    assert report.exit_code == 1
+    assert "ручная правка" in report.results[0].errors[0]
+    assert profile_path.read_bytes() == before
+    assert not (tmp_path / SUPPLIERS_DIR).exists()
 
 
 def test_photo_sidecar_allows_empty_title(cli: ModuleType, tmp_path: Path) -> None:
@@ -508,6 +809,88 @@ def test_missing_text_prompt_fails(cli: ModuleType, tmp_path: Path) -> None:
     assert not _supplier_path(tmp_path).exists()
 
 
+def test_prompts_yaml_text_is_used_without_text_file(cli: ModuleType, tmp_path: Path) -> None:
+    """A text card of prompts.yaml replaces a missing text_prompt.txt."""
+    _write_profile(tmp_path, text=None, prompts=_text_prompts("Промпт из библиотеки"))
+    report = _run(cli, tmp_path, apply=True)
+    assert report.errors == ()
+    llm = _recipe(_profile_path(tmp_path))["main"]["steps"][1]["config"]
+    assert llm["system"] == "Промпт из библиотеки"
+    assert (_profile_path(tmp_path).parent / "recipe" / "text_prompt.txt").read_text(
+        encoding="utf-8"
+    ) == "Промпт из библиотеки"
+
+
+def test_prompts_yaml_overrides_text_file(cli: ModuleType, tmp_path: Path) -> None:
+    """An explicit text card wins over the legacy text_prompt.txt."""
+    directory = _write_profile(
+        tmp_path,
+        text="Старый текстовый промпт",
+        prompts=_text_prompts("Новый промпт из библиотеки"),
+    )
+    report = _run(cli, tmp_path, apply=True)
+    assert report.errors == ()
+    llm = _recipe(_profile_path(tmp_path))["main"]["steps"][1]["config"]
+    assert llm["system"] == "Новый промпт из библиотеки"
+    assert (directory / "text_prompt.txt").read_text(encoding="utf-8") == "Старый текстовый промпт"
+    assert (directory / "recipe" / "text_prompt.txt").read_text(
+        encoding="utf-8"
+    ) == "Новый промпт из библиотеки"
+
+
+@pytest.mark.parametrize(
+    ("kind", "needle"),
+    [
+        ("file", "не выражается рецептом"),
+        ("symlink", "symlink"),
+        ("dir", "обычным файлом"),
+    ],
+)
+def test_prompt_template_is_rejected(
+    cli: ModuleType, tmp_path: Path, kind: str, needle: str
+) -> None:
+    """A scene template cannot be silently lost by the text recipe."""
+    directory = _write_profile(tmp_path)
+    target = directory / "prompt_template.txt"
+    if kind == "file":
+        target.write_text("Сцена: {look}", encoding="utf-8")
+    elif kind == "symlink":
+        real = tmp_path / "scene.txt"
+        real.write_text("Сцена: {look}", encoding="utf-8")
+        target.symlink_to(real)
+    else:
+        target.mkdir()
+    profile_before = _profile_path(tmp_path).read_bytes()
+    report = _run(cli, tmp_path, apply=True)
+    assert report.exit_code == 1
+    assert needle in report.results[0].errors[0]
+    assert _profile_path(tmp_path).read_bytes() == profile_before
+    assert not _supplier_path(tmp_path).exists()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "prompts", "needle"),
+    [
+        ({"checks": [{"id": "length", "kind": "judge"}]}, None, "checks"),
+        ({"jade": True}, None, "jade"),
+        ({}, {"qa": {"cards": [{"id": "rubric", "body": "Оцени текст"}]}}, "QA-роль"),
+    ],
+)
+def test_unexpressible_legacy_quality_fails(
+    cli: ModuleType,
+    tmp_path: Path,
+    overrides: dict[str, Any],
+    prompts: Mapping[str, Any] | None,
+    needle: str,
+) -> None:
+    """Checks, Jade and a QA prompt card cannot be expressed by the recipe."""
+    _write_profile(tmp_path, data=_legacy_data(**overrides), prompts=prompts)
+    report = _run(cli, tmp_path, apply=True)
+    assert report.exit_code == 1
+    assert needle in report.results[0].errors[0]
+    assert not _supplier_path(tmp_path).exists()
+
+
 def test_missing_text_model_fails(cli: ModuleType, tmp_path: Path) -> None:
     """A text pipeline without a writer model is rejected."""
     _write_profile(tmp_path, data=_legacy_data(text_model=None))
@@ -539,6 +922,129 @@ def test_hug_text_and_card_width_conflict(cli: ModuleType, tmp_path: Path) -> No
     report = _run(cli, tmp_path, apply=True)
     assert report.exit_code == 1
     assert "взаимоисключающие" in report.results[0].errors[0]
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("gap", 0.0),
+        ("gap", 1.0),
+        ("max_text_width", 0.2),
+        ("max_text_width", 0.9),
+        ("card_width", 0.2),
+        ("card_width", 0.9),
+        ("text_pad_x", 0.01),
+        ("text_pad_x", 0.10),
+        ("cta_scale", 0.8),
+        ("cta_scale", 2.0),
+        ("footer_size", 0.01),
+        ("footer_size", 0.06),
+        ("footer_gap", 0.0),
+        ("footer_gap", 0.1),
+    ],
+)
+def test_style_ranges_accept_boundaries(
+    cli: ModuleType, tmp_path: Path, key: str, value: float
+) -> None:
+    """Legacy ratio bounds are inclusive at both ends."""
+    _write_profile(tmp_path, data=_legacy_data(**{key: value}))
+    report = _run(cli, tmp_path, apply=True)
+    assert report.errors == ()
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("size", 0.0),
+        ("size", -0.1),
+        ("gap", -0.01),
+        ("gap", 1.01),
+        ("max_text_width", 0.19),
+        ("max_text_width", 1.0),
+        ("card_width", 0.19),
+        ("card_width", 1.0),
+        ("text_pad_x", 0.0),
+        ("text_pad_x", 0.11),
+        ("cta_scale", 0.79),
+        ("cta_scale", 2.01),
+        ("footer_size", 0.0),
+        ("footer_size", 0.07),
+        ("footer_gap", -0.01),
+        ("footer_gap", 0.11),
+    ],
+)
+def test_style_ranges_reject_out_of_bounds(
+    cli: ModuleType, tmp_path: Path, key: str, value: float
+) -> None:
+    """Values outside the legacy bounds fail the profile."""
+    _write_profile(tmp_path, data=_legacy_data(**{key: value}))
+    report = _run(cli, tmp_path, apply=True)
+    assert report.exit_code == 1
+    assert report.results[0].errors
+    assert not _supplier_path(tmp_path).exists()
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("size", float("nan")), ("footer_size", float("inf")), ("gap", float("-inf"))],
+)
+def test_style_rejects_non_finite_values(
+    cli: ModuleType, tmp_path: Path, key: str, value: float
+) -> None:
+    """NaN and infinity are not accepted as overlay style numbers."""
+    _write_profile(tmp_path, data=_legacy_data(**{key: value}))
+    report = _run(cli, tmp_path, apply=True)
+    assert report.exit_code == 1
+    assert "конечным" in report.results[0].errors[0]
+    assert not _supplier_path(tmp_path).exists()
+
+
+def test_different_footer_font_fails(cli: ModuleType, tmp_path: Path) -> None:
+    """A footer font distinct from font cannot be expressed by the overlay."""
+    directory = _write_profile(tmp_path, data=_legacy_data(footer_font="footer.ttf"))
+    (directory / "fonts" / "footer.ttf").write_bytes(b"footer-bytes")
+    report = _run(cli, tmp_path, apply=True)
+    assert report.exit_code == 1
+    assert "footer_font" in report.results[0].errors[0]
+    assert not _supplier_path(tmp_path).exists()
+
+
+def test_same_footer_font_is_allowed(cli: ModuleType, tmp_path: Path) -> None:
+    """A footer font equal to the card font keeps working."""
+    _write_profile(tmp_path, data=_legacy_data(footer_font="arialbd.ttf"))
+    report = _run(cli, tmp_path, apply=True)
+    assert report.errors == ()
+    style = _recipe(_profile_path(tmp_path))["main"]["steps"][4]["config"]["style"]
+    assert style["font"].endswith("arialbd.ttf")
+
+
+def test_title_and_summary_are_preserved(cli: ModuleType, tmp_path: Path) -> None:
+    """Validated title and summary of the legacy profile survive migration."""
+    data = _legacy_data(
+        title="Красивая карточка",
+        summary="Короткое описание профиля для витрины",
+    )
+    _write_profile(tmp_path, data=data)
+    report = _run(cli, tmp_path, apply=True)
+    assert report.errors == ()
+    payload = _yaml(_profile_path(tmp_path))
+    assert payload["title"] == "Красивая карточка"
+    assert payload["summary"] == "Короткое описание профиля для витрины"
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("title", "x"), ("summary", "слишком коротко")],
+)
+def test_invalid_title_or_summary_fails(
+    cli: ModuleType, tmp_path: Path, key: str, value: str
+) -> None:
+    """Malformed title and summary fail before any write."""
+    _write_profile(tmp_path, data=_legacy_data(**{key: value}))
+    report = _run(cli, tmp_path, apply=True)
+    assert report.exit_code == 1
+    assert key in report.results[0].errors[0]
+    assert not _supplier_path(tmp_path).exists()
 
 
 @pytest.mark.parametrize(
@@ -625,15 +1131,74 @@ def test_two_profiles_with_one_supplier_id_conflict(cli: ModuleType, tmp_path: P
     second = "dating/profile_1"
     _write_profile(tmp_path, profile_id=first)
     _write_profile(tmp_path, profile_id=second)
-    report = _run(cli, tmp_path, apply=True)
+    before = _snapshot(tmp_path)
+    report = _run(cli, tmp_path)
     assert report.exit_code == 1
     results = {result.profile_id: result for result in report.results}
     assert results[first].errors == ()
     assert results[second].errors
     assert "supplier_id" in results[second].errors[0]
-    assert _supplier_path(tmp_path, "sup-dating-profile-1").is_file()
-    assert _yaml(_profile_path(tmp_path, first))["recipe"]
-    assert "recipe" not in _yaml(_profile_path(tmp_path, second))
+    assert _snapshot(tmp_path) == before
+
+
+def test_failed_profile_does_not_claim_supplier_id(cli: ModuleType, tmp_path: Path) -> None:
+    """A profile that fails validation leaves its supplier id free."""
+    first = "dating/profile-1"
+    second = "dating/profile_1"
+    _write_profile(
+        tmp_path,
+        profile_id=first,
+        data=_legacy_data(name="profile-1", text_color="red"),
+    )
+    _write_profile(tmp_path, profile_id=second)
+    report = _run(cli, tmp_path, apply=True)
+    assert report.exit_code == 1
+    results = {result.profile_id: result for result in report.results}
+    assert results[first].errors
+    assert results[second].errors == ()
+    assert _supplier_path(tmp_path).is_file()
+    assert "recipe" not in _yaml(_profile_path(tmp_path, first))
+    assert _yaml(_profile_path(tmp_path, second))["recipe"]
+
+
+def test_existing_prompt_asset_with_other_content_fails(cli: ModuleType, tmp_path: Path) -> None:
+    """A regular prompt asset is never overwritten with different bytes."""
+    directory = _write_profile(tmp_path)
+    target = directory / "recipe" / "text_prompt.txt"
+    target.parent.mkdir()
+    target.write_text("Другой промпт", encoding="utf-8")
+    profile_before = _profile_path(tmp_path).read_bytes()
+    report = _run(cli, tmp_path, apply=True)
+    assert report.exit_code == 1
+    assert "не перезаписывается" in report.results[0].errors[0]
+    assert target.read_text(encoding="utf-8") == "Другой промпт"
+    assert _profile_path(tmp_path).read_bytes() == profile_before
+    assert not _supplier_path(tmp_path).exists()
+
+
+def test_existing_identical_prompt_asset_is_noop(
+    cli: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An identical regular prompt asset is reported unchanged and not rewritten."""
+    directory = _write_profile(tmp_path)
+    target = directory / "recipe" / "text_prompt.txt"
+    target.parent.mkdir()
+    target.write_text("Сгенерируй подпись карточки.", encoding="utf-8")
+    written: list[Path] = []
+    original = cli._atomic_write_bytes
+
+    def record(path: Path, payload: bytes) -> None:
+        written.append(path)
+        original(path, payload)
+
+    monkeypatch.setattr(cli, "_atomic_write_bytes", record)
+    report = _run(cli, tmp_path, apply=True)
+    assert report.errors == ()
+    changes = {action.target: action.change for action in report.results[0].actions}
+    assert changes[str(target)] == "unchanged"
+    assert target not in written
+    assert target.read_text(encoding="utf-8") == "Сгенерируй подпись карточки."
+    assert _supplier_path(tmp_path).is_file()
 
 
 def test_unknown_profile_filter_is_reported(cli: ModuleType, tmp_path: Path) -> None:
@@ -754,6 +1319,54 @@ def test_partial_manual_edit_is_not_overwritten(cli: ModuleType, tmp_path: Path)
     assert report.exit_code == 1
     assert "ручная правка" in report.results[0].errors[0]
     assert _profile_path(tmp_path).read_bytes() == edited
+
+
+@pytest.mark.parametrize("profile_id", ["_shared/profile", "supplier/profile"])
+def test_explicit_reserved_profile_is_rejected(
+    cli: ModuleType, tmp_path: Path, profile_id: str
+) -> None:
+    """An explicit --profile cannot bypass the reserved directory rule."""
+    _write_profile(tmp_path, profile_id=profile_id)
+    before = _snapshot(tmp_path)
+    report = _run(cli, tmp_path, apply=True, profile_ids=[profile_id])
+    assert report.exit_code == 1
+    assert "служебный" in report.results[0].errors[0]
+    assert _snapshot(tmp_path) == before
+    assert not (tmp_path / SUPPLIERS_DIR).exists()
+
+
+def test_symlinked_profiles_dir_is_rejected(cli: ModuleType, tmp_path: Path) -> None:
+    """A symlinked default profiles directory is rejected before discovery."""
+    real = tmp_path / "real_profiles"
+    _write_profile(tmp_path)
+    (tmp_path / PROFILES_DIR).rename(real)
+    (tmp_path / PROFILES_DIR).symlink_to(real)
+    with pytest.raises(cli.MigrationError):
+        _run(cli, tmp_path, apply=True)
+    assert not (tmp_path / SUPPLIERS_DIR).exists()
+
+
+def test_symlinked_explicit_profiles_dir_is_rejected(cli: ModuleType, tmp_path: Path) -> None:
+    """An explicit --profiles-dir symlink is rejected even inside data_dir."""
+    real = tmp_path / "real_profiles"
+    _write_profile(tmp_path)
+    (tmp_path / PROFILES_DIR).rename(real)
+    link = tmp_path / "link_profiles"
+    link.symlink_to(real)
+    with pytest.raises(cli.MigrationError):
+        cli.migrate_profiles_to_suppliers(data_dir=tmp_path, profiles_dir=link, apply=True)
+    assert not (tmp_path / SUPPLIERS_DIR).exists()
+
+
+def test_symlinked_sources_dir_is_rejected(cli: ModuleType, tmp_path: Path) -> None:
+    """A symlinked sources directory is rejected even for a photo profile."""
+    _write_profile(tmp_path)
+    real = tmp_path / "real_sources"
+    real.mkdir()
+    (tmp_path / "sources").symlink_to(real)
+    with pytest.raises(cli.MigrationError):
+        _run(cli, tmp_path, apply=True)
+    assert not (tmp_path / SUPPLIERS_DIR).exists()
 
 
 def test_symlink_profile_yaml_is_rejected(cli: ModuleType, tmp_path: Path) -> None:

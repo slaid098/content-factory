@@ -4,7 +4,8 @@
 The core of the migration and the first method slice live here: a legacy
 ``programmatic`` photo profile (``production.producer: card``) becomes one
 supplier with a ``background -> stash`` recipe and a recipe-only profile with
-``claim -> [llm] -> overlay -> sidecar -> publish``. Generation, programmatic
+``claim -> [llm -> prompts -> prompts] -> overlay -> sidecar -> publish``.
+Generation, programmatic
 video and uniqueization are rejected with an explicit per-profile error until
 their own work orders extend this script.
 
@@ -32,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import math
 import os
 import re
 import sys
@@ -70,6 +72,7 @@ from content_factory.utils.profiles import (
     read_profile_theme,
     read_profile_title,
 )
+from content_factory.utils.prompt_library import read_library_role, read_text_cards
 
 PROFILE_FILENAME = "profile.yaml"
 SUPPLIER_FILENAME = "supplier.yaml"
@@ -83,7 +86,19 @@ _SUPPLIER_PREFIX = "sup"
 _MAX_SUPPLIER_ID = 64
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _HEX_COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}")
+_PROMPT_PLACEHOLDER_RE = re.compile(r"\{[\w.-]+\}")
 _CARD_QA = ("image",)
+_TEXT_JSON_PROMPT = (
+    "Верни строго JSON-объект без пояснений и без markdown. "
+    'Поля: "block1" — первый блок карточки, "block2" — второй блок или CTA '
+    '(пустая строка, если второго блока нет), "text" — полный текст карточки. '
+    "Не используй старую разметку <result><block>."
+)
+_TEXT_SCHEMA: Mapping[str, Mapping[str, str]] = {
+    "block1": {"type": "string"},
+    "block2": {"type": "string"},
+    "text": {"type": "string"},
+}
 _LEGACY_STYLE_KEYS = frozenset(item.name for item in fields(LegacyCardStyle))
 _STYLE_COLORS = frozenset(
     {"text_color", "text_bg_color", "block2_bg", "block2_text", "footer_color", "footer_accent"}
@@ -112,9 +127,22 @@ _STYLE_RANGES: Mapping[str, tuple[float | None, float | None]] = {
     "card_width": (0.2, 0.9),
     "text_pad_x": (0.01, 0.10),
     "cta_scale": (0.8, 2.0),
-    "footer_size": (0.0, None),
-    "footer_gap": (0.0, None),
+    "footer_size": (0.01, 0.06),
+    "footer_gap": (0.0, 0.1),
 }
+_STYLE_POSITIVE = frozenset({"size"})
+_FORBIDDEN_PROFILE_CUBES = frozenset(
+    {
+        "background",
+        "procedural_video",
+        "server",
+        "comfy",
+        "download",
+        "stash",
+        "uniq",
+        "uniq_qc",
+    }
+)
 _REQUIRED_PUBLISH_KEYS = ("niche", "language", "profile_id")
 _KEPT_PROFILE_KEYS = (
     "name",
@@ -125,6 +153,8 @@ _KEPT_PROFILE_KEYS = (
     "niche",
     "language",
     "profile_id",
+    "title",
+    "summary",
     "delivery",
 )
 
@@ -321,13 +351,14 @@ def _resolve_layout(
         profiles_arg = data_arg / PROFILES_DIR
     if data_arg.is_symlink():
         raise MigrationError(f"data_dir не может быть symlink: {data_arg}")
+    _reject_symlink_below(profiles_arg, data_arg, "--profiles-dir")
+    sources_arg = (
+        Path(sources_dir).expanduser() if sources_dir is not None else data_arg / SOURCES_DIR
+    )
+    _reject_symlink_below(sources_arg, data_arg, "--sources-dir")
     resolved_data = data_arg.resolve(strict=False)
     resolved_profiles = _inside(profiles_arg, resolved_data, "--profiles-dir")
-    resolved_sources = _inside(
-        Path(sources_dir).expanduser() if sources_dir is not None else data_arg / SOURCES_DIR,
-        resolved_data,
-        "--sources-dir",
-    )
+    resolved_sources = _inside(sources_arg, resolved_data, "--sources-dir")
     if not resolved_data.is_dir():
         raise MigrationError(f"data_dir не существует или не каталог: {resolved_data}")
     return _Layout(
@@ -335,6 +366,19 @@ def _resolve_layout(
         profiles_dir=resolved_profiles,
         sources_dir=resolved_sources,
     )
+
+
+def _reject_symlink_below(path: Path, root: Path, label: str) -> None:
+    """Reject a symlink between *root* and *path* before resolving it."""
+    absolute = path.absolute()
+    root_absolute = root.absolute()
+    if absolute != root_absolute and not absolute.is_relative_to(root_absolute):
+        raise MigrationError(f"{label} должен находиться внутри data_dir {root}: {path}")
+    current = absolute
+    while current != root_absolute:
+        if current.is_symlink():
+            raise MigrationError(f"{label} не может быть symlink: {current}")
+        current = current.parent
 
 
 def _inside(path: Path, root: Path, label: str) -> Path:
@@ -371,9 +415,16 @@ def _migrate_one(
     """Plan and optionally apply one profile without leaking its errors."""
     if discovery_error is not None:
         return _failed(profile_id, discovery_error)
+    if any(part in _RESERVED_DIRS for part in profile_id.split("/")):
+        return _failed(
+            profile_id,
+            f"служебный каталог профиля {profile_id!r} не мигрируется",
+        )
     if not is_storage_profile_id(profile_id):
         return _failed(profile_id, f"небезопасный id профиля: {profile_id!r}")
     directory = state.layout.profiles_dir / profile_id
+    if directory.is_symlink():
+        return _failed(profile_id, f"каталог профиля не может быть symlink: {directory}")
     profile_path = directory / PROFILE_FILENAME
     if profile_path.is_symlink():
         return _failed(profile_id, f"{PROFILE_FILENAME} не может быть symlink")
@@ -430,9 +481,8 @@ def _build_plan(
         and identity.method is ProductionMethod.PROGRAMMATIC
     ):
         supplier_id = _supplier_id(profile_id, identity.method)
-        _claim_supplier(state, supplier_id, profile_id)
         goal = _goal_for_profile(state, profile_id)
-        return _plan_photo(
+        plan = _plan_photo(
             state,
             profile_id=profile_id,
             directory=directory,
@@ -441,6 +491,8 @@ def _build_plan(
             supplier_id=supplier_id,
             goal=goal,
         )
+        _claim_supplier(state, supplier_id, profile_id)
+        return plan
     raise _ProfileError(
         f"метод {identity.method.value}/{identity.profile_type.value} "
         "не поддержан этим срезом миграции: сейчас переносится только "
@@ -567,6 +619,7 @@ def _plan_photo(
     """Build the supplier and the recipe-only profile of a photo card profile."""
     width, height = _card_size(data, profile_id)
     _card_production(data, profile_id)
+    _reject_legacy_quality(directory, data, profile_id)
     style = _legacy_style(data, profile_id)
     theme = read_profile_theme(data, profile_id)
     language = _explicit_language(data, profile_id)
@@ -605,6 +658,15 @@ def _plan_photo(
             detail=f"поставщик {supplier_id}",
         )
     ]
+    if text_asset is not None:
+        writes.append(
+            _FileWrite(
+                kind="asset",
+                path=directory / "recipe" / "text_prompt.txt",
+                payload=text_asset.prompt.encode("utf-8"),
+                detail="текстовый промпт",
+            )
+        )
     if text_asset is not None and text_asset.copy_to is not None:
         writes.append(
             _FileWrite(
@@ -634,11 +696,12 @@ def _plan_photo(
 
 @dataclass(frozen=True, slots=True)
 class _TextAsset:
-    """Resolved text prompt, model and font of a photo card profile."""
+    """Resolved text prompt, model, font and LLM config of a photo card profile."""
 
     prompt: str
     model: str
     font: str
+    config: Mapping[str, Any]
     copy_to: Path | None = None
     payload: bytes = b""
 
@@ -653,7 +716,7 @@ def _text_asset(
     """Read the legacy text prompt, model and font or reject the profile."""
     if not wants_text:
         return None
-    prompt = _read_regular_text(directory / "text_prompt.txt", directory, profile_id)
+    prompt = _read_text_prompt(directory, profile_id)
     raw_model = data.get("text_model")
     if not isinstance(raw_model, str) or not raw_model.strip():
         raise _ProfileError(f"у профиля {profile_id} нет text_model для шага llm")
@@ -661,19 +724,92 @@ def _text_asset(
     if not isinstance(raw_font, str) or not raw_font.strip():
         raise _ProfileError(f"у профиля {profile_id} нет font для карточки")
     font_path = _resolve_font(directory, raw_font, profiles_root, profile_id)
+    _reject_separate_footer_font(data, directory, profiles_root, profile_id, font_path)
     root = profiles_root.parent
     copy_to: Path | None = None
     payload = b""
     if not font_path.is_relative_to(directory):
         copy_to = directory / "fonts" / font_path.name
         payload = _read_regular_bytes(font_path, root, profile_id)
+    model = raw_model.strip()
     return _TextAsset(
         prompt=prompt,
-        model=raw_model.strip(),
+        model=model,
         font=str(copy_to if copy_to is not None else font_path),
+        config={
+            "role": "generate",
+            "model": model,
+            "system": prompt,
+            "prompt": _TEXT_JSON_PROMPT,
+            "schema": {name: dict(spec) for name, spec in _TEXT_SCHEMA.items()},
+        },
         copy_to=copy_to,
         payload=payload,
     )
+
+
+def _read_text_prompt(directory: Path, profile_id: str) -> str:
+    """Read the first legacy text card, preferring ``prompts.yaml``."""
+    _check_prompt_source(directory, "prompts.yaml", profile_id)
+    _check_prompt_source(directory, "text_prompt.txt", profile_id)
+    _reject_prompt_template(directory, profile_id)
+    try:
+        cards = read_text_cards(directory)
+    except ProfileError as ex:
+        raise _ProfileError(f"профиль {profile_id}: {ex}") from ex
+    if not cards:
+        raise _ProfileError(f"у профиля {profile_id} нет пригодного текстового промпта")
+    prompt = cards[0].body.strip()
+    if not prompt:
+        raise _ProfileError(f"у профиля {profile_id} пустой текстовый промпт")
+    placeholder = _PROMPT_PLACEHOLDER_RE.search(prompt)
+    if placeholder is not None:
+        raise _ProfileError(
+            f"промпт профиля {profile_id} содержит подстановку {placeholder.group(0)!r}: "
+            "llm-кубик не выражает её без потери"
+        )
+    return prompt
+
+
+def _reject_prompt_template(directory: Path, profile_id: str) -> None:
+    """Reject the scene template the text recipe cannot reproduce."""
+    name = "prompt_template.txt"
+    _check_prompt_source(directory, name, profile_id)
+    if (directory / name).exists():
+        raise _ProfileError(
+            f"{name} профиля {profile_id} не выражается рецептом: "
+            "шаблон сцены не переносится в текстовый шаг llm"
+        )
+
+
+def _check_prompt_source(directory: Path, name: str, profile_id: str) -> None:
+    """Reject a symlinked or non-file legacy prompt source."""
+    path = directory / name
+    if path.is_symlink():
+        raise _ProfileError(f"{name} профиля {profile_id} не может быть symlink")
+    if path.exists() and not path.is_file():
+        raise _ProfileError(f"{name} профиля {profile_id} должен быть обычным файлом")
+
+
+def _reject_separate_footer_font(
+    data: Mapping[str, Any],
+    directory: Path,
+    profiles_root: Path,
+    profile_id: str,
+    font_path: Path,
+) -> None:
+    """Reject a footer font that the single overlay font cannot express."""
+    raw = data.get("footer_font")
+    if raw is None or raw is False:
+        return
+    if not isinstance(raw, str) or not raw.strip():
+        raise _ProfileError(f"footer_font профиля {profile_id} должен быть непустой строкой")
+    footer_path = _resolve_font(directory, raw.strip(), profiles_root, profile_id)
+    if footer_path != font_path:
+        raise _ProfileError(
+            f"footer_font профиля {profile_id} отличается от font: "
+            "overlay-кубик поддерживает только один шрифт"
+        )
 
 
 def _resolve_font(directory: Path, name: str, profiles_root: Path, profile_id: str) -> Path:
@@ -758,6 +894,34 @@ def _card_production(data: Mapping[str, Any], profile_id: str) -> None:
         )
 
 
+def _reject_legacy_quality(
+    directory: Path,
+    data: Mapping[str, Any],
+    profile_id: str,
+) -> None:
+    """Reject legacy text checks and Jade that the recipe cannot express."""
+    jade = data.get("jade")
+    if jade is not None and jade is not False:
+        raise _ProfileError(
+            f"jade профиля {profile_id} не выражается рецептом: гейт Jade не переносится"
+        )
+    checks = data.get("checks")
+    if checks is not None:
+        if not isinstance(checks, list):
+            raise _ProfileError(f"checks профиля {profile_id} должен быть списком")
+        if checks:
+            raise _ProfileError(
+                f"checks профиля {profile_id} не выражаются рецептом: текстовые проверки "
+                "не переносятся"
+            )
+    try:
+        qa_cards = read_library_role(directory, "qa")
+    except ProfileError as ex:
+        raise _ProfileError(f"prompts.yaml профиля {profile_id}: {ex}") from ex
+    if qa_cards:
+        raise _ProfileError(f"QA-роль prompts.yaml профиля {profile_id} не выражается рецептом")
+
+
 def _legacy_style(data: Mapping[str, Any], profile_id: str) -> dict[str, Any]:
     """Collect and validate the legacy card style fields of a profile."""
     style: dict[str, Any] = {}
@@ -798,10 +962,18 @@ def _style_value(key: str, value: Any, profile_id: str) -> Any:
     if key in _STYLE_NUMBERS:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise _ProfileError(f"{label} должен быть числом")
-        number = float(value)
+        try:
+            number = float(value)
+        except OverflowError as ex:
+            raise _ProfileError(f"{label} должен быть конечным числом") from ex
+        if not math.isfinite(number):
+            raise _ProfileError(f"{label} должен быть конечным числом")
         minimum, maximum = _STYLE_RANGES.get(key, (None, None))
-        if minimum is not None and number <= minimum:
-            raise _ProfileError(f"{label} должен быть > {minimum:g}")
+        if minimum is not None:
+            if key in _STYLE_POSITIVE and number <= minimum:
+                raise _ProfileError(f"{label} должен быть > {minimum:g}")
+            if key not in _STYLE_POSITIVE and number < minimum:
+                raise _ProfileError(f"{label} должен быть >= {minimum:g}")
         if maximum is not None and number > maximum:
             raise _ProfileError(f"{label} должен быть <= {maximum:g}")
         return number
@@ -852,12 +1024,21 @@ def _read_looks(directory: Path, profile_id: str) -> tuple[_Look, ...]:
     if not path.is_file():
         raise _ProfileError(f"looks.yaml профиля {profile_id} должен быть обычным файлом")
     try:
-        payload = read_yaml_mapping(path, "looks.yaml")
-    except ValueError as ex:
-        raise _ProfileError(str(ex)) from ex
-    raw_looks = payload.get("looks")
+        payload: Any = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as ex:
+        raise _ProfileError(f"не удалось прочитать looks.yaml профиля {profile_id}: {ex}") from ex
+    if isinstance(payload, Mapping):
+        raw_looks = payload.get("looks")
+    elif isinstance(payload, list):
+        raw_looks = payload
+    else:
+        raise _ProfileError(
+            f"looks.yaml профиля {profile_id} должен быть словарём или списком looks"
+        )
     if not isinstance(raw_looks, list):
         raise _ProfileError(f"looks.yaml профиля {profile_id} должен содержать список looks")
+    if not raw_looks:
+        raise _ProfileError(f"looks.yaml профиля {profile_id} не содержит карточек")
     looks: list[_Look] = []
     seen: set[str] = set()
     for index, raw in enumerate(raw_looks, start=1):
@@ -880,8 +1061,6 @@ def _read_looks(directory: Path, profile_id: str) -> tuple[_Look, ...]:
                 "должен быть цветом #RRGGBB"
             )
         looks.append(_Look(variant=variant, color=color))
-    if not looks:
-        return ()
     return tuple(looks)
 
 
@@ -960,7 +1139,9 @@ def _profile_payload(
 ) -> dict[str, Any]:
     """Build the recipe-only profile YAML content."""
     payload: dict[str, Any] = {
-        key: data[key] for key in _KEPT_PROFILE_KEYS if key in data and key != "niche"
+        key: data[key]
+        for key in _KEPT_PROFILE_KEYS
+        if key in data and data[key] is not None and key != "niche"
     }
     payload["theme"] = theme
     payload["niche"] = theme
@@ -1016,17 +1197,20 @@ def _photo_steps(
             {
                 "id": "text",
                 "cube": "llm",
-                "inputs": {"media": {"$step": "claim", "output": "media"}},
-                "config": {
-                    "role": "generate",
-                    "model": text_asset.model,
-                    "prompt": text_asset.prompt,
-                    "image_input": "media",
-                    "schema": {"text": {"type": "string"}},
-                },
+                "config": dict(text_asset.config),
             }
         )
-        overlay_inputs["block1"] = {"$step": "text", "output": "text"}
+        values = {"$step": "text", "output": "data"}
+        for block in ("block1", "block2"):
+            step_id = f"text_{block}"
+            steps.append(
+                {
+                    "id": step_id,
+                    "cube": "prompts",
+                    "inputs": {"template": "{" + block + "}", "values": values},
+                }
+            )
+            overlay_inputs[block] = {"$step": step_id, "output": "prompt"}
     overlay_style = dict(style)
     if text_asset is not None:
         overlay_style["font"] = text_asset.font
@@ -1158,19 +1342,9 @@ def _validate_first_claim(profile_id: str, variants: Sequence[Any]) -> None:
 
 def _reject_generation_steps(profile_id: str, variants: Sequence[Any]) -> None:
     """Reject generation cubes inside a recipe-only profile."""
-    forbidden = {
-        "background",
-        "procedural_video",
-        "server",
-        "comfy",
-        "download",
-        "stash",
-        "uniq",
-        "uniq_qc",
-    }
     for variant in variants:
         for step in variant.steps:
-            if step.cube in forbidden:
+            if step.cube in _FORBIDDEN_PROFILE_CUBES:
                 raise _ProfileError(
                     f"профиль {profile_id}: шаг {step.id!r} кубика {step.cube!r} "
                     "недопустим в рецепте: сырьё приходит только через claim"
@@ -1244,6 +1418,8 @@ def _apply_plan(state: _RunState, plan: _ProfilePlan) -> None:
     created: list[Path] = []
     try:
         for write in plan.writes:
+            if write.path.is_file() and write.path.read_bytes() == write.payload:
+                continue
             _ensure_directory(write.path.parent, state.layout.data_dir, created)
             previous = write.path.read_bytes() if write.path.exists() else None
             _atomic_write_bytes(write.path, write.payload)
@@ -1320,18 +1496,6 @@ def _dump_yaml(payload: Mapping[str, Any]) -> bytes:
     ).encode("utf-8")
 
 
-def _read_regular_text(path: Path, directory: Path, profile_id: str) -> str:
-    """Read a required UTF-8 prompt from a regular non-symlink file."""
-    payload = _read_regular_bytes(path, directory.parent, profile_id)
-    try:
-        text = payload.decode("utf-8")
-    except UnicodeDecodeError as ex:
-        raise _ProfileError(f"файл {path.name} профиля {profile_id} не в UTF-8") from ex
-    if not text.strip():
-        raise _ProfileError(f"файл {path.name} профиля {profile_id} пуст")
-    return text.strip()
-
-
 def _read_regular_bytes(path: Path, root: Path, profile_id: str) -> bytes:
     """Read bytes from a regular file inside *root* and reject symlinks."""
     if path.is_symlink():
@@ -1348,22 +1512,25 @@ def _read_regular_bytes(path: Path, root: Path, profile_id: str) -> bytes:
 
 
 def _is_migrated(data: Mapping[str, Any]) -> bool:
-    """Return whether a profile is already recipe-only with a first claim."""
+    """Return whether the profile is already recipe-only in migrated form."""
     recipe = data.get("recipe")
     if not isinstance(recipe, Mapping):
         return False
     variants = recipe.get("variants")
     if not isinstance(variants, Mapping) or not variants:
         return False
-    first = next(iter(variants.values()))
-    if not isinstance(first, Mapping):
-        return False
-    steps = first.get("steps")
-    if not isinstance(steps, list) or not steps:
-        return False
-    step = steps[0]
-    if not isinstance(step, Mapping) or step.get("cube") != "claim":
-        return False
+    for variant in variants.values():
+        if not isinstance(variant, Mapping):
+            return False
+        steps = variant.get("steps")
+        if not isinstance(steps, list) or not steps:
+            return False
+        if any(not isinstance(step, Mapping) for step in steps):
+            return False
+        if steps[0].get("cube") != "claim":
+            return False
+        if any(step.get("cube") in _FORBIDDEN_PROFILE_CUBES for step in steps):
+            return False
     if "production" in data or "generator" in data:
         return False
     return not any(key in data for key in ("engine_profile", "content_id", "checks", "jade"))
