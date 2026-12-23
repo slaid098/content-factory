@@ -1,8 +1,9 @@
 """Contracts of the Prefect deployment manifest.
 
-The four supplier steps are independent deployments: each has its own tick
-and its own concurrency slot. A missing deployment silently stops a step, so
-the manifest is checked as data, without importing Prefect.
+Legacy generation and uniqueization deployments are retired. What remains is
+the supplier/stock line, the recipe ticks, profile description and recovery.
+A missing kept deployment silently stops a step, so the manifest is checked
+as data, without importing Prefect.
 """
 
 from __future__ import annotations
@@ -21,6 +22,51 @@ _SUPPLIER = {
     "download": ("src/content_factory/flows/download/flow.py", "download_batch"),
     "queries": ("src/content_factory/flows/queries/flow.py", "queries"),
 }
+_KEPT = {
+    **_SUPPLIER,
+    "titles": ("src/content_factory/flows/titles/flow.py", "titles"),
+    "supplier_refill": ("src/content_factory/flows/supplier_refill/flow.py", "supplier_refill"),
+    "recipe_refill": ("src/content_factory/flows/recipe_refill/flow.py", "recipe_refill"),
+    "profiles_describe": (
+        "src/content_factory/flows/profiles_describe/flow.py",
+        "profiles_describe",
+    ),
+    "generator_recovery": (
+        "src/content_factory/flows/generator_recovery/flow.py",
+        "generator_recovery",
+    ),
+    "content-factory-incidents-prune": (
+        "src/content_factory/flows/incidents/flow.py",
+        "content_factory_incidents_prune",
+    ),
+    "llm_tick": ("src/content_factory/flows/llm_tick/flow.py", "llm_tick"),
+    "local_tick": ("src/content_factory/flows/local_tick/flow.py", "local_tick"),
+    "generate_tick": ("src/content_factory/flows/generate_tick/flow.py", "generate_tick"),
+}
+_LEGACY_DEPLOYMENTS = (
+    "generate_batch",
+    "text_batch",
+    "assembly_batch",
+    "overlay_batch",
+    "profile_refill",
+    "uniq_batch",
+    "uniq_qc",
+    "uniq_text_batch",
+    "uniq_assembly_batch",
+    "uniq_shadow",
+    "source_intake",
+)
+_LEGACY_FLOWS = (
+    "generate_batch",
+    "text_batch",
+    "assembly_batch",
+    "overlay_batch",
+    "profile_refill",
+    "uniq_batch",
+    "uniq_qc",
+    "uniq_shadow",
+    "source_intake",
+)
 
 
 def _deployments() -> list[dict[str, Any]]:
@@ -59,6 +105,15 @@ def test_supplier_entrypoints_exist() -> None:
         assert f"def {flow_name}(" in source
 
 
+def test_kept_entrypoints_exist() -> None:
+    for name, (path, flow_name) in _KEPT.items():
+        deployment = _deployment(name)
+
+        assert deployment["entrypoint"] == f"{path}:{flow_name}"
+        assert deployment["work_pool"]["name"] == "content-factory"
+        assert (_ROOT / path).is_file()
+
+
 def test_legacy_stock_topup_is_not_registered() -> None:
     names = [item["name"] for item in _deployments()]
 
@@ -66,100 +121,29 @@ def test_legacy_stock_topup_is_not_registered() -> None:
     assert not any("stock_topup" in str(item.get("entrypoint", "")) for item in _deployments())
 
 
-def test_source_intake_is_manual_and_runs_alone() -> None:
-    deployment = _deployment("source_intake")
+def test_legacy_deployments_are_retired() -> None:
+    deployments = _deployments()
+    names = {item["name"] for item in deployments}
+    entrypoints = "\n".join(str(item.get("entrypoint", "")) for item in deployments)
 
-    assert deployment["entrypoint"] == (
-        "src/content_factory/flows/source_intake/flow.py:source_intake"
-    )
-    assert deployment["work_pool"]["name"] == "content-factory"
-    assert deployment["concurrency_limit"] == 1
-    assert "schedules" not in deployment
-
-
-def test_uniq_batch_is_scheduled_and_shadow_stays_manual() -> None:
-    uniq = _deployment("uniq_batch")
-    assert uniq["work_pool"]["name"] == "content-factory"
-    assert uniq["concurrency_limit"] == 1
-    assert uniq["schedules"] == [
-        {
-            "slug": "every-15-minutes",
-            "cron": "*/15 * * * *",
-            "timezone": "UTC",
-            "active": False,
-        }
-    ]
-    assert "schedules" not in _deployment("uniq_shadow")
+    for name in _LEGACY_DEPLOYMENTS:
+        assert name not in names
+        assert f"/{name}/" not in entrypoints
 
 
-def test_uniq_qc_is_scheduled_and_runs_alone() -> None:
-    deployment = _deployment("uniq_qc")
+def test_legacy_flow_directories_are_removed() -> None:
+    flows = _ROOT / "src/content_factory/flows"
 
-    assert deployment["entrypoint"] == ("src/content_factory/flows/uniq_qc/flow.py:uniq_qc")
-    assert deployment["work_pool"]["name"] == "content-factory"
-    assert deployment["concurrency_limit"] == 1
-    assert deployment["schedules"] == [
-        {
-            "slug": "every-10-minutes",
-            "cron": "*/10 * * * *",
-            "timezone": "UTC",
-            "active": False,
-        }
-    ]
-    assert "schedules" not in _deployment("uniq_shadow")
+    for name in _LEGACY_FLOWS:
+        assert not (flows / name).exists()
+    assert not (flows / "shared" / "uniq.py").exists()
 
 
-def test_text_and_assembly_deployments_pass_an_explicit_lane() -> None:
-    deployments = {
-        "text_batch": (
-            "src/content_factory/flows/text_batch/flow.py:text_batch",
-            "generation",
-            "vast,script,card",
-            "text",
-            True,
-        ),
-        "uniq_text_batch": (
-            "src/content_factory/flows/text_batch/flow.py:text_batch",
-            "uniq",
-            "uniq",
-            "text",
-            False,
-        ),
-        "assembly_batch": (
-            "src/content_factory/flows/assembly_batch/flow.py:assembly_batch",
-            "generation",
-            "vast,script,card",
-            "assembly",
-            True,
-        ),
-        "uniq_assembly_batch": (
-            "src/content_factory/flows/assembly_batch/flow.py:assembly_batch",
-            "uniq",
-            "uniq",
-            "assembly",
-            False,
-        ),
-    }
+def test_kept_shared_helpers_remain() -> None:
+    shared = _ROOT / "src/content_factory/flows/shared"
 
-    for name, (entrypoint, run_kind, producers, step, active) in deployments.items():
-        deployment = _deployment(name)
-
-        assert deployment["entrypoint"] == entrypoint
-        assert deployment["work_pool"]["name"] == "content-factory"
-        assert deployment["concurrency_limit"] == 1
-        assert deployment["parameters"] == {
-            "run_kind": run_kind,
-            "producers": producers,
-            "step": step,
-        }
-        assert deployment["schedules"] == [
-            {
-                "slug": "every-10-minutes",
-                "cron": "*/10 * * * *",
-                "timezone": "UTC",
-                "active": active,
-            }
-        ]
+    for name in ("journal.py", "pauses.py", "tick.py"):
+        assert (shared / name).is_file()
 
 
 @pytest.mark.parametrize(

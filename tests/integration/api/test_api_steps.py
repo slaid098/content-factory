@@ -24,7 +24,6 @@ from content_factory.db import production_items as item_queue
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError, OperationalError
 from content_factory.db.steps import get_settings, get_state, upsert_settings, upsert_state
-from content_factory.flows.profile_refill.flow import profile_refill
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.steps.settings import (
     EMPTY_STATE,
@@ -560,12 +559,6 @@ def test_reset_uniq_recipe_step_returns_auto_and_clears_the_guard(data_dir: Path
         assert get_state(connection, "uniq/shorts_ru", StepName.UNIQ) == EMPTY_STATE
     finally:
         connection.close()
-
-    calls: list[tuple[str, int | str]] = []
-    outcome = profile_refill.fn()
-
-    assert outcome == "disabled"
-    assert calls == []
 
 
 def test_reset_missing_profile_returns_422(data_dir: Path) -> None:

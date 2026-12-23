@@ -233,12 +233,11 @@ def test_prod_dockerfile_copies_the_worker_wrapper() -> None:
     )
 
 
-def test_prod_dockerfile_copies_the_profile_split_migration() -> None:
+def test_prod_dockerfile_omits_the_profile_split_migration() -> None:
     dockerfile = (_ROOT / _PROD_DOCKERFILE).read_text(encoding="utf-8")
 
-    assert (
-        "COPY scripts/migrate_profile_split.py scripts/profile_split.yaml ./scripts/" in dockerfile
-    )
+    assert "migrate_profile_split.py" not in dockerfile
+    assert "profile_split.yaml" not in dockerfile
 
 
 def test_release_job_contract() -> None:
@@ -474,27 +473,6 @@ def test_prefect_titles_deployment_contract() -> None:
     assert callable(module.titles)
 
 
-def test_prefect_profile_refill_deployment_contract() -> None:
-    deployment = _deployment("profile_refill")
-
-    assert deployment["entrypoint"] == (
-        "src/content_factory/flows/profile_refill/flow.py:profile_refill"
-    )
-    assert deployment["work_pool"]["name"] == "content-factory"
-    assert deployment["concurrency_limit"] == 1
-    assert deployment["schedules"] == [
-        {
-            "slug": "every-15-minutes",
-            "cron": "*/15 * * * *",
-            "timezone": "UTC",
-            "active": True,
-        }
-    ]
-
-    module = importlib.import_module("content_factory.flows.profile_refill.flow")
-    assert callable(module.profile_refill)
-
-
 @pytest.mark.parametrize(
     ("name", "entrypoint", "flow_name"),
     [
@@ -542,19 +520,8 @@ def test_prefect_declares_all_deployments() -> None:
         "download",
         "queries",
         "titles",
-        "profile_refill",
         "supplier_refill",
         "recipe_refill",
-        "generate_batch",
-        "uniq_batch",
-        "uniq_qc",
-        "uniq_shadow",
-        "source_intake",
-        "text_batch",
-        "uniq_text_batch",
-        "assembly_batch",
-        "uniq_assembly_batch",
-        "overlay_batch",
         "profiles_describe",
         "generator_recovery",
         "content-factory-incidents-prune",
@@ -564,89 +531,29 @@ def test_prefect_declares_all_deployments() -> None:
     ]
 
 
-def test_prefect_uniq_batch_deployment_contract() -> None:
-    deployment = _deployment("uniq_batch")
-
-    assert deployment["entrypoint"] == ("src/content_factory/flows/uniq_batch/flow.py:uniq_batch")
-    assert deployment["work_pool"]["name"] == "content-factory"
-    assert deployment["concurrency_limit"] == 1
-    assert deployment["schedules"] == [
-        {
-            "slug": "every-15-minutes",
-            "cron": "*/15 * * * *",
-            "timezone": "UTC",
-            "active": False,
-        }
-    ]
-
-    module = importlib.import_module("content_factory.flows.uniq_batch.flow")
-    assert callable(module.uniq_batch)
-
-
-def test_prefect_uniq_shadow_deployment_contract() -> None:
-    deployment = _deployment("uniq_shadow")
-
-    assert deployment["entrypoint"] == ("src/content_factory/flows/uniq_shadow/flow.py:uniq_shadow")
-    assert deployment["work_pool"]["name"] == "content-factory"
-    assert deployment["concurrency_limit"] == 1
-    assert "schedules" not in deployment
-
-    module = importlib.import_module("content_factory.flows.uniq_shadow.flow")
-    assert callable(module.uniq_shadow)
-
-
-def test_prefect_source_intake_deployment_contract() -> None:
-    deployment = _deployment("source_intake")
-
-    assert deployment["entrypoint"] == (
-        "src/content_factory/flows/source_intake/flow.py:source_intake"
+def test_prefect_omits_legacy_deployments_and_flows() -> None:
+    legacy = (
+        "generate_batch",
+        "text_batch",
+        "assembly_batch",
+        "overlay_batch",
+        "profile_refill",
+        "uniq_batch",
+        "uniq_qc",
+        "uniq_text_batch",
+        "uniq_assembly_batch",
+        "uniq_shadow",
+        "source_intake",
     )
-    assert deployment["work_pool"]["name"] == "content-factory"
-    assert deployment["concurrency_limit"] == 1
-    assert "schedules" not in deployment
+    deployments = _load("prefect.yaml")["deployments"]
+    names = {deployment["name"] for deployment in deployments}
+    entrypoints = "\n".join(str(deployment.get("entrypoint", "")) for deployment in deployments)
 
-    module = importlib.import_module("content_factory.flows.source_intake.flow")
-    assert callable(module.source_intake)
-
-
-def test_prefect_text_batch_deployment_contract() -> None:
-    deployment = _deployment("text_batch")
-
-    assert deployment["entrypoint"] == ("src/content_factory/flows/text_batch/flow.py:text_batch")
-    assert deployment["work_pool"]["name"] == "content-factory"
-    assert deployment["concurrency_limit"] == 1
-    assert deployment["schedules"] == [
-        {
-            "slug": "every-10-minutes",
-            "cron": "*/10 * * * *",
-            "timezone": "UTC",
-            "active": True,
-        }
-    ]
-
-    module = importlib.import_module("content_factory.flows.text_batch.flow")
-    assert callable(module.text_batch)
-
-
-def test_prefect_assembly_batch_deployment_contract() -> None:
-    deployment = _deployment("assembly_batch")
-
-    assert deployment["entrypoint"] == (
-        "src/content_factory/flows/assembly_batch/flow.py:assembly_batch"
-    )
-    assert deployment["work_pool"]["name"] == "content-factory"
-    assert deployment["concurrency_limit"] == 1
-    assert deployment["schedules"] == [
-        {
-            "slug": "every-10-minutes",
-            "cron": "*/10 * * * *",
-            "timezone": "UTC",
-            "active": True,
-        }
-    ]
-
-    module = importlib.import_module("content_factory.flows.assembly_batch.flow")
-    assert callable(module.assembly_batch)
+    for name in legacy:
+        assert name not in names
+        assert f"/{name}/" not in entrypoints
+        assert not (_ROOT / "src/content_factory/flows" / name).exists()
+    assert not (_ROOT / "src/content_factory/flows/shared/uniq.py").exists()
 
 
 def test_prefect_profiles_describe_deployment_contract() -> None:
