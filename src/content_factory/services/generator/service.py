@@ -391,15 +391,6 @@ def parse_vast_connection(contract_id: str, instance: Any) -> Any:
     return connection_from_instance(contract_id, instance)
 
 
-def is_permanent_vast_rent_error(error: Exception) -> bool:
-    """Return whether *error* is an unrecoverable Vast.ai rental refusal."""
-    from content_factory.services.generator.vast_cli import (
-        is_permanent_vast_rent_error as check,
-    )
-
-    return check(error)
-
-
 __all__ = [
     "PlannedItem",
     "ScriptProducer",
@@ -409,7 +400,6 @@ __all__ = [
     "check_vast_health",
     "destroy_verified",
     "generate_batch",
-    "is_permanent_vast_rent_error",
     "make_output_file",
     "open_server_journal",
     "parse_vast_connection",

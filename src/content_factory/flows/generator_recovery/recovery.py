@@ -8,9 +8,10 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
-from content_factory.db import generator_runs, generator_servers
+from content_factory.db import generator_servers
 from content_factory.db import production_items as generic_queue
 from content_factory.exceptions.generator import RentError
+from content_factory.flows.generator_recovery.drain import drain_legacy_runs
 from content_factory.schemas.generator.journal import WORKER_RUN_ID
 from content_factory.schemas.generator.recovery import RecoveryOutcome
 from content_factory.services.generator.vast import GENERATOR_LABEL, destroy_verified
@@ -60,7 +61,7 @@ def recover(
         DatabaseError: A journal write fails.
     """
     rows = generator_servers.list_unfinished(connection)
-    _drain_legacy_runs(connection, now)
+    drain_legacy_runs(connection, _iso(now))
     active_contracts = generic_queue.active_server_contracts(connection, _moment(now))
     present = _instances(provider.list_instances())
     bound = {row.contract_id: row for row in rows if row.contract_id is not None}
@@ -104,39 +105,6 @@ def recover(
         active_contracts,
     )
     return RecoveryOutcome(destroyed=destroyed, lost=lost, failed=failed)
-
-
-def _drain_legacy_runs(connection: Connection, now: float) -> int:
-    """Close unfinished legacy generation runs so their servers are released.
-
-    The legacy batch is gone and no tick resumes its runs, so an open row would
-    reserve its rented server forever. Closing the row keeps the history and
-    hands the server to the usual orphan grace; a failed teardown still keeps
-    the journal row for the next pass.
-
-    Args:
-        connection: Open connection to the operational database.
-        now: Epoch seconds used as the current moment.
-
-    Returns:
-        Number of runs closed by this pass.
-    """
-    drained = 0
-    for run in generator_runs.list_unfinished_runs(connection):
-        generator_runs.finish_run(
-            connection,
-            run.run_id,
-            generator_runs.FAILED,
-            now=_iso(now),
-            error="legacy-генерация снята: незавершённый ран не возобновляется",
-        )
-        connection.commit()
-        drained += 1
-        logger.bind(run_id=run.run_id).warning(
-            f"Восстановление: незавершённый legacy-ран {run.run_id} закрыт, "
-            f"его сервер освобождён без возобновления генерации"
-        )
-    return drained
 
 
 def _instances(instances: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
