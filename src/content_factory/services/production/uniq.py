@@ -48,6 +48,8 @@ from content_factory.services.production.uniq_engine import (
     sha256_file,
     validate_completed,
 )
+from content_factory.utils.filesystem import read_yaml_mapping
+from content_factory.utils.profiles import read_profile_engine_profile
 from content_factory.utils.run_id import profile_slug
 
 _SOURCE_DIR = "source"
@@ -656,12 +658,10 @@ def _engine_profile(context: PipelineContext, name: str) -> str:
 
     try:
         info = get_profile(context.data_dir, name)
-    except ProfileError as ex:
-        raise UniqPermanentError(str(ex)) from ex
-    engine_profile = getattr(info, "engine_profile", None)
-    if not engine_profile:
-        raise UniqPermanentError(f"у uniq-профиля {name} нет engine_profile")
-    return str(engine_profile)
+        data = read_yaml_mapping(info.dir / "profile.yaml", "profile.yaml")
+        return read_profile_engine_profile(data, name)
+    except (ProfileError, ValueError) as ex:
+        raise UniqPermanentError(f"у uniq-профиля {name} нет engine_profile") from ex
 
 
 def _planned_names(

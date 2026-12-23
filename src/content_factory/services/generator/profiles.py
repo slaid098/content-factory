@@ -24,9 +24,9 @@ from content_factory.schemas.cubes.recipe import RecipeVariant
 from content_factory.schemas.generator.jade import JadeSettings
 from content_factory.schemas.generator.pipeline import Layer, RecipeProfile
 from content_factory.schemas.generator.server import RentOptions as _RentOptions
+from content_factory.schemas.generator.uniq import ContentIdConfig
 from content_factory.schemas.profiles.checks import ProfileCheck
 from content_factory.schemas.profiles.registry import (
-    ContentIdConfig,
     PipelineBlock,
     ProductionMethod,
     ProfileIdentity,

@@ -71,15 +71,6 @@ class ProfileCreateRecipe(BaseModel):
     variants: dict[str, Any] = Field(min_length=1)
 
 
-class ProfileContentIdSettings(BaseModel):
-    """Read-only Content ID thresholds of one profile."""
-
-    model_config = ConfigDict(frozen=True)
-
-    max_similarity: float | None = None
-    max_copy_similarity: float | None = None
-
-
 class ProfileFact(BaseModel):
     """One labelled parameter row of the profile overview."""
 
@@ -132,7 +123,6 @@ class ProfileBaseResponse(BaseModel):
     height: int | None = Field(default=None, ge=0)
     audio: bool
     multi_channel: bool = False
-    content_id: ProfileContentIdSettings = Field(default_factory=ProfileContentIdSettings)
     outputs: tuple[Literal["video", "photo"], ...]
     stock: int = Field(ge=0)
     target: int = Field(ge=0)
@@ -545,8 +535,8 @@ class ProfileCreateRequest(BaseModel):
 
     Creation is recipe-only: the request carries ``recipe.variants`` and every
     production detail of a variant lives inside a cube step. The legacy
-    ``production``, ``generator``, ``engine_profile`` and ``content_id`` keys
-    are unknown fields and rejected together with ``method=uniqueization``.
+    ``production`` and ``generator`` keys are unknown fields and rejected
+    together with ``method=uniqueization``.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -618,7 +608,6 @@ __all__ = [
     "ProductionCheck",
     "ProductionStep",
     "ProfileCheckPrompt",
-    "ProfileContentIdSettings",
     "ProfileRecipe",
     "ProfileRecipeCheck",
     "ProfileRecipeStep",

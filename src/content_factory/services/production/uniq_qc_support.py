@@ -15,7 +15,9 @@ from loguru import logger
 
 from content_factory.db import generator_runs, uniq, uniq_qc
 from content_factory.db.sources import get_source
+from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.generator.qc_tick_report import QcTickReport
+from content_factory.schemas.generator.uniq import ContentIdConfig
 from content_factory.schemas.profiles.registry import PipelineBlock, ProfileInfo
 from content_factory.schemas.steps.settings import StepName
 from content_factory.services.generator import probe as probe_media
@@ -24,6 +26,8 @@ from content_factory.services.production.uniq import claim_source_path
 from content_factory.services.production.uniq_content_id import CONTENT_ID_NOT_CHECKED
 from content_factory.services.production.uniq_engine import sha256_file
 from content_factory.services.steps import pause_step
+from content_factory.utils.filesystem import read_yaml_mapping
+from content_factory.utils.profiles import read_profile_content_id
 
 if TYPE_CHECKING:
     from content_factory.schemas.database.port import Connection
@@ -116,7 +120,7 @@ def similarity_rejection(
     profile: ProfileInfo,
 ) -> str | None:
     """Return why the measured similarity fails the profile thresholds."""
-    thresholds = profile.content_id
+    thresholds = _profile_content_id(profile)
     if not thresholds.configured:
         return "content_id: у профиля не заданы пороги max_similarity/max_copy_similarity"
     if thresholds.max_similarity is not None and similarity_original > thresholds.max_similarity:
@@ -134,6 +138,15 @@ def similarity_rejection(
             f"больше порога {thresholds.max_copy_similarity:.4f}"
         )
     return None
+
+
+def _profile_content_id(profile: ProfileInfo) -> ContentIdConfig:
+    """Read the legacy Content ID thresholds of a uniqueization profile."""
+    try:
+        data = read_yaml_mapping(profile.dir / "profile.yaml", "profile.yaml")
+        return read_profile_content_id(data, profile.id)
+    except (OSError, ValueError, ProfileError):
+        return ContentIdConfig()
 
 
 def attempt_number(connection: Connection, qc: uniq_qc.UniqQc) -> int:

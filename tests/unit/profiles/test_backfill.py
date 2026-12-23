@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from tests.unit.common.profile_helpers import add_recipe_profile
 from tests.unit.common.settings_helpers import write_config
-from tests.unit.generator.helpers import make_profile, make_uniq_profile
+from tests.unit.generator.helpers import make_profile
 
 from content_factory.constants import DB_DIR, PROFILES_DIR, language_label
 from content_factory.db.connection import connect
@@ -43,7 +44,25 @@ def test_backfill_adds_only_enabled_languages_and_indexes_yaml(tmp_path: Path) -
         extra={"language": "ru", "theme": "psychology"},
     )
     make_profile(profiles, "dating/profile_2", extra={"language": "ru"})
-    make_uniq_profile(profiles, "uniq/shorts_ru", extra={"theme": "uniq"})
+    add_recipe_profile(
+        tmp_path,
+        "uniq",
+        "shorts_ru",
+        method="uniqueization",
+        pipeline=["uniq", "qc", "assembly"],
+        values={"theme": "uniq"},
+        recipe={
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [
+                        {"id": "uniq_step", "cube": "uniq"},
+                        {"id": "qc_step", "cube": "uniq_qc"},
+                    ],
+                }
+            }
+        },
+    )
     _clear_database(tmp_path)
     write_config(
         tmp_path,

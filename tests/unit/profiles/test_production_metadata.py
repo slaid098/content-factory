@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.unit.common.profile_helpers import add_recipe_profile
 from tests.unit.common.profile_text_helpers import profile_db_id, seed_check
 from tests.unit.generator.helpers import make_profile
 
@@ -71,6 +72,33 @@ def _assert_complete_producer_metadata(
     assert producer.outputs
     assert producer.rules
     assert isinstance(producer.prompts, tuple)
+
+
+def _uniq_recipe_profile(
+    data_dir: Path,
+    *,
+    checks: list[dict[str, Any]] | None = None,
+) -> Path:
+    """Create a recipe-only uniqueization profile for metadata tests."""
+    return add_recipe_profile(
+        data_dir,
+        "uniq",
+        "shorts_ru",
+        method="uniqueization",
+        pipeline=["uniq", "qc", "assembly"],
+        checks=checks,
+        recipe={
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [
+                        {"id": "uniq_step", "cube": "uniq"},
+                        {"id": "qc_step", "cube": "uniq_qc"},
+                    ],
+                }
+            }
+        },
+    )
 
 
 def test_every_registered_check_and_producer_has_metadata() -> None:
@@ -451,30 +479,24 @@ def test_profile_detail_fails_explicitly_when_check_metadata_is_missing(
 def test_profile_detail_exposes_selected_declarative_checks_with_full_texts(
     tmp_path: Path,
 ) -> None:
-    from tests.unit.generator.helpers import make_uniq_profile
-
-    root = tmp_path / PROFILES_DIR
-    make_uniq_profile(
-        root,
-        "uniq/shorts_ru",
-        extra={
-            "checks": [
-                {
-                    "id": "clef_profile",
-                    "kind": "clef",
-                    "stage": "qc",
-                    "questions": {"glitch": "YAML вопрос"},
-                    "thresholds": {"glitch": 0.9},
-                },
-                {
-                    "id": "judge_profile",
-                    "kind": "llm",
-                    "stage": "qc",
-                    "rubric": "YAML РУБРИКА",
-                    "criteria": ("clarity",),
-                },
-            ]
-        },
+    _uniq_recipe_profile(
+        tmp_path,
+        checks=[
+            {
+                "id": "clef_profile",
+                "kind": "clef",
+                "stage": "qc",
+                "questions": {"glitch": "YAML вопрос"},
+                "thresholds": {"glitch": 0.9},
+            },
+            {
+                "id": "judge_profile",
+                "kind": "llm",
+                "stage": "qc",
+                "rubric": "YAML РУБРИКА",
+                "criteria": ("clarity",),
+            },
+        ],
     )
     profile_id = profile_db_id(tmp_path, "uniq/shorts_ru")
     seed_check(
@@ -544,10 +566,7 @@ def test_profile_detail_exposes_selected_declarative_checks_with_full_texts(
 
 
 def test_profile_check_vision_follows_resolved_artifact(tmp_path: Path) -> None:
-    from tests.unit.generator.helpers import make_uniq_profile
-
-    root = tmp_path / PROFILES_DIR
-    make_uniq_profile(root, "uniq/shorts_ru")
+    _uniq_recipe_profile(tmp_path)
     uniq_id = profile_db_id(tmp_path, "uniq/shorts_ru")
     seed_check(
         tmp_path,
@@ -589,7 +608,7 @@ def test_profile_check_vision_follows_resolved_artifact(tmp_path: Path) -> None:
         params={"checks": ["mp4"]},
         pass_score=None,
     )
-    make_profile(root, "dating/profile_2")
+    make_profile(tmp_path / PROFILES_DIR, "dating/profile_2")
     dating_id = profile_db_id(tmp_path, "dating/profile_2")
     seed_check(
         tmp_path,
@@ -657,10 +676,7 @@ def test_profile_check_vision_follows_resolved_artifact(tmp_path: Path) -> None:
 
 
 def test_profile_detail_keeps_prompt_only_llm_check_out_of_rubric(tmp_path: Path) -> None:
-    from tests.unit.generator.helpers import make_uniq_profile
-
-    root = tmp_path / PROFILES_DIR
-    make_uniq_profile(root, "uniq/shorts_ru")
+    _uniq_recipe_profile(tmp_path)
     seed_check(
         tmp_path,
         profile_db_id(tmp_path, "uniq/shorts_ru"),

@@ -894,8 +894,8 @@ def test_recipe_uniqueization_profile_is_accepted_without_legacy_keys(tmp_path: 
 
     assert [item.id for item in list_profiles(tmp_path)] == ["dating/profile_2"]
     assert profile.method is ProductionMethod.UNIQUEIZATION
-    assert profile.engine_profile is None
-    assert profile.content_id.configured is False
+    assert not hasattr(profile, "engine_profile")
+    assert not hasattr(profile, "content_id")
     assert profile.deliverable is False
 
 

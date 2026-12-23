@@ -11,6 +11,7 @@ from typing import Any
 
 from content_factory.constants import LANGUAGE_CODE_RE, NICHE_CODE_RE
 from content_factory.exceptions.generator import ProfileError
+from content_factory.schemas.generator.uniq import ContentIdConfig
 from content_factory.schemas.profiles.delivery import (
     MAX_TITLE_LENGTH,
     MAX_TITLE_RULES_LENGTH,
@@ -19,7 +20,6 @@ from content_factory.schemas.profiles.delivery import (
     TitleMode,
 )
 from content_factory.schemas.profiles.registry import (
-    ContentIdConfig,
     PipelineBlock,
     ProductionMethod,
     ProfileIdentity,
@@ -585,6 +585,7 @@ __all__ = [
     "has_recipe_variants",
     "profile_declares_recipe",
     "read_profile_checks",
+    "read_profile_content_id",
     "read_profile_delivery",
     "read_profile_engine_profile",
     "read_profile_identity",

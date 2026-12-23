@@ -1376,6 +1376,19 @@ def test_uniq_profile_llm_artifact_contract_is_validated(tmp_path: Path) -> None
     assert auto.checks[0].artifact is None
 
 
+def test_load_uniq_profile_keeps_legacy_engine_and_content_id(tmp_path: Path) -> None:
+    """The legacy loader stays available for consumers until R37."""
+    root = tmp_path / "profiles"
+    make_uniq_profile(root, "uniq/shorts_ru")
+
+    profile = load_uniq_profile("uniq/shorts_ru", root)
+
+    assert profile.engine_profile == "uniq/segment-speed-v1"
+    assert profile.content_id.configured is True
+    assert profile.content_id.max_similarity == 0.5
+    assert profile.content_id.max_copy_similarity == 0.5
+
+
 def test_profile_check_accepts_known_non_qc_stage(tmp_path: Path) -> None:
     from content_factory.services.generator import profile_checks
 

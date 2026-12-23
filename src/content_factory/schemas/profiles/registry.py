@@ -74,25 +74,6 @@ class ProfileIdentity:
 
 
 @dataclass(frozen=True, slots=True)
-class ContentIdConfig:
-    """Content ID thresholds of a uniqueization profile.
-
-    Both thresholds are optional in the YAML contract, but a checked copy is
-    accepted only when both are declared: without them the gate is
-    fail-closed and only the explicit canary flag accepts a ``not_checked``
-    copy.
-    """
-
-    max_similarity: float | None = None
-    max_copy_similarity: float | None = None
-
-    @property
-    def configured(self) -> bool:
-        """Return whether both similarity thresholds are declared."""
-        return self.max_similarity is not None and self.max_copy_similarity is not None
-
-
-@dataclass(frozen=True, slots=True)
 class ThemeEntry:
     """One theme of the catalog."""
 
@@ -157,8 +138,6 @@ class ProfileInfo:
     width: int | None = None
     height: int | None = None
     audio: bool = True
-    engine_profile: str | None = None
-    content_id: ContentIdConfig = field(default_factory=ContentIdConfig)
     deliverable: bool = True
     multi_channel: bool = False
     language_title: str = ""
@@ -188,7 +167,6 @@ def content_type_of(profile_type: ProfileType) -> ContentType:
 
 __all__ = [
     "CANONICAL_PROFILE_RE",
-    "ContentIdConfig",
     "LanguageEntry",
     "PipelineBlock",
     "ProfileIdentity",

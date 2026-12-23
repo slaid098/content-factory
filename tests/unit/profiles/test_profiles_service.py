@@ -13,7 +13,7 @@ from tests.unit.common.profile_helpers import (
     add_profile,
     add_profile_photo,
     add_profile_video,
-    make_uniq_profile,
+    add_recipe_profile,
     set_profile_step,
 )
 
@@ -59,6 +59,26 @@ def _update(
         output_dir=data_dir / "generated",
         global_config=_GLOBAL,
         now=_MOMENT,
+    )
+
+
+def _add_recipe_uniq_profile(data_dir: Path) -> Path:
+    """Create a recipe-only uniqueization profile without legacy fields."""
+    return add_recipe_profile(
+        data_dir,
+        "uniq",
+        "shorts_ru",
+        method="uniqueization",
+        pipeline=["uniq", "qc", "assembly"],
+        variants={
+            "main": {
+                "type": "video",
+                "steps": [
+                    {"id": "uniq_step", "cube": "uniq"},
+                    {"id": "qc_step", "cube": "uniq_qc"},
+                ],
+            }
+        },
     )
 
 
@@ -508,7 +528,7 @@ def test_profile_mode_requires_every_pipeline_step_to_be_auto(tmp_path: Path) ->
 
 
 def test_uniq_profile_mode_aggregates_uniq_qc_and_assembly(tmp_path: Path) -> None:
-    make_uniq_profile(tmp_path, "uniq", "shorts_ru")
+    _add_recipe_uniq_profile(tmp_path)
 
     view = _views(tmp_path)[0]
     assert view.mode is StepMode.MANUAL
@@ -622,20 +642,16 @@ def test_update_stores_the_step_pair(tmp_path: Path) -> None:
     assert view.refill_at == 4
 
 
-def test_profile_views_expose_content_id_thresholds(tmp_path: Path) -> None:
+def test_recipe_uniqueization_view_has_no_legacy_uniq_fields(tmp_path: Path) -> None:
     add_profile(tmp_path, "dating", "profile_1")
-    make_uniq_profile(
-        tmp_path,
-        "uniq",
-        "shorts_ru",
-        content_id={"max_similarity": 0.4, "max_copy_similarity": 0.3},
-    )
+    _add_recipe_uniq_profile(tmp_path)
 
     views = _views(tmp_path)
 
     assert len(views) == 2
     by_method = {view.method.value: view for view in views}
-    assert by_method["generation"].content_id.max_similarity is None
-    assert by_method["generation"].content_id.max_copy_similarity is None
-    assert by_method["uniqueization"].content_id.max_similarity == 0.4
-    assert by_method["uniqueization"].content_id.max_copy_similarity == 0.3
+    uniq = by_method["uniqueization"]
+    assert uniq.audio is False
+    assert "content_id" not in uniq.model_dump()
+    assert "engine_profile" not in uniq.model_dump()
+    assert "uniq_output_dir" not in uniq.model_dump()

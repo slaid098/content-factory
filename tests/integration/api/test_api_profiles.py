@@ -23,7 +23,6 @@ from tests.unit.common.profile_helpers import (
     add_profile_video,
     add_recipe_profile,
     make_programmatic_profile,
-    make_uniq_profile,
     set_profile_step,
     write_run_report,
 )
@@ -174,10 +173,6 @@ def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path)
         "multi_channel": False,
         "profile_type": "shorts",
         "method": "generation",
-        "content_id": {
-            "max_similarity": None,
-            "max_copy_similarity": None,
-        },
         "pipeline": ["generation", "text", "assembly"],
         "stock": 1,
         "target": 20,
@@ -293,7 +288,22 @@ def test_list_combines_language_and_niche_filters(data_dir: Path) -> None:
 def test_list_filters_by_profile_type_and_method(data_dir: Path) -> None:
     add_profile(data_dir, "dating", "profile_1")
     make_programmatic_profile(data_dir, "script", "posts_ru", profile_type="posts")
-    make_uniq_profile(data_dir, "uniq", "shorts_ru")
+    add_recipe_profile(
+        data_dir,
+        "uniq",
+        "shorts_ru",
+        method="uniqueization",
+        pipeline=["uniq", "qc", "assembly"],
+        variants={
+            "main": {
+                "type": "video",
+                "steps": [
+                    {"id": "uniq_step", "cube": "uniq"},
+                    {"id": "qc_step", "cube": "uniq_qc"},
+                ],
+            }
+        },
+    )
 
     catalog = _get(_client(), _PREFIX).json()
     assert [profile["id"] for profile in catalog["profiles"]] == [
@@ -1914,6 +1924,9 @@ def test_get_recipe_only_uniqueization_profile_returns_its_recipe(data_dir: Path
     assert body["id"] == "profile_1"
     assert body["method"] == "uniqueization"
     assert body["production"] == []
+    assert "content_id" not in body
+    assert "engine_profile" not in body
+    assert "uniq_output_dir" not in body
     assert [variant["id"] for variant in body["recipe"]["variants"]] == ["main"]
     assert body["recipe"]["variants"][0]["steps"] == [
         {"id": "uniq_step", "cube": "uniq", "work_type": "local"}

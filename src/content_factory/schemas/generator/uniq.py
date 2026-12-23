@@ -126,6 +126,25 @@ class RenderedCopy:
 
 
 @dataclass(frozen=True, slots=True)
+class ContentIdConfig:
+    """Content ID thresholds of a legacy uniqueization profile.
+
+    Both thresholds are optional in the YAML contract, but a checked copy is
+    accepted only when both are declared: without them the gate is
+    fail-closed and only the explicit canary flag accepts a ``not_checked``
+    copy. The type lives here until the legacy loader is removed by R37.
+    """
+
+    max_similarity: float | None = None
+    max_copy_similarity: float | None = None
+
+    @property
+    def configured(self) -> bool:
+        """Return whether both similarity thresholds are declared."""
+        return self.max_similarity is not None and self.max_copy_similarity is not None
+
+
+@dataclass(frozen=True, slots=True)
 class ContentIdVerdict:
     """Validated verdict of one Content ID check.
 
@@ -232,6 +251,7 @@ def _text(value: object) -> str:
 
 __all__ = [
     "UNIQ_SCHEMA_VERSION",
+    "ContentIdConfig",
     "ContentIdVerdict",
     "RenderedCopy",
     "UniqError",

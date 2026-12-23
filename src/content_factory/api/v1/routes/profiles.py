@@ -102,11 +102,10 @@ def list_profiles(
     method: Annotated[ProductionMethod | None, Query()] = None,
 ) -> ProfilesResponse:
     """Return the filtered profiles with their stock, refill and filter catalog."""
-    output_dir, uniq_output_dir, global_config = _context(settings)
+    output_dir, global_config = _context(settings)
     return list_profiles_response(
         settings.data_dir,
         output_dir=output_dir,
-        uniq_output_dir=uniq_output_dir,
         global_config=global_config,
         language=language,
         niche=niche,
@@ -151,12 +150,11 @@ def create_profile(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="profile write failed",
         ) from ex
-    output_dir, uniq_output_dir, global_config = _context(settings)
+    output_dir, global_config = _context(settings)
     return get_profile_view(
         settings.data_dir,
         profile.id,
         output_dir=output_dir,
-        uniq_output_dir=uniq_output_dir,
         global_config=global_config,
     )
 
@@ -449,13 +447,12 @@ def get_profile_preview(
 def _detail(profile_id: str, settings: Settings) -> ProfileDetailResponse:
     """Return one profile detail by any supported identifier."""
     require_safe_profile_id(profile_id)
-    output_dir, uniq_output_dir, global_config = _context(settings)
+    output_dir, global_config = _context(settings)
     try:
         return get_profile_detail(
             settings.data_dir,
             profile_id,
             output_dir=output_dir,
-            uniq_output_dir=uniq_output_dir,
             global_config=global_config,
         )
     except ProfileError as ex:
@@ -469,14 +466,13 @@ def _update(
 ) -> ProfileResponse:
     """Apply a partial profile settings update by any supported identifier."""
     require_safe_profile_id(profile_id)
-    output_dir, uniq_output_dir, global_config = _context(settings)
+    output_dir, global_config = _context(settings)
     try:
         return update_profile_settings(
             settings.data_dir,
             profile_id,
             payload,
             output_dir=output_dir,
-            uniq_output_dir=uniq_output_dir,
             global_config=global_config,
         )
     except ProfileError as ex:
@@ -500,20 +496,17 @@ def _prompts(profile_id: str, settings: Settings) -> ProfilePrompts:
     """Return prompts by canonical or legacy identifier."""
     require_safe_profile_id(profile_id)
     output_dir: Path | None = None
-    uniq_output_dir: Path | None = None
     try:
         generator = load_generator_settings()
     except ConfigError:
         generator = None
     if generator is not None:
         output_dir = generator.output_dir
-        uniq_output_dir = generator.uniq_output_dir
     try:
         return read_profile_prompts(
             settings.data_dir,
             profile_id,
             output_dir=output_dir,
-            uniq_output_dir=uniq_output_dir,
         )
     except ProfileError as ex:
         raise profile_error(ex, profile_id) from ex
@@ -614,8 +607,8 @@ def _profile_id(category: str, name: str) -> str:
     return profile_id_from_segments(category, name)
 
 
-def _context(settings: Settings) -> tuple[Path, Path, GeneratorConfig]:
-    """Read the generator output directories and global refill settings."""
+def _context(settings: Settings) -> tuple[Path, GeneratorConfig]:
+    """Read the generator output directory and global refill settings."""
     try:
         generator = load_generator_settings()
         runtime = load_runtime_config(
@@ -630,4 +623,4 @@ def _context(settings: Settings) -> tuple[Path, Path, GeneratorConfig]:
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="profiles unavailable",
         ) from ex
-    return generator.output_dir, generator.uniq_output_dir, runtime.generator
+    return generator.output_dir, runtime.generator

@@ -21,7 +21,11 @@ from tests.unit.common.profile_helpers import (
 from content_factory.db.connection import connect
 from content_factory.db.errors import OperationalError
 from content_factory.db.steps import get_settings, get_state, upsert_settings, upsert_state
-from content_factory.exceptions.errors import ConfigError, ProfileStorageError
+from content_factory.exceptions.errors import (
+    ConfigError,
+    ProfileStorageError,
+    ProfileValidationError,
+)
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.database.port import Connection
@@ -291,6 +295,18 @@ def test_set_mode_keeps_the_other_settings(connection: Connection) -> None:
     assert stored.mode is StepMode.AUTO
     assert stored.target == 20
     assert stored.refill_at == 2
+
+
+def test_set_mode_rejects_uniq_auto_without_a_positive_target(connection: Connection) -> None:
+    with pytest.raises(ProfileValidationError, match="цели больше нуля"):
+        service.set_mode(
+            connection,
+            "uniq/shorts_ru",
+            StepName.UNIQ,
+            StepMode.AUTO,
+            config=_CONFIG,
+            now=_NOW,
+        )
 
 
 def test_reset_returns_auto_and_clears_state(connection: Connection) -> None:
