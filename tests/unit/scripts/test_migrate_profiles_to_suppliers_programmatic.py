@@ -647,7 +647,7 @@ def test_video_without_text_pipeline_uses_title_step(cli: ModuleType, tmp_path: 
     assert [step["cube"] for step in steps] == ["claim", "overlay", "llm", "sidecar", "publish"]
     overlay = _step(steps, "overlay")
     assert overlay["inputs"] == {"media": {"$step": "claim", "output": "media"}}
-    assert "font" not in overlay["config"]["style"]
+    assert "style" not in overlay["config"]
     title = _step(steps, "title")
     assert title["config"]["model"] == "titles-model"
     assert _step(steps, "sidecar")["inputs"]["payload"] == {"$step": "title", "output": "data"}
