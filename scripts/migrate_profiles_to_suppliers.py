@@ -13,8 +13,11 @@ the raw pool and becomes a ``claim -> uniq -> uniq_qc -> [llm] -> sidecar ->
 publish`` recipe: the original ``profile.yaml`` is kept next to it as
 ``uniq_engine.yaml``, ``supplier.yaml`` is never written and no step changes
 the media, because the uniqueization publish checks the ``copy_sha256`` of the
-``uniq_qc`` result. Generation is rejected with an explicit per-profile error
-until its own work order extends this script.
+``uniq_qc`` result. A legacy ``generation`` profile (``production.producer:
+vast``) becomes a ``server -> patch -> comfy -> download -> stash`` supplier
+built from its ``workflow.json``/``workflow_roles.json`` and a
+``claim -> [llm -> prompts -> prompts] -> overlay -> [llm] -> sidecar ->
+publish`` recipe; ``posts`` generation is rejected with an explicit error.
 
 Run inside the api container:
 
@@ -39,7 +42,9 @@ registry, step settings, the profile registry and the filesystem helpers.
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
+import json
 import math
 import os
 import re
@@ -69,10 +74,12 @@ from content_factory.db.steps import get_settings
 from content_factory.exceptions.errors import DatabaseError
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
+from content_factory.schemas.cubes.contract import CubeContext, CubeItem, CubeOutcomeStatus
 from content_factory.schemas.cubes.overlay import LegacyCardStyle
 from content_factory.schemas.profiles.delivery import TitleMode
 from content_factory.schemas.profiles.registry import PipelineBlock, ProductionMethod, ProfileType
-from content_factory.services.cubes import plan_variants, read_variants
+from content_factory.services.cubes import CubeError, plan_variants, read_variants
+from content_factory.services.cubes.patch import PatchCube
 from content_factory.services.profiles.registry import is_safe_profile_id, is_storage_profile_id
 from content_factory.services.suppliers.registry import get_supplier
 from content_factory.utils.filesystem import read_yaml_mapping
@@ -84,7 +91,12 @@ from content_factory.utils.profiles import (
     read_profile_theme,
     read_profile_title,
 )
-from content_factory.utils.prompt_library import read_library_role, read_text_cards
+from content_factory.utils.prompt_library import (
+    read_library_role,
+    read_negative_prompt,
+    read_text_cards,
+)
+from content_factory.utils.prompts import age_text, read_look_overrides, read_template_file
 
 PROFILE_FILENAME = "profile.yaml"
 SUPPLIER_FILENAME = "supplier.yaml"
@@ -99,11 +111,23 @@ _RAW_DIR = "raw"
 _RAW_VARIANT = "main"
 _ENGINE_FILENAME = "uniq_engine.yaml"
 _MAX_SUPPLIER_ID = 64
+_WORKFLOW_FILENAME = "workflow.json"
+_WORKFLOW_ROLES_FILENAME = "workflow_roles.json"
+_WORKFLOWS_DIR = "workflows"
+_DEFAULT_WORKFLOW = "video_gen_workflow.json"
+_SCENE_TEMPLATES = ("prompt_template.txt", "video_prompt.txt")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _HEX_COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}")
 _PROMPT_PLACEHOLDER_RE = re.compile(r"\{[\w.-]+\}")
+_SPIN_RE = re.compile(r"\{[^{}|]+\|[^{}]+\}")
 _CARD_QA = ("image",)
 _VIDEO_QA = ("clef", "mp4")
+_GENERATION_REQUIRED = ("count", "width", "height", "frames", "fps", "image", "gpu", "max_cost")
+_WORKFLOW_REQUIRED_ROLES = ("video_latent", "prompt", "conditioning", "sampler", "output")
+_WORKFLOW_OPTIONAL_ROLES = ("audio_latent", "negative")
+_RENT_INT_KEYS = ("disk_space", "gpu_ram", "inet_down")
+_RENT_FLOAT_KEYS = ("inet_up_cost", "inet_down_cost")
+_RENT_KEYS = frozenset((*_RENT_INT_KEYS, *_RENT_FLOAT_KEYS))
 _BACKGROUND_STYLES = frozenset({"night_glass", "velvet", "graphite"})
 _BACKGROUND_PALETTE = ("top", "bottom", "glow", "accent")
 _AUDIO_SUFFIXES = (".mp3", ".wav")
@@ -605,11 +629,31 @@ def _build_plan(
             )
         _claim_supplier(state, supplier_id, profile_id)
         return plan
+    if identity.method is ProductionMethod.GENERATION:
+        if identity.profile_type is not ProfileType.SHORTS:
+            raise _ProfileError(
+                f"профиль {profile_id}: posts+generation не поддерживается: "
+                "generation выпускает только video"
+            )
+        supplier_id = _supplier_id(profile_id, identity.method)
+        goal = _goal_for_profile(state, profile_id)
+        plan = _plan_generation(
+            state,
+            profile_id=profile_id,
+            directory=directory,
+            data=data,
+            identity_pipeline=identity.pipeline,
+            supplier_id=supplier_id,
+            goal=goal,
+        )
+        _claim_supplier(state, supplier_id, profile_id)
+        return plan
     raise _ProfileError(
         f"метод {identity.method.value}/{identity.profile_type.value} "
         "не поддержан этим срезом миграции: переносятся programmatic/photo "
         "(production.producer: card), programmatic/video "
-        "(production.producer: script) и uniqueization"
+        "(production.producer: script), generation/video (production.producer: vast) "
+        "и uniqueization"
     )
 
 
@@ -1617,10 +1661,29 @@ def _video_audio(directory: Path, data: Mapping[str, Any], profile_id: str) -> s
     legacy programmatic equivalent. Several tracks rotate in the legacy
     producer, and an overlay plays one track, so that setting is rejected.
     """
-    raw = data.get("audio")
+    return _legacy_audio_track(directory, data, profile_id, default=False)
+
+
+def _generation_audio(directory: Path, data: Mapping[str, Any], profile_id: str) -> str | None:
+    """Return the single legacy music track or ``None`` for a stripped final.
+
+    A generation profile mixes music by default, unlike a programmatic one.
+    """
+    return _legacy_audio_track(directory, data, profile_id, default=True)
+
+
+def _legacy_audio_track(
+    directory: Path,
+    data: Mapping[str, Any],
+    profile_id: str,
+    *,
+    default: bool,
+) -> str | None:
+    """Read the single legacy audio track with the method's default switch."""
+    raw = data.get("audio", default)
     if raw is None or raw is False:
         return None
-    if not isinstance(raw, bool):
+    if raw is not True:
         raise _ProfileError(
             f"audio профиля {profile_id} должен быть bool: "
             f"legacy-семантика {raw!r} не выражается конфигом overlay"
@@ -1824,6 +1887,7 @@ def _video_profile_payload(
 ) -> dict[str, Any]:
     """Build the recipe-only profile YAML content of a video profile."""
     payload = _kept_profile(data, theme=theme, language=language, publish_profile=publish_profile)
+    format_spec = {"width": width, "height": height, "crop": crop, "fps": fps}
     recipe_variants: dict[str, Any] = {}
     for variant in variants:
         recipe_variants[variant] = {
@@ -1833,10 +1897,7 @@ def _video_profile_payload(
                 supplier_id=supplier_id,
                 variant=variant,
                 style=style,
-                width=width,
-                height=height,
-                crop=crop,
-                fps=fps,
+                format_spec=format_spec,
                 theme=theme,
                 language=language,
                 publish_profile=publish_profile,
@@ -1855,10 +1916,7 @@ def _video_steps(
     supplier_id: str,
     variant: str,
     style: Mapping[str, Any],
-    width: int,
-    height: int,
-    crop: str,
-    fps: int,
+    format_spec: Mapping[str, Any] | None,
     theme: str,
     language: str,
     publish_profile: str,
@@ -1900,9 +1958,10 @@ def _video_steps(
     overlay_config: dict[str, Any] = {
         "output": f"{_media_stem(profile_id, variant)}.mp4",
         "style": overlay_style,
-        "format": {"width": width, "height": height, "crop": crop, "fps": fps},
         "audio": {"mode": "silent"},
     }
+    if format_spec is not None:
+        overlay_config["format"] = dict(format_spec)
     if audio is not None:
         overlay_config["audio"] = {"mode": "music"}
         overlay_config["audio_input"] = "music"
@@ -1957,6 +2016,792 @@ def _video_steps(
 
 
 @dataclass(frozen=True, slots=True)
+class _GenerationLook:
+    """One legacy appearance card before its scene prompt is materialized."""
+
+    variant: str
+    values: Mapping[str, Any]
+    override: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _GenerationVariant:
+    """One generation supplier variant with its materialized patch rules."""
+
+    variant: str
+    prompt: str
+    stem: str
+    rules: tuple[Mapping[str, Any], ...]
+
+
+def _plan_generation(
+    state: _RunState,
+    *,
+    profile_id: str,
+    directory: Path,
+    data: Mapping[str, Any],
+    identity_pipeline: Sequence[PipelineBlock],
+    supplier_id: str,
+    goal: GeneratorConfig,
+) -> _ProfilePlan:
+    """Build the LTX-style supplier and the claim-first generation recipe."""
+    width, height, frames, fps = _video_params(data, profile_id)
+    _generation_production(data, profile_id)
+    _require_generation_fields(data, profile_id)
+    server = _generation_server(data, profile_id)
+    _reject_legacy_quality(directory, data, profile_id)
+    style = _legacy_style(data, profile_id)
+    theme = read_profile_theme(data, profile_id)
+    language = _explicit_language(data, profile_id)
+    publish_profile = _publish_profile_id(data, profile_id)
+    title = _video_title(data, profile_id)
+    wants_text = PipelineBlock.TEXT in identity_pipeline
+    text_asset = _text_asset(
+        directory,
+        data,
+        profile_id,
+        state.layout.profiles_dir,
+        wants_text,
+        content_type="video",
+        scene_template=True,
+    )
+    audio = _generation_audio(directory, data, profile_id)
+    roles, graph = _generation_workflow(state, directory, profile_id)
+    variants = _generation_variants(
+        directory,
+        data,
+        profile_id,
+        roles,
+        width=width,
+        height=height,
+        frames=frames,
+        fps=fps,
+    )
+    supplier_payload = _generation_supplier_payload(
+        goal,
+        profile_id,
+        supplier_id,
+        server,
+        variants,
+        roles,
+    )
+    document = {"roles": dict(roles), "graph": graph}
+    _validate_supplier(
+        supplier_id,
+        supplier_payload,
+        state.layout,
+        content_type="video",
+        cubes=("server", "patch", "comfy", "download", "stash"),
+        documents={_WORKFLOW_FILENAME: document},
+    )
+    _validate_generation_recipe(
+        supplier_id,
+        profile_id=profile_id,
+        variants=variants,
+        roles=roles,
+        document=document,
+        data_dir=state.layout.data_dir,
+    )
+    profile_payload = _generation_profile_payload(
+        data,
+        profile_id=profile_id,
+        supplier_id=supplier_id,
+        variants=variants,
+        style=style,
+        theme=theme,
+        language=language,
+        publish_profile=publish_profile,
+        audio=audio,
+        text_asset=text_asset,
+        title=title,
+    )
+    _validate_profile(profile_id, directory, profile_payload)
+
+    supplier_dir = state.layout.data_dir / SUPPLIERS_DIR / supplier_id
+    writes = [
+        _FileWrite(
+            kind="supplier",
+            path=supplier_dir / SUPPLIER_FILENAME,
+            payload=_dump_yaml(supplier_payload),
+            detail=f"поставщик {supplier_id}",
+        ),
+        _FileWrite(
+            kind="asset",
+            path=supplier_dir / _WORKFLOW_FILENAME,
+            payload=_dump_json(document),
+            detail=f"workflow поставщика {supplier_id}",
+        ),
+    ]
+    if text_asset is not None:
+        writes.append(
+            _FileWrite(
+                kind="asset",
+                path=directory / "recipe" / "text_prompt.txt",
+                payload=text_asset.prompt.encode("utf-8"),
+                detail="текстовый промпт",
+            )
+        )
+        if text_asset.copy_to is not None:
+            writes.append(
+                _FileWrite(
+                    kind="asset",
+                    path=text_asset.copy_to,
+                    payload=text_asset.payload,
+                    detail=f"шрифт {text_asset.copy_to.name}",
+                )
+            )
+    writes.append(
+        _FileWrite(
+            kind="profile",
+            path=directory / PROFILE_FILENAME,
+            payload=_dump_yaml(profile_payload),
+            detail="recipe-only профиль",
+        )
+    )
+    changes = _check_conflicts(writes, directory, state.layout.data_dir)
+    return _ProfilePlan(
+        profile_id=profile_id,
+        method=ProductionMethod.GENERATION.value,
+        supplier_id=supplier_id,
+        writes=tuple(writes),
+        actions=_actions(writes, changes),
+    )
+
+
+def _generation_production(data: Mapping[str, Any], profile_id: str) -> None:
+    """Validate the single ``vast``/``video`` production step."""
+    raw = data.get("production")
+    if raw is None:
+        raise _ProfileError(f"у профиля {profile_id} нет production")
+    if isinstance(raw, Mapping):
+        steps: list[Any] = [raw]
+    elif isinstance(raw, (list, tuple)):
+        steps = list(raw)
+    else:
+        raise _ProfileError(f"production профиля {profile_id} должен быть словарём или списком")
+    if len(steps) != 1:
+        raise _ProfileError(
+            f"generation/video {profile_id}: production должен содержать ровно один шаг"
+        )
+    step = steps[0]
+    if not isinstance(step, Mapping):
+        raise _ProfileError(f"шаг production профиля {profile_id} должен быть словарём")
+    extra = sorted(str(key) for key in step if key not in {"producer", "type", "qa"})
+    if extra:
+        raise _ProfileError(f"production профиля {profile_id}: лишние ключи {', '.join(extra)}")
+    if step.get("producer") != "vast":
+        raise _ProfileError(
+            f"generation/video {profile_id}: producer должен быть vast, "
+            f"получено {step.get('producer')!r}"
+        )
+    kind = step.get("type", "video")
+    if kind != "video":
+        raise _ProfileError(
+            f"generation/video {profile_id}: producer vast несовместим с type {kind!r}"
+        )
+    qa = step.get("qa", list(_VIDEO_QA))
+    if not isinstance(qa, (list, tuple)) or tuple(qa) != _VIDEO_QA:
+        raise _ProfileError(
+            f"QA профиля {profile_id} не выражается рецептом: ожидалось {list(_VIDEO_QA)}, "
+            f"получено {qa!r}"
+        )
+
+
+def _generation_value(data: Mapping[str, Any], key: str) -> Any:
+    """Read a legacy generator field from the root or the ``generator`` block."""
+    if key in data:
+        return data[key]
+    block = data.get("generator")
+    if isinstance(block, Mapping):
+        return block.get(key)
+    return None
+
+
+def _require_generation_fields(data: Mapping[str, Any], profile_id: str) -> None:
+    """Require every mandatory legacy generation field."""
+    block = data.get("generator")
+    if block is not None and not isinstance(block, Mapping):
+        raise _ProfileError(f"generator профиля {profile_id} должен быть словарём")
+    missing = [key for key in _GENERATION_REQUIRED if _generation_value(data, key) is None]
+    if missing:
+        raise _ProfileError(
+            f"у профиля {profile_id} нет обязательных generation-полей: {', '.join(missing)}"
+        )
+    _generator_int(data, "count", profile_id)
+
+
+def _generation_text(data: Mapping[str, Any], key: str, profile_id: str) -> str:
+    """Read a mandatory non-empty string generator field."""
+    value = _generation_value(data, key)
+    if not isinstance(value, str) or not value.strip():
+        raise _ProfileError(f"генератор {profile_id}: {key} должен быть непустой строкой")
+    return value.strip()
+
+
+def _generation_server(data: Mapping[str, Any], profile_id: str) -> Mapping[str, Any]:
+    """Build the ``server`` cube config from the legacy generator settings."""
+    name = profile_id
+    block = data.get("generator")
+    if isinstance(block, Mapping) and block.get("name") is not None:
+        raw_name = block["name"]
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise _ProfileError(f"генератор {profile_id}: name должен быть непустой строкой")
+        name = raw_name.strip()
+    cost = _generation_value(data, "max_cost")
+    try:
+        max_cost = float(cost) if not isinstance(cost, bool) else cost
+    except (TypeError, ValueError, OverflowError) as ex:
+        raise _ProfileError(f"генератор {profile_id}: max_cost должен быть числом") from ex
+    if not isinstance(max_cost, float) or not math.isfinite(max_cost) or max_cost <= 0:
+        raise _ProfileError(f"генератор {profile_id}: max_cost должен быть положительным числом")
+    profile: dict[str, Any] = {
+        "name": name,
+        "gpu": _generation_text(data, "gpu", profile_id),
+        "image": _generation_text(data, "image", profile_id),
+        "max_cost": max_cost,
+    }
+    rent = _generation_rent(data, profile_id)
+    if rent:
+        profile["rent"] = rent
+    return {"profile": profile}
+
+
+def _generation_rent(data: Mapping[str, Any], profile_id: str) -> dict[str, Any]:
+    """Merge the optional ``rent`` mapping with the legacy rental fields."""
+    block = data.get("generator")
+    raw = None
+    if isinstance(block, Mapping) and "rent" in block:
+        raw = block["rent"]
+    elif "rent" in data:
+        raw = data["rent"]
+    rent: dict[str, Any] = {}
+    if raw is not None:
+        if not isinstance(raw, Mapping):
+            raise _ProfileError(f"rent профиля {profile_id} должен быть словарём")
+        extra = sorted(str(key) for key in raw if key not in _RENT_KEYS)
+        if extra:
+            raise _ProfileError(f"rent профиля {profile_id}: лишние ключи {', '.join(extra)}")
+        for key, value in raw.items():
+            rent[str(key)] = _rent_value(str(key), value, profile_id)
+    for key in (*_RENT_INT_KEYS, *_RENT_FLOAT_KEYS):
+        if key not in data:
+            continue
+        value = _rent_value(key, data[key], profile_id)
+        if key in rent and rent[key] != value:
+            raise _ProfileError(
+                f"профиль {profile_id}: {key} расходится с generator.rent ({rent[key]} != {value})"
+            )
+        rent[key] = value
+    return rent
+
+
+def _rent_value(key: str, value: Any, profile_id: str) -> int | float:
+    """Validate one rental filter against the ``server`` cube contract."""
+    label = f"rent.{key} профиля {profile_id}"
+    if key in _RENT_INT_KEYS:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise _ProfileError(f"{label} должен быть целым >= 0")
+        return value
+    try:
+        number = float(value) if not isinstance(value, bool) else value
+    except (TypeError, ValueError, OverflowError) as ex:
+        raise _ProfileError(f"{label} должен быть числом") from ex
+    if not isinstance(number, float) or not math.isfinite(number) or number < 0:
+        raise _ProfileError(f"{label} должен быть неотрицательным числом")
+    return number
+
+
+def _generation_workflow(
+    state: _RunState,
+    directory: Path,
+    profile_id: str,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """Read the legacy graph and its semantic node roles."""
+    path = directory / _WORKFLOW_FILENAME
+    if path.is_symlink():
+        raise _ProfileError(f"{_WORKFLOW_FILENAME} профиля {profile_id} не может быть symlink")
+    if not path.exists():
+        path = state.layout.profiles_dir / _SHARED_DIR / _WORKFLOWS_DIR / _DEFAULT_WORKFLOW
+        if not path.is_file():
+            raise _ProfileError(
+                f"у профиля {profile_id} нет {_WORKFLOW_FILENAME} и нет общего {path}"
+            )
+    raw = _read_json_asset(path, state.layout.profiles_dir, profile_id)
+    if not isinstance(raw, Mapping) or not raw:
+        raise _ProfileError(f"workflow профиля {profile_id} должен быть непустым объектом")
+    roles_raw = raw.get("roles")
+    graph_raw: Any = raw.get("graph") if roles_raw is not None else raw
+    if roles_raw is not None and not isinstance(graph_raw, Mapping):
+        raise _ProfileError(f"workflow профиля {profile_id}: graph должен быть объектом")
+    if roles_raw is None:
+        roles_path = directory / _WORKFLOW_ROLES_FILENAME
+        if roles_path.is_symlink():
+            raise _ProfileError(
+                f"{_WORKFLOW_ROLES_FILENAME} профиля {profile_id} не может быть symlink"
+            )
+        if roles_path.exists():
+            roles_raw = _read_json_asset(
+                roles_path,
+                state.layout.profiles_dir,
+                profile_id,
+            )
+    if roles_raw is None:
+        raise _ProfileError(
+            f"у профиля {profile_id} нет ролей workflow: нужен {_WORKFLOW_ROLES_FILENAME} "
+            "или поле roles в workflow"
+        )
+    roles = _generation_roles(roles_raw, profile_id)
+    graph = _generation_graph(graph_raw, roles, profile_id)
+    return roles, graph
+
+
+def _read_json_asset(path: Path, root: Path, profile_id: str) -> Any:
+    """Read one JSON asset inside the profiles root without following links."""
+    payload = _read_regular_bytes(path, root, profile_id)
+    try:
+        return json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as ex:
+        raise _ProfileError(f"битый JSON {path.name} профиля {profile_id}: {ex}") from ex
+
+
+def _generation_roles(raw: Any, profile_id: str) -> dict[str, str]:
+    """Validate the legacy workflow role map."""
+    if not isinstance(raw, Mapping):
+        raise _ProfileError(f"карта ролей workflow профиля {profile_id} должна быть объектом")
+    roles: dict[str, str] = {}
+    for role in (*_WORKFLOW_REQUIRED_ROLES, *_WORKFLOW_OPTIONAL_ROLES):
+        if role not in raw:
+            continue
+        node = raw[role]
+        if not isinstance(node, str) or not node:
+            raise _ProfileError(
+                f"карта ролей workflow профиля {profile_id}: "
+                f"роль {role!r} должна быть непустым id узла"
+            )
+        roles[role] = node
+    missing = [role for role in _WORKFLOW_REQUIRED_ROLES if role not in roles]
+    if missing:
+        raise _ProfileError(
+            f"в карте ролей workflow профиля {profile_id} нет обязательных ролей: "
+            f"{', '.join(missing)}"
+        )
+    return roles
+
+
+def _generation_graph(
+    raw: Any,
+    roles: dict[str, str],
+    profile_id: str,
+) -> dict[str, Any]:
+    """Validate the graph nodes the role map points to."""
+    if not isinstance(raw, Mapping) or not raw:
+        raise _ProfileError(f"workflow профиля {profile_id} должен быть непустым объектом")
+    graph = copy.deepcopy(dict(raw))
+    for role in _WORKFLOW_REQUIRED_ROLES:
+        node = roles[role]
+        data = graph.get(node)
+        if not isinstance(data, Mapping) or not isinstance(data.get("inputs"), Mapping):
+            raise _ProfileError(
+                f"workflow профиля {profile_id}: роль {role!r} указывает "
+                f"на узел {node!r} без словаря inputs"
+            )
+    for role in _WORKFLOW_OPTIONAL_ROLES:
+        optional = roles.get(role)
+        if optional is None:
+            continue
+        data = graph.get(optional)
+        if not isinstance(data, Mapping) or not isinstance(data.get("inputs"), Mapping):
+            del roles[role]
+    return graph
+
+
+def _generation_template(directory: Path, profile_id: str) -> str:
+    """Read the required legacy scene template."""
+    for name in _SCENE_TEMPLATES:
+        path = directory / name
+        if path.is_symlink():
+            raise _ProfileError(f"{name} профиля {profile_id} не может быть symlink")
+        if path.exists() and not path.is_file():
+            raise _ProfileError(f"{name} профиля {profile_id} должен быть обычным файлом")
+    try:
+        _, text = read_template_file(directory)
+    except ProfileError as ex:
+        raise _ProfileError(f"профиль {profile_id}: {ex}") from ex
+    return text
+
+
+def _generation_looks(directory: Path, profile_id: str) -> tuple[_GenerationLook, ...]:
+    """Read the required look cards and their prompt overrides."""
+    raw_looks = _look_items(directory, profile_id)
+    if raw_looks is None:
+        raise _ProfileError(
+            f"у профиля {profile_id} нет looks.yaml: generation требует карточки луков"
+        )
+    overrides_path = directory / "look_overrides.yaml"
+    if overrides_path.is_symlink():
+        raise _ProfileError(f"look_overrides.yaml профиля {profile_id} не может быть symlink")
+    try:
+        overrides = read_look_overrides(directory)
+    except ProfileError as ex:
+        raise _ProfileError(f"профиль {profile_id}: {ex}") from ex
+    looks: list[_GenerationLook] = []
+    seen: set[str] = set()
+    for index, raw in enumerate(raw_looks, start=1):
+        if not isinstance(raw, Mapping):
+            raise _ProfileError(f"looks.yaml профиля {profile_id}: look {index} не словарь")
+        raw_id = str(raw.get("id") or "").strip()
+        variant = _slug(raw_id)
+        if not raw_id or not variant:
+            raise _ProfileError(
+                f"looks.yaml профиля {profile_id}: у look {index} нет безопасного id"
+            )
+        if variant in seen:
+            raise _ProfileError(f"looks.yaml профиля {profile_id}: повтор id {variant!r}")
+        seen.add(variant)
+        looks.append(
+            _GenerationLook(
+                variant=variant,
+                values={str(key): value for key, value in raw.items()},
+                override=overrides.pop(raw_id, None),
+            )
+        )
+    if overrides:
+        unknown = ", ".join(sorted(overrides))
+        raise _ProfileError(
+            f"look_overrides.yaml профиля {profile_id}: override неизвестных луков {unknown}"
+        )
+    return tuple(looks)
+
+
+def _generation_variants(
+    directory: Path,
+    data: Mapping[str, Any],
+    profile_id: str,
+    roles: Mapping[str, str],
+    *,
+    width: int,
+    height: int,
+    frames: int,
+    fps: int,
+) -> tuple[_GenerationVariant, ...]:
+    """Materialize one supplier variant per look with its fixed scene prompt."""
+    template = _generation_template(directory, profile_id)
+    looks = _generation_looks(directory, profile_id)
+    cfg = _generation_cfg(data, profile_id)
+    negative = _generation_negative(directory, profile_id, roles)
+    single = len(looks) == 1
+    variants: list[_GenerationVariant] = []
+    seen: set[str] = set()
+    for look in looks:
+        variant = "main" if single else look.variant
+        if variant in seen:
+            raise _ProfileError(
+                f"профиль {profile_id}: два лука дают один supplier-вариант {variant!r}"
+            )
+        seen.add(variant)
+        prompt = _generation_prompt(template, look, profile_id)
+        stem = _media_stem(profile_id, variant)
+        rules = _generation_patch_rules(
+            roles=roles,
+            prompt=prompt,
+            negative=negative,
+            cfg=cfg,
+            width=width,
+            height=height,
+            frames=frames,
+            fps=fps,
+            stem=stem,
+        )
+        variants.append(
+            _GenerationVariant(
+                variant=variant,
+                prompt=prompt,
+                stem=stem,
+                rules=tuple(rules),
+            )
+        )
+    return tuple(variants)
+
+
+def _generation_cfg(data: Mapping[str, Any], profile_id: str) -> float | None:
+    """Read the optional legacy sampler ``cfg`` value."""
+    raw = _generation_value(data, "cfg")
+    if raw is None:
+        return None
+    try:
+        value = float(raw) if not isinstance(raw, bool) else raw
+    except (TypeError, ValueError, OverflowError) as ex:
+        raise _ProfileError(f"генератор {profile_id}: cfg должен быть числом") from ex
+    if not isinstance(value, float) or not math.isfinite(value):
+        raise _ProfileError(f"генератор {profile_id}: cfg должен быть конечным числом")
+    return value
+
+
+def _generation_negative(
+    directory: Path,
+    profile_id: str,
+    roles: Mapping[str, str],
+) -> str | None:
+    """Read the optional negative prompt and require its workflow role."""
+    path = directory / "negative_prompt.txt"
+    if path.is_symlink():
+        raise _ProfileError(f"negative_prompt.txt профиля {profile_id} не может быть symlink")
+    try:
+        text = read_negative_prompt(directory)
+    except ProfileError as ex:
+        raise _ProfileError(f"профиль {profile_id}: {ex}") from ex
+    if text is None:
+        return None
+    if "negative" not in roles:
+        raise _ProfileError(
+            f"negative_prompt.txt профиля {profile_id} не выражается: в workflow нет роли negative"
+        )
+    return text
+
+
+def _generation_prompt(
+    template: str,
+    look: _GenerationLook,
+    profile_id: str,
+) -> str:
+    """Fill the scene template of one look or reject it explicitly."""
+    if look.override is not None:
+        return look.override
+    spin = _SPIN_RE.search(template)
+    if spin is not None:
+        raise _ProfileError(
+            f"лук {look.variant!r} профиля {profile_id}: спин-вариант {spin.group(0)!r} "
+            "не выражается fixed-правилом patch"
+        )
+    values = dict(look.values)
+    values["age_text"] = age_text(values.get("age"))
+    missing = sorted(
+        {
+            match.group(0)[1:-1]
+            for match in _PROMPT_PLACEHOLDER_RE.finditer(template)
+            if match.group(0)[1:-1] not in values
+        }
+    )
+    if missing:
+        raise _ProfileError(
+            f"лук {look.variant!r} профиля {profile_id}: в промпте нет значений "
+            f"{', '.join(missing)}"
+        )
+    text = template
+    for key, value in values.items():
+        text = text.replace("{" + key + "}", str(value))
+    return text
+
+
+def _generation_patch_rules(
+    *,
+    roles: Mapping[str, str],
+    prompt: str,
+    negative: str | None,
+    cfg: float | None,
+    width: int,
+    height: int,
+    frames: int,
+    fps: int,
+    stem: str,
+) -> list[dict[str, Any]]:
+    """Build the ``patch`` rules that fill the legacy graph per item."""
+    rules: list[dict[str, Any]] = [
+        _fixed_rule(("video_latent", "width"), width),
+        _fixed_rule(("video_latent", "height"), height),
+        _fixed_rule(("video_latent", "length"), frames),
+    ]
+    if "audio_latent" in roles:
+        rules.append(_fixed_rule(("audio_latent", "frames_number"), frames))
+        rules.append(_fixed_rule(("audio_latent", "frame_rate"), fps))
+    rules.append(_fixed_rule(("prompt", "text"), prompt))
+    if negative is not None and "negative" in roles:
+        rules.append(_fixed_rule(("negative", "text"), negative))
+    rules.append({"path": ["@sampler", "inputs", "seed"], "op": "seed"})
+    if cfg is not None:
+        rules.append(_fixed_rule(("sampler", "cfg"), cfg))
+    rules.extend(
+        [
+            _fixed_rule(("conditioning", "frame_rate"), fps),
+            _fixed_rule(("output", "frame_rate"), fps),
+            _fixed_rule(("output", "filename_prefix"), stem),
+            _fixed_rule(("output", "save_metadata"), False),
+        ]
+    )
+    return rules
+
+
+def _fixed_rule(role_path: tuple[str, str], value: Any) -> dict[str, Any]:
+    """Build one ``fixed`` patch rule for a semantic role input."""
+    role, key = role_path
+    return {"path": [f"@{role}", "inputs", key], "op": "fixed", "value": value}
+
+
+def _generation_supplier_payload(
+    goal: GeneratorConfig,
+    profile_id: str,
+    supplier_id: str,
+    server: Mapping[str, Any],
+    variants: Sequence[_GenerationVariant],
+    roles: Mapping[str, str],
+) -> dict[str, Any]:
+    """Build the strict ``server -> patch -> comfy -> download -> stash`` supplier."""
+    recipe_variants: dict[str, Any] = {}
+    for variant in variants:
+        media = f"{variant.stem}.mp4"
+        recipe_variants[variant.variant] = {
+            "type": "video",
+            "steps": [
+                {"id": "server", "cube": "server", "config": copy.deepcopy(dict(server))},
+                {
+                    "id": "patch",
+                    "cube": "patch",
+                    "inputs": {"document": {"$file": _WORKFLOW_FILENAME}},
+                    "config": {
+                        "unpack": "graph",
+                        "rules": [copy.deepcopy(dict(rule)) for rule in variant.rules],
+                    },
+                },
+                {
+                    "id": "comfy",
+                    "cube": "comfy",
+                    "inputs": {
+                        "server": {"$step": "server", "output": "server"},
+                        "graph": {"$step": "patch", "output": "document"},
+                    },
+                    "config": {
+                        "stages": [
+                            {
+                                "graph_input": "graph",
+                                "outputs": {"video": roles["output"]},
+                            }
+                        ]
+                    },
+                },
+                {
+                    "id": "download",
+                    "cube": "download",
+                    "inputs": {"outputs": {"$step": "comfy", "output": "outputs"}},
+                    "config": {"outputs": {"video": media}},
+                },
+                {
+                    "id": "stash",
+                    "cube": "stash",
+                    "inputs": {"media": media},
+                    "config": {"supplier_id": supplier_id, "type": "video"},
+                },
+            ],
+        }
+    return {
+        "target": goal.target,
+        "refill_at": goal.refill_at,
+        "description": f"Мигрировано из legacy-профиля {profile_id} (generation/video).",
+        "recipe": {"variants": recipe_variants},
+    }
+
+
+def _generation_profile_payload(
+    data: Mapping[str, Any],
+    *,
+    profile_id: str,
+    supplier_id: str,
+    variants: Sequence[_GenerationVariant],
+    style: Mapping[str, Any],
+    theme: str,
+    language: str,
+    publish_profile: str,
+    audio: str | None,
+    text_asset: _TextAsset | None,
+    title: _TitleSource,
+) -> dict[str, Any]:
+    """Build the recipe-only profile YAML content of a generation profile."""
+    payload = _kept_profile(data, theme=theme, language=language, publish_profile=publish_profile)
+    recipe_variants: dict[str, Any] = {}
+    for variant in variants:
+        recipe_variants[variant.variant] = {
+            "type": "video",
+            "steps": _video_steps(
+                profile_id=profile_id,
+                supplier_id=supplier_id,
+                variant=variant.variant,
+                style=style,
+                format_spec=None,
+                theme=theme,
+                language=language,
+                publish_profile=publish_profile,
+                audio=audio,
+                text_asset=text_asset,
+                title=title,
+            ),
+        }
+    payload["recipe"] = {"variants": recipe_variants}
+    return payload
+
+
+def _validate_generation_recipe(
+    supplier_id: str,
+    *,
+    profile_id: str,
+    variants: Sequence[_GenerationVariant],
+    roles: Mapping[str, str],
+    document: Mapping[str, Any],
+    data_dir: Path,
+) -> None:
+    """Apply every patch rule to the graph and check the declared output node."""
+    context = CubeContext(data_dir=data_dir, work_dir=data_dir)
+    cube = PatchCube()
+    for variant in variants:
+        config = {
+            "unpack": "graph",
+            "rules": [copy.deepcopy(dict(rule)) for rule in variant.rules],
+        }
+        items = [
+            CubeItem(
+                key=f"{supplier_id}:{variant.variant}",
+                inputs={"document": copy.deepcopy(dict(document))},
+            )
+        ]
+        try:
+            result = cube.run(items, config, context=context)
+        except CubeError as ex:
+            raise _ProfileError(
+                f"поставщик {supplier_id}: правила patch варианта {variant.variant!r} "
+                f"не выражаются: {ex}"
+            ) from ex
+        outcome = result.outcomes[0]
+        if outcome.status is not CubeOutcomeStatus.OK:
+            raise _ProfileError(
+                f"поставщик {supplier_id}: правило patch варианта {variant.variant!r} "
+                f"не применяется: {outcome.reason}"
+            )
+        patched = outcome.outputs.get("document")
+        if not isinstance(patched, Mapping):
+            raise _ProfileError(
+                f"поставщик {supplier_id}: patch варианта {variant.variant!r} не вернул граф"
+            )
+        prompt_node = patched.get(roles["prompt"])
+        if not isinstance(prompt_node, Mapping) or not isinstance(
+            prompt_node.get("inputs"), Mapping
+        ):
+            raise _ProfileError(
+                f"поставщик {supplier_id}: в графе варианта {variant.variant!r} "
+                f"нет узла промпта {roles['prompt']!r}"
+            )
+        if prompt_node["inputs"].get("text") != variant.prompt:
+            raise _ProfileError(
+                f"поставщик {supplier_id}: patch варианта {variant.variant!r} "
+                "не проставил промпт в граф"
+            )
+        if not isinstance(patched.get(roles["output"]), Mapping):
+            raise _ProfileError(
+                f"поставщик {supplier_id}: в графе варианта {variant.variant!r} "
+                f"нет выходного узла {roles['output']!r}"
+            )
+    if not variants:  # pragma: no cover - looks.yaml is never empty
+        raise _ProfileError(f"у профиля {profile_id} нет вариантов generation")
+
+
+@dataclass(frozen=True, slots=True)
 class _TextAsset:
     """Resolved text prompt, model, font and LLM config of a photo card profile."""
 
@@ -1976,12 +2821,17 @@ def _text_asset(
     wants_text: bool,
     *,
     content_type: str = "photo",
+    scene_template: bool = False,
 ) -> _TextAsset | None:
-    """Read the legacy text prompt, model and font or reject the profile."""
+    """Read the legacy text prompt, model and font or reject the profile.
+
+    ``scene_template`` marks generation profiles, whose ``prompt_template.txt``
+    is the supplier scene prompt rather than a text step source.
+    """
     if not wants_text:
         return None
     video = content_type == "video"
-    prompt = _read_text_prompt(directory, profile_id)
+    prompt = _read_text_prompt(directory, profile_id, scene_template=scene_template)
     raw_model = data.get("text_model")
     if not isinstance(raw_model, str) or not raw_model.strip():
         raise _ProfileError(f"у профиля {profile_id} нет text_model для шага llm")
@@ -2016,11 +2866,12 @@ def _text_asset(
     )
 
 
-def _read_text_prompt(directory: Path, profile_id: str) -> str:
+def _read_text_prompt(directory: Path, profile_id: str, *, scene_template: bool = False) -> str:
     """Read the first legacy text card, preferring ``prompts.yaml``."""
     _check_prompt_source(directory, "prompts.yaml", profile_id)
     _check_prompt_source(directory, "text_prompt.txt", profile_id)
-    _reject_prompt_template(directory, profile_id)
+    if not scene_template:
+        _reject_prompt_template(directory, profile_id)
     try:
         cards = read_text_cards(directory)
     except ProfileError as ex:
@@ -2557,8 +3408,14 @@ def _validate_supplier(
     *,
     content_type: str,
     cubes: Sequence[str],
+    documents: Mapping[str, Any] | None = None,
 ) -> None:
-    """Validate the strict supplier contract and its recipe without writing."""
+    """Validate the strict supplier contract and its recipe without writing.
+
+    ``$file`` markers need files in the supplier directory, which does not
+    exist during a dry run; *documents* substitutes them in memory so the
+    recipe is validated with the same loader without touching the disk.
+    """
     if "production" in payload:
         raise _ProfileError(f"поставщик {supplier_id}: production запрещён")
     extra = sorted(
@@ -2578,8 +3435,11 @@ def _validate_supplier(
     directory = layout.data_dir / SUPPLIERS_DIR / supplier_id
     if directory.is_symlink():
         raise _ProfileError(f"поставщик {supplier_id}: каталог не может быть symlink")
+    validation_variants = (
+        _inline_documents(raw_variants, documents) if documents is not None else raw_variants
+    )
     try:
-        variants = read_variants({"recipe": {"variants": raw_variants}}, directory)
+        variants = read_variants({"recipe": {"variants": validation_variants}}, directory)
     except ProfileError as ex:
         raise _ProfileError(f"поставщик {supplier_id}: неверный рецепт: {ex}") from ex
     if not variants:
@@ -2597,6 +3457,20 @@ def _validate_supplier(
                 f"поставщик {supplier_id}: stash варианта {variant.id!r} должен ссылаться "
                 f"на этот поставщик и тип {content_type}"
             )
+
+
+def _inline_documents(variants: Any, documents: Mapping[str, Any]) -> Any:
+    """Replace ``$file`` markers with their planned documents for validation."""
+    if isinstance(variants, Mapping):
+        if set(variants.keys()) == {"$file"}:
+            name = variants["$file"]
+            if isinstance(name, str) and name in documents:
+                return copy.deepcopy(documents[name])
+            return {key: _inline_documents(value, documents) for key, value in variants.items()}
+        return {key: _inline_documents(value, documents) for key, value in variants.items()}
+    if isinstance(variants, (list, tuple)):
+        return [_inline_documents(item, documents) for item in variants]
+    return variants
 
 
 def _validate_profile(
@@ -2838,6 +3712,11 @@ def _dump_yaml(payload: Mapping[str, Any]) -> bytes:
         sort_keys=False,
         default_flow_style=False,
     ).encode("utf-8")
+
+
+def _dump_json(payload: Mapping[str, Any]) -> bytes:
+    """Serialize a mapping to deterministic UTF-8 JSON bytes."""
+    return (json.dumps(dict(payload), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
 def _read_regular_bytes(path: Path, root: Path, profile_id: str) -> bytes:
