@@ -11,7 +11,7 @@ const SOURCE = fileURLToPath(new URL("../../src", import.meta.url));
 const PAGE = fileURLToPath(new URL("../../index.html", import.meta.url));
 const MOCKUP = fileURLToPath(new URL("../e2e/mockup/approved.html", import.meta.url));
 const STYLES = text(join(SOURCE, "styles.css"));
-const APPROVED_SHA256 = "f1728a1c3b3a4dae9f53e438a7671873a6402f2c80003bc311ebb0f1da1dfa7c";
+const APPROVED_SHA256 = "d6399f780207668b0f20b2aa87deed0e58ac300ba1062b11fab3d4bc92cdc772";
 const ALLOWED_EXTERNAL_URLS = new Set(["http://www.w3.org/2000/svg"]);
 
 function unexpectedExternalUrls(source: string): string[] {

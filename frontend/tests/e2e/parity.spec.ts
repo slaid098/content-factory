@@ -19,7 +19,7 @@ const MOCKUP_HTML = readFileSync(
 );
 const MOCKUP_PATH = "/__mockup/approved.html";
 const FROZEN_MS = Date.parse("2026-12-15T19:36:00Z");
-const PROFILE_LIST_KEYS = ["p9", "p1", "uniq", "p10"];
+const PROFILE_LIST_KEYS = ["profile_1", "profile_2", "profile_4", "profile_5"];
 
 interface PagePair {
   app: Page;
@@ -160,12 +160,6 @@ async function openPair(
 
 async function snapshotDom(page: Page): Promise<string> {
   return page.evaluate(() => {
-    const KEY_MAP: Record<string, string> = {
-      p9: "profile_1",
-      p1: "profile_2",
-      uniq: "profile_3",
-      p10: "profile_4",
-    };
     type Canon = { tag: string; attrs: Array<[string, string]>; children: Array<Canon | string> };
     function canonical(element: Element): Canon {
       const attrs: Array<[string, string]> = [];
@@ -174,9 +168,6 @@ async function snapshotDom(page: Page): Promise<string> {
           continue;
         }
         let value = attribute.value;
-        if (attribute.name === "data-key") {
-          value = KEY_MAP[value] ?? value;
-        }
         if (attribute.name === "href" && element.matches("#archive-rows a.dl")) {
           value = "archive-link";
         }
@@ -680,7 +671,7 @@ test.describe("1:1 parity with approved mockup", () => {
       await clickSelector(pair.app, "#filters-toggle");
       await clickSelector(pair.mockup, "#filters-toggle");
 
-      await openCardBody(pair, 1, PROFILE_LIST_KEYS[0] ?? "p9");
+      await openCardBody(pair, 1, PROFILE_LIST_KEYS[0] ?? "profile_1");
       await waitDetailOpen(pair.app, "Красные флаги");
       await waitDetailOpen(pair.mockup, "Красные флаги");
       await compareState(testInfo, pair, "detail via card body tap");
@@ -791,7 +782,7 @@ test.describe("1:1 parity with approved mockup", () => {
       releaseGate();
       await waitDetailOpen(page, "Красные флаги");
       expect(new URL(page.url()).search).toBe("?profile=profile_1");
-      await clickPoint(mockup, '#profile-list .card[data-key="p9"] .spec-grid');
+      await clickPoint(mockup, '#profile-list .card[data-key="profile_1"] .spec-grid');
       await waitDetailOpen(mockup, "Красные флаги");
       await compareState(testInfo, { app: page, mockup }, "card body tap after no-flash wait");
     } finally {
@@ -805,8 +796,8 @@ test.describe("1:1 parity with approved mockup", () => {
   }, testInfo) => {
     const pair = await openPair(context, page);
     try {
-      await clickPoint(pair.app, "#profile-list .card:nth-child(4) .card-title");
-      await clickPoint(pair.mockup, '#profile-list .card[data-key="p10"] .card-title');
+      await clickPoint(pair.app, "#profile-list .card:nth-child(3) .card-title");
+      await clickPoint(pair.mockup, '#profile-list .card[data-key="profile_4"] .card-title');
       await waitDetailOpen(pair.app, "Цитаты");
       await waitDetailOpen(pair.mockup, "Цитаты");
       await compareState(testInfo, pair, "post overview format and youtube binding");
@@ -828,17 +819,17 @@ test.describe("1:1 parity with approved mockup", () => {
       await waitCatalogOpen(pair.app);
       await waitCatalogOpen(pair.mockup);
 
-      await clickPoint(pair.app, "#profile-list .card:nth-child(3) .card-title");
-      await clickPoint(pair.mockup, '#profile-list .card[data-key="uniq"] .card-title');
+      await clickPoint(pair.app, "#profile-list .card:nth-child(4) .card-title");
+      await clickPoint(pair.mockup, '#profile-list .card[data-key="profile_5"] .card-title');
       await waitDetailOpen(pair.app, "Психология: разборы");
       await waitDetailOpen(pair.mockup, "Психология: разборы");
-      await compareState(testInfo, pair, "uniq overview without youtube binding");
+      await compareState(testInfo, pair, "uniqueization profile overview without youtube binding");
 
       await clickSelector(pair.app, '#d-tabs button[data-tab="prompts"]');
       await clickSelector(pair.mockup, '#d-tabs button[data-tab="prompts"]');
       await clickSelector(pair.app, '#pane-prompts [data-role="video"]');
       await clickSelector(pair.mockup, '#pane-prompts [data-role="video"]');
-      await compareState(testInfo, pair, "uniq prompts zero video role");
+      await compareState(testInfo, pair, "uniqueization profile prompts zero video role");
 
       await clickSelector(pair.app, "#back");
       await clickSelector(pair.mockup, "#back");
@@ -846,7 +837,7 @@ test.describe("1:1 parity with approved mockup", () => {
       await waitCatalogOpen(pair.mockup);
 
       await clickPoint(pair.app, "#profile-list .card:nth-child(1) .card-title");
-      await clickPoint(pair.mockup, '#profile-list .card[data-key="p9"] .card-title');
+      await clickPoint(pair.mockup, '#profile-list .card[data-key="profile_1"] .card-title');
       await waitDetailOpen(pair.app, "Красные флаги");
       await waitDetailOpen(pair.mockup, "Красные флаги");
       await clickSelector(pair.app, '#d-tabs button[data-tab="prompts"]');

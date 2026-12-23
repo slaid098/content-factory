@@ -145,7 +145,6 @@ function detail(overrides: Partial<ProfileDetail> = {}): ProfileDetail {
   return {
     id: "profile_1",
     canonicalId: "profile_1",
-    legacyId: "psychology/profile_1",
     category: "psychology",
     name: "profile_1",
     language: "ru",

@@ -18,7 +18,6 @@ function profile(overrides: Partial<ProfileSummary> = {}): ProfileSummary {
   return {
     id: "profile_1",
     canonicalId: "profile_1",
-    legacyId: "psychology/profile_1",
     category: "psychology",
     name: "profile_1",
     language: "ru",
@@ -90,12 +89,12 @@ function profile2(): ProfileSummary {
   });
 }
 
-function profile3(): ProfileSummary {
+function profile5(): ProfileSummary {
   return profile({
-    id: "profile_3",
-    canonicalId: "profile_3",
+    id: "profile_5",
+    canonicalId: "profile_5",
     title: "Психология: разборы",
-    number: 3,
+    number: 5,
     deliverable: false,
     stock: 0,
     target: 10,
@@ -153,7 +152,7 @@ function data(
 ) {
   return {
     stock: overrides.stock ?? stock(),
-    profiles: overrides.profiles ?? [profile(), profile2(), profile3(), profile4()],
+    profiles: overrides.profiles ?? [profile(), profile2(), profile5(), profile4()],
     archives: overrides.archives ?? [
       archive(),
       archive({
@@ -338,7 +337,7 @@ describe("delivery view", () => {
     view.render(
       data({
         stock: stock({ languages: [], general: [] }),
-        profiles: [profile(), profile3()],
+        profiles: [profile(), profile5()],
       }),
     );
     expect(elements.languageSelect.disabled).toBe(true);

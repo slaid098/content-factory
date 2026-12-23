@@ -222,17 +222,17 @@ describe("app boot and navigation", () => {
     const baseProfiles = base.profiles as Array<Record<string, unknown>>;
     const customProfile = {
       ...(baseProfiles[0] ?? {}),
-      id: "profile_5",
-      canonical_id: "profile_5",
-      legacy_id: "overlay/profile_5",
+      id: "profile_6",
+      canonical_id: "profile_6",
+      legacy_id: "overlay/profile_6",
       category: "overlay",
-      name: "profile_5",
+      name: "profile_6",
       title: "Немецкий оверлей",
       language: "de",
       language_label: "Немецкий",
       niche: "overlay",
       theme: "overlay",
-      number: 5,
+      number: 6,
       deliverable: true,
     };
     const fullPayload = {
@@ -275,7 +275,7 @@ describe("app boot and navigation", () => {
     await flush();
 
     expect(cards()).toHaveLength(5);
-    expect(visibleCards().map((card) => card.dataset.key)).toEqual(["profile_5"]);
+    expect(visibleCards().map((card) => card.dataset.key)).toEqual(["profile_6"]);
     expect(node("profile-count").textContent).toBe("1 профиль");
     expect(node("filters-count").textContent).toBe("· 1");
     expect(fetched.calls().map((call) => call.url)).toContain(
@@ -286,7 +286,7 @@ describe("app boot and navigation", () => {
     await flush();
     await flush();
 
-    expect(visibleCards().map((card) => card.dataset.key)).toEqual(["profile_5"]);
+    expect(visibleCards().map((card) => card.dataset.key)).toEqual(["profile_6"]);
     expect(node("filters-count").textContent).toBe("· 2");
     expect(fetched.calls().map((call) => call.url)).toContain(
       "/api/v1/content/profiles?language=de&niche=overlay",
@@ -297,7 +297,7 @@ describe("app boot and navigation", () => {
     const options = Array.from(
       document.querySelectorAll<HTMLOptionElement>("#delivery-profile option"),
     ).map((option) => option.textContent);
-    expect(options).toContain("Профиль 5 · Немецкий оверлей");
+    expect(options).toContain("Профиль 6 · Немецкий оверлей");
   });
 
   it("ignores stale filtered catalog responses from earlier chip clicks", async () => {
@@ -326,8 +326,8 @@ describe("app boot and navigation", () => {
     expect(visibleCards().map((card) => card.dataset.key)).toEqual([
       "profile_1",
       "profile_2",
-      "profile_3",
       "profile_4",
+      "profile_5",
     ]);
 
     pending.get("shorts")?.();
@@ -336,7 +336,7 @@ describe("app boot and navigation", () => {
     expect(visibleCards().map((card) => card.dataset.key)).toEqual([
       "profile_1",
       "profile_2",
-      "profile_3",
+      "profile_5",
     ]);
     expect(node("profile-count").textContent).toBe("3 профиля");
   });
@@ -586,16 +586,16 @@ describe("profile open and history", () => {
     expect(callsTo(fetched, "/api/v1/content/profiles/profile_1/prompts")).toBe(1);
   });
 
-  it("canonicalizes a legacy deep link and fetches only once", async () => {
+  it("does not resolve a legacy profile path from the URL", async () => {
     window.history.replaceState({}, "", "/?profile=psychology/profile_1");
     const fetched = await boot();
 
-    expect(node("detail").classList.contains("hidden")).toBe(false);
-    expect(node("d-title").textContent).toBe("Красные флаги");
-    expect(window.location.search).toBe("?profile=profile_1");
-    expect(window.history.state).toEqual({ view: "profiles", profile: "profile_1" });
-    expect(callsTo(fetched, "/api/v1/content/profiles/profile_1")).toBe(1);
-    expect(callsTo(fetched, "/api/v1/content/profiles/profile_1/prompts")).toBe(1);
+    expect(node("detail").classList.contains("hidden")).toBe(true);
+    expect(node("catalog").classList.contains("hidden")).toBe(false);
+    expect(cards()).toHaveLength(4);
+    expect(node("toast").textContent).toBe(MESSAGES.profileMissing);
+    expect(window.location.search).toBe("");
+    expect(window.history.state).toEqual({ view: "profiles", profile: null });
     expect(callsTo(fetched, "/api/v1/content/profiles/psychology/profile_1")).toBe(0);
   });
 

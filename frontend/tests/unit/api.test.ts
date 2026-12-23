@@ -65,15 +65,13 @@ describe("API client normalization", () => {
     expect(
       profileRouteId({
         id: "profile_1",
-        legacyId: "psychology/profile_1",
         category: "",
         name: "",
       }),
-    ).toBe("psychology/profile_1");
+    ).toBe("profile_1");
     expect(
       profileRouteId({
         id: "profile_1",
-        legacyId: "psychology/profile_1",
         category: "dating",
         name: "profile_1",
       }),
@@ -87,6 +85,8 @@ describe("API client normalization", () => {
         profiles: [
           {
             id: "profile_1",
+            canonical_id: "profile_1",
+            legacy_id: "psychology/profile_1",
             title: "Красные флаги",
             profile_type: "shorts",
             method: "programmatic",
@@ -137,7 +137,6 @@ describe("API client normalization", () => {
     expect(first).toMatchObject({
       id: "profile_1",
       canonicalId: "profile_1",
-      legacyId: "",
       title: "Красные флаги",
       profileType: "shorts",
       method: "programmatic",
@@ -153,6 +152,7 @@ describe("API client normalization", () => {
       defaultRole: "video",
     });
     expect(first?.facts).toEqual([{ label: "Тип", value: "Шортсы · видео" }]);
+    expect(first).not.toHaveProperty("legacyId");
     expect(first?.flow).toEqual(["Генерация", "Сборка"]);
     expect(first?.formatOptions).toEqual({
       active: "Обложка + подпись",
@@ -341,7 +341,7 @@ describe("API client normalization", () => {
         },
       },
       { id: "profile_2", title: "Legacy", stages: [], recipe: null },
-      { id: "profile_3", title: "Old response", stages: [] },
+      { id: "profile_5", title: "Old response", stages: [] },
     ]);
 
     const detail = await fetchProfileDetail("profile_1");
@@ -391,7 +391,7 @@ describe("API client normalization", () => {
 
     const legacy = await fetchProfileDetail("profile_2");
     expect(legacy.recipe).toBeNull();
-    const oldResponse = await fetchProfileDetail("profile_3");
+    const oldResponse = await fetchProfileDetail("profile_5");
     expect(oldResponse.recipe).toBeNull();
   });
 
