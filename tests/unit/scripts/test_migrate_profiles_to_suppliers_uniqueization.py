@@ -488,7 +488,11 @@ def test_unsupported_legacy_qc_fails(
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"style": {"text_color": "#000000"}},
+        {"text_color": "#1A2B3C"},
+        {"hug_text": True},
+        {"card_width": 0.7},
+        {"text_bg_alpha": 0},
+        {"footer_text": "Подпись"},
         {"format": {"width": 1080, "height": 1920}},
         {"audio": True},
         {"assembly": {"music": "track.mp3"}},
@@ -497,7 +501,7 @@ def test_unsupported_legacy_qc_fails(
 def test_unsupported_media_processing_fails(
     cli: ModuleType, tmp_path: Path, overrides: dict[str, Any]
 ) -> None:
-    """Overlay, format and audio settings would break the copy_sha256 gate."""
+    """Legacy card style, format and audio would break the copy_sha256 gate."""
     _write_profile(tmp_path, data=_legacy(**overrides))
     report = _run(cli, tmp_path, apply=True)
     assert report.exit_code == 1

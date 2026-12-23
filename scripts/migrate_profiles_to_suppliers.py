@@ -1228,6 +1228,9 @@ def _reject_uniq_media_mutation(
 ) -> None:
     """Reject legacy post-processing that would break the uniq_qc sha256."""
     found = [key for key in _UNIQ_MEDIA_KEYS if key in data and _has_value(data[key])]
+    # Legacy card/overlay fields live at the top level even without a `style`
+    # mapping; an explicit value of any kind means an overlay was rendered.
+    found.extend(sorted(key for key in _LEGACY_STYLE_KEYS if data.get(key) is not None))
     assets = sorted(
         entry.name
         for entry in directory.iterdir()
