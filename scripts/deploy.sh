@@ -10,6 +10,7 @@ export GIT_TERMINAL_PROMPT=0
 readonly WORKDIR="/root/dockers/content-factory"
 readonly IMAGE="ghcr.io/slaid098/content-factory"
 readonly STATE_FILE="${WORKDIR}/.deploy-image-tag"
+readonly MAINTENANCE_SCRIPT="/root/dockers/maintenance/disk-maintenance.sh"
 readonly HEALTHCHECK_URL="http://127.0.0.1:8000/api/v1/stock"
 readonly HEALTHCHECK_ATTEMPTS=30
 readonly HEALTHCHECK_INTERVAL=2
@@ -186,30 +187,6 @@ workercheck() {
     return 0
 }
 
-# Каждый деплой скачивает новый тег sha-<7>, и без очистки они копятся на
-# диске. Оставляем нужное для работы и отката: образы всех контейнеров
-# (включая остановленные), текущий и предыдущий теги, latest. Чистим только
-# образы этого репозитория; ошибка очистки деплой не отменяет.
-prune_images() {
-    local keep candidate
-    if ! keep=" $(docker ps -a --format '{{.Image}}' | tr '\n' ' ') "; then
-        warn "не удалось получить список контейнеров, старые образы не удалены"
-        return 0
-    fi
-    keep+="${IMAGE}:${tag} ${IMAGE}:${previous_tag} ${IMAGE}:latest "
-    while IFS= read -r candidate; do
-        [[ "$candidate" == "<none>" ]] && continue
-        case " $keep " in
-            *" ${IMAGE}:${candidate} "*) continue ;;
-        esac
-        if docker rmi "${IMAGE}:${candidate}" >/dev/null 2>&1; then
-            log "удалён старый образ ${IMAGE}:${candidate}"
-        else
-            warn "не удалось удалить старый образ ${IMAGE}:${candidate}"
-        fi
-    done < <(docker image ls --format '{{.Tag}}' "$IMAGE")
-}
-
 log "деплой $sha (${IMAGE}:${tag})"
 
 log "обновление кода до $sha"
@@ -246,7 +223,16 @@ if ! workercheck; then
 fi
 
 printf '%s\n' "$tag" >"$STATE_FILE"
-prune_images
+
+# Старые теги образов чистит общий скрипт обслуживания Linux 1: одно правило
+# для всех Docker-проектов. Ошибка очистки не отменяет уже выполненный деплой.
+if [[ -x "$MAINTENANCE_SCRIPT" ]]; then
+    if ! "$MAINTENANCE_SCRIPT" images; then
+        warn "очистка старых образов завершилась ошибкой"
+    fi
+else
+    warn "не найден $MAINTENANCE_SCRIPT, старые образы не удалены"
+fi
 
 # Регистрация deployment не должна отменять уже выполненный up -d: при
 # недоступном Prefect контейнеры остаются на новом образе.
