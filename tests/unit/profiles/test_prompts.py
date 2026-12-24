@@ -40,7 +40,7 @@ def _uniq_profile(
 ) -> Path:
     """Create and index a recipe-only uniqueization profile."""
     blocks = pipeline or (
-        ["uniq", "qc", "text", "assembly"] if text else ["uniq", "qc", "assembly"]
+        ["generation", "text", "assembly"] if text else ["generation", "assembly"]
     )
     return add_recipe_profile(
         tmp_path,
@@ -488,7 +488,7 @@ def test_script_profile_without_clef_has_an_honest_qa_note(tmp_path: Path) -> No
 
 
 def test_uniq_profile_without_text_describes_only_its_real_qa_work(tmp_path: Path) -> None:
-    _uniq_profile(tmp_path, "plain", pipeline=["uniq", "qc", "assembly"])
+    _uniq_profile(tmp_path, "plain", pipeline=["generation", "assembly"])
 
     result = read_profile_prompts(tmp_path, "uniq/plain")
 

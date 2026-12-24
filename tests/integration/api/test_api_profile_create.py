@@ -323,7 +323,7 @@ def test_create_rejects_uniqueization_without_a_directory(data_dir: Path) -> Non
     payload = _recipe_payload(
         profile_id="uniq/profile_new",
         method="uniqueization",
-        pipeline=["uniq", "qc", "assembly"],
+        pipeline=["generation", "assembly"],
         theme="uniq",
     )
 

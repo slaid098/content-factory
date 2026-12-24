@@ -77,7 +77,7 @@ from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.cubes.contract import CubeContext, CubeItem, CubeOutcomeStatus
 from content_factory.schemas.cubes.overlay import LegacyCardStyle
 from content_factory.schemas.profiles.delivery import TitleMode
-from content_factory.schemas.profiles.registry import PipelineBlock, ProductionMethod, ProfileType
+from content_factory.schemas.profiles.registry import ProductionMethod, ProfileType
 from content_factory.services.cubes import CubeError, plan_variants, read_variants
 from content_factory.services.cubes.patch import PatchCube
 from content_factory.services.profiles.registry import is_safe_profile_id, is_storage_profile_id
@@ -87,9 +87,11 @@ from content_factory.utils.profiles import (
     read_profile_delivery,
     read_profile_identity,
     read_profile_language,
+    read_profile_method,
     read_profile_summary,
     read_profile_theme,
     read_profile_title,
+    read_profile_type,
 )
 from content_factory.utils.prompt_library import (
     read_library_role,
@@ -241,6 +243,66 @@ _KEPT_PROFILE_KEYS = (
     "summary",
     "delivery",
 )
+
+_LEGACY_PIPELINES: Mapping[tuple[ProfileType, ProductionMethod], tuple[tuple[str, ...], ...]] = {
+    (ProfileType.SHORTS, ProductionMethod.GENERATION): (
+        ("generation", "assembly"),
+        ("generation", "text", "assembly"),
+    ),
+    (ProfileType.SHORTS, ProductionMethod.PROGRAMMATIC): (
+        ("generation", "assembly"),
+        ("generation", "text", "assembly"),
+    ),
+    (ProfileType.POSTS, ProductionMethod.PROGRAMMATIC): (("generation", "text", "assembly"),),
+    (ProfileType.SHORTS, ProductionMethod.UNIQUEIZATION): (
+        ("uniq", "qc", "assembly"),
+        ("uniq", "qc", "text", "assembly"),
+    ),
+}
+"""Pipelines the pre-migration loader accepted, including the retired uniq blocks."""
+
+
+@dataclass(frozen=True, slots=True)
+class _LegacyIdentity:
+    """Type, method and pipeline of a profile written before the migration."""
+
+    profile_type: ProfileType
+    method: ProductionMethod
+    pipeline: tuple[str, ...]
+
+    @property
+    def wants_text(self) -> bool:
+        """Return whether the legacy pipeline declares a text stage."""
+        return "text" in self.pipeline
+
+
+def _legacy_identity(data: Mapping[str, Any], label: str) -> _LegacyIdentity:
+    """Read and validate the identity of a legacy profile.
+
+    The migrated output no longer accepts the retired ``uniq`` and ``qc``
+    pipeline blocks, so the script validates the source pipeline against its
+    own allowlist instead of the current profile rules.
+    """
+    profile_type = read_profile_type(data, label)
+    method = read_profile_method(data, label)
+    raw = data.get("pipeline")
+    if not isinstance(raw, list) or not raw:
+        raise _ProfileError(f"в профиле {label} pipeline должен быть непустым списком")
+    if any(not isinstance(value, str) for value in raw):
+        raise _ProfileError(f"в профиле {label} pipeline должен состоять из строк")
+    pipeline = tuple(value.strip() for value in raw)
+    allowed = _LEGACY_PIPELINES.get((profile_type, method))
+    if allowed is None:
+        raise _ProfileError(
+            f"в профиле {label} сочетание {profile_type.value}/{method.value} не поддержано"
+        )
+    if pipeline not in allowed:
+        expected = ", ".join(str(list(item)) for item in allowed)
+        raise _ProfileError(
+            f"в профиле {label} pipeline {list(pipeline)} недопустим для "
+            f"{profile_type.value}/{method.value}: ожидается {expected}"
+        )
+    return _LegacyIdentity(profile_type=profile_type, method=method, pipeline=pipeline)
 
 
 class MigrationError(Exception):
@@ -591,7 +653,7 @@ def _build_plan(
     data: Mapping[str, Any],
 ) -> _ProfilePlan:
     """Validate one profile and build its complete write plan."""
-    identity = read_profile_identity(data, profile_id)
+    identity = _legacy_identity(data, profile_id)
     if identity.method is ProductionMethod.UNIQUEIZATION:
         supplier_id = _supplier_id(profile_id, identity.method)
         plan = _plan_uniqueization(
@@ -599,7 +661,7 @@ def _build_plan(
             profile_id=profile_id,
             directory=directory,
             data=data,
-            identity_pipeline=identity.pipeline,
+            wants_text=identity.wants_text,
             supplier_id=supplier_id,
         )
         _claim_supplier(state, supplier_id, profile_id)
@@ -613,7 +675,7 @@ def _build_plan(
                 profile_id=profile_id,
                 directory=directory,
                 data=data,
-                identity_pipeline=identity.pipeline,
+                wants_text=identity.wants_text,
                 supplier_id=supplier_id,
                 goal=goal,
             )
@@ -623,7 +685,7 @@ def _build_plan(
                 profile_id=profile_id,
                 directory=directory,
                 data=data,
-                identity_pipeline=identity.pipeline,
+                wants_text=identity.wants_text,
                 supplier_id=supplier_id,
                 goal=goal,
             )
@@ -642,7 +704,7 @@ def _build_plan(
             profile_id=profile_id,
             directory=directory,
             data=data,
-            identity_pipeline=identity.pipeline,
+            wants_text=identity.wants_text,
             supplier_id=supplier_id,
             goal=goal,
         )
@@ -769,7 +831,7 @@ def _plan_photo(
     profile_id: str,
     directory: Path,
     data: Mapping[str, Any],
-    identity_pipeline: Sequence[PipelineBlock],
+    wants_text: bool,
     supplier_id: str,
     goal: GeneratorConfig,
 ) -> _ProfilePlan:
@@ -781,7 +843,6 @@ def _plan_photo(
     theme = read_profile_theme(data, profile_id)
     language = _explicit_language(data, profile_id)
     publish_profile = _publish_profile_id(data, profile_id)
-    wants_text = PipelineBlock.TEXT in identity_pipeline
     text_asset = _text_asset(directory, data, profile_id, state.layout.profiles_dir, wants_text)
     looks = _read_looks(directory, profile_id)
     supplier_variants = _supplier_variants(style, looks)
@@ -879,7 +940,7 @@ def _plan_video(
     profile_id: str,
     directory: Path,
     data: Mapping[str, Any],
-    identity_pipeline: Sequence[PipelineBlock],
+    wants_text: bool,
     supplier_id: str,
     goal: GeneratorConfig,
 ) -> _ProfilePlan:
@@ -892,7 +953,6 @@ def _plan_video(
     language = _explicit_language(data, profile_id)
     publish_profile = _publish_profile_id(data, profile_id)
     title = _video_title(data, profile_id)
-    wants_text = PipelineBlock.TEXT in identity_pipeline
     text_asset = _text_asset(
         directory,
         data,
@@ -1000,7 +1060,7 @@ def _plan_uniqueization(
     profile_id: str,
     directory: Path,
     data: Mapping[str, Any],
-    identity_pipeline: Sequence[PipelineBlock],
+    wants_text: bool,
     supplier_id: str,
 ) -> _ProfilePlan:
     """Build the raw pool import and the claim-first uniqueization recipe."""
@@ -1013,7 +1073,6 @@ def _plan_uniqueization(
     language = _explicit_language(data, profile_id)
     publish_profile = _publish_profile_id(data, profile_id)
     _reject_uniq_media_mutation(directory, data, profile_id)
-    wants_text = PipelineBlock.TEXT in identity_pipeline
     text_asset = _uniq_text_asset(
         directory,
         data,
@@ -1041,6 +1100,7 @@ def _plan_uniqueization(
         language=language,
         publish_profile=publish_profile,
         text_asset=text_asset,
+        wants_text=wants_text,
     )
     _validate_uniq_profile(profile_id, directory, profile_payload)
 
@@ -1356,9 +1416,13 @@ def _uniq_profile_payload(
     language: str,
     publish_profile: str,
     text_asset: _TextAsset | None,
+    wants_text: bool,
 ) -> dict[str, Any]:
     """Build the recipe-only profile YAML content of a uniqueization profile."""
     payload = _kept_profile(data, theme=theme, language=language, publish_profile=publish_profile)
+    payload["pipeline"] = (
+        ["generation", "text", "assembly"] if wants_text else ["generation", "assembly"]
+    )
     payload["recipe"] = {
         "variants": {
             _RAW_VARIANT: {
@@ -2040,7 +2104,7 @@ def _plan_generation(
     profile_id: str,
     directory: Path,
     data: Mapping[str, Any],
-    identity_pipeline: Sequence[PipelineBlock],
+    wants_text: bool,
     supplier_id: str,
     goal: GeneratorConfig,
 ) -> _ProfilePlan:
@@ -2055,7 +2119,6 @@ def _plan_generation(
     language = _explicit_language(data, profile_id)
     publish_profile = _publish_profile_id(data, profile_id)
     title = _video_title(data, profile_id)
-    wants_text = PipelineBlock.TEXT in identity_pipeline
     text_asset = _text_asset(
         directory,
         data,

@@ -94,8 +94,6 @@ def test_default_settings_follow_cube_work_type(
         (StepName.GENERATION, StepMode.MANUAL, 20, 2, 1),
         (StepName.TEXT, StepMode.AUTO, 20, 2, 5),
         (StepName.ASSEMBLY, StepMode.AUTO, 20, 2, 5),
-        (StepName.UNIQ, StepMode.MANUAL, 0, 0, 1),
-        (StepName.UNIQ_QC, StepMode.MANUAL, 0, 0, 1),
     ],
 )
 def test_default_settings_keep_legacy_steps(

@@ -35,8 +35,6 @@ class StepName(StrEnum):
     GENERATION = "generation"
     TEXT = "text"
     ASSEMBLY = "assembly"
-    UNIQ = "uniq"
-    UNIQ_QC = "uniq_qc"
 
 
 _QUEUE_STEPS = frozenset({StepName.TEXT, StepName.ASSEMBLY})
@@ -44,8 +42,6 @@ _LEGACY_VALUES = frozenset(step.value for step in StepName)
 
 _STEP_BLOCKS = {
     StepName.GENERATION: PipelineBlock.GENERATION,
-    StepName.UNIQ: PipelineBlock.UNIQ,
-    StepName.UNIQ_QC: PipelineBlock.QC,
     StepName.TEXT: PipelineBlock.TEXT,
     StepName.ASSEMBLY: PipelineBlock.ASSEMBLY,
 }
@@ -134,11 +130,10 @@ class StepSettings:
     ``target = 0`` disables the step for this profile while the mode stays as
     the user set it. ``refill_at`` is the low-stock threshold of a generation
     step; it is always below ``target`` when the target is positive and is
-    stored for the compatibility of old rows. The uniq step is complete at
-    ``stock >= target`` only, so its ``refill_at`` never takes part in the
-    decision. A typed profile has exactly one goal pair, whichever content
-    type it produces. Recipe steps carry their own id and start with a zero
-    goal; the legacy steps keep their string names and values.
+    stored for the compatibility of old rows. A typed profile has exactly one
+    goal pair, whichever content type it produces. Recipe steps carry their own
+    id and start with a zero goal; the retained legacy steps keep their string
+    names and values.
     """
 
     profile_id: str
@@ -199,10 +194,9 @@ def default_settings(
     A recipe step defaults by the work type of its cube: ``generate`` starts
     paused with a single-item limit, while ``llm`` and ``local`` start
     automatically with a small queue batch. Recipe goals and thresholds start
-    at zero. Legacy steps keep their historical defaults: generation follows
-    the global generator goal and starts paused, text and assembly are local
-    queue ticks that start automatically, and the uniq steps start with their
-    own zero goal.
+    at zero. The retained legacy steps keep their historical defaults:
+    generation follows the global generator goal and starts paused, text and
+    assembly are local queue ticks that start automatically.
 
     Args:
         profile_id: Profile identifier such as ``dating/profile_2``.
@@ -245,13 +239,12 @@ def default_settings(
         )
     legacy = StepName(value)
     queued = legacy in _QUEUE_STEPS
-    gated = legacy in (StepName.UNIQ, StepName.UNIQ_QC)
     return StepSettings(
         profile_id=profile_id,
         step=step,
         mode=StepMode.AUTO if queued else StepMode.MANUAL,
-        target=0 if gated else config.target,
-        refill_at=0 if gated else config.refill_at,
+        target=config.target,
+        refill_at=config.refill_at,
         limit=DEFAULT_QUEUE_LIMIT if queued else DEFAULT_LIMIT,
         max_errors=DEFAULT_MAX_ERRORS,
         max_idle_ticks=DEFAULT_MAX_IDLE_TICKS,

@@ -717,8 +717,8 @@ def test_card_flags_must_be_boolean(tmp_path: Path, key: str) -> None:
         ({"pipeline": ["generation", "render", "assembly"]}, "неизвестный блок"),
         ({"pipeline": ["generation", "generation", "assembly"]}, "повтор блока"),
         ({"pipeline": ["assembly", "generation"]}, "недопустимый pipeline"),
-        ({"pipeline": ["generation", "uniq", "assembly"]}, "недопустимый pipeline"),
-        ({"pipeline": ["generation", "text", "assembly", "qc"]}, "недопустимый pipeline"),
+        ({"pipeline": ["generation", "uniq", "assembly"]}, "неизвестный блок"),
+        ({"pipeline": ["generation", "text", "assembly", "qc"]}, "неизвестный блок"),
         (
             {
                 "profile_type": "posts",

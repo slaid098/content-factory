@@ -83,21 +83,37 @@ def _card_count(profile: ProfileInfo) -> int | None:
     return len(items)
 
 
-def _settings_step(profile: ProfileInfo) -> StepName:
-    """Return the step that owns the goal of a profile."""
-    return (
-        StepName.UNIQ if profile.method is ProductionMethod.UNIQUEIZATION else StepName.GENERATION
-    )
+def profile_goal_step(profile: ProfileInfo) -> str | StepName:
+    """Return the step that owns the goal of a profile.
+
+    A uniqueization profile keeps its goal on the recipe step that produces
+    copies, so the goal does not fall back to the generation compatibility
+    row. Every other profile keeps the generation step.
+    """
+    if profile.method is ProductionMethod.UNIQUEIZATION:
+        return _recipe_goal_step(_raw_profile_data(profile))
+    return StepName.GENERATION
 
 
-def profile_steps(profile: ProfileInfo) -> tuple[StepName, ...]:
-    """Return every production step the declared pipeline runs."""
+def profile_steps(profile: ProfileInfo) -> tuple[str | StepName, ...]:
+    """Return every production step the profile declares.
+
+    Recipe uniqueization controls the recipe step ids themselves: the
+    pipeline declares the retained generation, text and assembly stages, but
+    the work runs in ``uniq``/``uniq_qc`` and the other recipe steps. Every
+    other profile keeps the pipeline-derived generation, text and assembly
+    rows.
+    """
+    if profile.method is ProductionMethod.UNIQUEIZATION:
+        recipe_steps = _recipe_step_ids(_raw_profile_data(profile))
+        if recipe_steps:
+            return recipe_steps
     return tuple(step for step in StepName if is_applicable(step, profile.pipeline))
 
 
 def aggregate_settings(
     profile: ProfileInfo,
-    by_step: Mapping[StepName, StepSettings],
+    by_step: Mapping[str | StepName, StepSettings],
 ) -> StepSettings:
     """Join the settings of every pipeline step into the profile view.
 
@@ -106,7 +122,7 @@ def aggregate_settings(
     every applicable step is automatic. Callers pass every applicable step,
     filling a missing stored row with its effective defaults.
     """
-    goal = by_step[_settings_step(profile)]
+    goal = by_step[profile_goal_step(profile)]
     modes = tuple(by_step[step].mode for step in profile_steps(profile) if step in by_step)
     mode = (
         StepMode.AUTO if modes and all(item is StepMode.AUTO for item in modes) else StepMode.MANUAL
@@ -114,7 +130,7 @@ def aggregate_settings(
     return replace(goal, mode=mode)
 
 
-def aggregate_state(states: Mapping[StepName, StepState]) -> StepState:
+def aggregate_state(states: Mapping[str | StepName, StepState]) -> StepState:
     """Return the latest trip of any pipeline step, or an empty state."""
     tripped = [state for state in states.values() if state.trip_reason is not None]
     if not tripped:
@@ -210,8 +226,6 @@ _BLOCK_SUMMARY = {
     PipelineBlock.GENERATION: "Генерация",
     PipelineBlock.TEXT: "Текст",
     PipelineBlock.ASSEMBLY: "Сборка",
-    PipelineBlock.UNIQ: "Уникализация",
-    PipelineBlock.QC: "QC",
 }
 _NICHE_NAMES = {"psychology": "Психология", "dating": "Dating"}
 _FORMAT_OPTIONS = ProfileFormatOptions(
@@ -240,26 +254,44 @@ def _raw_profile_data(profile: ProfileInfo) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _recipe_cubes(raw: Mapping[str, Any]) -> tuple[str, ...]:
-    """Return cube names of every recipe step in declaration order."""
+def _recipe_steps(raw: Mapping[str, Any]) -> tuple[Mapping[str, Any], ...]:
+    """Return recipe step mappings of every variant in declaration order."""
     recipe = raw.get("recipe")
     variants = recipe.get("variants") if isinstance(recipe, Mapping) else None
     if not isinstance(variants, Mapping):
         return ()
-    cubes: list[str] = []
+    steps: list[Mapping[str, Any]] = []
     for variant in variants.values():
         if not isinstance(variant, Mapping):
             continue
-        steps = variant.get("steps")
-        if not isinstance(steps, list):
+        raw_steps = variant.get("steps")
+        if not isinstance(raw_steps, list):
             continue
-        for step in steps:
-            if not isinstance(step, Mapping):
-                continue
-            cube = step.get("cube")
-            if isinstance(cube, str) and cube:
-                cubes.append(cube)
-    return tuple(dict.fromkeys(cubes))
+        steps.extend(step for step in raw_steps if isinstance(step, Mapping))
+    return tuple(steps)
+
+
+def _recipe_cubes(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return cube names of every recipe step in declaration order."""
+    cubes = (step.get("cube") for step in _recipe_steps(raw))
+    return tuple(dict.fromkeys(cube for cube in cubes if isinstance(cube, str) and cube))
+
+
+def _recipe_step_ids(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return unique recipe step ids in declaration order."""
+    ids = (step.get("id") for step in _recipe_steps(raw))
+    return tuple(dict.fromkeys(step_id for step_id in ids if isinstance(step_id, str) and step_id))
+
+
+def _recipe_goal_step(raw: Mapping[str, Any]) -> str | StepName:
+    """Return the recipe step that owns the goal of a profile."""
+    for step in _recipe_steps(raw):
+        if step.get("cube") == "uniq":
+            step_id = step.get("id")
+            if isinstance(step_id, str) and step_id:
+                return step_id
+    ids = _recipe_step_ids(raw)
+    return ids[0] if ids else StepName.GENERATION
 
 
 def _prompt_counts(profile: ProfileInfo) -> dict[str, int]:
@@ -623,17 +655,6 @@ def _has_photo_check(context: _CheckContext) -> bool:
 def _flow(profile: ProfileInfo, context: _CheckContext) -> tuple[str, ...]:
     """Build the honest pipeline flow of the profile from its real checks."""
     steps: list[str] = []
-    if profile.method is ProductionMethod.UNIQUEIZATION:
-        for block in profile.pipeline:
-            if block is PipelineBlock.UNIQ:
-                steps.append("Уникализация")
-            elif block is PipelineBlock.QC:
-                steps.append("QC копии")
-            elif block is PipelineBlock.TEXT:
-                steps.extend(("Текст", "QA текста (Jade)"))
-            elif block is PipelineBlock.ASSEMBLY:
-                steps.append("Сборка")
-        return tuple(steps)
     for block in profile.pipeline:
         if block is PipelineBlock.GENERATION:
             if profile.profile_type is ProfileType.POSTS:

@@ -107,7 +107,7 @@ def test_defaults_are_safe_and_do_not_create_files(
     for step in ("text", "assembly"):
         assert result.steps[step]["mode"] == "auto"
         assert result.steps[step]["limit"] == 5
-    assert result.steps["uniq_qc"]["mode"] == "manual"
+    assert set(result.steps) == {"generation", "text", "assembly"}
     for settings in result.steps.values():
         assert settings["max_errors"] == 3
         assert settings["max_idle_ticks"] == 6

@@ -39,8 +39,8 @@ _PIPELINES: Mapping[tuple[ProfileType, ProductionMethod], tuple[tuple[PipelineBl
         (PipelineBlock.GENERATION, PipelineBlock.TEXT, PipelineBlock.ASSEMBLY),
     ),
     (ProfileType.SHORTS, ProductionMethod.UNIQUEIZATION): (
-        (PipelineBlock.UNIQ, PipelineBlock.QC, PipelineBlock.ASSEMBLY),
-        (PipelineBlock.UNIQ, PipelineBlock.QC, PipelineBlock.TEXT, PipelineBlock.ASSEMBLY),
+        (PipelineBlock.GENERATION, PipelineBlock.ASSEMBLY),
+        (PipelineBlock.GENERATION, PipelineBlock.TEXT, PipelineBlock.ASSEMBLY),
     ),
 }
 
@@ -157,8 +157,8 @@ def read_profile_pipeline(
 
     Only the exact sequences of the allowlist are accepted: every block is
     known, no block repeats, no mandatory block is missing, no extra block is
-    present and the order is preserved. ``qc`` without ``uniq``, ``text``
-    without ``assembly`` and a mixed method are rejected.
+    present and the order is preserved. ``text`` without ``assembly`` and a
+    mixed method are rejected.
 
     Args:
         data: Parsed ``profile.yaml``.

@@ -13,13 +13,14 @@
 | `shorts` | `generation` | `[generation, assembly]` или `[generation, text, assembly]` | `vast` |
 | `shorts` | `programmatic` | `[generation, assembly]` или `[generation, text, assembly]` | `script` |
 | `posts` | `programmatic` | `[generation, text, assembly]` | `card` |
-| `shorts` | `uniqueization` | `[uniq, qc, assembly]` или `[uniq, qc, text, assembly]` | запрещён |
+| `shorts` | `uniqueization` | `[generation, assembly]` или `[generation, text, assembly]` | запрещён |
 
 `posts+generation` и `posts+uniqueization` не поддержаны. `pipeline` без
 блока `text` не требует промта и шрифта; с блоком `text` обязательны
 `text_prompt.txt` и `font`. Для `uniqueization` дополнительно обязателен
 `engine_profile`, а генераторные ключи (`width`, `frames`, `gpu`, `rent`,
-`audio` и другие) запрещены.
+`audio` и другие) запрещены. Шаги uniqueization-профиля задаёт `recipe`;
+`pipeline` фиксирует совместимые стадии `generation`/`text`/`assembly`.
 
 Рецепт видео-профиля:
 
@@ -50,7 +51,7 @@ production:
 ```yaml
 profile_type: shorts
 method: uniqueization
-pipeline: [uniq, qc, assembly]
+pipeline: [generation, assembly]
 language: ru
 engine_profile: uniq/segment-speed-v1
 ```
@@ -79,7 +80,7 @@ producer: повтор шага запрещён, а mixed-профиль вид
 
 - `production` пуст, задан не списком или отсутствует у generation или
   programmatic профиля;
-- у uniqueization-профиля есть `production`, `pipeline` без `uniq` или
+- у uniqueization-профиля есть `production`, `pipeline` без `generation` или
   генераторные ключи;
 - шаг не словарь или в нём нет `producer`;
 - producer или QA не зарегистрированы (в сообщении есть имя профиля и

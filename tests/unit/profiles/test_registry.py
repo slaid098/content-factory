@@ -92,8 +92,8 @@ def _identity_data(
         ("shorts", "programmatic", ["generation", "assembly"]),
         ("shorts", "programmatic", ["generation", "text", "assembly"]),
         ("posts", "programmatic", ["generation", "text", "assembly"]),
-        ("shorts", "uniqueization", ["uniq", "qc", "assembly"]),
-        ("shorts", "uniqueization", ["uniq", "qc", "text", "assembly"]),
+        ("shorts", "uniqueization", ["generation", "assembly"]),
+        ("shorts", "uniqueization", ["generation", "text", "assembly"]),
     ],
 )
 def test_identity_accepts_every_allowed_pipeline(
@@ -150,21 +150,21 @@ def test_identity_requires_an_explicit_known_method(value: object) -> None:
         ("shorts", "generation", ["generation", "generation", "assembly"], "повтор блока"),
         ("shorts", "generation", [1, "assembly"], "должен быть строкой"),
         ("shorts", "generation", ["assembly", "generation"], "недопустимый pipeline"),
-        ("shorts", "generation", ["generation", "uniq", "assembly"], "недопустимый pipeline"),
-        ("shorts", "generation", ["generation", "text", "assembly", "qc"], "недопустимый pipeline"),
+        ("shorts", "generation", ["generation", "uniq", "assembly"], "неизвестный блок"),
+        ("shorts", "generation", ["generation", "text", "assembly", "qc"], "неизвестный блок"),
         ("shorts", "generation", ["generation", "text"], "недопустимый pipeline"),
-        ("shorts", "generation", ["generation", "qc", "assembly"], "недопустимый pipeline"),
+        ("shorts", "generation", ["generation", "qc", "assembly"], "неизвестный блок"),
         ("shorts", "generation", ["generation", "text"], "недопустимый pipeline"),
         (
             "shorts",
             "uniqueization",
-            ["uniq", "qc", "generation", "assembly"],
+            ["generation", "assembly", "text"],
             "недопустимый pipeline",
         ),
-        ("shorts", "uniqueization", ["uniq", "assembly"], "недопустимый pipeline"),
-        ("shorts", "uniqueization", ["uniq", "qc", "text"], "недопустимый pipeline"),
+        ("shorts", "uniqueization", ["generation", "text"], "недопустимый pipeline"),
+        ("shorts", "uniqueization", ["text", "assembly"], "недопустимый pipeline"),
         ("posts", "generation", ["generation", "assembly"], "не поддержано"),
-        ("posts", "uniqueization", ["uniq", "qc", "assembly"], "не поддержано"),
+        ("posts", "uniqueization", ["generation", "assembly"], "не поддержано"),
     ],
 )
 def test_identity_rejects_a_broken_pipeline(
@@ -855,7 +855,7 @@ def test_recipe_uniqueization_profile_is_accepted_without_legacy_keys(tmp_path: 
     _make_recipe_profile(
         tmp_path,
         method="uniqueization",
-        pipeline=["uniq", "qc", "assembly"],
+        pipeline=["generation", "assembly"],
         recipe={
             "variants": {
                 "main": {

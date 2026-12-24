@@ -299,7 +299,7 @@ def make_uniq_profile(
         "profile_type": "shorts",
         "method": "uniqueization",
         "pipeline": pipeline
-        or (["uniq", "qc", "text", "assembly"] if text else ["uniq", "qc", "assembly"]),
+        or (["generation", "text", "assembly"] if text else ["generation", "assembly"]),
         "language": "ru",
         "niche": "dating",
         "recipe": {"variants": _default_variants("shorts", "uniqueization")},

@@ -225,7 +225,7 @@ def _setup_recipe(
         "dating",
         "profile_1",
         method="uniqueization",
-        pipeline=["uniq", "qc", "assembly"],
+        pipeline=["generation", "assembly"],
         recipe=recipe,
     )
 

@@ -45,8 +45,6 @@ _RECIPE_TICK_FLOWS: Mapping[PipelineBlock, str] = {
     PipelineBlock.GENERATION: "generate_tick",
     PipelineBlock.TEXT: "llm_tick",
     PipelineBlock.ASSEMBLY: "local_tick",
-    PipelineBlock.UNIQ: "local_tick",
-    PipelineBlock.QC: "local_tick",
 }
 
 
@@ -88,12 +86,12 @@ def _check_block(check_id: str, stage: str | None) -> PipelineBlock | None:
         return PipelineBlock.ASSEMBLY
     from content_factory.services.production.qa import QA_FINAL, QA_SOURCE
 
-    return {
+    default = {
         QA_SOURCE: PipelineBlock.GENERATION,
         QA_FINAL: PipelineBlock.ASSEMBLY,
         "text": PipelineBlock.TEXT,
-        "qc": PipelineBlock.QC,
     }.get(stage or "")
+    return default if default is not None else check_block_for_stage(stage or "")
 
 
 def _fill_missing_context(result: dict[str, Any], key: str, value: Any) -> None:
@@ -324,8 +322,6 @@ def _stage_labels(block: PipelineBlock) -> tuple[str, str]:
         PipelineBlock.GENERATION: ("Генерация", "Создание исходного контента профиля"),
         PipelineBlock.TEXT: ("Текст", "Написание и проверка текстовой карточки"),
         PipelineBlock.ASSEMBLY: ("Сборка", "Финальная сборка, проверка и публикация"),
-        PipelineBlock.UNIQ: ("Уникализация", "Создание копий из исходников профиля"),
-        PipelineBlock.QC: ("QC уникализации", "Независимая проверка копий перед очередями"),
     }
     return labels[block]
 
@@ -342,10 +338,6 @@ def _profile_stage_engine(block: PipelineBlock, producer: str | None, loaded: An
         if getattr(loaded, "profile_type", None) is ProfileType.POSTS:
             return "PIL/JPEG"
         return "ffmpeg"
-    if block is PipelineBlock.UNIQ:
-        return "local"
-    if block is PipelineBlock.QC:
-        return "content-id"
     return None
 
 
@@ -755,8 +747,6 @@ def stage_contracts_metadata(
         PipelineBlock.GENERATION,
         PipelineBlock.TEXT,
         PipelineBlock.ASSEMBLY,
-        PipelineBlock.UNIQ,
-        PipelineBlock.QC,
     )
     return tuple(_static_stage_contract(block, effective_config, path) for block in blocks)
 

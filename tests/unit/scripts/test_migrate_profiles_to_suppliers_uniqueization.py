@@ -238,6 +238,7 @@ def test_apply_imports_sources_and_preserves_engine_profile(
     assert _engine_path(tmp_path).read_bytes() == legacy_bytes
     payload = _yaml(_profile_path(tmp_path))
     assert payload["profile_id"] == _PROFILE
+    assert payload["pipeline"] == ["generation", "assembly"]
     assert payload["recipe"]["variants"]["main"]["type"] == "video"
     for key in _LEGACY_KEYS:
         assert key not in payload
@@ -537,6 +538,11 @@ def test_text_pipeline_adds_llm_and_sidecar_payload(cli: ModuleType, tmp_path: P
     assert (directory / "recipe" / "text_prompt.txt").read_text(encoding="utf-8") == (
         "Напиши подпись к ролику."
     )
+    assert _yaml(directory / "profile.yaml")["pipeline"] == [
+        "generation",
+        "text",
+        "assembly",
+    ]
     steps = _steps(directory / "profile.yaml")
     assert [step["cube"] for step in steps] == [
         "claim",

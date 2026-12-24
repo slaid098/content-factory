@@ -85,7 +85,7 @@ def _uniq_recipe_profile(
         "uniq",
         "shorts_ru",
         method="uniqueization",
-        pipeline=["uniq", "qc", "assembly"],
+        pipeline=["generation", "assembly"],
         checks=checks,
         recipe={
             "variants": {
@@ -423,20 +423,21 @@ def test_static_stage_metadata_covers_every_block() -> None:
         PipelineBlock.GENERATION.value,
         PipelineBlock.TEXT.value,
         PipelineBlock.ASSEMBLY.value,
-        PipelineBlock.UNIQ.value,
-        PipelineBlock.QC.value,
     ]
     assert all(isinstance(stage.checks, tuple) for stage in stages)
     assert all(
         isinstance(check, PipelineCheckContract) for stage in stages for check in stage.checks
     )
     by_block = {stage.id: stage for stage in stages}
-    assert [check.id for check in by_block["qc"].checks] == []
+    assert [check.id for check in by_block["assembly"].checks] == [
+        "check_video",
+        "check_image",
+        "sidecar",
+        "titles",
+    ]
     assert by_block["generation"].flow == "generate_tick"
     assert by_block["text"].flow == "llm_tick"
     assert by_block["assembly"].flow == "local_tick"
-    assert by_block["uniq"].flow == "local_tick"
-    assert by_block["qc"].flow == "local_tick"
 
 
 def test_every_registered_check_has_complete_static_metadata() -> None:
@@ -547,9 +548,9 @@ def test_profile_detail_exposes_selected_declarative_checks_with_full_texts(
     )
 
     stages = {stage.id: stage for stage in detail.stages}
-    qc = stages[PipelineBlock.QC.value]
-    assert [check.id for check in qc.checks] == ["clef_profile", "judge_profile"]
-    clef = qc.checks[0]
+    assembly = stages[PipelineBlock.ASSEMBLY.value]
+    assert [check.id for check in assembly.checks] == ["clef_profile", "judge_profile"]
+    clef = assembly.checks[0]
     assert clef.questions == {}
     assert clef.prompt == "Проверь артефакты кадра."
     assert clef.thresholds["glitch"] == 0.4
@@ -557,7 +558,7 @@ def test_profile_detail_exposes_selected_declarative_checks_with_full_texts(
     assert clef.description == "Профильный Clef"
     assert "profile.yaml#checks.clef_profile.prompt" in clef.prompt_links
     assert clef.vision is True
-    judge = qc.checks[1]
+    judge = assembly.checks[1]
     assert judge.prompt == "ПОЛНЫЙ ТЕКСТ РУБРИКИ"
     assert judge.rubric is None
     assert judge.criteria == ("clarity", "branding")
@@ -703,8 +704,8 @@ def test_profile_detail_keeps_prompt_only_llm_check_out_of_rubric(tmp_path: Path
     )
 
     stages = {stage.id: stage for stage in detail.stages}
-    qc = stages[PipelineBlock.QC.value]
-    judge = qc.checks[0]
+    assembly = stages[PipelineBlock.ASSEMBLY.value]
+    judge = assembly.checks[0]
     assert judge.rubric is None
     assert judge.rubric_links == ()
     assert judge.prompt == "Оцени только промпт"
