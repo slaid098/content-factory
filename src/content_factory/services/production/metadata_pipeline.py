@@ -37,6 +37,7 @@ from content_factory.services.production.metadata import (
     check_block_for_stage,
     check_contract,
     deployment_view,
+    has_producer_metadata,
     load_prefect_deployments,
 )
 
@@ -224,9 +225,7 @@ def _recipe_producers(loaded: Any) -> tuple[str, ...]:
             for candidate in (getattr(step, "id", None), getattr(step, "cube", None)):
                 if not isinstance(candidate, str) or not candidate:
                     continue
-                try:
-                    _producer_dict(candidate)
-                except ProfileError:
+                if not has_producer_metadata(candidate):
                     continue
                 names.append(candidate)
                 break
@@ -242,14 +241,10 @@ def _step_check_name(step: Any) -> str | None:
     """
     from content_factory.services.production import qa as production_qa
 
+    available = production_qa.available()
     for candidate in (getattr(step, "id", None), getattr(step, "cube", None)):
-        if not isinstance(candidate, str) or not candidate:
-            continue
-        try:
-            production_qa.resolve(candidate)
-        except ProfileError:
-            continue
-        return candidate
+        if isinstance(candidate, str) and candidate in available:
+            return candidate
     return None
 
 

@@ -619,6 +619,12 @@ def register_producer_metadata(
     return PipelineCheckContract.model_validate(entry)
 
 
+def has_producer_metadata(name: str) -> bool:
+    """Return whether producer metadata is registered for *name*."""
+    clean = name.strip()
+    return bool(clean) and (clean in _CUSTOM_PRODUCERS or clean in _PRODUCER_BUILDERS)
+
+
 def producer_contract(producer: str) -> PipelineCheckContract:
     """Return the metadata of one producer, failing explicitly when absent."""
     return PipelineCheckContract.model_validate(_producer_dict(producer.strip()))
@@ -716,6 +722,7 @@ __all__ = [
     "check_block_for_stage",
     "check_contract",
     "deployment_view",
+    "has_producer_metadata",
     "load_prefect_deployments",
     "prefect_overview",
     "producer_contract",
