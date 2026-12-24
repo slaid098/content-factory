@@ -236,9 +236,9 @@ def _recipe_producers(loaded: Any) -> tuple[str, ...]:
 def _step_check_name(step: Any) -> str | None:
     """Return the QA name a recipe step declares, if any.
 
-    A step names a check through its id or cube when that name is registered
-    in the QA registry or has check metadata; the generic ``check`` cube keeps
-    its own config and is not a named QA check by itself.
+    Only names registered in the QA registry are checks. Metadata-only
+    contracts such as ``sidecar``/``titles`` belong to stage metadata and are
+    added explicitly, so a recipe step must not turn them into QA names.
     """
     from content_factory.services.production import qa as production_qa
 
@@ -248,10 +248,7 @@ def _step_check_name(step: Any) -> str | None:
         try:
             production_qa.resolve(candidate)
         except ProfileError:
-            try:
-                check_contract(candidate, with_context=False)
-            except ProfileError:
-                continue
+            continue
         return candidate
     return None
 

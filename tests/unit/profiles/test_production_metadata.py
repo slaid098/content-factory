@@ -727,3 +727,35 @@ def test_recipe_profile_keeps_its_declared_check_sets(tmp_path: Path) -> None:
     assert [check.id for check in stages["generation"].checks] == ["clef"]
     assert [check.id for check in stages["text"].checks] == []
     assert [check.id for check in stages["assembly"].checks] == ["check_video", "titles"]
+
+
+def test_recipe_sidecar_step_does_not_break_profile_detail(tmp_path: Path) -> None:
+    root = tmp_path / PROFILES_DIR
+    make_profile(
+        root,
+        "dating/profile_1",
+        audio=False,
+        recipe={
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [
+                        {"id": "vast", "cube": "comfy"},
+                        {"id": "clef", "cube": "clef"},
+                        {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
+                        {"id": "sidecar", "cube": "sidecar"},
+                    ],
+                }
+            }
+        },
+    )
+
+    detail = get_profile_detail(
+        tmp_path,
+        "dating/profile_1",
+        output_dir=tmp_path / "generated",
+        global_config=default_config().generator,
+    )
+
+    stages = {stage.id: stage for stage in detail.stages}
+    assert [check.id for check in stages["assembly"].checks] == ["check_video", "titles"]
