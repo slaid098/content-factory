@@ -84,7 +84,18 @@ def _write_profile(
         "profile_type": "shorts",
         "method": "generation",
         "pipeline": ["generation", "text", "assembly"],
-        "production": [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}],
+        "recipe": {
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [
+                        {"id": "vast", "cube": "comfy"},
+                        {"id": "clef", "cube": "clef"},
+                        {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
+                    ],
+                }
+            }
+        },
         "language": "ru",
         "niche": category,
         "width": 544,

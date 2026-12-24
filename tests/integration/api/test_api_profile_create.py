@@ -141,7 +141,7 @@ def test_create_recipe_profile_returns_201_and_legacy_id(data_dir: Path) -> None
     detail = _client().get(f"{_PREFIX}/{_GENERATION_ID}", headers=_headers())
     assert detail.status_code == 200
     assert detail.json()["legacy_id"] == _GENERATION_ID
-    assert detail.json()["production"] == []
+    assert "production" not in detail.json()
     assert [variant["id"] for variant in detail.json()["recipe"]["variants"]] == ["main"]
     assert detail.json()["recipe"]["variants"][0]["steps"] == [
         {"id": "writer", "cube": "llm", "work_type": "llm"},

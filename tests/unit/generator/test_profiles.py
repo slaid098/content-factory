@@ -1,7 +1,8 @@
-"""Profile loading: required files, shared workflow and pre-rent checks."""
+"""Recipe profile loading: validation, assets and pre-run checks."""
 
 from __future__ import annotations
 
+import importlib.util
 import random
 from pathlib import Path
 from typing import Any
@@ -14,9 +15,9 @@ from tests.unit.generator.helpers import (
     make_programmatic_profile,
 )
 
+import content_factory.services.generator.profiles as profiles_module
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.generator.jade import FLOORS, JadeSettings
-from content_factory.schemas.generator.pipeline import ArtifactKind, Layer
 from content_factory.services.generator.profiles import (
     _alpha,
     _bool_or,
@@ -32,7 +33,6 @@ from content_factory.services.generator.profiles import (
     prompt_template,
     text_prompt,
 )
-from content_factory.services.production.recipe import read_recipe
 
 _DELETE = object()
 
@@ -48,15 +48,16 @@ def _rewrite(root: Path, **changes: Any) -> None:
     path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
 
 
-def test_profile_uses_shared_workflow_and_shared_font(tmp_path: Path) -> None:
+def test_profile_uses_recipe_variants_and_shared_font(tmp_path: Path) -> None:
     profile = fixture_profile(tmp_path / "profiles")
 
     assert profile.name == "dating/profile_2"
     assert profile.language == "ru"
     assert profile.niche == "dating"
     assert len(profile.looks) == 3
-    assert profile.workflow["5"]["inputs"]["width"] == 1
-    assert profile.font.name == "arialbd.ttf"
+    assert [variant.id for variant in profile.variants] == ["main"]
+    assert [step.cube for step in profile.variants[0].steps] == ["comfy", "clef", "check"]
+    assert profile.font is not None and profile.font.name == "arialbd.ttf"
     assert profile.audio_tracks[0].name == "neutral_1.mp3"
     assert profile.negative_prompt == "blurry, low quality"
     assert profile.text_model is None
@@ -68,16 +69,31 @@ def test_profile_reads_its_own_text_model(tmp_path: Path) -> None:
     assert profile.text_model == "ergo"
 
 
-def test_profile_workflow_overrides_shared_one(tmp_path: Path) -> None:
+def test_legacy_profile_without_recipe_variants_is_rejected(tmp_path: Path) -> None:
     root = tmp_path / "profiles"
-    make_profile(root, workflow=True)
-    local = root / "dating" / "profile_2" / "workflow.json"
-    payload = local.read_text(encoding="utf-8").replace('"width": 1', '"width": 777')
-    local.write_text(payload, encoding="utf-8")
+    make_profile(root)
+    _rewrite(root, recipe=_DELETE)
 
-    profile = load_profile("dating/profile_2", root)
+    with pytest.raises(ProfileError, match="нет recipe.variants"):
+        load_profile("dating/profile_2", root)
 
-    assert profile.workflow["5"]["inputs"]["width"] == 777
+
+@pytest.mark.parametrize("key", ["production", "generator", "engine_profile", "content_id"])
+def test_recipe_profile_rejects_legacy_keys(tmp_path: Path, key: str) -> None:
+    root = tmp_path / "profiles"
+    make_profile(root)
+    _rewrite(root, **{key: [{"producer": "vast"}]})
+
+    with pytest.raises(ProfileError, match="legacy-ключи"):
+        load_profile("dating/profile_2", root)
+
+
+def test_legacy_loader_entrypoints_are_gone() -> None:
+    assert not hasattr(profiles_module, "_load_legacy_profile")
+    assert not hasattr(profiles_module, "_check_legacy_prompts")
+    assert importlib.util.find_spec("content_factory.services.production.recipe") is None
+    assert importlib.util.find_spec("content_factory.services.profiles.refill") is None
+    assert importlib.util.find_spec("content_factory.services.production.reports") is None
 
 
 def test_short_profile_name_is_rejected_when_ambiguous(tmp_path: Path) -> None:
@@ -87,15 +103,6 @@ def test_short_profile_name_is_rejected_when_ambiguous(tmp_path: Path) -> None:
 
     with pytest.raises(ProfileError, match="неоднозначно"):
         profile_dir("profile_2", root)
-
-
-def test_missing_shared_workflow_fails_before_rent(tmp_path: Path) -> None:
-    root = tmp_path / "profiles"
-    make_profile(root)
-    (root / "_shared" / "workflows" / "video_gen_workflow.json").unlink()
-
-    with pytest.raises(ProfileError, match="workflow"):
-        load_profile("dating/profile_2", root)
 
 
 def test_missing_music_fails_before_rent(tmp_path: Path) -> None:
@@ -355,24 +362,12 @@ def test_missing_and_broken_profile_yaml_are_reported(tmp_path: Path) -> None:
         load_profile("dating/profile_2", root)
 
 
-def test_missing_required_keys_are_reported(tmp_path: Path) -> None:
-    root = tmp_path / "profiles"
-    make_profile(root)
-    _rewrite(root, gpu=_DELETE)
-
-    with pytest.raises(ProfileError, match="обязательных ключей"):
-        load_profile("dating/profile_2", root)
-
-
 @pytest.mark.parametrize(
     ("key", "value", "message"),
     [
-        ("image", "  ", "пустой ключ"),
         ("count", "many", "должен быть числом"),
-        ("count", 0, "больше нуля"),
         ("frames_jitter", -1, "отрицательным"),
         ("max_cost", "free", "должен быть числом"),
-        ("max_cost", 0, "больше нуля"),
         ("inet_up_cost", -0.1, "отрицательным"),
         ("cfg", "high", "должен быть числом"),
         ("block2_y", "top", "ожидалось число"),
@@ -424,7 +419,6 @@ def test_prompt_files_are_required_and_not_empty(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("content", "message"),
     [
-        (None, "нет looks.yaml"),
         ("looks: [", "не удалось прочитать"),
         ("looks: []", "не содержит карточек"),
         ("looks:\n  - just-a-string\n", "должна быть словарём"),
@@ -432,14 +426,11 @@ def test_prompt_files_are_required_and_not_empty(tmp_path: Path) -> None:
         ("looks:\n  - id: same\n  - id: same\n", "повтор id"),
     ],
 )
-def test_broken_looks_are_reported(tmp_path: Path, content: str | None, message: str) -> None:
+def test_broken_looks_are_reported(tmp_path: Path, content: str, message: str) -> None:
     root = tmp_path / "profiles"
     make_profile(root)
     path = root / "dating" / "profile_2" / "looks.yaml"
-    if content is None:
-        path.unlink()
-    else:
-        path.write_text(content, encoding="utf-8")
+    path.write_text(content, encoding="utf-8")
 
     with pytest.raises(ProfileError, match=message):
         load_profile("dating/profile_2", root)
@@ -491,20 +482,6 @@ def test_audio_without_audio_dir_keeps_default_folder(tmp_path: Path) -> None:
     (approved / "neutral_1.mp3").write_bytes(b"music")
 
     with pytest.raises(ProfileError, match="audio включён"):
-        load_profile("dating/profile_2", root)
-
-
-def test_broken_workflow_json_is_reported(tmp_path: Path) -> None:
-    root = tmp_path / "profiles"
-    make_profile(root)
-    path = root / "dating" / "profile_2" / "workflow.json"
-    path.write_text("not json", encoding="utf-8")
-
-    with pytest.raises(ProfileError, match="не удалось прочитать workflow"):
-        load_profile("dating/profile_2", root)
-
-    path.write_text("[1, 2]", encoding="utf-8")
-    with pytest.raises(ProfileError, match="JSON-объектом"):
         load_profile("dating/profile_2", root)
 
 
@@ -726,128 +703,6 @@ def test_card_flags_must_be_boolean(tmp_path: Path, key: str) -> None:
         load_profile("dating/profile_2", tmp_path / "profiles")
 
 
-def test_recipe_defaults_to_the_old_vast_layer(tmp_path: Path) -> None:
-    profile = fixture_profile(tmp_path / "profiles")
-
-    assert profile.production == (Layer("vast", "vast", (), ArtifactKind.VIDEO, ("clef", "mp4")),)
-
-
-def test_recipe_keeps_the_declared_qa_order(tmp_path: Path) -> None:
-    profile = fixture_profile(
-        tmp_path / "profiles",
-        extra={
-            "production": [
-                {"producer": "vast", "type": "video", "qa": ["clef", "mp4"]},
-            ]
-        },
-    )
-
-    layer = profile.production[0]
-    assert layer.producer == "vast"
-    assert layer.output is ArtifactKind.VIDEO
-    assert layer.checks == ("clef", "mp4")
-
-
-def test_recipe_step_defaults_to_video_and_both_checks(tmp_path: Path) -> None:
-    profile = fixture_profile(
-        tmp_path / "profiles",
-        extra={"production": [{"producer": "vast"}]},
-    )
-
-    layer = profile.production[0]
-    assert layer.output is ArtifactKind.VIDEO
-    assert layer.checks == ("clef", "mp4")
-
-
-def test_programmatic_recipe_builds_one_layer(tmp_path: Path) -> None:
-    make_programmatic_profile(tmp_path / "profiles", pipeline=["generation", "assembly"])
-    profile = load_profile("script/shorts_ru", tmp_path / "profiles")
-
-    assert profile.production == (Layer("script", "script", (), ArtifactKind.VIDEO, ("mp4",)),)
-    assert all(layer.inputs == () for layer in profile.production)
-
-
-def test_programmatic_script_profile_needs_no_prompt_template(tmp_path: Path) -> None:
-    root = tmp_path / "profiles"
-    directory = make_programmatic_profile(
-        root,
-        pipeline=["generation", "assembly"],
-        audio=False,
-    )
-    (directory / "prompt_template.txt").unlink()
-    (directory / "text_prompt.txt").unlink()
-
-    profile = load_profile("script/shorts_ru", root)
-
-    assert profile.production[0].producer == "script"
-    assert profile.font is None
-    assert profile.looks
-
-
-def test_photo_recipe_defaults_to_the_image_check(tmp_path: Path) -> None:
-    make_profile(
-        tmp_path / "profiles",
-        profile_type="posts",
-        method="programmatic",
-        pipeline=["generation", "text", "assembly"],
-        production=[{"producer": "card", "type": "photo"}],
-    )
-
-    profile = load_profile("dating/profile_2", tmp_path / "profiles")
-
-    assert profile.production == (Layer("card", "card", (), ArtifactKind.PHOTO, ("image",)),)
-
-
-def test_photo_recipe_accepts_the_image_check_explicitly(tmp_path: Path) -> None:
-    make_profile(
-        tmp_path / "profiles",
-        profile_type="posts",
-        method="programmatic",
-        pipeline=["generation", "text", "assembly"],
-        production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
-    )
-
-    profile = load_profile("dating/profile_2", tmp_path / "profiles")
-
-    assert profile.production[0].checks == ("image",)
-
-
-@pytest.mark.parametrize(
-    ("profile_type", "method", "step"),
-    [
-        ("shorts", "generation", {"producer": "vast", "type": "video", "qa": ["image"]}),
-        (
-            "posts",
-            "programmatic",
-            {"producer": "card", "type": "photo", "qa": ["mp4"]},
-        ),
-        (
-            "posts",
-            "programmatic",
-            {"producer": "card", "type": "photo", "qa": ["clef"]},
-        ),
-    ],
-)
-def test_recipe_rejects_checks_of_another_type(
-    tmp_path: Path,
-    profile_type: str,
-    method: str,
-    step: dict[str, Any],
-) -> None:
-    make_profile(
-        tmp_path / "profiles",
-        profile_type=profile_type,
-        method=method,
-        pipeline=["generation", "text", "assembly"]
-        if profile_type == "posts"
-        else ["generation", "assembly"],
-        production=[step],
-    )
-
-    with pytest.raises(ProfileError, match="не подходит"):
-        load_profile("dating/profile_2", tmp_path / "profiles")
-
-
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
@@ -886,16 +741,6 @@ def test_loader_rejects_a_broken_identity_or_pipeline(
         load_profile("dating/profile_2", tmp_path / "profiles")
 
 
-def test_old_media_qa_name_is_an_unknown_check(tmp_path: Path) -> None:
-    make_profile(
-        tmp_path / "profiles",
-        extra={"production": [{"producer": "vast", "qa": ["media"]}]},
-    )
-
-    with pytest.raises(ProfileError, match="неизвестная QA-проверка 'media'"):
-        load_profile("dating/profile_2", tmp_path / "profiles")
-
-
 def test_profile_names_are_split_without_blanks_or_repeats() -> None:
     assert parse_names(" dating/profile_2, dating/profile_1,dating/profile_2 ") == [
         "dating/profile_2",
@@ -904,29 +749,6 @@ def test_profile_names_are_split_without_blanks_or_repeats() -> None:
 
     with pytest.raises(ProfileError, match="ни один профиль"):
         parse_names(" , ")
-
-
-@pytest.mark.parametrize(
-    ("production", "message"),
-    [
-        ([], "непустым списком"),
-        ({"producer": "vast"}, "непустым списком"),
-        (["vast"], "должен быть словарём"),
-        ([{}], "нет producer"),
-        ([{"producer": "unknown"}], "неизвестный producer"),
-        ([{"producer": "vast"}, {"producer": "vast"}], "повтор producer"),
-        ([{"producer": "vast", "qa": []}], "непустым списком"),
-        ([{"producer": "vast", "qa": ["mp4", "mp4"]}], "повтор QA"),
-        ([{"producer": "vast", "qa": ["unknown"]}], "неизвестная QA"),
-        ([{"producer": "vast", "type": "photo"}], "не совпадает"),
-        ([{"producer": "vast", "type": "audio"}], "неизвестный type"),
-    ],
-)
-def test_broken_recipe_fails_before_rent(tmp_path: Path, production: object, message: str) -> None:
-    make_profile(tmp_path / "profiles", extra={"production": production})
-
-    with pytest.raises(ProfileError, match=message):
-        load_profile("dating/profile_2", tmp_path / "profiles")
 
 
 def test_looks_have_no_prompt_override_by_default(tmp_path: Path) -> None:
@@ -1195,39 +1017,6 @@ def test_profile_check_existing_path_without_suffix_is_still_a_file(tmp_path: Pa
         (
             [
                 {
-                    "id": "check_declared",
-                    "kind": "deterministic",
-                    "stage": "qc",
-                    "params": {"checks": []},
-                }
-            ],
-            "непустым списком",
-        ),
-        (
-            [
-                {
-                    "id": "check_declared",
-                    "kind": "deterministic",
-                    "stage": "qc",
-                    "params": {"checks": ["ghost"]},
-                }
-            ],
-            "неизвестная QA-проверка",
-        ),
-        (
-            [
-                {
-                    "id": "check_declared",
-                    "kind": "deterministic",
-                    "stage": "qc",
-                    "params": {"checks": ["mp4", "image"]},
-                }
-            ],
-            "нет обработчика",
-        ),
-        (
-            [
-                {
                     "id": "mp4",
                     "kind": "deterministic",
                     "stage": "qc",
@@ -1395,14 +1184,10 @@ def test_profile_check_relative_question_and_criteria_files_load_without_directo
         "script/shorts_ru",
         checks=checks,
         pipeline=["generation", "assembly"],
-        production=[{"producer": "script", "type": "video", "qa": ["mp4"]}],
     )
     name = "script/shorts_ru"
     (directory / "questions.yaml").write_text("glitch: видны артефакты\n", encoding="utf-8")
     (directory / "criteria.yaml").write_text("clarity: текст читается\n", encoding="utf-8")
-    data = yaml.safe_load((directory / "profile.yaml").read_text(encoding="utf-8"))
-    read_recipe(data, name)
-    read_recipe(data, name, directory=directory)
 
     profile = load_profile(name, root)
     by_id = {check.id: check for check in profile.checks}

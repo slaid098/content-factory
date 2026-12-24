@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,6 +36,68 @@ from content_factory.services.stock.layout import photo_sidecar
 _FINISHED = datetime(2026, 5, 1, 12, 30, tzinfo=UTC)
 _STARTED = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
 
+_LEGACY_KWARGS = frozenset({"production", "generator", "engine_profile", "content_id"})
+
+
+def _reject_legacy_kwargs(values: Mapping[str, Any]) -> None:
+    """Reject legacy profile kwargs instead of writing them into the YAML."""
+    found = sorted(_LEGACY_KWARGS.intersection(values))
+    if found:
+        raise TypeError(f"legacy-параметры не поддерживаются: {', '.join(found)}")
+
+
+def _default_variants(profile_type: str, method: str) -> dict[str, Any]:
+    """Return a minimal recipe variant plan for one profile type and method."""
+    if method == "uniqueization":
+        return {
+            "main": {
+                "type": "video",
+                "steps": [
+                    {"id": "uniq", "cube": "uniq"},
+                    {"id": "uniq_qc", "cube": "uniq_qc"},
+                ],
+            }
+        }
+    if profile_type == "posts":
+        return {
+            "main": {
+                "type": "photo",
+                "steps": [
+                    {"id": "card", "cube": "background"},
+                    {"id": "image", "cube": "check", "config": {"kind": "image"}},
+                ],
+            }
+        }
+    if method == "programmatic":
+        return {
+            "main": {
+                "type": "video",
+                "steps": [
+                    {"id": "script", "cube": "procedural_video"},
+                    {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
+                ],
+            }
+        }
+    return {
+        "main": {
+            "type": "video",
+            "steps": [
+                {"id": "vast", "cube": "comfy"},
+                {"id": "clef", "cube": "clef"},
+                {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
+            ],
+        }
+    }
+
+
+def _ensure_audio(directory: Path, data: Mapping[str, Any]) -> None:
+    """Create one music track when the fixture opts into profile audio."""
+    if data.get("audio") is not True:
+        return
+    folder = directory / str(data.get("audio_dir") or "audio")
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "neutral_1.mp3").write_bytes(b"music")
+
 
 def add_profile(
     data_dir: Path,
@@ -44,19 +107,18 @@ def add_profile(
     checks: list[dict[str, Any]] | None = None,
     **values: Any,
 ) -> Path:
-    """Create ``profiles/<category>/<name>/profile.yaml``."""
+    """Create a recipe-only ``profiles/<category>/<name>/profile.yaml``."""
+    _reject_legacy_kwargs(values)
     directory = data_dir / PROFILES_DIR / category / name
     directory.mkdir(parents=True, exist_ok=True)
+    profile_type = str(values.get("profile_type") or "shorts")
+    method = str(values.get("method") or "generation")
     data: dict[str, Any] = {
-        "profile_type": "shorts",
-        "method": "generation",
+        "profile_type": profile_type,
+        "method": method,
         "pipeline": ["generation", "text", "assembly"],
-        "production": [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}],
         "language": "ru",
         "niche": category,
-        "width": 544,
-        "height": 960,
-        "audio": True,
         # A profile without an explicit delivery block is `none`; most test
         # profiles exercise generated stock, so they opt in by default.
         "delivery": {
@@ -66,7 +128,12 @@ def add_profile(
                 "rules": "- Describe only what is visible in the frames.",
             }
         },
+        "recipe": {"variants": _default_variants(profile_type, method)},
     }
+    if method != "uniqueization":
+        data["width"] = 544
+        data["height"] = 960
+        data["audio"] = True
     if checks is not None:
         data["checks"] = checks
     data.update(values)
@@ -74,6 +141,7 @@ def add_profile(
         yaml.safe_dump(data, allow_unicode=True),
         encoding="utf-8",
     )
+    _ensure_audio(directory, data)
     _index(data_dir, category, name)
     return directory
 
@@ -92,6 +160,8 @@ def add_recipe_profile(
     values: dict[str, Any] | None = None,
 ) -> Path:
     """Create a recipe-only profile with ``recipe.variants`` and no production."""
+    if values is not None:
+        _reject_legacy_kwargs(values)
     directory = data_dir / PROFILES_DIR / category / name
     directory.mkdir(parents=True, exist_ok=True)
     data: dict[str, Any] = {
@@ -124,6 +194,7 @@ def add_recipe_profile(
         yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
         encoding="utf-8",
     )
+    _ensure_audio(directory, data)
     index_profile(data_dir, f"{category}/{name}")
     return directory
 
@@ -136,7 +207,6 @@ def make_typed_profile(
     profile_type: str = "shorts",
     method: str = "generation",
     pipeline: list[str] | None = None,
-    production: list[dict[str, Any]] | None = None,
     **values: Any,
 ) -> Path:
     """Create a profile with an explicit type, method, pipeline and recipe."""
@@ -147,9 +217,6 @@ def make_typed_profile(
         profile_type=profile_type,
         method=method,
         pipeline=pipeline or ["generation", "text", "assembly"],
-        production=production
-        if production is not None
-        else [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}],
         **values,
     )
 
@@ -160,31 +227,21 @@ def make_uniq_profile(
     name: str = "shorts_ru",
     *,
     pipeline: list[str] | None = None,
-    engine_profile: str = "uniq/segment-speed-v1",
     checks: list[dict[str, Any]] | None = None,
     **values: Any,
 ) -> Path:
-    """Create a minimal uniqueization profile without generator fields."""
-    directory = data_dir / PROFILES_DIR / category / name
-    directory.mkdir(parents=True, exist_ok=True)
-    data: dict[str, Any] = {
-        "profile_type": "shorts",
-        "method": "uniqueization",
-        "pipeline": pipeline or ["uniq", "qc", "assembly"],
-        "language": "ru",
-        "niche": category,
-        "engine_profile": engine_profile,
-        "content_id": {"max_similarity": 0.5, "max_copy_similarity": 0.5},
-    }
-    if checks is not None:
-        data["checks"] = checks
-    data.update(values)
-    (directory / "profile.yaml").write_text(
-        yaml.safe_dump(data, allow_unicode=True),
-        encoding="utf-8",
+    """Create a minimal uniqueization profile with a recipe plan."""
+    _reject_legacy_kwargs(values)
+    return add_profile(
+        data_dir,
+        category,
+        name,
+        profile_type="shorts",
+        method="uniqueization",
+        pipeline=pipeline or ["uniq", "qc", "assembly"],
+        checks=checks,
+        **values,
     )
-    _index(data_dir, category, name)
-    return directory
 
 
 def make_programmatic_profile(
@@ -194,16 +251,14 @@ def make_programmatic_profile(
     *,
     profile_type: str = "shorts",
     pipeline: list[str] | None = None,
-    production: list[dict[str, Any]] | None = None,
     **values: Any,
 ) -> Path:
-    """Create a programmatic profile with its producer recipe."""
+    """Create a programmatic profile with its recipe plan."""
+    _reject_legacy_kwargs(values)
     if profile_type == "posts":
         default_pipeline = ["generation", "text", "assembly"]
-        default_production = [{"producer": "card", "type": "photo", "qa": ["image"]}]
     else:
         default_pipeline = ["generation", "assembly"]
-        default_production = [{"producer": "script", "type": "video", "qa": ["mp4"]}]
     return add_profile(
         data_dir,
         category,
@@ -211,7 +266,6 @@ def make_programmatic_profile(
         profile_type=profile_type,
         method="programmatic",
         pipeline=pipeline or default_pipeline,
-        production=production or default_production,
         **values,
     )
 
@@ -334,18 +388,19 @@ def set_profile_step(
     data_dir: Path,
     profile_id: str,
     *,
+    step: str | StepName = StepName.GENERATION,
     mode: StepMode = StepMode.AUTO,
     target: int = 20,
     refill_at: int = 2,
 ) -> None:
-    """Persist one generation step settings row in the operational database."""
+    """Persist one step settings row in the operational database."""
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
         upsert_settings(
             connection,
             StepSettings(
                 profile_id=profile_id,
-                step=StepName.GENERATION,
+                step=step,
                 mode=mode,
                 target=target,
                 refill_at=refill_at,

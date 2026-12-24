@@ -69,16 +69,10 @@ def _stage_context(block: PipelineBlock, path: Path | None = None) -> dict[str, 
     }
 
 
-def _generation_stage_prompts(producer: str, loaded: Any) -> list[str]:
-    """Return the prompt links actually used by a generation producer."""
+def _generation_stage_prompts(producer: str) -> list[str]:
+    """Return the prompt links registered for a generation producer."""
     if not producer:
         return []
-    if producer == "card":
-        return []
-    if producer == "vast":
-        return ["prompt_template.txt", "looks.yaml", "negative_prompt.txt"]
-    if producer == "script":
-        return ["looks.yaml"]
     metadata = _producer_dict(producer)
     return list(metadata.get("prompts") or [])
 
@@ -218,16 +212,59 @@ def _enrich_check(
     return result
 
 
-def _profile_producers(
-    block: PipelineBlock,
-    loaded: Any,
-) -> tuple[str | None, tuple[str, ...]]:
-    """Return the primary producer and all producers of one profile stage."""
-    layers = tuple(getattr(loaded, "production", ()) or ())
-    if block is PipelineBlock.GENERATION and layers:
-        producers = tuple(dict.fromkeys(layer.producer for layer in layers))
-        return producers[0], producers
-    return None, ()
+def _recipe_producers(loaded: Any) -> tuple[str, ...]:
+    """Return producers named by the recipe steps of a loaded profile.
+
+    A producer is any step whose id or cube has registered producer metadata,
+    so custom producers injected by a test appear without a code change.
+    """
+    names: list[str] = []
+    for variant in getattr(loaded, "variants", ()) or ():
+        for step in getattr(variant, "steps", ()) or ():
+            for candidate in (getattr(step, "id", None), getattr(step, "cube", None)):
+                if not isinstance(candidate, str) or not candidate:
+                    continue
+                try:
+                    _producer_dict(candidate)
+                except ProfileError:
+                    continue
+                names.append(candidate)
+                break
+    return tuple(dict.fromkeys(names))
+
+
+def _step_check_name(step: Any) -> str | None:
+    """Return the QA name a recipe step declares, if any.
+
+    A step names a check through its id or cube when that name is registered
+    in the QA registry or has check metadata; the generic ``check`` cube keeps
+    its own config and is not a named QA check by itself.
+    """
+    from content_factory.services.production import qa as production_qa
+
+    for candidate in (getattr(step, "id", None), getattr(step, "cube", None)):
+        if not isinstance(candidate, str) or not candidate:
+            continue
+        try:
+            production_qa.resolve(candidate)
+        except ProfileError:
+            try:
+                check_contract(candidate, with_context=False)
+            except ProfileError:
+                continue
+        return candidate
+    return None
+
+
+def _recipe_check_names(loaded: Any) -> tuple[str, ...]:
+    """Return QA names declared by recipe check steps of a loaded profile."""
+    names: list[str] = []
+    for variant in getattr(loaded, "variants", ()) or ():
+        for step in getattr(variant, "steps", ()) or ():
+            name = _step_check_name(step)
+            if name is not None:
+                names.append(name)
+    return tuple(dict.fromkeys(names))
 
 
 def _profile_stage(
@@ -242,12 +279,12 @@ def _profile_stage(
 ) -> PipelineStageContract:
     """Build one ordered stage contract of a concrete profile."""
     step = _step_for_block(block)
-    layers = tuple(getattr(loaded, "production", ()) or ())
-    producer, producers = _profile_producers(block, loaded)
+    producers = _recipe_producers(loaded) if block is PipelineBlock.GENERATION else ()
+    producer = producers[0] if producers else None
     producer_meta = _producer_dict(producer) if producer else None
     schedule = _stage_context(block, path)
     default = default_settings(info.id, step, global_config)
-    checks = _profile_checks(block, info, loaded, layers, profile_checks)
+    checks = _profile_checks(block, info, loaded, profile_checks)
     prompts = _profile_stage_prompts(block, producer, info, loaded, profile_checks)
     rules = _profile_stage_rules(block, producer, info, loaded)
     engine = _profile_stage_engine(block, producer, loaded)
@@ -330,7 +367,7 @@ def _profile_stage_prompts(
     """Return prompt and rubric links of one stage."""
     prompts: list[str]
     if block is PipelineBlock.GENERATION:
-        prompts = list(_generation_stage_prompts(producer or "", loaded))
+        prompts = _generation_stage_prompts(producer or "")
     elif block is PipelineBlock.TEXT:
         prompts = ["text_prompt.txt"]
         jade = getattr(loaded, "jade", None)
@@ -579,25 +616,21 @@ def _profile_checks(
     block: PipelineBlock,
     info: ProfileInfo,
     loaded: Any,
-    layers: tuple[Any, ...],
     profile_checks: tuple[Any, ...] = (),
 ) -> list[dict[str, Any]]:
     """Build ordered check metadata of one profile stage."""
     checks: list[dict[str, Any]] = []
     from content_factory.services.production import qa as production_qa
 
+    recipe_checks = _recipe_check_names(loaded)
     if block is PipelineBlock.GENERATION:
-        for layer in layers:
-            for name in layer.checks:
-                stage = production_qa.resolve(name).stage
-                if stage == production_qa.QA_SOURCE:
-                    checks.append(_pipeline_check(name, loaded).model_dump(exclude_unset=True))
+        for name in recipe_checks:
+            if production_qa.resolve(name).stage == production_qa.QA_SOURCE:
+                checks.append(_pipeline_check(name, loaded).model_dump(exclude_unset=True))
     elif block is PipelineBlock.ASSEMBLY:
-        for layer in layers:
-            for name in layer.checks:
-                stage = production_qa.resolve(name).stage
-                if stage == production_qa.QA_FINAL:
-                    checks.append(_pipeline_check(name, loaded).model_dump(exclude_unset=True))
+        for name in recipe_checks:
+            if production_qa.resolve(name).stage == production_qa.QA_FINAL:
+                checks.append(_pipeline_check(name, loaded).model_dump(exclude_unset=True))
         if info.profile_type is ProfileType.POSTS:
             checks.append(
                 check_contract("sidecar", with_context=False).model_dump(exclude_unset=True)
@@ -739,7 +772,7 @@ def stage_contracts_metadata(
 def _static_stage_prompts(block: PipelineBlock, producer: str | None) -> list[str]:
     """Return prompt links of static stage metadata."""
     if block is PipelineBlock.GENERATION:
-        return _generation_stage_prompts(producer or "", None)
+        return _generation_stage_prompts(producer or "")
     if block is PipelineBlock.TEXT:
         return ["text_prompt.txt", "jade.rubric"]
     if block is PipelineBlock.ASSEMBLY:

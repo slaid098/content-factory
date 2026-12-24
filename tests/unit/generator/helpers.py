@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -24,31 +23,58 @@ from content_factory.schemas.profiles.checks import ProfileCheck
 from content_factory.services.generator.profiles import _Profile, load_profile
 from content_factory.services.profiles.registry import index_profile
 
-SHARED_WORKFLOW: dict[str, Any] = {
-    "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "ltx.safetensors"}},
-    "5": {
-        "class_type": "EmptyLTXVLatentVideo",
-        "inputs": {"width": 1, "height": 1, "length": 1, "batch_size": 1},
-    },
-    "6": {
-        "class_type": "LTXVEmptyLatentAudio",
-        "inputs": {"frames_number": 1, "frame_rate": 1, "batch_size": 1},
-    },
-    "8": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["2", 0]}},
-    "9": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["2", 0]}},
-    "10": {
-        "class_type": "LTXVConditioning",
-        "inputs": {"frame_rate": 1, "positive": ["8", 0], "negative": ["9", 0]},
-    },
-    "11": {
-        "class_type": "KSampler",
-        "inputs": {"seed": 0, "steps": 6, "cfg": 1, "sampler_name": "euler"},
-    },
-    "15": {
-        "class_type": "VHS_VideoCombine",
-        "inputs": {"frame_rate": 1, "filename_prefix": "speech", "save_metadata": True},
-    },
-}
+_LEGACY_KWARGS = frozenset({"production", "generator", "engine_profile", "content_id"})
+
+
+def _reject_legacy_kwargs(values: dict[str, Any]) -> None:
+    """Reject legacy profile kwargs instead of writing them into the YAML."""
+    found = sorted(_LEGACY_KWARGS.intersection(values))
+    if found:
+        raise TypeError(f"legacy-параметры не поддерживаются: {', '.join(found)}")
+
+
+def _default_variants(profile_type: str, method: str) -> dict[str, Any]:
+    """Return a minimal recipe variant plan for one profile type and method."""
+    if method == "uniqueization":
+        return {
+            "main": {
+                "type": "video",
+                "steps": [
+                    {"id": "uniq", "cube": "uniq"},
+                    {"id": "uniq_qc", "cube": "uniq_qc"},
+                ],
+            }
+        }
+    if profile_type == "posts":
+        return {
+            "main": {
+                "type": "photo",
+                "steps": [
+                    {"id": "card", "cube": "background"},
+                    {"id": "image", "cube": "check", "config": {"kind": "image"}},
+                ],
+            }
+        }
+    if method == "programmatic":
+        return {
+            "main": {
+                "type": "video",
+                "steps": [
+                    {"id": "script", "cube": "procedural_video"},
+                    {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
+                ],
+            }
+        }
+    return {
+        "main": {
+            "type": "video",
+            "steps": [
+                {"id": "vast", "cube": "comfy"},
+                {"id": "clef", "cube": "clef"},
+                {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
+            ],
+        }
+    }
 
 
 def make_profile(
@@ -58,14 +84,14 @@ def make_profile(
     profile_type: str = "shorts",
     method: str = "generation",
     pipeline: list[str] | None = None,
-    production: list[dict[str, Any]] | None = None,
+    variants: dict[str, Any] | None = None,
+    recipe: dict[str, Any] | None = None,
     looks: int = 3,
     width: int = 512,
     height: int = 896,
     renderer: str = "default",
     audio: bool = True,
     audio_dir: str | None = None,
-    workflow: bool = False,
     block2_y: bool = True,
     frames_jitter: int = 11,
     hug_text: bool | str = False,
@@ -73,7 +99,7 @@ def make_profile(
     checks: list[dict[str, Any]] | None = None,
     extra: dict[str, Any] | None = None,
 ) -> Path:
-    """Create a small generation profile under *root* and return its directory."""
+    """Create a small recipe-only generation profile under *root*."""
     directory = root / name
     directory.mkdir(parents=True)
     (directory / "prompt_template.txt").write_text(
@@ -104,9 +130,6 @@ def make_profile(
         "profile_type": profile_type,
         "method": method,
         "pipeline": pipeline or ["generation", "text", "assembly"],
-        "production": production
-        if production is not None
-        else [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}],
         "count": 20,
         "width": width,
         "height": height,
@@ -127,6 +150,13 @@ def make_profile(
         "text_bg_color": "#FFF1DC",
         "text_color": "#3B2A20",
         "text_bg_alpha": 215,
+        "recipe": recipe
+        if recipe is not None
+        else {
+            "variants": variants
+            if variants is not None
+            else _default_variants(profile_type, method)
+        },
         # A profile without an explicit delivery block is `none`; generator
         # fixtures keep the old generated stock semantics.
         "delivery": {
@@ -151,6 +181,7 @@ def make_profile(
     if checks is not None:
         data["checks"] = checks
     if extra:
+        _reject_legacy_kwargs(extra)
         data.update(extra)
     (directory / "profile.yaml").write_text(
         yaml.safe_dump(data, allow_unicode=True), encoding="utf-8"
@@ -162,14 +193,6 @@ def make_profile(
     fonts = root / "_shared" / "fonts"
     fonts.mkdir(parents=True, exist_ok=True)
     (fonts / "arialbd.ttf").write_bytes(b"font")
-    if workflow:
-        (directory / "workflow.json").write_text(json.dumps(SHARED_WORKFLOW), encoding="utf-8")
-    else:
-        shared = root / "_shared" / "workflows"
-        shared.mkdir(parents=True, exist_ok=True)
-        (shared / "video_gen_workflow.json").write_text(
-            json.dumps(SHARED_WORKFLOW), encoding="utf-8"
-        )
     _index_when_profiles_root(root, name)
     return directory
 
@@ -247,7 +270,6 @@ def make_typed_profile(
     profile_type: str = "shorts",
     method: str = "generation",
     pipeline: list[str] | None = None,
-    production: list[dict[str, Any]] | None = None,
     **kwargs: Any,
 ) -> Path:
     """Create a profile with an explicit type, method, pipeline and recipe."""
@@ -257,7 +279,6 @@ def make_typed_profile(
         profile_type=profile_type,
         method=method,
         pipeline=pipeline,
-        production=production,
         **kwargs,
     )
 
@@ -268,7 +289,6 @@ def make_uniq_profile(
     *,
     pipeline: list[str] | None = None,
     text: bool = False,
-    engine_profile: str = "uniq/segment-speed-v1",
     checks: list[dict[str, Any]] | None = None,
     extra: dict[str, Any] | None = None,
 ) -> Path:
@@ -282,8 +302,7 @@ def make_uniq_profile(
         or (["uniq", "qc", "text", "assembly"] if text else ["uniq", "qc", "assembly"]),
         "language": "ru",
         "niche": "dating",
-        "engine_profile": engine_profile,
-        "content_id": {"max_similarity": 0.5, "max_copy_similarity": 0.5},
+        "recipe": {"variants": _default_variants("shorts", "uniqueization")},
     }
     if text:
         (directory / "text_prompt.txt").write_text("Сгенерируй текст карточки.", encoding="utf-8")
@@ -294,6 +313,7 @@ def make_uniq_profile(
     if checks is not None:
         data["checks"] = checks
     if extra:
+        _reject_legacy_kwargs(extra)
         data.update(extra)
     (directory / "profile.yaml").write_text(
         yaml.safe_dump(data, allow_unicode=True),
@@ -309,99 +329,21 @@ def make_programmatic_profile(
     *,
     profile_type: str = "shorts",
     pipeline: list[str] | None = None,
-    production: list[dict[str, Any]] | None = None,
     **kwargs: Any,
 ) -> Path:
-    """Create a programmatic profile with its producer recipe."""
+    """Create a programmatic profile with its recipe plan."""
     if profile_type == "posts":
         default_pipeline = ["generation", "text", "assembly"]
-        default_production = [{"producer": "card", "type": "photo", "qa": ["image"]}]
     else:
         default_pipeline = ["generation", "assembly"]
-        default_production = [{"producer": "script", "type": "video", "qa": ["mp4"]}]
     return make_profile(
         root,
         name,
         profile_type=profile_type,
         method="programmatic",
         pipeline=pipeline or default_pipeline,
-        production=production or default_production,
         **kwargs,
     )
-
-
-OVERLAY_GRAPH: dict[str, Any] = {
-    "5": {
-        "class_type": "EmptyLTXVLatentVideo",
-        "inputs": {"width": 1, "height": 1, "length": 1, "batch_size": 1},
-    },
-    "8": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["2", 0]}},
-    "9": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["2", 0]}},
-    "10": {
-        "class_type": "LTXVConditioning",
-        "inputs": {"frame_rate": 1, "positive": ["8", 0], "negative": ["9", 0]},
-    },
-    "11": {
-        "class_type": "KSampler",
-        "inputs": {"seed": 0, "steps": 6, "cfg": 1, "sampler_name": "euler"},
-    },
-    "15": {
-        "class_type": "VHS_VideoCombine",
-        "inputs": {"frame_rate": 1, "filename_prefix": "overlay", "save_metadata": True},
-    },
-}
-
-
-def overlay_prompts(count: int = 10) -> list[str]:
-    """Return valid, distinct overlay prompts for fixtures."""
-    return [
-        f"Dense unique particle field number {index:02d} covering the frame "
-        "on pure black background, slow motion, no camera movement, no people, no text"
-        for index in range(1, count + 1)
-    ]
-
-
-def make_overlay_profile(
-    root: Path,
-    name: str = "overlay/profile_1",
-    *,
-    count: int = 10,
-    extra: dict[str, Any] | None = None,
-) -> Path:
-    """Create a minimal overlay profile and the shared overlay graph."""
-    directory = root / name
-    directory.mkdir(parents=True)
-    prompts = overlay_prompts(count)
-    (directory / "backgrounds.txt").write_text("\n".join(prompts) + "\n", encoding="utf-8")
-    (directory / "video_prompt.txt").write_text("{background}\n", encoding="utf-8")
-    data: dict[str, Any] = {
-        "profile_type": "shorts",
-        "method": "generation",
-        "pipeline": ["generation", "assembly"],
-        "production": [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}],
-        "count": count,
-        "width": 384,
-        "height": 672,
-        "frames": 89,
-        "frames_jitter": 0,
-        "fps": 18,
-        "gpu": "L40S",
-        "image": "ghcr.io/slaid099/video-gen-2:ltx-2.5",
-        "max_cost": 1.0,
-    }
-    if extra:
-        data.update(extra)
-    (directory / "profile.yaml").write_text(
-        yaml.safe_dump(data, allow_unicode=True),
-        encoding="utf-8",
-    )
-    shared = root / "_shared" / "workflows"
-    shared.mkdir(parents=True, exist_ok=True)
-    (shared / "workflow-overlay.json").write_text(
-        json.dumps(OVERLAY_GRAPH),
-        encoding="utf-8",
-    )
-    return directory
 
 
 class FakeSession:

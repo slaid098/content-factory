@@ -409,7 +409,7 @@ def test_plan_variants_rejects_unknown_cube() -> None:
 
 def test_load_profile_reads_recipe_only_profile_without_legacy_assets(tmp_path: Path) -> None:
     root = tmp_path / "profiles"
-    make_profile(root, production=None)
+    make_profile(root)
     directory = root / "dating" / "profile_2"
     (directory / "profile.yaml").write_text(
         yaml.safe_dump(
@@ -440,12 +440,10 @@ def test_load_profile_reads_recipe_only_profile_without_legacy_assets(tmp_path: 
     ):
         (directory / name).unlink()
     (directory / "audio" / "neutral_1.mp3").unlink()
-    (root / "_shared" / "workflows" / "video_gen_workflow.json").unlink()
     register("prompts", lambda: _FakeCube("prompts", WorkType.LLM))
 
     profile = load_profile("dating/profile_2", root)
 
-    assert profile.production == ()
     assert profile.variants == (
         RecipeVariant(
             id="clip",
@@ -462,7 +460,11 @@ def test_load_profile_reads_recipe_only_profile_without_legacy_assets(tmp_path: 
 
 def test_load_profile_rejects_production_and_variants_together(tmp_path: Path) -> None:
     root = tmp_path / "profiles"
-    make_profile(root, extra={"recipe": _data()["recipe"]})
+    directory = make_profile(root)
+    path = directory / "profile.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["production"] = [{"producer": "vast", "type": "video"}]
+    path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
 
     with pytest.raises(ProfileError, match="production"):
         load_profile("dating/profile_2", root)

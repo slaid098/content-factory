@@ -235,24 +235,20 @@ def test_catalog_unions_recipe_steps_in_first_appearance_order(tmp_path: Path) -
     assert [entry.variant.id for entry in bindings[0].entries] == ["second", "first"]
 
 
-def test_list_step_views_returns_recipe_steps_and_legacy_steps(tmp_path: Path) -> None:
+def test_list_step_views_returns_recipe_steps_of_each_profile(tmp_path: Path) -> None:
     add_recipe_profile(tmp_path)
     add_profile(tmp_path, "dating", "profile_2")
 
     views = list_step_views(tmp_path, _CONFIG)
 
     recipe = [view for view in views if view.profile_id == "profile_1"]
-    legacy = [view for view in views if view.profile_id == "profile_2"]
+    generation = [view for view in views if view.profile_id == "profile_2"]
     assert [view.step for view in recipe] == ["llm_step", "local_step"]
     assert [(view.mode, view.limit, view.target, view.refill_at) for view in recipe] == [
         (StepMode.AUTO, 5, 0, 0),
         (StepMode.AUTO, 5, 0, 0),
     ]
-    assert [view.step for view in legacy] == [
-        StepName.GENERATION,
-        StepName.TEXT,
-        StepName.ASSEMBLY,
-    ]
+    assert [view.step for view in generation] == ["vast", "clef", "mp4"]
 
 
 def test_update_and_reset_dynamic_step_controls(tmp_path: Path) -> None:

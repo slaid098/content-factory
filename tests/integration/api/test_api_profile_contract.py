@@ -10,7 +10,11 @@ from urllib.parse import quote
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from tests.unit.common.profile_helpers import add_profile, add_recipe_profile
+from tests.unit.common.profile_helpers import (
+    add_profile,
+    add_recipe_profile,
+    set_profile_step,
+)
 from tests.unit.common.profile_text_helpers import (
     profile_db_id,
     seed_check,
@@ -21,6 +25,7 @@ from tests.unit.generator.helpers import make_profile
 from content_factory.api.app import create_app
 from content_factory.constants import PROFILES_DIR
 from content_factory.schemas.generator.pipeline import ArtifactKind
+from content_factory.schemas.steps.settings import StepMode, StepName
 from content_factory.services.production import metadata
 from content_factory.services.production import qa as production_qa
 from content_factory.services.production import registry as producer_registry
@@ -219,13 +224,8 @@ def test_titles_metadata_uses_own_flow_and_schedule_when_assembly_is_manual(
     data_dir: Path,
 ) -> None:
     _full_profile(data_dir, "dating/profile_1")
+    set_profile_step(data_dir, "dating/profile_1", step=StepName.ASSEMBLY, mode=StepMode.MANUAL)
     client = _client()
-    changed = client.put(
-        "/api/v1/production/profiles/profile_1/mode",
-        json={"mode": "manual"},
-        headers=_headers(),
-    )
-    assert changed.status_code == 200
 
     response = _get(client, f"{_PREFIX}/profile_1")
 
@@ -330,7 +330,6 @@ def test_posts_profile_pipeline_has_no_image_prompts_or_vision_qa(
         profile_type="posts",
         method="programmatic",
         pipeline=["generation", "text", "assembly"],
-        production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
         width=1080,
         height=1350,
     )
@@ -479,14 +478,18 @@ def test_dynamic_registered_stage_and_check_appear_in_profile_api(
             data_dir,
             "dating/profile_1",
             audio=False,
-            extra={
-                "production": [
-                    {
-                        "producer": "smoke_producer",
+            recipe={
+                "variants": {
+                    "main": {
                         "type": "video",
-                        "qa": ["clef", "mp4", "smoke_check"],
+                        "steps": [
+                            {"id": "smoke_producer", "cube": "comfy"},
+                            {"id": "clef", "cube": "clef"},
+                            {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
+                            {"id": "smoke_check", "cube": "clef"},
+                        ],
                     }
-                ]
+                }
             },
         )
 
@@ -819,7 +822,6 @@ def test_generation_recipe_producers_apply_only_to_generation_stage(data_dir: Pa
     _full_profile(
         data_dir,
         "dating/profile_1",
-        production=[{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}],
     )
 
     response = _get(_client(), f"{_PREFIX}/profile_1")

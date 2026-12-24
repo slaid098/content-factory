@@ -36,7 +36,7 @@ from content_factory.schemas.steps.settings import (
     default_settings,
 )
 from content_factory.services.generator import load_profile
-from content_factory.services.production import metadata as production_metadata
+from content_factory.services.production import metadata as stage_metadata
 from content_factory.services.profiles.preview import profile_preview
 from content_factory.services.profiles.prompt_store import load_profile_checks
 from content_factory.services.profiles.prompts import (
@@ -61,7 +61,6 @@ from content_factory.services.profiles.views import (
     _card_count,
     _cards,
     _language_options,
-    _production,
     _settings,
     _view,
     _views,
@@ -226,7 +225,7 @@ def get_profile_detail(
     loaded = _load_profile(info, data_dir)
     step_map = _profile_step_map(info, data_dir, global_config)
     db_checks = load_profile_checks(data_dir, info.canonical_id or info.id)
-    stages = production_metadata.profile_pipeline(
+    stages = stage_metadata.profile_pipeline(
         info,
         loaded,
         step_map,
@@ -242,7 +241,6 @@ def get_profile_detail(
         pipeline_blocks=blocks,
         stages=stages,
         pipeline_stages=stages,
-        production=_production(loaded),
         recipe=recipe_view(info, loaded, data_dir=data_dir),
         settings=_settings(loaded, info),
     )
@@ -338,12 +336,7 @@ def _profile_step_map(
 
 
 def _load_profile(info: ProfileInfo, data_dir: Path) -> object:
-    """Load a profile through the shared profile loader.
-
-    Recipe profiles take the recipe branch of ``load_profile``; legacy
-    generator and card profiles keep their legacy branch there. The legacy
-    uniqueization loader is not part of the profile package any more.
-    """
+    """Load a recipe-only profile through the shared profile loader."""
     return load_profile(info.id, data_dir / PROFILES_DIR)
 
 

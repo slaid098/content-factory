@@ -142,7 +142,7 @@ def test_creates_recipe_only_profile_with_theme(tmp_path: Path) -> None:
     loaded = load_profile(_GENERATION_ID, tmp_path / _PROFILES)
     assert loaded.niche == "psychology"
     assert [variant.id for variant in loaded.recipe_variants] == ["main"]
-    assert loaded.production == ()
+    assert [step.cube for step in loaded.recipe_variants[0].steps] == ["llm", "prompts"]
     assert _GENERATION_ID in _registry_rows(tmp_path)[2]
 
 

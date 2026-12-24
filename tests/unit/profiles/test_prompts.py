@@ -471,14 +471,12 @@ def test_script_profile_without_clef_has_an_honest_qa_note(tmp_path: Path) -> No
         "script/profile_1",
         method="programmatic",
         pipeline=["generation", "text", "assembly"],
-        production=[{"producer": "script", "type": "video", "qa": ["mp4"]}],
     )
     make_profile(
         tmp_path / PROFILES_DIR,
         "script/profile_2",
         method="programmatic",
         pipeline=["generation", "assembly"],
-        production=[{"producer": "script", "type": "video", "qa": ["mp4"]}],
     )
 
     with_text = read_profile_prompts(tmp_path, "script/profile_1")
@@ -507,7 +505,6 @@ def test_disabled_declarative_checks_are_omitted_from_qa_role_and_note(
         "script/profile_1",
         method="programmatic",
         pipeline=["generation", "text", "assembly"],
-        production=[{"producer": "script", "type": "video", "qa": ["mp4"]}],
     )
     profile_id = profile_db_id(tmp_path, "script/profile_1")
     seed_check(
