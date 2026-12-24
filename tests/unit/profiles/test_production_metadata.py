@@ -316,14 +316,18 @@ def test_dynamic_check_and_producer_appear_in_profile_metadata(tmp_path: Path) -
             root,
             "dating/profile_1",
             audio=False,
-            extra={
-                "production": [
-                    {
-                        "producer": "dynamic_producer",
+            recipe={
+                "variants": {
+                    "main": {
                         "type": "video",
-                        "qa": ["clef", "dynamic_check"],
+                        "steps": [
+                            {"id": "dynamic_producer", "cube": "comfy"},
+                            {"id": "clef", "cube": "clef"},
+                            {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
+                            {"id": "dynamic_check", "cube": "clef"},
+                        ],
                     }
-                ]
+                }
             },
         )
         info = get_profile(tmp_path, "dating/profile_1")
@@ -452,14 +456,18 @@ def test_profile_detail_fails_explicitly_when_check_metadata_is_missing(
             root,
             "dating/profile_1",
             audio=False,
-            extra={
-                "production": [
-                    {
-                        "producer": "vast",
+            recipe={
+                "variants": {
+                    "main": {
                         "type": "video",
-                        "qa": ["clef", "mp4", "orphan_check"],
+                        "steps": [
+                            {"id": "vast", "cube": "comfy"},
+                            {"id": "clef", "cube": "clef"},
+                            {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
+                            {"id": "orphan_check", "cube": "clef"},
+                        ],
                     }
-                ]
+                }
             },
         )
 
@@ -704,14 +712,9 @@ def test_profile_detail_keeps_prompt_only_llm_check_out_of_rubric(tmp_path: Path
     assert "profile.yaml#checks.judge_prompt.criteria" in judge.prompt_links
 
 
-def test_legacy_profile_without_checks_keeps_old_check_sets(tmp_path: Path) -> None:
+def test_recipe_profile_keeps_its_declared_check_sets(tmp_path: Path) -> None:
     root = tmp_path / PROFILES_DIR
-    make_profile(
-        root,
-        "dating/profile_1",
-        audio=False,
-        extra={"production": [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}]},
-    )
+    make_profile(root, "dating/profile_1", audio=False)
 
     detail = get_profile_detail(
         tmp_path,
@@ -723,4 +726,36 @@ def test_legacy_profile_without_checks_keeps_old_check_sets(tmp_path: Path) -> N
     stages = {stage.id: stage for stage in detail.stages}
     assert [check.id for check in stages["generation"].checks] == ["clef"]
     assert [check.id for check in stages["text"].checks] == []
+    assert [check.id for check in stages["assembly"].checks] == ["check_video", "titles"]
+
+
+def test_recipe_sidecar_step_does_not_break_profile_detail(tmp_path: Path) -> None:
+    root = tmp_path / PROFILES_DIR
+    make_profile(
+        root,
+        "dating/profile_1",
+        audio=False,
+        recipe={
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [
+                        {"id": "vast", "cube": "comfy"},
+                        {"id": "clef", "cube": "clef"},
+                        {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
+                        {"id": "sidecar", "cube": "sidecar"},
+                    ],
+                }
+            }
+        },
+    )
+
+    detail = get_profile_detail(
+        tmp_path,
+        "dating/profile_1",
+        output_dir=tmp_path / "generated",
+        global_config=default_config().generator,
+    )
+
+    stages = {stage.id: stage for stage in detail.stages}
     assert [check.id for check in stages["assembly"].checks] == ["check_video", "titles"]

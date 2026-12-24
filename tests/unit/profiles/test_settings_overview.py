@@ -6,7 +6,11 @@ import json
 from pathlib import Path
 
 import pytest
-from tests.unit.common.profile_helpers import add_profile, seed_catalog, set_profile_step
+from tests.unit.common.profile_helpers import (
+    add_recipe_profile,
+    seed_catalog,
+    set_profile_step,
+)
 
 from content_factory.config.settings import get_settings
 from content_factory.constants import DB_DIR, DB_FILENAME
@@ -224,7 +228,21 @@ def test_database_languages_steps_and_canonical_profile_ids_are_exposed(
         languages=("de", "ru"),
         targets={"de": 42, "ru": 150},
     )
-    add_profile(tmp_path, "dating", "profile_1", language="ru", niche="dating")
+    add_recipe_profile(
+        tmp_path,
+        "dating",
+        "profile_1",
+        variants={
+            "main": {
+                "type": "video",
+                "steps": [
+                    {"id": "generation", "cube": "comfy"},
+                    {"id": "text", "cube": "llm"},
+                ],
+            }
+        },
+        values={"language": "ru", "niche": "dating"},
+    )
     set_profile_step(tmp_path, "dating/profile_1", mode=StepMode.AUTO, target=7, refill_at=1)
     connection = connect(tmp_path / DB_DIR / DB_FILENAME)
     try:

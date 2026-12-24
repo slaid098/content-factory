@@ -165,11 +165,18 @@ def test_old_profile_yaml_without_new_fields_is_readable(tmp_path: Path) -> None
                 "profile_type": "shorts",
                 "method": "generation",
                 "pipeline": ["generation", "assembly"],
-                "production": [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}],
                 "language": "ru",
                 "niche": "legacy",
                 "width": 544,
                 "height": 960,
+                "recipe": {
+                    "variants": {
+                        "main": {
+                            "type": "video",
+                            "steps": [{"id": "vast", "cube": "comfy"}],
+                        }
+                    }
+                },
             },
             allow_unicode=True,
         ),

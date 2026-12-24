@@ -109,13 +109,13 @@ def _post(client: TestClient, path: str, *, token: str | None = _TOKEN) -> httpx
     return client.post(path, headers=_headers(token))
 
 
-def _view(profile_id: str = "dating/profile_1") -> dict[str, Any]:
+def _view(profile_id: str = "dating/profile_1", step: str = "vast") -> dict[str, Any]:
     return {
         "profile_id": profile_id,
-        "step": "generation",
+        "step": step,
         "mode": "manual",
-        "target": 20,
-        "refill_at": 2,
+        "target": 0,
+        "refill_at": 0,
         "limit": 1,
         "error_streak": 0,
         "idle_ticks": 0,
@@ -167,7 +167,7 @@ def _set_uniq_step(
 def test_list_returns_every_profile_with_defaults(data_dir: Path) -> None:
     add_profile(data_dir, "dating", "profile_1")
     add_profile(data_dir, "auto", "profile_2")
-    set_profile_step(data_dir, "dating/profile_1", target=5, refill_at=1)
+    set_profile_step(data_dir, "dating/profile_1", step="vast", target=5, refill_at=1)
 
     response = _get(_client())
 
@@ -175,16 +175,16 @@ def test_list_returns_every_profile_with_defaults(data_dir: Path) -> None:
     assert response.json() == {
         "steps": [
             _view("profile_2"),
-            _queue_view("profile_2", "text"),
-            _queue_view("profile_2", "assembly"),
+            _queue_view("profile_2", "clef"),
+            _queue_view("profile_2", "mp4"),
             {
                 **_view("profile_1"),
                 "mode": "auto",
                 "target": 5,
                 "refill_at": 1,
             },
-            _queue_view("profile_1", "text"),
-            _queue_view("profile_1", "assembly"),
+            _queue_view("profile_1", "clef"),
+            _queue_view("profile_1", "mp4"),
         ]
     }
 
@@ -288,6 +288,7 @@ def test_put_profile_mode_switches_every_pipeline_step(data_dir: Path) -> None:
     set_profile_step(
         data_dir,
         "dating/profile_1",
+        step="vast",
         mode=StepMode.MANUAL,
         target=5,
         refill_at=1,
@@ -301,15 +302,15 @@ def test_put_profile_mode_switches_every_pipeline_step(data_dir: Path) -> None:
 
     assert response.status_code == 200
     steps = response.json()["steps"]
-    assert [item["step"] for item in steps] == ["generation", "text", "assembly"]
+    assert [item["step"] for item in steps] == ["vast", "clef", "mp4"]
     assert all(item["mode"] == "auto" for item in steps)
     assert steps[0]["target"] == 5
     modes = {
         (item["profile_id"], item["step"]): item["mode"] for item in _get(_client()).json()["steps"]
     }
-    assert modes["profile_1", "generation"] == "auto"
-    assert modes["profile_1", "text"] == "auto"
-    assert modes["profile_1", "assembly"] == "auto"
+    assert modes["profile_1", "vast"] == "auto"
+    assert modes["profile_1", "clef"] == "auto"
+    assert modes["profile_1", "mp4"] == "auto"
 
 
 def test_put_profile_mode_auto_switches_uniq_recipe_steps(data_dir: Path) -> None:
@@ -355,7 +356,7 @@ def test_put_profile_mode_rolls_back_when_a_later_write_fails(
 ) -> None:
     add_profile(data_dir, "dating", "profile_1")
     original = steps_pause.upsert_settings
-    written: list[StepName] = []
+    written: list[str] = []
 
     def failing(connection: Any, settings: Any, moment: str) -> None:
         written.append(settings.step)
@@ -372,15 +373,15 @@ def test_put_profile_mode_rolls_back_when_a_later_write_fails(
     )
 
     assert response.status_code == 500
-    assert written == [StepName.GENERATION, StepName.TEXT]
+    assert written == ["vast", "clef"]
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
         assert (
-            get_settings(connection, "dating/profile_1", StepName.GENERATION, _CONFIG).mode
+            get_settings(connection, "dating/profile_1", "vast", _CONFIG, "generate").mode
             is StepMode.MANUAL
         )
         assert (
-            get_settings(connection, "dating/profile_1", StepName.TEXT, _CONFIG).mode
+            get_settings(connection, "dating/profile_1", "clef", _CONFIG, "llm").mode
             is StepMode.AUTO
         )
     finally:
@@ -392,7 +393,7 @@ def test_profile_reset_clears_every_pipeline_step(data_dir: Path) -> None:
     set_profile_step(data_dir, "dating/profile_1", mode=StepMode.MANUAL)
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
-        for step in (StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY):
+        for step in ("vast", "clef", "mp4"):
             upsert_state(
                 connection,
                 "dating/profile_1",
@@ -408,12 +409,12 @@ def test_profile_reset_clears_every_pipeline_step(data_dir: Path) -> None:
 
     assert response.status_code == 200
     steps = response.json()["steps"]
-    assert [item["step"] for item in steps] == ["generation", "text", "assembly"]
+    assert [item["step"] for item in steps] == ["vast", "clef", "mp4"]
     assert all(item["mode"] == "auto" for item in steps)
     assert all(item["trip_reason"] is None for item in steps)
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
-        for step in (StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY):
+        for step in ("vast", "clef", "mp4"):
             assert get_state(connection, "dating/profile_1", step) == EMPTY_STATE
     finally:
         connection.close()

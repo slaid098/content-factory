@@ -385,15 +385,11 @@ def test_update_profile_mode_switches_every_pipeline_step(tmp_path: Path) -> Non
         now=_NOW,
     )
 
-    assert [view.step for view in views] == [
-        StepName.GENERATION,
-        StepName.TEXT,
-        StepName.ASSEMBLY,
-    ]
+    assert [view.step for view in views] == ["vast", "clef", "mp4"]
     assert all(view.mode is StepMode.AUTO for view in views)
     connection = connect(tmp_path / "db" / "db.sqlite3")
     try:
-        for step in (StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY):
+        for step in ("vast", "clef", "mp4"):
             assert get_settings(connection, "dating/profile_1", step, _CONFIG).mode is StepMode.AUTO
     finally:
         connection.close()
@@ -417,7 +413,7 @@ def test_update_profile_mode_keeps_steps_outside_the_pipeline(tmp_path: Path) ->
             get_settings(connection, "dating/profile_1", StepName.UNIQ, _CONFIG).mode
             is StepMode.AUTO
         )
-        for step in (StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY):
+        for step in ("vast", "clef", "mp4"):
             assert (
                 get_settings(connection, "dating/profile_1", step, _CONFIG).mode is StepMode.MANUAL
             )
@@ -431,7 +427,7 @@ def test_update_profile_mode_rolls_back_a_failed_later_write(
 ) -> None:
     add_profile(tmp_path)
     original = steps_pause.upsert_settings
-    written: list[StepName] = []
+    written: list[str] = []
 
     def failing(connection: Connection, settings: StepSettings, moment: str) -> None:
         written.append(settings.step)
@@ -450,19 +446,19 @@ def test_update_profile_mode_rolls_back_a_failed_later_write(
             now=_NOW,
         )
 
-    assert written == [StepName.GENERATION, StepName.TEXT]
+    assert written == ["vast", "clef"]
     connection = connect(tmp_path / "db" / "db.sqlite3")
     try:
         assert (
-            get_settings(connection, "dating/profile_1", StepName.GENERATION, _CONFIG).mode
+            get_settings(connection, "dating/profile_1", "vast", _CONFIG, "generate").mode
             is StepMode.MANUAL
         )
         assert (
-            get_settings(connection, "dating/profile_1", StepName.TEXT, _CONFIG).mode
+            get_settings(connection, "dating/profile_1", "clef", _CONFIG, "llm").mode
             is StepMode.AUTO
         )
         assert (
-            get_settings(connection, "dating/profile_1", StepName.ASSEMBLY, _CONFIG).mode
+            get_settings(connection, "dating/profile_1", "mp4", _CONFIG, "local").mode
             is StepMode.AUTO
         )
     finally:
@@ -471,11 +467,11 @@ def test_update_profile_mode_rolls_back_a_failed_later_write(
 
 def test_reset_profile_clears_every_pipeline_step(tmp_path: Path) -> None:
     add_profile(tmp_path)
-    for step in (StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY):
+    for step in ("vast", "clef", "mp4"):
         _persist_step(tmp_path, "dating/profile_1", step, StepMode.MANUAL)
     connection = connect(tmp_path / "db" / "db.sqlite3")
     try:
-        for step in (StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY):
+        for step in ("vast", "clef", "mp4"):
             upsert_state(
                 connection,
                 "dating/profile_1",
@@ -494,24 +490,20 @@ def test_reset_profile_clears_every_pipeline_step(tmp_path: Path) -> None:
         now=_NOW,
     )
 
-    assert [view.step for view in views] == [
-        StepName.GENERATION,
-        StepName.TEXT,
-        StepName.ASSEMBLY,
-    ]
+    assert [view.step for view in views] == ["vast", "clef", "mp4"]
     assert all(view.mode is StepMode.AUTO for view in views)
     assert all(view.trip_reason is None for view in views)
     connection = connect(tmp_path / "db" / "db.sqlite3")
     try:
-        for step in (StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY):
+        for step in ("vast", "clef", "mp4"):
             assert get_state(connection, "dating/profile_1", step) == EMPTY_STATE
     finally:
         connection.close()
 
 
-def test_reset_profile_clears_uniq_qc_and_assembly(tmp_path: Path) -> None:
+def test_reset_profile_clears_uniq_steps(tmp_path: Path) -> None:
     make_uniq_profile(tmp_path, "uniq", "shorts_ru")
-    for step in (StepName.UNIQ, StepName.UNIQ_QC, StepName.ASSEMBLY):
+    for step in (StepName.UNIQ, StepName.UNIQ_QC):
         _persist_step(tmp_path, "uniq/shorts_ru", step, StepMode.AUTO)
     connection = connect(tmp_path / "db" / "db.sqlite3")
     try:
@@ -533,15 +525,8 @@ def test_reset_profile_clears_uniq_qc_and_assembly(tmp_path: Path) -> None:
         now=_NOW,
     )
 
-    assert [view.step for view in views] == [
-        StepName.ASSEMBLY,
-        StepName.UNIQ,
-        StepName.UNIQ_QC,
-    ]
-    modes = {view.step: view.mode for view in views}
-    assert modes[StepName.UNIQ] is StepMode.MANUAL
-    assert modes[StepName.UNIQ_QC] is StepMode.MANUAL
-    assert modes[StepName.ASSEMBLY] is StepMode.AUTO
+    assert [view.step for view in views] == [StepName.UNIQ, StepName.UNIQ_QC]
+    assert all(view.mode is StepMode.AUTO for view in views)
     connection = connect(tmp_path / "db" / "db.sqlite3")
     try:
         assert get_state(connection, "uniq/shorts_ru", StepName.UNIQ_QC) == EMPTY_STATE
@@ -564,13 +549,9 @@ def test_update_step_mode_rejects_a_missing_profile(tmp_path: Path) -> None:
 def test_list_step_views_reports_every_registry_profile(tmp_path: Path) -> None:
     add_profile(tmp_path, "dating", "profile_1")
     add_profile(tmp_path, "dating", "profile_2")
-    set_profile_step(tmp_path, "dating/profile_2", target=5, refill_at=1)
+    set_profile_step(tmp_path, "dating/profile_2", step="vast", target=5, refill_at=1)
 
-    views = [
-        view
-        for view in service.list_step_views(tmp_path, _CONFIG)
-        if view.step is StepName.GENERATION
-    ]
+    views = [view for view in service.list_step_views(tmp_path, _CONFIG) if view.step == "vast"]
 
     assert [view.profile_id for view in views] == ["profile_1", "profile_2"]
     assert views[0].mode is StepMode.MANUAL
@@ -583,11 +564,11 @@ def test_queue_steps_start_auto_with_their_own_limit(tmp_path: Path) -> None:
 
     views = {view.step: view for view in service.list_step_views(tmp_path, _CONFIG)}
 
-    assert views[StepName.TEXT].mode is StepMode.AUTO
-    assert views[StepName.ASSEMBLY].mode is StepMode.AUTO
-    assert views[StepName.TEXT].limit == 5
-    assert views[StepName.ASSEMBLY].limit == 5
-    assert views[StepName.GENERATION].mode is StepMode.MANUAL
+    assert views["clef"].mode is StepMode.AUTO
+    assert views["mp4"].mode is StepMode.AUTO
+    assert views["clef"].limit == 5
+    assert views["mp4"].limit == 5
+    assert views["vast"].mode is StepMode.MANUAL
     assert StepName.UNIQ not in views
     assert StepName.UNIQ_QC not in views
 
@@ -606,16 +587,16 @@ def test_queue_steps_follow_the_profile_pipeline(tmp_path: Path) -> None:
     }
 
     assert steps == {
-        "profile_1": [StepName.GENERATION, StepName.ASSEMBLY],
-        "profile_2": [StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY],
-        "profile_3": [StepName.ASSEMBLY, StepName.UNIQ, StepName.UNIQ_QC],
-        "profile_4": [StepName.TEXT, StepName.ASSEMBLY, StepName.UNIQ, StepName.UNIQ_QC],
-        "profile_5": [StepName.GENERATION, StepName.TEXT, StepName.ASSEMBLY],
+        "profile_1": ["vast", "clef", "mp4"],
+        "profile_2": ["vast", "clef", "mp4"],
+        "profile_3": [StepName.UNIQ, StepName.UNIQ_QC],
+        "profile_4": [StepName.UNIQ, StepName.UNIQ_QC],
+        "profile_5": ["card", "image"],
     }
     modes = {(view.profile_id, view.step): view.mode for view in views}
-    assert modes[("profile_3", StepName.ASSEMBLY)] is StepMode.AUTO
-    assert modes[("profile_4", StepName.TEXT)] is StepMode.AUTO
-    assert modes[("profile_1", StepName.GENERATION)] is StepMode.MANUAL
+    assert modes[("profile_3", StepName.UNIQ_QC)] is StepMode.AUTO
+    assert modes[("profile_4", StepName.UNIQ)] is StepMode.AUTO
+    assert modes[("profile_1", "vast")] is StepMode.MANUAL
 
 
 def test_old_rows_of_absent_blocks_are_inert(tmp_path: Path) -> None:
@@ -629,7 +610,7 @@ def test_old_rows_of_absent_blocks_are_inert(tmp_path: Path) -> None:
         if view.profile_id == "profile_1"
     ]
 
-    assert [view.step for view in views] == [StepName.ASSEMBLY, StepName.UNIQ, StepName.UNIQ_QC]
+    assert [view.step for view in views] == [StepName.UNIQ, StepName.UNIQ_QC]
 
     service.update_profile_mode(
         tmp_path,
@@ -647,8 +628,11 @@ def test_old_rows_of_absent_blocks_are_inert(tmp_path: Path) -> None:
             is StepMode.MANUAL
         )
         assert (
+            get_settings(connection, "uniq/shorts_ru", StepName.UNIQ, _CONFIG).mode is StepMode.AUTO
+        )
+        assert (
             get_settings(connection, "uniq/shorts_ru", StepName.ASSEMBLY, _CONFIG).mode
-            is StepMode.AUTO
+            is StepMode.MANUAL
         )
     finally:
         connection.close()

@@ -352,7 +352,6 @@ def test_list_script_profile_omits_clef_and_unused_jade(data_dir: Path) -> None:
         data_dir,
         method="programmatic",
         pipeline=["generation", "assembly"],
-        production=[{"producer": "script", "type": "video", "qa": ["mp4"]}],
     )
 
     profile = _get(_client(), _PREFIX).json()["profiles"][0]
@@ -365,7 +364,17 @@ def test_list_script_profile_omits_clef_and_unused_jade(data_dir: Path) -> None:
 def test_list_recipe_without_check_video_and_fixed_title_omits_them(data_dir: Path) -> None:
     _full_profile(
         data_dir,
-        production=[{"producer": "vast", "type": "video", "qa": ["clef"]}],
+        recipe={
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [
+                        {"id": "vast", "cube": "comfy"},
+                        {"id": "clef", "cube": "clef"},
+                    ],
+                }
+            }
+        },
         extra={"delivery": {"title": {"mode": "fixed", "value": "Моё название"}}},
     )
 
@@ -1176,9 +1185,6 @@ def test_get_detail_returns_outputs_recipe_and_safe_settings(data_dir: Path) -> 
             "gpu": "RTX 4090",
             "max_cost": 0.35,
             "image": "video-gen:test",
-            "production": [
-                {"producer": "vast", "type": "video", "qa": ["clef"]},
-            ],
         },
     )
 
@@ -1191,14 +1197,12 @@ def test_get_detail_returns_outputs_recipe_and_safe_settings(data_dir: Path) -> 
     assert body["legacy_id"] == "dating/profile_1"
     assert body["cards"] == 3
     assert body["outputs"] == ["video"]
-    assert body["production"] == [
-        {
-            "producer": "vast",
-            "type": "video",
-            "checks": [{"name": "clef", "stage": "source"}],
-        },
+    assert "production" not in body
+    assert [step["id"] for step in body["recipe"]["variants"][0]["steps"]] == [
+        "vast",
+        "clef",
+        "mp4",
     ]
-    assert body["recipe"] is None
     settings = body["settings"]
     assert settings["video"] == {
         "width": 544,
@@ -1242,14 +1246,13 @@ def test_get_detail_uses_the_registry_recipe_of_a_posts_profile(
         profile_type="posts",
         method="programmatic",
         pipeline=["generation", "text", "assembly"],
-        production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
     )
 
     body = _get(_client(), f"{_PREFIX}/dating/profile_1").json()
 
     assert body["outputs"] == ["photo"]
-    assert [step["producer"] for step in body["production"]] == ["card"]
-    assert body["recipe"] is None
+    assert body["recipe"]["variants"][0]["type"] == "photo"
+    assert [step["id"] for step in body["recipe"]["variants"][0]["steps"]] == ["card", "image"]
 
 
 def test_get_detail_exposes_read_only_recipe_variants_and_checks(data_dir: Path) -> None:
@@ -1310,7 +1313,7 @@ def test_get_detail_exposes_read_only_recipe_variants_and_checks(data_dir: Path)
 
     assert response.status_code == 200
     body = response.json()
-    assert body["production"] == []
+    assert "production" not in body
     recipe = body["recipe"]
     assert recipe["variants"] == [
         {
@@ -1489,7 +1492,7 @@ def test_get_detail_recipe_without_checks_is_empty_and_recipe_without_legacy_key
 
     assert response.status_code == 200
     body = response.json()
-    assert body["production"] == []
+    assert "production" not in body
     assert body["recipe"] == {
         "variants": [
             {
@@ -1923,7 +1926,7 @@ def test_get_recipe_only_uniqueization_profile_returns_its_recipe(data_dir: Path
     body = detail.json()
     assert body["id"] == "profile_1"
     assert body["method"] == "uniqueization"
-    assert body["production"] == []
+    assert "production" not in body
     assert "content_id" not in body
     assert "engine_profile" not in body
     assert "uniq_output_dir" not in body

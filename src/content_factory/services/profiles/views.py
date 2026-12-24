@@ -19,8 +19,6 @@ from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.generator.jade import PASS_SCORE
 from content_factory.schemas.profiles.api import (
     LanguageOption,
-    ProductionCheck,
-    ProductionStep,
     ProfileDeliverySettings,
     ProfileFact,
     ProfileFormatOptions,
@@ -242,16 +240,26 @@ def _raw_profile_data(profile: ProfileInfo) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _raw_producer(raw: Mapping[str, Any]) -> str | None:
-    """Return the first declared production producer, if any."""
-    production = raw.get("production")
-    if not isinstance(production, list) or not production:
-        return None
-    first = production[0]
-    if not isinstance(first, dict):
-        return None
-    producer = first.get("producer")
-    return str(producer) if isinstance(producer, str) and producer else None
+def _recipe_cubes(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return cube names of every recipe step in declaration order."""
+    recipe = raw.get("recipe")
+    variants = recipe.get("variants") if isinstance(recipe, Mapping) else None
+    if not isinstance(variants, Mapping):
+        return ()
+    cubes: list[str] = []
+    for variant in variants.values():
+        if not isinstance(variant, Mapping):
+            continue
+        steps = variant.get("steps")
+        if not isinstance(steps, list):
+            continue
+        for step in steps:
+            if not isinstance(step, Mapping):
+                continue
+            cube = step.get("cube")
+            if isinstance(cube, str) and cube:
+                cubes.append(cube)
+    return tuple(dict.fromkeys(cubes))
 
 
 def _prompt_counts(profile: ProfileInfo) -> dict[str, int]:
@@ -295,11 +303,10 @@ class _CheckContext:
 
 
 def _load_profile_for_view(profile: ProfileInfo) -> Any | None:
-    """Load a recipe or legacy profile for its recipe view.
+    """Load a recipe profile for its recipe view.
 
-    Recipe profiles take the recipe branch of ``load_profile``, and legacy
-    generator and card profiles keep their legacy branch there. A profile the
-    shared loader rejects yields ``None`` so the list keeps safe raw YAML.
+    A profile the shared loader rejects yields ``None`` so the list keeps the
+    safe raw YAML view.
     """
     root = profile.dir.parent.parent
     try:
@@ -310,22 +317,38 @@ def _load_profile_for_view(profile: ProfileInfo) -> Any | None:
         return None
 
 
-def _raw_layer_checks(raw: Mapping[str, Any]) -> tuple[str, ...]:
-    """Return declared QA names of raw production layers in order."""
-    production_raw = raw.get("production")
-    if not isinstance(production_raw, list):
+def _step_check_names(cube: object, config: object) -> tuple[str, ...]:
+    """Translate one recipe check step into the retained QA name."""
+    if cube == "clef":
+        return ("clef",)
+    if cube != "check":
+        return ()
+    kind = config.get("kind") if isinstance(config, Mapping) else None
+    if kind == "video":
+        return ("mp4",)
+    if kind == "image":
+        return ("image",)
+    return ()
+
+
+def _raw_recipe_checks(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return QA names of recipe check steps in declaration order."""
+    recipe = raw.get("recipe")
+    variants = recipe.get("variants") if isinstance(recipe, Mapping) else None
+    if not isinstance(variants, Mapping):
         return ()
     names: list[str] = []
-    for item in production_raw:
-        if not isinstance(item, Mapping):
+    for variant in variants.values():
+        if not isinstance(variant, Mapping):
             continue
-        qa = item.get("qa")
-        if not isinstance(qa, list):
+        steps = variant.get("steps")
+        if not isinstance(steps, list):
             continue
-        for name in qa:
-            if isinstance(name, str) and name.strip():
-                names.append(name.strip())
-    return tuple(names)
+        for step in steps:
+            if not isinstance(step, Mapping):
+                continue
+            names.extend(_step_check_names(step.get("cube"), step.get("config")))
+    return tuple(dict.fromkeys(names))
 
 
 def _raw_jade(raw: Mapping[str, Any]) -> Any | None:
@@ -368,26 +391,29 @@ def _stored_declared_checks(profile: ProfileInfo) -> tuple[_DeclaredCheck, ...]:
     )
 
 
+def _recipe_qa(loaded: Any) -> tuple[str, ...]:
+    """Return QA names declared by recipe check steps of a loaded profile."""
+    names: list[str] = []
+    for variant in getattr(loaded, "variants", ()) or ():
+        for step in getattr(variant, "steps", ()) or ():
+            cube = getattr(step, "cube", None)
+            names.extend(_step_check_names(cube, getattr(step, "config", None)))
+    return tuple(dict.fromkeys(names))
+
+
 def _check_context(profile: ProfileInfo) -> tuple[Mapping[str, Any], _CheckContext]:
-    """Read recipe checks from the database and Jade settings from loaded YAML."""
+    """Read recipe QA steps and Jade settings of a loaded profile."""
     raw = _raw_profile_data(profile)
     loaded = _load_profile_for_view(profile)
     stored = _stored_declared_checks(profile)
     if loaded is None:
         return raw, _CheckContext(
-            layer_qa=_raw_layer_checks(raw),
+            layer_qa=_raw_recipe_checks(raw),
             checks=stored,
             jade=_raw_jade(raw),
         )
-    layers = getattr(loaded, "production", ()) or ()
-    layer_qa = tuple(
-        str(name).strip()
-        for layer in layers
-        for name in (getattr(layer, "checks", ()) or ())
-        if str(name).strip()
-    )
     return raw, _CheckContext(
-        layer_qa=layer_qa,
+        layer_qa=_recipe_qa(loaded),
         checks=stored,
         jade=getattr(loaded, "jade", None),
     )
@@ -643,17 +669,19 @@ def _audio_label(profile: ProfileInfo, raw: Mapping[str, Any]) -> str:
 
 
 def _method_fact(profile: ProfileInfo, raw: Mapping[str, Any]) -> str:
-    """Describe the production method together with its engine or producer."""
+    """Describe the method together with the recipe engine its steps name."""
     base = _METHOD_NAMES[profile.method]
+    cubes = _recipe_cubes(raw)
     if profile.method is ProductionMethod.GENERATION:
-        producer = _raw_producer(raw)
-        return f"{base} · {'Vast' if producer in (None, 'vast') else producer}"
+        if "comfy" in cubes or "server" in cubes:
+            return f"{base} · Vast"
+        return base
     if profile.method is ProductionMethod.PROGRAMMATIC:
-        producer = _raw_producer(raw)
-        if producer == "card" and profile.profile_type is ProfileType.POSTS:
-            producer = "card/photo"
-        default_producer = "script" if profile.profile_type is ProfileType.SHORTS else "card/photo"
-        return f"{base} · {producer or default_producer}"
+        if profile.profile_type is ProfileType.POSTS:
+            return f"{base} · card/photo"
+        if "procedural_video" in cubes:
+            return f"{base} · script"
+        return base
     return base
 
 
@@ -780,27 +808,6 @@ def _view(
         preview_url=f"/api/v1/content/profiles/{public_id}/preview",
         last_run=latest_run(output_dir, profile),
         **_extras(profile, stock, settings, cards),
-    )
-
-
-def _production(profile: Any) -> tuple[ProductionStep, ...]:
-    """Build the recipe view in declaration order with resolved QA stages."""
-    return tuple(
-        ProductionStep(
-            producer=layer.producer,
-            type=cast(Literal["video", "photo"], layer.output.value),
-            checks=tuple(
-                ProductionCheck(
-                    name=name,
-                    stage=cast(
-                        Literal["source", "final"],
-                        production.qa.resolve(name).stage,
-                    ),
-                )
-                for name in layer.checks
-            ),
-        )
-        for layer in profile.production
     )
 
 

@@ -40,12 +40,23 @@ def _make_profile(
         "profile_type": "shorts",
         "method": "generation",
         "pipeline": ["generation", "assembly"],
-        "production": [{"producer": "vast", "type": "video", "qa": ["clef", "mp4"]}],
         "language": "ru",
         "niche": "dating",
         "width": 512,
         "height": 896,
         "audio": True,
+        "recipe": {
+            "variants": {
+                "main": {
+                    "type": "video",
+                    "steps": [
+                        {"id": "vast", "cube": "comfy"},
+                        {"id": "clef", "cube": "clef"},
+                        {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
+                    ],
+                }
+            }
+        },
     }
     data.update(values)
     (directory / "profile.yaml").write_text(
@@ -567,7 +578,14 @@ def test_posts_profile_outputs_photo(tmp_path: Path) -> None:
         profile_type="posts",
         method="programmatic",
         pipeline=["generation", "text", "assembly"],
-        production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
+        recipe={
+            "variants": {
+                "main": {
+                    "type": "photo",
+                    "steps": [{"id": "card", "cube": "background"}],
+                }
+            }
+        },
     )
 
     profile = get_profile(tmp_path, "dating/profile_2")
@@ -575,49 +593,6 @@ def test_posts_profile_outputs_photo(tmp_path: Path) -> None:
     assert profile.outputs == frozenset({ContentType.PHOTO})
     assert profile.profile_type is ProfileType.POSTS
     assert profile.method is ProductionMethod.PROGRAMMATIC
-
-
-def test_production_step_without_type_outputs_video(tmp_path: Path) -> None:
-    _make_profile(
-        tmp_path,
-        "dating",
-        "profile_2",
-        production=[{"producer": "vast"}],
-    )
-
-    assert get_profile(tmp_path, "dating/profile_2").outputs == frozenset({ContentType.VIDEO})
-
-
-@pytest.mark.parametrize(
-    "production",
-    [
-        "photo",
-        [],
-        [42],
-        [{"type": "photo"}],
-        [{"producer": "vast", "type": "audio"}],
-        [{"producer": "vast"}, {"producer": "vast"}],
-        [{"producer": "unknown", "type": "video"}],
-        [{"producer": "card", "type": "video"}],
-        [{"producer": "vast", "qa": ["unknown"]}],
-        [{"producer": "card", "type": "photo", "qa": ["mp4"]}],
-    ],
-)
-def test_invalid_production_skips_only_that_profile(
-    tmp_path: Path,
-    production: object,
-    log_records: list[dict[str, Any]],
-) -> None:
-    _make_profile(tmp_path, "dating", "profile_1")
-    _make_profile(tmp_path, "dating", "profile_2", production=production)
-
-    assert [profile.id for profile in list_profiles(tmp_path)] == ["dating/profile_1"]
-    assert any(
-        record["level"].name == "WARNING" and "dating/profile_2" in record["message"]
-        for record in log_records
-    )
-    with pytest.raises(ProfileError, match="профиль не найден"):
-        get_profile(tmp_path, "dating/profile_2")
 
 
 @pytest.mark.parametrize(
@@ -839,6 +814,7 @@ def test_recipe_only_profile_resolves_file_markers_from_its_directory(tmp_path: 
         },
     )
     (directory / "settings.json").write_text('{"count": 3}', encoding="utf-8")
+    index_profile(tmp_path, "dating/profile_2")
 
     assert get_profile(tmp_path, "dating/profile_2").outputs == frozenset({ContentType.VIDEO})
 

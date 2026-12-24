@@ -615,7 +615,6 @@ def test_get_profile_view_counts_photo_stock_of_a_posts_profile(tmp_path: Path) 
         profile_type="posts",
         method="programmatic",
         pipeline=["generation", "text", "assembly"],
-        production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
     )
     add_profile_photo(tmp_path)
     set_profile_step(tmp_path, "dating/profile_1", target=7, refill_at=3)

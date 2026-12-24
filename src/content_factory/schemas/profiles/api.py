@@ -162,25 +162,6 @@ class ProfilesResponse(BaseModel):
     total: int = Field(ge=0)
 
 
-class ProductionCheck(BaseModel):
-    """One QA check of a production step and the stage that runs it."""
-
-    model_config = ConfigDict(frozen=True)
-
-    name: str
-    stage: Literal["source", "final"]
-
-
-class ProductionStep(BaseModel):
-    """One step of the profile production recipe in declaration order."""
-
-    model_config = ConfigDict(frozen=True)
-
-    producer: str
-    type: Literal["video", "photo"]
-    checks: tuple[ProductionCheck, ...]
-
-
 class ProfileOverlayStyle(BaseModel):
     """Every text card geometry and colour field of a profile."""
 
@@ -340,15 +321,14 @@ class ProfileDetailResponse(ProfileBaseResponse):
     ``pipeline`` keeps the string block list expected by the existing frontend;
     ``pipeline_blocks`` mirrors it for clients that name the blocks explicitly.
     Ordered stage contracts with checks stay available in ``stages`` and the
-    ``pipeline_stages`` alias. ``recipe`` is filled only for recipe profiles;
-    legacy profiles keep their ``production`` layers and ``recipe`` stays null.
+    ``pipeline_stages`` alias. ``recipe`` describes the variant plan and its
+    checks of the recipe-only profile.
     """
 
     pipeline: tuple[PipelineBlock, ...]
     pipeline_blocks: tuple[PipelineBlock, ...] = ()
     stages: tuple[PipelineStageContract, ...]
     pipeline_stages: tuple[PipelineStageContract, ...] = ()
-    production: tuple[ProductionStep, ...]
     recipe: ProfileRecipe | None = None
     settings: ProfileSettings
 
@@ -605,8 +585,6 @@ __all__ = [
     "LanguageOption",
     "PipelineCheckContract",
     "PipelineStageContract",
-    "ProductionCheck",
-    "ProductionStep",
     "ProfileCheckPrompt",
     "ProfileRecipe",
     "ProfileRecipeCheck",

@@ -8,7 +8,6 @@ live in ``<profiles>/_shared``.
 
 from __future__ import annotations
 
-import json
 import math
 import random
 from collections.abc import Collection, Mapping, Sequence
@@ -22,7 +21,7 @@ import yaml
 from content_factory.exceptions.generator import GeneratorError, ProfileError
 from content_factory.schemas.cubes.recipe import RecipeVariant
 from content_factory.schemas.generator.jade import JadeSettings
-from content_factory.schemas.generator.pipeline import Layer, RecipeProfile
+from content_factory.schemas.generator.pipeline import RecipeProfile
 from content_factory.schemas.generator.server import RentOptions as _RentOptions
 from content_factory.schemas.profiles.checks import ProfileCheck
 from content_factory.schemas.profiles.registry import (
@@ -31,7 +30,6 @@ from content_factory.schemas.profiles.registry import (
     ProfileIdentity,
     ProfileType,
 )
-from content_factory.services import production
 from content_factory.services.cubes import read_variants
 from content_factory.services.generator.profile_jade import read_jade
 from content_factory.utils.profiles import (
@@ -58,7 +56,6 @@ _SUPPORTED_RENDERERS = ("default",)
 _AUDIO_SUFFIXES = (".mp3", ".wav")
 _DEFAULT_MAX_TEXT_WIDTH = 0.86
 
-_REQUIRED_KEYS = ("count", "width", "height", "frames", "fps", "image", "gpu", "max_cost")
 _MAX_IMAGE_SIDE = 8192
 _MAX_IMAGE_PIXELS = 16_777_216
 
@@ -111,9 +108,8 @@ class _OverlayStyle:
 class _Profile:
     """Validated profile, ready to plan and render a batch of any method.
 
-    Generator-only fields keep neutral defaults for a programmatic or uniq
-    profile that never uses them; the method-specific loader fills exactly
-    the fields its producers, text and assembly need.
+    A uniqueization profile keeps the same recipe contract as every other
+    method; the recipe loader owns its ``uniq``/``uniq_qc`` cubes.
     """
 
     name: str
@@ -139,7 +135,6 @@ class _Profile:
     audio_tracks: tuple[Path, ...] = ()
     workflow: Mapping[str, Any] = field(default_factory=dict)
     workflow_roles: Mapping[str, str] | None = None
-    production: tuple[Layer, ...] = ()
     variants: tuple[RecipeVariant, ...] = ()
     checks: tuple[ProfileCheck, ...] = ()
     jade: JadeSettings | None = None
@@ -188,171 +183,30 @@ def profile_dir(name: str, root: Path) -> Path:
     return candidates[0]
 
 
-def _read_workflow_roles(directory: Path, root: Path) -> Mapping[str, str] | None:
-    """Read optional node roles for a profile graph.
-
-    Roles come from ``workflow_roles.json`` or from an embedded ``roles``
-    field next to a ``graph`` field in the workflow template used by the
-    profile. Returns ``None`` when no role data exists so legacy profiles fall
-    back to the shared packaged role map. Broken JSON or a non-object role map
-    raises ``ProfileError``.
-    """
-    companion = directory / "workflow_roles.json"
-    workflow = directory / "workflow.json"
-    if not workflow.is_file():
-        workflow = root / "_shared" / "workflows" / "video_gen_workflow.json"
-    for path in (workflow, companion):
-        if not path.is_file():
-            continue
-        try:
-            raw: Any = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ProfileError(f"битый JSON ролей workflow {path}: {exc}") from exc
-        if path == companion:
-            if not isinstance(raw, Mapping):
-                raise ProfileError(f"файл ролей workflow {path} должен быть объектом")
-            return raw
-        if isinstance(raw, Mapping) and "roles" in raw:
-            roles = raw["roles"]
-            if not isinstance(roles, Mapping):
-                raise ProfileError(f"роли workflow {path} должны быть объектом")
-            return roles
-    return None
-
-
-def _read_media_assets(
-    directory: Path,
-    root: Path,
-    data: Mapping[str, Any],
-    name: str,
-    pipeline: tuple[PipelineBlock, ...],
-    generation: bool,
-    producers: set[str],
-) -> tuple[Path | None, Path | None, int, int, bool]:
-    """Resolve the fonts, geometry and video flag of a loaded profile.
-
-    Raises:
-        ProfileError: A text font or a non-zero photo size is missing or
-            malformed.
-    """
-    wants_text = PipelineBlock.TEXT in pipeline
-    font = _resolve_font(directory, _string(data, "font", name), root) if wants_text else None
-    footer_font_name = _optional_str(data.get("footer_font"))
-    footer_font = (
-        _resolve_font(directory, footer_font_name, root)
-        if footer_font_name and wants_text
-        else None
-    )
-    width = read_profile_positive_int(data, "width", name) if "width" in data else 0
-    height = read_profile_positive_int(data, "height", name) if "height" in data else 0
-    if width and height:
-        _validate_image_size(name, width, height)
-    video_source = production.VAST_PRODUCER in producers or production.SCRIPT_PRODUCER in producers
-    return font, footer_font, width, height, video_source
-
-
-def load_profile(name: str, root: Path, *, text_from_db: bool = False) -> _Profile:
-    """Read and validate a generation or programmatic profile.
-
-    A uniqueization profile never passes through this loader: it declares
-    neither a ``production`` block nor generator assets.
+def load_profile(name: str, root: Path) -> _Profile:
+    """Read and validate a recipe-only profile.
 
     Args:
         name: Profile name, for example ``dating/profile_2``.
         root: Directory of all profiles.
-        text_from_db: Skip file prompts, checks and Jade rubric for a DB-driven step.
 
     Returns:
-        Frozen profile with the assets its method and producers use.
+        Frozen profile with its recipe variants and optional display assets.
 
     Raises:
-        ProfileError: A parameter, prompt, card set, font, music file or graph
-            is missing or malformed, the profile is a uniq profile, or the
-            method/type pair is unsupported. All these checks happen here, so
-            no paid server is rented for a broken profile.
+        ProfileError: The profile is missing, malformed, declares a legacy-only
+            key or has no ``recipe.variants``.
     """
     directory = profile_dir(name, root)
     data = _read_yaml(directory / "profile.yaml")
     reject_legacy_profile_keys(data, name)
     identity = read_profile_identity(data, name)
     variants = read_variants(data, directory)
-    if variants:
-        return _load_recipe_profile(name, directory, root, data, identity, variants)
-    if identity.method is ProductionMethod.UNIQUEIZATION:
-        raise ProfileError(f"профиль {name} — uniqueization: этот загрузчик его не поддерживает")
-    return _load_legacy_profile(name, directory, root, data, identity, text_from_db=text_from_db)
-
-
-def _load_legacy_profile(
-    name: str,
-    directory: Path,
-    root: Path,
-    data: Mapping[str, Any],
-    identity: ProfileIdentity,
-    *,
-    text_from_db: bool,
-) -> _Profile:
-    """Build and validate a legacy production profile."""
-    recipe = production.read_recipe(data, name, directory=None if text_from_db else directory)
-    generation = identity.method is ProductionMethod.GENERATION
-    producers = {layer.producer for layer in recipe.layers}
-    _require_method_fields(name, data, identity, generation, producers)
-    renderer = _read_renderer(data, name)
-    profile_name = _profile_name(directory, root)
-    wants_text = PipelineBlock.TEXT in identity.pipeline
-    font, footer_font, width, height, video_source = _read_media_assets(
-        directory, root, data, name, identity.pipeline, generation, producers
-    )
-    profile = _Profile(
-        name=profile_name,
-        language=read_profile_language(data, name),
-        niche=read_profile_niche(data, name, profile_name.split("/", 1)[0]),
-        dir=directory,
-        profile_type=identity.profile_type,
-        method=identity.method,
-        pipeline=identity.pipeline,
-        count=read_profile_positive_int(data, "count", name) if generation else 1,
-        width=width,
-        height=height,
-        frames=read_profile_positive_int(data, "frames", name) if video_source else 0,
-        frames_jitter=_non_negative_int(data, "frames_jitter", name, default=0),
-        fps=read_profile_positive_int(data, "fps", name) if video_source else 0,
-        image=_string(data, "image", name) if generation else "",
-        gpu=_string(data, "gpu", name) if generation else "",
-        max_cost=_positive_float(data, "max_cost", name) if generation else 0.0,
-        font=font,
-        footer_font=footer_font,
-        renderer=renderer,
-        looks=_read_looks(directory) if video_source else (),
-        audio_tracks=_method_audio(directory, data, generation),
-        workflow=_read_workflow(directory, root) if production.VAST_PRODUCER in producers else {},
-        workflow_roles=(
-            _read_workflow_roles(directory, root) if production.VAST_PRODUCER in producers else None
-        ),
-        production=recipe.layers,
-        checks=() if text_from_db else read_profile_checks(data, name, directory=directory),
-        jade=None if text_from_db else read_jade(data.get("jade"), directory),
-        text_model=_optional_str(data.get("text_model")),
-        negative_prompt=(read_negative_prompt(directory) if generation else None),
-        cfg=_optional_float(data, "cfg") if generation else None,
-        rent=_method_rent(data, generation, name),
-        style=_overlay_style(data),
-    )
-    _check_legacy_prompts(profile, producers, wants_text, text_from_db)
-    return profile
-
-
-def _check_legacy_prompts(
-    profile: _Profile,
-    producers: set[str],
-    wants_text: bool,
-    text_from_db: bool,
-) -> None:
-    """Ensure prompt files needed by a legacy profile are readable."""
-    if production.VAST_PRODUCER in producers:
-        prompt_template(profile)
-    if wants_text and not text_from_db:
-        text_prompt(profile)
+    if not variants:
+        raise ProfileError(
+            f"у профиля {name} нет recipe.variants: legacy-профиль не поддерживается"
+        )
+    return _load_recipe_profile(name, directory, root, data, identity, variants)
 
 
 def _load_recipe_profile(
@@ -363,8 +217,17 @@ def _load_recipe_profile(
     identity: ProfileIdentity,
     variants: tuple[RecipeVariant, ...],
 ) -> _Profile:
-    """Build a recipe-only profile without legacy generator assets."""
+    """Build a recipe-only profile from its variants and optional assets."""
     profile_name = _profile_name(directory, root)
+    wants_text = PipelineBlock.TEXT in identity.pipeline
+    font_name = _optional_str(data.get("font"))
+    footer_font_name = _optional_str(data.get("footer_font"))
+    width = read_profile_positive_int(data, "width", name) if data.get("width") is not None else 0
+    height = (
+        read_profile_positive_int(data, "height", name) if data.get("height") is not None else 0
+    )
+    if width and height:
+        _validate_image_size(name, width, height)
     return _Profile(
         name=profile_name,
         language=read_profile_language(data, name),
@@ -373,10 +236,54 @@ def _load_recipe_profile(
         profile_type=identity.profile_type,
         method=identity.method,
         pipeline=identity.pipeline,
+        count=read_profile_positive_int(data, "count", name) if data.get("count") else 1,
+        width=width,
+        height=height,
+        frames=read_profile_positive_int(data, "frames", name) if data.get("frames") else 0,
+        frames_jitter=_non_negative_int(data, "frames_jitter", name, default=0),
+        fps=read_profile_positive_int(data, "fps", name) if data.get("fps") else 0,
+        image=_optional_str(data.get("image")) or "",
+        gpu=_optional_str(data.get("gpu")) or "",
+        max_cost=_non_negative_float(data, "max_cost", default=0.0),
+        font=(_resolve_font(directory, font_name, root) if font_name and wants_text else None),
+        footer_font=(
+            _resolve_font(directory, footer_font_name, root)
+            if footer_font_name and wants_text
+            else None
+        ),
         renderer=_read_renderer(data, name),
-        production=(),
+        looks=_read_looks(directory) if (directory / "looks.yaml").is_file() else (),
+        audio_tracks=_recipe_audio(directory, data),
+        checks=read_profile_checks(data, name, directory=directory),
+        jade=read_jade(data.get("jade"), directory),
+        text_model=_optional_str(data.get("text_model")),
+        negative_prompt=(
+            read_negative_prompt(directory)
+            if (directory / "negative_prompt.txt").is_file()
+            else None
+        ),
+        cfg=_optional_float(data, "cfg"),
+        rent=_recipe_rent(data, name),
         variants=variants,
         style=_overlay_style(data),
+    )
+
+
+def _recipe_audio(directory: Path, data: Mapping[str, Any]) -> tuple[Path, ...]:
+    """Read profile music only when the profile opts in explicitly."""
+    if data.get("audio") is not True:
+        return ()
+    return _audio_tracks(directory, data)
+
+
+def _recipe_rent(data: Mapping[str, Any], name: str) -> _RentOptions:
+    """Read optional rental options of a recipe profile."""
+    return _RentOptions(
+        disk_space=_non_negative_int(data, "disk_space", name, default=80),
+        gpu_ram=_non_negative_int(data, "gpu_ram", name, default=30),
+        inet_down=_non_negative_int(data, "inet_down", name, default=500),
+        inet_up_cost=_non_negative_float(data, "inet_up_cost", default=0.004),
+        inet_down_cost=_non_negative_float(data, "inet_down_cost", default=0.004),
     )
 
 
@@ -397,65 +304,6 @@ def _read_renderer(data: Mapping[str, Any], name: str) -> str:
     if renderer not in _SUPPORTED_RENDERERS:
         raise ProfileError(f"renderer={renderer!r} не поддержан в v0: допустим только default")
     return renderer
-
-
-def _require_method_fields(
-    name: str,
-    data: Mapping[str, Any],
-    identity: ProfileIdentity,
-    generation: bool,
-    producers: set[str],
-) -> None:
-    """Require the fields the declared producers need and forbid a mismatch.
-
-    Raises:
-        ProfileError: A programmatic profile has no producer the matrix allows,
-            or a card profile has no geometry.
-    """
-    if generation:
-        missing = [key for key in _REQUIRED_KEYS if key not in data]
-        if missing:
-            raise ProfileError(f"в профиле {name} нет обязательных ключей: {missing}")
-        return
-    if production.SCRIPT_PRODUCER in producers:
-        missing = [key for key in ("width", "height", "frames", "fps") if key not in data]
-        if missing:
-            raise ProfileError(f"в профиле {name} нет обязательных ключей script: {missing}")
-        return
-    if production.CARD_PRODUCER in producers:
-        missing = [key for key in ("width", "height") if key not in data]
-        if missing:
-            raise ProfileError(f"в профиле {name} нет обязательных ключей card: {missing}")
-        return
-    raise ProfileError(
-        f"в профиле {name} нет producer для {identity.profile_type.value}/{identity.method.value}"
-    )
-
-
-def _method_audio(
-    directory: Path,
-    data: Mapping[str, Any],
-    generation: bool,
-) -> tuple[Path, ...]:
-    """Read profile music: generation defaults to on, programmatic only on request."""
-    enabled = bool(data.get("audio", True)) if generation else bool(data.get("audio", False))
-    return _audio_tracks(
-        directory,
-        {"audio": enabled, "audio_dir": data.get("audio_dir")},
-    )
-
-
-def _method_rent(data: Mapping[str, Any], generation: bool, name: str) -> _RentOptions:
-    """Read rental options; a programmatic profile uses the shared defaults."""
-    if not generation:
-        return _RentOptions()
-    return _RentOptions(
-        disk_space=_non_negative_int(data, "disk_space", name, default=80),
-        gpu_ram=_non_negative_int(data, "gpu_ram", name, default=30),
-        inet_down=_non_negative_int(data, "inet_down", name, default=500),
-        inet_up_cost=_non_negative_float(data, "inet_up_cost", default=0.004),
-        inet_down_cost=_non_negative_float(data, "inet_down_cost", default=0.004),
-    )
 
 
 def _validate_image_size(name: str, width: int, height: int) -> None:
@@ -544,18 +392,6 @@ def choose_run_id(
     raise GeneratorError(f"не удалось подобрать свободный run_id для {stamp}")
 
 
-def vast_layer(profile: _Profile) -> Layer:
-    """Return the Vast video layer the generator executes.
-
-    Raises:
-        ProfileError: The recipe has no Vast layer.
-    """
-    for layer in profile.production:
-        if layer.producer == production.VAST_PRODUCER:
-            return layer
-    raise ProfileError(f"у профиля {profile.name} нет слоя {production.VAST_PRODUCER!r}")
-
-
 def prompt_template(profile: _Profile) -> str:
     """Return the scene prompt template of the profile.
 
@@ -631,25 +467,6 @@ def _read_yaml(path: Path) -> dict[str, Any]:
         raise ProfileError(f"не удалось прочитать {path}: {ex}") from ex
     if not isinstance(payload, dict):
         raise ProfileError(f"profile.yaml должен быть словарём: {path}")
-    return payload
-
-
-def _read_workflow(directory: Path, root: Path) -> Mapping[str, Any]:
-    """Read the profile graph or fall back to the shared LTX graph."""
-    path = directory / "workflow.json"
-    if not path.is_file():
-        path = root / _SHARED_DIR / _WORKFLOWS_DIR / _DEFAULT_WORKFLOW
-    try:
-        payload: Any = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError as ex:
-        raise ProfileError(f"нет workflow.json ни в профиле, ни в {path}") from ex
-    except (OSError, json.JSONDecodeError) as ex:
-        raise ProfileError(f"не удалось прочитать workflow {path}: {ex}") from ex
-    if not isinstance(payload, dict):
-        raise ProfileError(f"workflow должен быть JSON-объектом: {path}")
-    graph = payload.get("graph")
-    if isinstance(graph, dict) and "roles" in payload:
-        return graph
     return payload
 
 
@@ -749,14 +566,6 @@ def _overlay_style(data: Mapping[str, Any]) -> _OverlayStyle:
     )
 
 
-def _string(data: Mapping[str, Any], key: str, name: str) -> str:
-    """Required meaningful string value."""
-    value = str(data.get(key) or "").strip()
-    if not value:
-        raise ProfileError(f"в профиле {name} пустой ключ {key}")
-    return value
-
-
 def _non_negative_int(
     data: Mapping[str, Any], key: str, name: str, *, default: int | None = None
 ) -> int:
@@ -770,17 +579,6 @@ def _non_negative_int(
         raise ProfileError(f"в профиле {name} {key} должен быть числом") from ex
     if value < 0:
         raise ProfileError(f"в профиле {name} {key} не может быть отрицательным")
-    return value
-
-
-def _positive_float(data: Mapping[str, Any], key: str, name: str) -> float:
-    """Required positive float value."""
-    try:
-        value = float(data.get(key, 0))
-    except (TypeError, ValueError) as ex:
-        raise ProfileError(f"в профиле {name} {key} должен быть числом") from ex
-    if value <= 0:
-        raise ProfileError(f"в профиле {name} {key} должен быть больше нуля")
     return value
 
 
@@ -902,5 +700,4 @@ __all__ = [
     "profile_slug",
     "prompt_template",
     "text_prompt",
-    "vast_layer",
 ]

@@ -7,9 +7,9 @@ directory of a profile is always derived from its id, so a GET never scans
 
 The registry deliberately does not call :func:`load_profile`: fonts, prompts
 and appearance cards stay unvalidated until the generator needs them. The
-``production`` block, however, is checked by the shared recipe validator, so a
-broken producer, step type or QA check skips the profile here and the refill
-never picks a recipe that ``generate_batch`` would reject.
+``recipe.variants`` block, however, is checked by the shared recipe validator,
+so an unknown cube, a broken step or a ``$file``/``$step`` marker skips the
+profile here instead of failing a tick later.
 
 Every writer of a profile indexes its YAML through :func:`index_profile`; the
 API creation, the profile split and the one-shot YAML backfill share it.
@@ -48,16 +48,13 @@ from content_factory.db.profiles import (
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.content.delivery import ContentType
 from content_factory.schemas.cubes.recipe import RecipeVariant
-from content_factory.schemas.profiles.recipe import ProfileRecipe
 from content_factory.schemas.profiles.registry import (
     LanguageEntry,
     ProductionMethod,
     ProfileInfo,
     RegistryProfile,
-    content_type_of,
     is_canonical_profile_id,
 )
-from content_factory.services import production
 from content_factory.services.cubes import read_variants
 from content_factory.utils.filesystem import read_yaml_mapping
 from content_factory.utils.profiles import (
@@ -186,6 +183,10 @@ def index_profile(
     data = _read_yaml(directory / _PROFILE_FILENAME)
     reject_legacy_profile_keys(data, profile_id)
     identity = read_profile_identity(data, profile_id)
+    if not read_variants(data, directory):
+        raise ProfileError(
+            f"у профиля {profile_id} нет recipe.variants: legacy-профиль не поддерживается"
+        )
     language = read_profile_language(data, profile_id)
     theme = read_profile_theme(data, profile_id)
     if identity.method is ProductionMethod.UNIQUEIZATION:
@@ -378,14 +379,14 @@ def _read_info(data_dir: Path, row: RegistryProfile, language_title: str) -> Pro
     if uniq:
         reject_uniq_generator_keys(data, row.profile_id)
     variants = read_variants(data, directory)
-    recipe_only = bool(variants)
-    if recipe_only:
-        read_profile_identity(data, row.profile_id)
-        outputs = _outputs_of_variants(variants)
-    else:
-        outputs = _read_outputs(data, row.profile_id, directory)
-    width = _optional_size(data, row.profile_id, uniq or recipe_only, "width")
-    height = _optional_size(data, row.profile_id, uniq or recipe_only, "height")
+    if not variants:
+        raise ProfileError(
+            f"у профиля {row.profile_id} нет recipe.variants: legacy-профиль не поддерживается"
+        )
+    read_profile_identity(data, row.profile_id)
+    outputs = _outputs_of_variants(variants)
+    width = _optional_size(data, row.profile_id, "width")
+    height = _optional_size(data, row.profile_id, "height")
     return ProfileInfo(
         id=row.profile_id,
         canonical_id=row.canonical_id,
@@ -410,21 +411,6 @@ def _read_info(data_dir: Path, row: RegistryProfile, language_title: str) -> Pro
     )
 
 
-def _read_outputs(
-    data: Mapping[str, Any],
-    label: str,
-    directory: Path | None = None,
-) -> tuple[ContentType, ...]:
-    """Return the deterministic content types of a validated profile recipe."""
-    if directory is None:
-        raise ProfileError(f"для проверки рецепта профиля {label} нужен каталог профиля")
-    variants = read_variants(data, directory)
-    if variants:
-        return _outputs_of_variants(variants)
-    recipe = production.read_recipe(data, label, directory=directory)
-    return _outputs_of_recipe(recipe)
-
-
 def _outputs_of_variants(
     variants: Sequence[RecipeVariant],
 ) -> tuple[ContentType, ...]:
@@ -433,26 +419,14 @@ def _outputs_of_variants(
     return tuple(item for item in (ContentType.VIDEO, ContentType.PHOTO) if item in present)
 
 
-def _outputs_of_recipe(recipe: ProfileRecipe) -> tuple[ContentType, ...]:
-    """Return the content types of a legacy validated production recipe."""
-    if not recipe.layers:
-        present = {content_type_of(recipe.profile_type)}
-    else:
-        present = {ContentType(layer.output.value) for layer in recipe.layers}
-    return tuple(item for item in (ContentType.VIDEO, ContentType.PHOTO) if item in present)
-
-
 def _optional_size(
     data: Mapping[str, Any],
     profile_id: str,
-    optional: bool,
     key: str,
 ) -> int | None:
-    """Read an optional size for recipe-only profiles and keep legacy required."""
-    if optional:
-        if key not in data or data[key] is None:
-            return None
-        return read_profile_positive_int(data, key, profile_id)
+    """Read an optional recipe-profile size."""
+    if key not in data or data[key] is None:
+        return None
     return read_profile_positive_int(data, key, profile_id)
 
 

@@ -96,7 +96,6 @@ def _posts_profile(data_dir: Path, name: str = "posts_1") -> Path:
         profile_type="posts",
         method="programmatic",
         pipeline=["generation", "text", "assembly"],
-        production=[{"producer": "card", "type": "photo", "qa": ["image"]}],
         width=1080,
         height=1350,
         audio=False,
