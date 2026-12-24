@@ -482,9 +482,9 @@ def _vision_context(tmp_path: Path, *, with_text: bool = False):
     from content_factory.schemas.profiles.registry import PipelineBlock, ProductionMethod
 
     pipeline = (
-        (PipelineBlock.UNIQ, PipelineBlock.QC, PipelineBlock.TEXT, PipelineBlock.ASSEMBLY)
+        (PipelineBlock.GENERATION, PipelineBlock.TEXT, PipelineBlock.ASSEMBLY)
         if with_text
-        else (PipelineBlock.UNIQ, PipelineBlock.QC, PipelineBlock.ASSEMBLY)
+        else (PipelineBlock.GENERATION, PipelineBlock.ASSEMBLY)
     )
     return replace(
         _check_context(tmp_path),

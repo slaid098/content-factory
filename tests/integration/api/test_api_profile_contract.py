@@ -40,7 +40,7 @@ _SETTINGS_PREFIX = "/api/v1/content/settings"
 def _recipe_uniq_profile(
     data_dir: Path,
     *,
-    pipeline: tuple[str, ...] = ("uniq", "qc", "assembly"),
+    pipeline: tuple[str, ...] = ("generation", "assembly"),
     checks: list[dict[str, Any]] | None = None,
 ) -> Path:
     """Create and index a recipe-only uniqueization profile without legacy keys."""
@@ -792,30 +792,22 @@ def test_current_frontend_profile_urls_work_without_redirects(data_dir: Path) ->
 def test_uniqueization_detail_has_no_legacy_uniq_producers_or_checks(
     data_dir: Path,
 ) -> None:
-    _recipe_uniq_profile(data_dir, pipeline=("uniq", "qc", "text", "assembly"))
+    _recipe_uniq_profile(data_dir, pipeline=("generation", "text", "assembly"))
     client = _client()
 
     response = _get(client, f"{_PREFIX}/profile_1")
 
     assert response.status_code == 200
     body = response.json()
-    assert body["pipeline"] == ["uniq", "qc", "text", "assembly"]
+    assert body["pipeline"] == ["generation", "text", "assembly"]
     stages = {stage["id"]: stage for stage in body["stages"]}
     assert [stage["id"] for stage in body["stages"]] == body["pipeline"]
-    for stage_id in ("uniq", "qc"):
+    for stage_id in ("generation", "text", "assembly"):
         stage = stages[stage_id]
         assert stage["producer"] is None
         assert stage["producers"] == []
         assert stage["producer_metadata"] is None
-        assert stage["flow"] == "local_tick"
         assert stage["checks"] == []
-    for stage_id in ("text", "assembly"):
-        stage = stages[stage_id]
-        assert stage["producer"] is None
-        assert stage["producers"] == []
-        assert stage["producer_metadata"] is None
-    assert stages["text"]["checks"] == []
-    assert stages["assembly"]["checks"] == []
 
 
 def test_generation_recipe_producers_apply_only_to_generation_stage(data_dir: Path) -> None:
@@ -940,19 +932,19 @@ def test_uniqueization_detail_and_prompts_expose_profile_checks_without_secrets(
 
     assert detail.status_code == 200 and prompts.status_code == 200
     body = detail.json()
-    qc = _stage(body["stages"], "qc")
-    assert [check["id"] for check in qc["checks"]] == [
+    assembly = _stage(body["stages"], "assembly")
+    assert [check["id"] for check in assembly["checks"]] == [
         "clef_profile",
         "judge_profile",
     ]
-    clef = qc["checks"][0]
+    clef = assembly["checks"][0]
     assert clef["questions"] == {}
     assert clef["prompt"] == "Проверь артефакты кадра."
     assert clef["thresholds"]["glitch"] == 0.4
     assert clef["model"] == "clef-x" and clef["frames"] == 4
     assert "profile.yaml#checks.clef_profile.prompt" in clef["prompt_links"]
     assert clef["vision"] is True
-    judge = qc["checks"][1]
+    judge = assembly["checks"][1]
     assert judge["prompt"] == "ПОЛНЫЙ ТЕКСТ РУБРИКИ"
     assert judge["rubric"] is None
     assert judge["criteria"] == ["clarity", "branding"]
@@ -964,7 +956,7 @@ def test_uniqueization_detail_and_prompts_expose_profile_checks_without_secrets(
     assert judge["vision"] is True
     assert "profile.yaml#checks.judge_profile.prompt" in judge["prompt_links"]
     assert "profile.yaml#checks.judge_profile.criteria" in judge["prompt_links"]
-    assert any("clef_profile" in link for link in qc["prompts"])
+    assert any("clef_profile" in link for link in assembly["prompts"])
     recipe_checks = {check["id"] for check in body["recipe"]["checks"]}
     assert {"clef_profile", "judge_profile", "yaml_only"} <= recipe_checks
     assert "YAML ONLY" not in json.dumps(body)
@@ -1010,8 +1002,8 @@ def test_uniqueization_detail_prompt_only_llm_check_has_no_rubric_links(
     response = _get(client, f"{_PREFIX}/profile_1")
 
     assert response.status_code == 200
-    qc = _stage(response.json()["stages"], "qc")
-    judge = next(check for check in qc["checks"] if check["id"] == "judge_prompt")
+    assembly = _stage(response.json()["stages"], "assembly")
+    judge = next(check for check in assembly["checks"] if check["id"] == "judge_prompt")
     assert judge["rubric"] is None
     assert judge["rubric_links"] == []
     assert judge["prompt"] == "Оцени только промпт"
@@ -1117,8 +1109,8 @@ def test_profile_without_db_checks_returns_recipe_checks(
     prompts = _get(client, f"{_PREFIX}/profile_1/prompts")
 
     assert detail.status_code == 200 and prompts.status_code == 200
-    qc = _stage(detail.json()["stages"], "qc")
-    assert qc["checks"] == []
+    assembly = _stage(detail.json()["stages"], "assembly")
+    assert assembly["checks"] == []
     prompt_body = prompts.json()
     assert prompt_body["checks"] == []
     assert prompt_body["roles"]["qa"]["count"] == 0

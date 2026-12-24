@@ -315,7 +315,7 @@ def _profile_step_map(
     info: ProfileInfo,
     data_dir: Path,
     global_config: GeneratorConfig,
-) -> dict[StepName, StepSettings]:
+) -> dict[str | StepName, StepSettings]:
     """Return effective settings of every step of one profile."""
     defaults = {
         step: default_settings(info.id, step, global_config) for step in profile_steps(info)

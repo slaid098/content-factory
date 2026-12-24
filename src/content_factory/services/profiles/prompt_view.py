@@ -9,7 +9,7 @@ from typing import Protocol
 import yaml
 
 from content_factory.schemas.profiles.api import PromptLibraryCard, PromptLibraryRole
-from content_factory.schemas.profiles.registry import PipelineBlock, ProfileType
+from content_factory.schemas.profiles.registry import PipelineBlock, ProductionMethod, ProfileType
 
 
 class _PromptPresentation(Protocol):
@@ -23,6 +23,11 @@ class _PromptPresentation(Protocol):
     @property
     def profile_type(self) -> ProfileType:
         """Content type of the profile."""
+        ...
+
+    @property
+    def method(self) -> ProductionMethod:
+        """Production method of the profile."""
         ...
 
     @property
@@ -72,8 +77,6 @@ _CHECK_STAGE_BLOCKS = {
     "assembly": PipelineBlock.ASSEMBLY,
     "final": PipelineBlock.ASSEMBLY,
     "delivery": PipelineBlock.ASSEMBLY,
-    "uniq": PipelineBlock.UNIQ,
-    "qc": PipelineBlock.QC,
 }
 
 
@@ -130,7 +133,7 @@ def _qa_note(profile: _PromptPresentation, checks: Sequence[_CheckLike]) -> str:
     """Describe the real QA work of a profile from stages and enabled checks."""
     active = _active_checks(checks, profile.pipeline)
     recipe_names = _recipe_qa_names(profile)
-    has_qc = PipelineBlock.QC in profile.pipeline
+    has_qc = profile.method is ProductionMethod.UNIQUEIZATION
     has_jade = PipelineBlock.TEXT in profile.pipeline
     has_clef = any(check.kind == "clef" for check in active) or (
         "clef" in recipe_names and PipelineBlock.GENERATION in profile.pipeline

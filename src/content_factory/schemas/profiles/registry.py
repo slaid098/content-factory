@@ -58,8 +58,6 @@ class PipelineBlock(StrEnum):
     """Production flow blocks a profile may declare."""
 
     GENERATION = "generation"
-    UNIQ = "uniq"
-    QC = "qc"
     TEXT = "text"
     ASSEMBLY = "assembly"
 

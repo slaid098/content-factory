@@ -39,7 +39,6 @@ from content_factory.schemas.steps.settings import (
     StepState,
     TickOutcome,
     TripVerdict,
-    is_applicable,
     step_value,
 )
 from content_factory.services.notify.service import send_critical
@@ -134,29 +133,19 @@ def list_step_views(
                     "Профиль {} пропущен: {}", profile.id, ex
                 )
                 continue
-            if bindings:
-                for binding in bindings:
-                    views.append(
-                        _view(
-                            step_store.get_settings(
-                                connection,
-                                profile.id,
-                                binding.id,
-                                config,
-                                binding.work_type,
-                            ),
-                            get_state(connection, profile.id, binding.id),
-                            profile.public_id,
-                        )
-                    )
+            if not bindings:
                 continue
-            for step in StepName:
-                if not is_applicable(step, profile.pipeline):
-                    continue
+            for binding in bindings:
                 views.append(
                     _view(
-                        step_store.get_settings(connection, profile.id, step, config),
-                        get_state(connection, profile.id, step),
+                        step_store.get_settings(
+                            connection,
+                            profile.id,
+                            binding.id,
+                            config,
+                            binding.work_type,
+                        ),
+                        get_state(connection, profile.id, binding.id),
                         profile.public_id,
                     )
                 )

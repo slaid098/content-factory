@@ -13,12 +13,13 @@ from content_factory.db.steps import upsert_settings
 from content_factory.exceptions.errors import ProfileStorageError, ProfileValidationError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.profiles.api import ProfileUpdateRequest
-from content_factory.schemas.profiles.registry import ProductionMethod, ProfileInfo
+from content_factory.schemas.profiles.registry import ProfileInfo
 from content_factory.schemas.steps.settings import (
     StepName,
     StepSettings,
     default_settings,
 )
+from content_factory.services.profiles.views import profile_goal_step
 from content_factory.utils.storage import log_storage_failure
 
 _TARGET_MAX = 1000
@@ -31,15 +32,8 @@ def settings_defaults(
     profile: ProfileInfo | None = None,
 ) -> StepSettings:
     """Return the default settings of the step that owns the profile goal."""
-    step = _step(profile)
+    step = profile_goal_step(profile) if profile is not None else StepName.GENERATION
     return default_settings(profile_id, step, global_config)
-
-
-def _step(profile: ProfileInfo | None) -> StepName:
-    """Return the generation or uniq step of a profile."""
-    if profile is not None and profile.method is ProductionMethod.UNIQUEIZATION:
-        return StepName.UNIQ
-    return StepName.GENERATION
 
 
 def updated_settings(
@@ -69,14 +63,15 @@ def read_settings(
     global_config: GeneratorConfig,
     profile: ProfileInfo | None = None,
 ) -> StepSettings:
-    """Read the stored generation or uniq step settings of one profile."""
+    """Read the stored goal step settings of one profile."""
     try:
         connection = connect(data_dir / DB_DIR / DB_FILENAME)
     except (OSError, DatabaseError) as ex:
         log_storage_failure(ex, "прочитать", subject="настройки профиля", profile_id=profile_id)
         raise ProfileStorageError("не удалось прочитать настройки профиля") from ex
     try:
-        return read_stored_settings(connection, profile_id, _step(profile), global_config)
+        step = profile_goal_step(profile) if profile is not None else StepName.GENERATION
+        return read_stored_settings(connection, profile_id, step, global_config)
     except DatabaseError as ex:
         log_storage_failure(ex, "прочитать", subject="настройки профиля", profile_id=profile_id)
         raise ProfileStorageError("не удалось прочитать настройки профиля") from ex

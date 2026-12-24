@@ -49,7 +49,7 @@ def test_backfill_adds_only_enabled_languages_and_indexes_yaml(tmp_path: Path) -
         "uniq",
         "shorts_ru",
         method="uniqueization",
-        pipeline=["uniq", "qc", "assembly"],
+        pipeline=["generation", "assembly"],
         values={"theme": "uniq"},
         recipe={
             "variants": {

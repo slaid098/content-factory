@@ -53,7 +53,7 @@ def _add_uniq_recipe_profile(
         category,
         name,
         method="uniqueization",
-        pipeline=["uniq", "qc", "assembly"],
+        pipeline=["generation", "assembly"],
         recipe={
             "variants": {
                 "main": {
@@ -149,7 +149,7 @@ def _set_uniq_step(
             connection,
             StepSettings(
                 profile_id=profile_id,
-                step=StepName.UNIQ,
+                step="uniq",
                 mode=mode,
                 target=target,
                 refill_at=refill_at,
@@ -260,7 +260,7 @@ def test_put_uniq_target_keeps_the_other_stored_fields(data_dir: Path) -> None:
     assert body["target"] == 7
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
-        stored = get_settings(connection, "uniq/shorts_ru", StepName.UNIQ, _CONFIG)
+        stored = get_settings(connection, "uniq/shorts_ru", "uniq", _CONFIG)
     finally:
         connection.close()
     assert stored.target == 7
@@ -342,10 +342,7 @@ def test_put_profile_mode_keeps_a_step_outside_the_pipeline(data_dir: Path) -> N
     assert response.status_code == 200
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
-        assert (
-            get_settings(connection, "dating/profile_1", StepName.UNIQ, _CONFIG).mode
-            is StepMode.AUTO
-        )
+        assert get_settings(connection, "dating/profile_1", "uniq", _CONFIG).mode is StepMode.AUTO
     finally:
         connection.close()
 
@@ -430,7 +427,7 @@ def test_profile_reset_returns_uniq_recipe_steps_to_auto_and_clears_qc(
         upsert_state(
             connection,
             "uniq/shorts_ru",
-            StepName.UNIQ_QC,
+            "uniq_qc",
             StepState(3, 6, _NOW, None, None, _NOW, "QC упал"),
             _NOW,
         )
@@ -537,7 +534,7 @@ def test_reset_uniq_recipe_step_returns_auto_and_clears_the_guard(data_dir: Path
         upsert_state(
             connection,
             "uniq/shorts_ru",
-            StepName.UNIQ,
+            "uniq",
             StepState(3, 6, _NOW, None, None, _NOW, "стоп"),
             _NOW,
         )
@@ -557,7 +554,7 @@ def test_reset_uniq_recipe_step_returns_auto_and_clears_the_guard(data_dir: Path
     assert body["trip_reason"] is None
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
-        assert get_state(connection, "uniq/shorts_ru", StepName.UNIQ) == EMPTY_STATE
+        assert get_state(connection, "uniq/shorts_ru", "uniq") == EMPTY_STATE
     finally:
         connection.close()
 

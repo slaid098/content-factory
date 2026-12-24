@@ -458,17 +458,20 @@ def register_check_metadata(
 
 
 def check_block_for_stage(stage: str) -> PipelineBlock | None:
-    """Map a declarative check stage to the pipeline block that displays it."""
-    return {
+    """Map a declarative check stage to the pipeline block that displays it.
+
+    Checks of stages that no longer own a pipeline block are shown on the
+    final assembly stage, so their metadata never disappears silently.
+    """
+    blocks = {
         "generation": PipelineBlock.GENERATION,
         "source": PipelineBlock.GENERATION,
         "text": PipelineBlock.TEXT,
         "assembly": PipelineBlock.ASSEMBLY,
         "final": PipelineBlock.ASSEMBLY,
         "delivery": PipelineBlock.ASSEMBLY,
-        "uniq": PipelineBlock.UNIQ,
-        "qc": PipelineBlock.QC,
-    }.get(stage)
+    }
+    return blocks.get(stage, PipelineBlock.ASSEMBLY if stage else None)
 
 
 def check_contract(

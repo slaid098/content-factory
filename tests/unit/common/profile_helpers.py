@@ -238,7 +238,7 @@ def make_uniq_profile(
         name,
         profile_type="shorts",
         method="uniqueization",
-        pipeline=pipeline or ["uniq", "qc", "assembly"],
+        pipeline=pipeline or ["generation", "assembly"],
         checks=checks,
         **values,
     )

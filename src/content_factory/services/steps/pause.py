@@ -21,7 +21,7 @@ from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
 from content_factory.db.steps import get_settings as read_settings
 from content_factory.db.steps import get_state, reset_state, upsert_settings, upsert_state
-from content_factory.exceptions.errors import ProfileStorageError, ProfileValidationError
+from content_factory.exceptions.errors import ProfileStorageError
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.cubes.contract import WorkType
@@ -34,7 +34,6 @@ from content_factory.schemas.steps.settings import (
     StepName,
     StepSettings,
     StepState,
-    is_applicable,
     normalize_step,
     require_step_id,
 )
@@ -175,9 +174,7 @@ def set_mode(
     """Switch the mode of one profile and step and keep its other settings.
 
     The current row is read first and every other field is written back,
-    because ``upsert_settings`` replaces the whole row. A uniq step may enter
-    ``auto`` only with an effective positive target: without it the scheduler
-    has nothing to refill, and a paid render must never start without a goal.
+    because ``upsert_settings`` replaces the whole row.
 
     Args:
         connection: Open connection to the operational database.
@@ -192,10 +189,6 @@ def set_mode(
 
     Returns:
         The effective settings after the change.
-
-    Raises:
-        ProfileValidationError: The uniq step would enter ``auto`` with a zero
-            target.
     """
     step = _step_for_context(step, work_type)
     require_step_id(step)
@@ -206,21 +199,9 @@ def set_mode(
         target=current.target if target is None else target,
         refill_at=current.refill_at if refill_at is None else refill_at,
     )
-    require_auto_target(step, updated)
     upsert_settings(connection, updated, now.isoformat())
     connection.commit()
     return updated
-
-
-def require_auto_target(step: _StepId, settings: StepSettings) -> None:
-    """Reject the automatic mode of a uniq step without a positive target."""
-    if (
-        isinstance(step, StepName)
-        and step is StepName.UNIQ
-        and settings.mode is StepMode.AUTO
-        and settings.target <= 0
-    ):
-        raise ProfileValidationError("шаг uniq нельзя перевести в auto без цели больше нуля")
 
 
 def reset(
@@ -234,9 +215,8 @@ def reset(
 ) -> StepSettings:
     """Clear the guard counters and restore the default mode of the step.
 
-    Generation returns to ``auto``. The uniq canary returns to ``manual``:
-    reset is the documented rollback after a trip and must not restart a paid
-    external render by itself. A recipe step returns to ``auto`` as well.
+    A recipe step returns to ``auto``: a reset is the documented rollback
+    after a trip.
 
     Args:
         connection: Open connection to the operational database.
@@ -259,14 +239,8 @@ def reset(
     return updated
 
 
-def reset_mode(step: _StepId) -> StepMode:
-    """Return the mode a reset restores for one step.
-
-    The paid uniq render and its independent QC gate stay ``manual``: a reset
-    is a rollback after a trip and must not restart external work by itself.
-    """
-    if isinstance(step, StepName) and step in (StepName.UNIQ, StepName.UNIQ_QC):
-        return StepMode.MANUAL
+def reset_mode(_step: _StepId) -> StepMode:
+    """Return the mode a reset restores for one step."""
     return StepMode.AUTO
 
 
@@ -303,8 +277,6 @@ def update_step_mode(
     Raises:
         ProfileError: The profile is missing or malformed, or the step does
             not belong to it.
-        ProfileValidationError: The uniq step would enter ``auto`` with a zero
-            target.
         ProfileStorageError: The settings cannot be written.
     """
     moment = now or datetime.now(UTC)
@@ -349,17 +321,15 @@ def update_profile_mode(
 
     A profile is started or paused as a whole: either every applicable step
     takes the new mode or none does. Steps outside the declared pipeline are
-    never touched. An explicit target belongs to the uniq step only; the
-    generation goal keeps its stored value. The uniq step enters ``auto`` only
-    with a positive effective target: a paid render never starts without an
-    explicit goal.
+    never touched. An explicit target belongs to the generation goal; the
+    recipe step goals keep their stored values.
 
     Args:
         data_dir: Root of the runtime data directory, usually ``app_data``.
         profile_id: Profile identifier such as ``dating/profile_2``.
         mode: New mode of every pipeline step.
         config: Global generator goal and threshold for a missing row.
-        target: New uniq goal; ``None`` keeps the stored one.
+        target: New generation goal; ``None`` keeps the stored one.
         now: Moment of the change; defaults to UTC now.
         cubes: Optional cube registry for recipe validation.
 
@@ -368,8 +338,6 @@ def update_profile_mode(
 
     Raises:
         ProfileError: The profile is missing or malformed.
-        ProfileValidationError: The uniq step would enter ``auto`` without a
-            positive target.
         ProfileStorageError: The modes cannot be written.
     """
     moment = now or datetime.now(UTC)
@@ -410,24 +378,19 @@ def _mode_changes(
     mode: StepMode,
     target: int | None,
 ) -> dict[_StepId, StepSettings]:
-    """Apply the new mode and optional uniq target to every pipeline step."""
-    updated = {
+    """Apply the new mode and optional generation goal to every pipeline step."""
+    return {
         item.step: replace(
             current_settings[item.step],
             mode=mode,
             target=(
                 target
-                if target is not None
-                and isinstance(item.step, StepName)
-                and item.step is StepName.UNIQ
+                if target is not None and item.step == StepName.GENERATION
                 else current_settings[item.step].target
             ),
         )
         for item in targets
     }
-    for item in targets:
-        require_auto_target(item.step, updated[item.step])
-    return updated
 
 
 def _write_profile_modes(
@@ -459,20 +422,14 @@ def _pipeline_steps(
 ) -> tuple[StepTarget, ...]:
     """Return every production step the profile declares."""
     bindings = profile_step_bindings(profile, cubes=cubes)
-    if bindings:
-        return tuple(
-            StepTarget(
-                profile=profile,
-                step=binding.id,
-                work_type=binding.work_type,
-                recipe=True,
-            )
-            for binding in bindings
-        )
     return tuple(
-        StepTarget(profile=profile, step=step, work_type=None)
-        for step in StepName
-        if is_applicable(step, profile.pipeline)
+        StepTarget(
+            profile=profile,
+            step=binding.id,
+            work_type=binding.work_type,
+            recipe=True,
+        )
+        for binding in bindings
     )
 
 
@@ -487,32 +444,27 @@ def _require_applicable(
 
     Raises:
         ProfileError: The profile is missing or malformed, or the step does
-            not belong to the profile recipe or legacy pipeline.
+            not belong to the profile recipe.
     """
     step_id = require_step_id(step)
     profile = get_profile(data_dir, profile_id)
     bindings = profile_step_bindings(profile, cubes=cubes)
-    if bindings:
-        binding = find_binding(bindings, step_id)
-        if binding is not None:
-            return StepTarget(
-                profile=profile,
-                step=binding.id,
-                work_type=binding.work_type,
-                recipe=True,
-            )
-        if step_id == StepName.GENERATION.value:
-            return StepTarget(
-                profile=profile,
-                step=StepName.GENERATION,
-                work_type=WorkType.GENERATE,
-                recipe=True,
-            )
-        raise ProfileError(f"шаг {step_id!r} не входит в рецепт профиля {profile_id}")
-    normalized = normalize_step(step)
-    if not isinstance(normalized, StepName) or not is_applicable(normalized, profile.pipeline):
-        raise ProfileError(f"шаг {step_id!r} не входит в pipeline профиля {profile_id}")
-    return StepTarget(profile=profile, step=normalized, work_type=None)
+    binding = find_binding(bindings, step_id)
+    if binding is not None:
+        return StepTarget(
+            profile=profile,
+            step=binding.id,
+            work_type=binding.work_type,
+            recipe=True,
+        )
+    if step_id == StepName.GENERATION.value:
+        return StepTarget(
+            profile=profile,
+            step=StepName.GENERATION,
+            work_type=WorkType.GENERATE,
+            recipe=True,
+        )
+    raise ProfileError(f"шаг {step_id!r} не входит в рецепт профиля {profile_id}")
 
 
 def _view(
@@ -540,7 +492,6 @@ __all__ = [
     "StepTarget",
     "pause",
     "pause_step",
-    "require_auto_target",
     "reset",
     "reset_mode",
     "set_mode",

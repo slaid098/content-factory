@@ -232,7 +232,7 @@ def test_rejects_uniqueization_creation(tmp_path: Path) -> None:
     payload = _recipe_payload(
         profile_id="uniq/profile_new",
         method="uniqueization",
-        pipeline=["uniq", "qc", "assembly"],
+        pipeline=["generation", "assembly"],
         theme="uniq",
     )
     before = _registry_rows(tmp_path)
@@ -252,7 +252,7 @@ def test_rejects_unsupported_posts_generation(tmp_path: Path) -> None:
 
 
 def test_rejects_an_arbitrary_pipeline(tmp_path: Path) -> None:
-    payload = _recipe_payload(pipeline=["generation", "uniq", "assembly"])
+    payload = _recipe_payload(pipeline=["generation", "assembly", "text"])
 
     with pytest.raises(ProfileValidationError, match="недопустимый pipeline"):
         create_profile(tmp_path, _request(payload))

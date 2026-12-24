@@ -293,7 +293,7 @@ def test_list_filters_by_profile_type_and_method(data_dir: Path) -> None:
         "uniq",
         "shorts_ru",
         method="uniqueization",
-        pipeline=["uniq", "qc", "assembly"],
+        pipeline=["generation", "assembly"],
         variants={
             "main": {
                 "type": "video",
@@ -1905,7 +1905,7 @@ def test_get_recipe_only_uniqueization_profile_returns_its_recipe(data_dir: Path
         "uniq",
         "shorts_ru",
         method="uniqueization",
-        pipeline=["uniq", "qc", "assembly"],
+        pipeline=["generation", "assembly"],
         recipe={
             "variants": {
                 "main": {

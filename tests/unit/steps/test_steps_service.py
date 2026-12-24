@@ -24,7 +24,6 @@ from content_factory.db.steps import get_settings, get_state, upsert_settings, u
 from content_factory.exceptions.errors import (
     ConfigError,
     ProfileStorageError,
-    ProfileValidationError,
 )
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
@@ -66,7 +65,7 @@ def connection(tmp_path: Path) -> Iterator[Connection]:
 def _persist_step(
     data_dir: Path,
     profile_id: str,
-    step: StepName,
+    step: str | StepName,
     mode: StepMode,
 ) -> None:
     """Persist one step settings row outside the service under test."""
@@ -297,18 +296,6 @@ def test_set_mode_keeps_the_other_settings(connection: Connection) -> None:
     assert stored.refill_at == 2
 
 
-def test_set_mode_rejects_uniq_auto_without_a_positive_target(connection: Connection) -> None:
-    with pytest.raises(ProfileValidationError, match="цели больше нуля"):
-        service.set_mode(
-            connection,
-            "uniq/shorts_ru",
-            StepName.UNIQ,
-            StepMode.AUTO,
-            config=_CONFIG,
-            now=_NOW,
-        )
-
-
 def test_reset_returns_auto_and_clears_state(connection: Connection) -> None:
     upsert_state(
         connection,
@@ -328,32 +315,6 @@ def test_reset_returns_auto_and_clears_state(connection: Connection) -> None:
 
     assert stored.mode is StepMode.AUTO
     assert get_state(connection, "dating/profile_2", StepName.GENERATION) == EMPTY_STATE
-
-
-def test_reset_uniq_returns_manual_and_clears_state(connection: Connection) -> None:
-    upsert_settings(
-        connection,
-        replace(_SETTINGS, step=StepName.UNIQ, mode=StepMode.AUTO),
-        _NOW.isoformat(),
-    )
-    upsert_state(
-        connection,
-        "dating/profile_2",
-        StepName.UNIQ,
-        StepState(3, 6, _NOW.isoformat(), None, None, _NOW.isoformat(), "стоп"),
-        _NOW.isoformat(),
-    )
-
-    stored = service.reset(
-        connection,
-        "dating/profile_2",
-        StepName.UNIQ,
-        config=_CONFIG,
-        now=_NOW,
-    )
-
-    assert stored.mode is StepMode.MANUAL
-    assert get_state(connection, "dating/profile_2", StepName.UNIQ) == EMPTY_STATE
 
 
 def test_reset_step_returns_the_reset_view(tmp_path: Path) -> None:
@@ -397,7 +358,7 @@ def test_update_profile_mode_switches_every_pipeline_step(tmp_path: Path) -> Non
 
 def test_update_profile_mode_keeps_steps_outside_the_pipeline(tmp_path: Path) -> None:
     add_profile(tmp_path)
-    _persist_step(tmp_path, "dating/profile_1", StepName.UNIQ, StepMode.AUTO)
+    _persist_step(tmp_path, "dating/profile_1", "generation", StepMode.AUTO)
 
     service.update_profile_mode(
         tmp_path,
@@ -410,7 +371,7 @@ def test_update_profile_mode_keeps_steps_outside_the_pipeline(tmp_path: Path) ->
     connection = connect(tmp_path / "db" / "db.sqlite3")
     try:
         assert (
-            get_settings(connection, "dating/profile_1", StepName.UNIQ, _CONFIG).mode
+            get_settings(connection, "dating/profile_1", "generation", _CONFIG).mode
             is StepMode.AUTO
         )
         for step in ("vast", "clef", "mp4"):
@@ -503,14 +464,14 @@ def test_reset_profile_clears_every_pipeline_step(tmp_path: Path) -> None:
 
 def test_reset_profile_clears_uniq_steps(tmp_path: Path) -> None:
     make_uniq_profile(tmp_path, "uniq", "shorts_ru")
-    for step in (StepName.UNIQ, StepName.UNIQ_QC):
+    for step in ("uniq", "uniq_qc"):
         _persist_step(tmp_path, "uniq/shorts_ru", step, StepMode.AUTO)
     connection = connect(tmp_path / "db" / "db.sqlite3")
     try:
         upsert_state(
             connection,
             "uniq/shorts_ru",
-            StepName.UNIQ_QC,
+            "uniq_qc",
             StepState(3, 6, _NOW.isoformat(), None, None, _NOW.isoformat(), "QC упал"),
             _NOW.isoformat(),
         )
@@ -525,11 +486,11 @@ def test_reset_profile_clears_uniq_steps(tmp_path: Path) -> None:
         now=_NOW,
     )
 
-    assert [view.step for view in views] == [StepName.UNIQ, StepName.UNIQ_QC]
+    assert [view.step for view in views] == ["uniq", "uniq_qc"]
     assert all(view.mode is StepMode.AUTO for view in views)
     connection = connect(tmp_path / "db" / "db.sqlite3")
     try:
-        assert get_state(connection, "uniq/shorts_ru", StepName.UNIQ_QC) == EMPTY_STATE
+        assert get_state(connection, "uniq/shorts_ru", "uniq_qc") == EMPTY_STATE
     finally:
         connection.close()
 
@@ -569,15 +530,15 @@ def test_queue_steps_start_auto_with_their_own_limit(tmp_path: Path) -> None:
     assert views["clef"].limit == 5
     assert views["mp4"].limit == 5
     assert views["vast"].mode is StepMode.MANUAL
-    assert StepName.UNIQ not in views
-    assert StepName.UNIQ_QC not in views
+    assert "uniq" not in views
+    assert "uniq_qc" not in views
 
 
 def test_queue_steps_follow_the_profile_pipeline(tmp_path: Path) -> None:
     add_profile(tmp_path, name="no_text", pipeline=["generation", "assembly"])
     add_profile(tmp_path, name="with_text")
     make_uniq_profile(tmp_path)
-    make_uniq_profile(tmp_path, name="shorts_text", pipeline=["uniq", "qc", "text", "assembly"])
+    make_uniq_profile(tmp_path, name="shorts_text", pipeline=["generation", "text", "assembly"])
     make_programmatic_profile(tmp_path, category="script", name="posts", profile_type="posts")
 
     views = service.list_step_views(tmp_path, _CONFIG)
@@ -589,13 +550,13 @@ def test_queue_steps_follow_the_profile_pipeline(tmp_path: Path) -> None:
     assert steps == {
         "profile_1": ["vast", "clef", "mp4"],
         "profile_2": ["vast", "clef", "mp4"],
-        "profile_3": [StepName.UNIQ, StepName.UNIQ_QC],
-        "profile_4": [StepName.UNIQ, StepName.UNIQ_QC],
+        "profile_3": ["uniq", "uniq_qc"],
+        "profile_4": ["uniq", "uniq_qc"],
         "profile_5": ["card", "image"],
     }
     modes = {(view.profile_id, view.step): view.mode for view in views}
-    assert modes[("profile_3", StepName.UNIQ_QC)] is StepMode.AUTO
-    assert modes[("profile_4", StepName.UNIQ)] is StepMode.AUTO
+    assert modes[("profile_3", "uniq_qc")] is StepMode.AUTO
+    assert modes[("profile_4", "uniq")] is StepMode.AUTO
     assert modes[("profile_1", "vast")] is StepMode.MANUAL
 
 
@@ -610,7 +571,7 @@ def test_old_rows_of_absent_blocks_are_inert(tmp_path: Path) -> None:
         if view.profile_id == "profile_1"
     ]
 
-    assert [view.step for view in views] == [StepName.UNIQ, StepName.UNIQ_QC]
+    assert [view.step for view in views] == ["uniq", "uniq_qc"]
 
     service.update_profile_mode(
         tmp_path,
@@ -627,9 +588,7 @@ def test_old_rows_of_absent_blocks_are_inert(tmp_path: Path) -> None:
             get_settings(connection, "uniq/shorts_ru", StepName.TEXT, _CONFIG).mode
             is StepMode.MANUAL
         )
-        assert (
-            get_settings(connection, "uniq/shorts_ru", StepName.UNIQ, _CONFIG).mode is StepMode.AUTO
-        )
+        assert get_settings(connection, "uniq/shorts_ru", "uniq", _CONFIG).mode is StepMode.AUTO
         assert (
             get_settings(connection, "uniq/shorts_ru", StepName.ASSEMBLY, _CONFIG).mode
             is StepMode.MANUAL
@@ -663,14 +622,14 @@ def test_pause_moves_the_step_to_manual_with_its_reason(
     service.pause(
         connection,
         "dating/profile_2",
-        StepName.UNIQ,
+        "uniq",
         "движок uniq поддерживает несовместимый CLI",
         config=_CONFIG,
         now=_NOW,
     )
 
-    stored = get_settings(connection, "dating/profile_2", StepName.UNIQ, _CONFIG)
-    state = get_state(connection, "dating/profile_2", StepName.UNIQ)
+    stored = get_settings(connection, "dating/profile_2", "uniq", _CONFIG)
+    state = get_state(connection, "dating/profile_2", "uniq")
     assert stored.mode is StepMode.MANUAL
     assert state.trip_reason == "движок uniq поддерживает несовместимый CLI"
     assert state.tripped_at == _NOW.isoformat()

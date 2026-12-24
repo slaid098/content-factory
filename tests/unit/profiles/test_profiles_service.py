@@ -69,7 +69,7 @@ def _add_recipe_uniq_profile(data_dir: Path) -> Path:
         "uniq",
         "shorts_ru",
         method="uniqueization",
-        pipeline=["uniq", "qc", "assembly"],
+        pipeline=["generation", "assembly"],
         variants={
             "main": {
                 "type": "video",
@@ -92,7 +92,7 @@ def _write_looks(directory: Path, payload: object) -> None:
 def _set_step(
     data_dir: Path,
     profile_id: str,
-    step: StepName,
+    step: str | StepName,
     mode: StepMode,
 ) -> None:
     """Persist one step row with project defaults and the requested mode."""
@@ -527,17 +527,17 @@ def test_profile_mode_requires_every_pipeline_step_to_be_auto(tmp_path: Path) ->
     assert _views(tmp_path)[0].mode is StepMode.MANUAL
 
 
-def test_uniq_profile_mode_aggregates_uniq_qc_and_assembly(tmp_path: Path) -> None:
+def test_uniq_profile_mode_aggregates_recipe_steps(tmp_path: Path) -> None:
     _add_recipe_uniq_profile(tmp_path)
 
     view = _views(tmp_path)[0]
     assert view.mode is StepMode.MANUAL
 
-    for step in (StepName.UNIQ, StepName.UNIQ_QC, StepName.ASSEMBLY):
+    for step in ("uniq_step", "qc_step"):
         _set_step(tmp_path, "uniq/shorts_ru", step, StepMode.AUTO)
     assert _views(tmp_path)[0].mode is StepMode.AUTO
 
-    _set_step(tmp_path, "uniq/shorts_ru", StepName.UNIQ_QC, StepMode.MANUAL)
+    _set_step(tmp_path, "uniq/shorts_ru", "qc_step", StepMode.MANUAL)
     assert _views(tmp_path)[0].mode is StepMode.MANUAL
 
 
