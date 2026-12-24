@@ -351,29 +351,28 @@ def test_deploy_script_never_builds_on_the_host() -> None:
     assert "docker compose up -d --remove-orphans;" not in script
 
 
-def test_deploy_script_prunes_old_images_after_state_write() -> None:
+def test_deploy_script_delegates_image_cleanup_to_maintenance() -> None:
     script = _deploy_script()
 
     state_write = script.index('printf \'%s\\n\' "$tag" >"$STATE_FILE"')
-    prune_call = script.index("\nprune_images\n")
+    cleanup_call = script.index('"$MAINTENANCE_SCRIPT" images')
     prefect_deploy = script.index("prefect deploy --all")
 
-    assert state_write < prune_call < prefect_deploy
+    assert state_write < cleanup_call < prefect_deploy
+    assert 'readonly MAINTENANCE_SCRIPT="/root/dockers/maintenance/disk-maintenance.sh"' in script
+    assert "prune_images" not in script
+    assert "docker rmi" not in script
 
 
-def test_deploy_script_prune_keeps_rollback_images_and_is_best_effort() -> None:
+def test_deploy_script_image_cleanup_is_best_effort() -> None:
     script = _deploy_script()
-    start = script.index("prune_images() {")
-    end = script.index("\n}\n", start) + len("\n}\n")
-    function = script[start:end]
+    start = script.index('if [[ -x "$MAINTENANCE_SCRIPT" ]]; then')
+    end = script.index("\nfi\n", start) + len("\nfi\n")
+    block = script[start:end]
 
-    assert "docker ps -a --format '{{.Image}}'" in function
-    assert "${IMAGE}:${tag} ${IMAGE}:${previous_tag} ${IMAGE}:latest" in function
-    assert "docker image ls --format '{{.Tag}}' \"$IMAGE\"" in function
-    assert "docker rmi" in function
-    assert "warn" in function
-    assert "return 0" in function
-    assert "fail" not in function
+    assert '"$MAINTENANCE_SCRIPT" images' in block
+    assert "warn" in block
+    assert "fail" not in block
 
 
 def test_deploy_script_rolls_back_when_worker_fails() -> None:
