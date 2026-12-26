@@ -54,7 +54,7 @@ def run_supplier_refill(
     items = tuple(suppliers) if suppliers is not None else list_suppliers(data_dir)
     created = 0
     for supplier in items:
-        if _supplier_paused(connection, supplier):
+        if supplier_paused(connection, supplier):
             logger.bind(supplier=supplier.id).debug(
                 "Добор поставщика {} пропущен: шаг на паузе", supplier.id
             )
@@ -63,7 +63,7 @@ def run_supplier_refill(
     return created
 
 
-def _supplier_paused(connection: Connection, supplier: SupplierInfo) -> bool:
+def supplier_paused(connection: Connection, supplier: SupplierInfo) -> bool:
     """Return whether any supplier step was explicitly paused.
 
     An unconfigured supplier step is not a pause: the refill keeps its
@@ -166,4 +166,5 @@ __all__ = [
     "next_supplier_seq",
     "pending_item_count",
     "run_supplier_refill",
+    "supplier_paused",
 ]

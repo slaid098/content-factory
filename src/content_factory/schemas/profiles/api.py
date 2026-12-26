@@ -80,6 +80,19 @@ class ProfileFact(BaseModel):
     value: str
 
 
+class ProfileSupplier(BaseModel):
+    """Supplier of one claim step of a profile recipe.
+
+    ``id`` is the supplier registry id and ``variant`` is the supplier variant
+    the claim step selects, when the recipe names one.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    variant: str | None = None
+
+
 class ProfileFormatOptions(BaseModel):
     """Post format choices shown in the overview of a photo profile."""
 
@@ -142,6 +155,8 @@ class ProfileBaseResponse(BaseModel):
     flow: tuple[str, ...] = ()
     format_options: ProfileFormatOptions | None = None
     default_role: str | None = None
+    supplier: ProfileSupplier | None = None
+    suppliers: tuple[ProfileSupplier, ...] = ()
     yt: ProfileYouTubeBinding | None = None
 
 
@@ -605,6 +620,7 @@ __all__ = [
     "ProfileRentSettings",
     "ProfileResponse",
     "ProfileSettings",
+    "ProfileSupplier",
     "ProfileTextSettings",
     "ProfileUpdateRequest",
     "ProfileVideoSettings",
