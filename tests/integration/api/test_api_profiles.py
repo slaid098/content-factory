@@ -231,6 +231,8 @@ def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path)
         ],
         "format_options": None,
         "default_role": "text",
+        "supplier": None,
+        "suppliers": [],
         "yt": None,
     }
     assert second["stock"] == 2
