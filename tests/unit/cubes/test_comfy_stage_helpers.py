@@ -155,6 +155,15 @@ def test_extract_outputs_wrapped_and_failure_modes() -> None:
         )
 
 
+def test_extract_outputs_of_completion_only_stage_returns_empty_after_history_check() -> None:
+    stage = _Stage(graph=_GRAPH, outputs=())
+    assert comfy_stage.extract_outputs({"outputs": {"1": _OUTPUT}}, stage) == {}
+    with pytest.raises(_StageTransient):
+        comfy_stage.extract_outputs({"outputs": {}}, stage)
+    with pytest.raises(_StageTransient):
+        comfy_stage.extract_outputs({"p1": "bad"}, stage)
+
+
 def test_discover_prompt_queue_and_history_candidates() -> None:
     fp = comfy_stage.stage_fingerprint(_STAGE, "c1")
 
@@ -287,12 +296,14 @@ def test_comfy_config_rejects_bad_graph_stage_and_options() -> None:
         "bad",
         {"outputs": {"a": "1"}},
         {"graph": _GRAPH},
-        {"graph": _GRAPH, "outputs": {}},
+        {"graph": _GRAPH, "outputs": []},
         {"graph": _GRAPH, "outputs": {" ": "1"}},
         {"graph": _GRAPH, "outputs": {"a": "9"}},
     ):
         with pytest.raises(CubePermanentError):
             comfy_config._parse_stage(bad_stage, 1)
+    completion_only = comfy_config._parse_stage({"graph": _GRAPH, "outputs": {}}, 1)
+    assert completion_only.outputs == ()
     for bad_node in (
         {1.5: {"class_type": "X", "inputs": {}}},
         {"1": {"inputs": {}}},

@@ -814,15 +814,16 @@ class ComfyCube:
 
 def _cached_stage_outcome(record: Mapping[str, Any]) -> _StageOutcome | None:
     """Return the saved stage outputs when a stage is already completed."""
-    if record.get("status") != "completed" or not isinstance(record.get("outputs"), Mapping):
+    if record.get("status") != "completed":
+        return None
+    raw_outputs = record.get("outputs")
+    if not isinstance(raw_outputs, Mapping):
         return None
     saved = {
         str(name): {str(k): v for k, v in artifact.items()}
-        for name, artifact in record["outputs"].items()
+        for name, artifact in raw_outputs.items()
         if isinstance(artifact, Mapping)
     }
-    if not saved:
-        return None
     return _StageOutcome(CubeOutcomeStatus.OK, outputs=saved)
 
 
