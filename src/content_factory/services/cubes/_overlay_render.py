@@ -137,9 +137,8 @@ def _draw_run(
         except (OSError, TypeError, ValueError) as ex:
             # Цветной шрифт не подошёл: явно сообщаем причину и рисуем без
             # embedded_color, чтобы эмодзи не пропали из кадра.
-            logger.warning(
-                "overlay: шрифт не поддержал embedded_color, fallback без цвета: {}",
-                ex,
+            logger.bind(error=str(ex), error_type=type(ex).__name__).warning(
+                "overlay: шрифт не поддержал embedded_color, fallback без цвета"
             )
     draw.text(xy, text, font=font, fill=fill, **kwargs)
 

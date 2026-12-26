@@ -59,7 +59,9 @@ def _find_font_file(name: str) -> Path | None:
                 if candidate.is_file():
                     return candidate
         except OSError as ex:
-            logger.warning("overlay: каталог шрифтов {} недоступен: {}", root, ex)
+            logger.bind(path=str(root), error=str(ex), error_type=type(ex).__name__).warning(
+                "overlay: каталог шрифтов недоступен"
+            )
     return None
 
 
