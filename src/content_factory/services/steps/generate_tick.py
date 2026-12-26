@@ -15,7 +15,7 @@ from typing import Any
 
 from loguru import logger
 
-from content_factory.db import generator_runs, generator_servers
+from content_factory.db import generator_runs, generator_servers, production_state
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.cubes.contract import CubeContext, WorkType
 from content_factory.schemas.database.port import Connection
@@ -23,6 +23,7 @@ from content_factory.schemas.profiles.registry import ProfileInfo
 from content_factory.schemas.steps.tick import RecipeTickReport
 from content_factory.schemas.suppliers.registry import SupplierInfo, is_safe_supplier_id
 from content_factory.services.cubes import CubeRegistry
+from content_factory.services.cubes.server_tracker import DEFAULT_LEASE_SECONDS
 from content_factory.services.cubes.service import (
     ItemStatePort,
     PassServerTracker,
@@ -77,40 +78,81 @@ def run_generate_tick(
     moment = now or datetime.now(UTC)
     servers = tracker if tracker is not None else PassServerTracker()
     port = state_port if state_port is not None else ItemStatePort()
+    protected: set[str] | None = set()
     try:
         _configure_defaults(data_dir, servers)
-        _seed_candidate(connection, servers, profile, supplier)
-        profile_report = RecipeTickReport()
-        supplier_report = RecipeTickReport()
-        if supplier is None:
-            profile_report = run_recipe_tick(
-                connection,
-                data_dir=data_dir,
-                work_type=WorkType.GENERATE,
-                config=config,
-                scheduled=scheduled,
-                profile=profile,
-                step=step,
-                registry=registry,
-                now=moment,
-                context_factory=_context_factory(data_dir, port, servers),
-            )
-        if profile is None:
-            supplier_report = run_supplier_tick(
-                connection,
-                data_dir=data_dir,
-                work_type=WorkType.GENERATE,
-                config=config,
-                scheduled=scheduled,
-                supplier=supplier,
-                step=step,
-                registry=registry,
-                now=moment,
-                context_factory=_supplier_context_factory(data_dir, port, servers),
-            )
-        return RecipeTickReport(results=profile_report.results + supplier_report.results)
+        protected = _active_contracts(connection, moment)
+        _seed_candidate(connection, servers, profile, supplier, moment, protected)
+        return _run_reports(
+            connection,
+            data_dir=data_dir,
+            config=config,
+            scheduled=scheduled,
+            profile=profile,
+            supplier=supplier,
+            step=step,
+            registry=registry,
+            moment=moment,
+            port=port,
+            servers=servers,
+        )
     finally:
         servers.destroy_all()
+        if protected is not None:
+            _sweep_idle(servers, protected)
+
+
+def _run_reports(
+    connection: Connection,
+    *,
+    data_dir: Path,
+    config: GeneratorConfig,
+    scheduled: bool,
+    profile: str | None,
+    supplier: str | None,
+    step: str | None,
+    registry: CubeRegistry | None,
+    moment: datetime,
+    port: ItemStatePort,
+    servers: PassServerTracker,
+) -> RecipeTickReport:
+    """Run the selected profile and supplier passes and merge their reports."""
+    profile_report = RecipeTickReport()
+    supplier_report = RecipeTickReport()
+    if supplier is None:
+        profile_report = run_recipe_tick(
+            connection,
+            data_dir=data_dir,
+            work_type=WorkType.GENERATE,
+            config=config,
+            scheduled=scheduled,
+            profile=profile,
+            step=step,
+            registry=registry,
+            now=moment,
+            context_factory=_context_factory(data_dir, port, servers),
+        )
+    if profile is None:
+        supplier_report = run_supplier_tick(
+            connection,
+            data_dir=data_dir,
+            work_type=WorkType.GENERATE,
+            config=config,
+            scheduled=scheduled,
+            supplier=supplier,
+            step=step,
+            registry=registry,
+            now=moment,
+            context_factory=_supplier_context_factory(data_dir, port, servers),
+        )
+    return RecipeTickReport(results=profile_report.results + supplier_report.results)
+
+
+def _sweep_idle(servers: PassServerTracker, protected: set[str]) -> None:
+    """Release retained leases that expired during the pass."""
+    method = getattr(getattr(servers, "lease", None), "release_idle", None)
+    if callable(method):
+        method(protected=protected)
 
 
 def _configure_defaults(data_dir: Path, tracker: PassServerTracker) -> None:
@@ -168,8 +210,17 @@ def _seed_candidate(
     tracker: PassServerTracker,
     profile_filter: str | None,
     supplier_filter: str | None = None,
+    now: datetime | None = None,
+    protected: set[str] | None = None,
 ) -> None:
     """Offer unfinished journal rows of this worker for adoption or cleanup."""
+    if protected is None:
+        protected = _active_contracts(connection, now)
+    if protected is None:
+        logger.bind(profile=profile_filter, supplier=supplier_filter).warning(
+            "Тик генерации: активные аренды неизвестны, подхват и простой пропущены"
+        )
+        return
     try:
         rows = generator_servers.list_unfinished(connection)
         reserved = {run.run_id for run in generator_runs.list_unfinished_runs(connection)}
@@ -178,11 +229,22 @@ def _seed_candidate(
             "Не удалось прочитать журнал серверов для подхвата: {}", ex
         )
         return
-    supplier_allowed = supplier_filter is None or is_safe_supplier_id(supplier_filter)
-    supplier_owner = (
-        None if supplier_filter is None or not supplier_allowed else f"supplier/{supplier_filter}"
-    )
-    own = [
+    own = _own_rows(rows, tracker, profile_filter, supplier_filter, reserved)
+    _resume_teardown(tracker, own)
+    _offer_adoption(tracker, own, now, protected)
+
+
+def _own_rows(
+    rows: list[generator_servers.GeneratorServerRow],
+    tracker: PassServerTracker,
+    profile_filter: str | None,
+    supplier_filter: str | None,
+    reserved: set[str],
+) -> list[generator_servers.GeneratorServerRow]:
+    """Return the journal rows of this worker that fit the tick filter."""
+    allowed = supplier_filter is None or is_safe_supplier_id(supplier_filter)
+    owner = None if supplier_filter is None or not allowed else f"supplier/{supplier_filter}"
+    return [
         row
         for row in rows
         if row.contract_id is not None
@@ -191,27 +253,53 @@ def _seed_candidate(
         and _profile_fits(
             row.profile,
             profile_filter,
-            supplier_owner=supplier_owner,
-            supplier_allowed=bool(supplier_allowed),
+            supplier_owner=owner,
+            supplier_allowed=bool(allowed),
         )
     ]
-    for row in own:
+
+
+def _resume_teardown(
+    tracker: PassServerTracker,
+    rows: list[generator_servers.GeneratorServerRow],
+) -> None:
+    """Repeat the teardown of servers left destroying by an earlier pass."""
+    for row in rows:
         if row.status != generator_servers.DESTROYING:
             continue
-        link = _row_link(row)
         tracker.track_teardown(
-            link,
+            _row_link(row),
             provider=tracker.provider_for(row.contract_id or ""),
             journal=tracker.journal_for(row.contract_id or ""),
             server_id=row.id,
         )
-        logger.bind(
-            contract_id=row.contract_id,
-            row_id=row.id,
-            status=row.status,
-        ).info("Тик генерации: повтор разрушения сервера прошлого прохода")
-    adoptable = [row for row in own if row.status in _ADOPTABLE]
-    for row in adoptable:
+        logger.bind(contract_id=row.contract_id, row_id=row.id, status=row.status).info(
+            "Тик генерации: повтор разрушения сервера прошлого прохода"
+        )
+
+
+def _offer_adoption(
+    tracker: PassServerTracker,
+    rows: list[generator_servers.GeneratorServerRow],
+    now: datetime | None,
+    protected: set[str],
+) -> None:
+    """Offer fresh retained servers and release the idle ones of this tick."""
+    for row in rows:
+        if row.status not in _ADOPTABLE:
+            continue
+        if _idle_expired(row, now) and row.contract_id not in protected:
+            tracker.track_teardown(
+                _row_link(row),
+                provider=tracker.provider_for(row.contract_id or ""),
+                journal=tracker.journal_for(row.contract_id or ""),
+                server_id=row.id,
+                occupy=False,
+            )
+            logger.bind(contract_id=row.contract_id, row_id=row.id).info(
+                "Тик генерации: простой сервер прошлого прохода освобождён"
+            )
+            continue
         tracker.set_candidate(
             _row_link(row),
             provider=tracker.provider_for(row.contract_id or ""),
@@ -219,11 +307,46 @@ def _seed_candidate(
             server_id=row.id,
             profile=row.profile,
         )
-        logger.bind(
-            contract_id=row.contract_id,
-            row_id=row.id,
-            status=row.status,
-        ).info("Тик генерации: найден сервер прошлого прохода для подхвата")
+        logger.bind(contract_id=row.contract_id, row_id=row.id, status=row.status).info(
+            "Тик генерации: найден сервер прошлого прохода для подхвата"
+        )
+
+
+def _active_contracts(connection: Connection, now: datetime | None) -> set[str] | None:
+    """Return contracts of running production items, or ``None`` on a read error."""
+    if now is None:
+        return set()
+    try:
+        return production_state.active_server_contracts(connection, now)
+    except Exception as ex:  # noqa: BLE001 — fail closed: unknown leases protect servers
+        logger.bind(error=ex, error_type=type(ex).__name__).warning(
+            "Не удалось прочитать активные аренды производства: {}", ex
+        )
+        return None
+
+
+def _idle_expired(row: generator_servers.GeneratorServerRow, now: datetime | None) -> bool:
+    """Return whether a journal server row idled past its lease deadline."""
+    if now is None:
+        return False
+    if row.lease_until is not None:
+        deadline = _moment(row.lease_until)
+        return deadline is not None and deadline <= now
+    updated = _moment(row.updated_at)
+    if updated is None:
+        return False
+    return (now - updated).total_seconds() > DEFAULT_LEASE_SECONDS
+
+
+def _moment(raw: str | None) -> datetime | None:
+    """Parse one ISO 8601 journal timestamp into an aware UTC moment."""
+    if not raw:
+        return None
+    try:
+        value = datetime.fromisoformat(raw)
+    except (TypeError, ValueError):
+        return None
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
 def _profile_fits(
@@ -247,7 +370,7 @@ def _profile_fits(
 
 def _row_link(row: generator_servers.GeneratorServerRow) -> dict[str, Any]:
     """Convert one journal row into a safe server adoption link."""
-    return {
+    link: dict[str, Any] = {
         "contract_id": row.contract_id,
         "ip": row.ip or "",
         "port": row.port,
@@ -256,6 +379,9 @@ def _row_link(row: generator_servers.GeneratorServerRow) -> dict[str, Any]:
         "server_id": row.id,
         "label": GENERATOR_LABEL,
     }
+    if row.lease_until is not None:
+        link["retain"] = True
+    return link
 
 
 __all__ = ["run_generate_tick"]

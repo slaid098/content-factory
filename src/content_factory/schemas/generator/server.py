@@ -62,6 +62,7 @@ class CubeRentProfile:
     rent: RentOptions
     ssh: bool = False
     ssh_public_key: str = ""
+    retain: bool = False
 
 
 @dataclass(frozen=True, slots=True)

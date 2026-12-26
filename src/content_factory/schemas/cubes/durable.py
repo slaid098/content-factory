@@ -34,6 +34,8 @@ class TrackedServer:
     adopted: bool = True
     server_id: str | None = None
     validated: bool = False
+    retain: bool = False
+    lease_until: float | None = None
 
 
 __all__ = ["AdoptResult", "TrackedServer"]

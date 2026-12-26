@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from datetime import datetime
 from typing import Any
 
@@ -11,6 +11,8 @@ from loguru import logger
 from content_factory.db.item_store import (
     _STATE_ITEM,
     EVENT_STATE,
+    STATUS_DONE,
+    STATUS_QUEUED,
     STATUS_RUNNING,
     _identity,
     _iso,
@@ -150,3 +152,71 @@ def _collect_contracts(value: object, out: set[str]) -> None:
         for item in value:
             if isinstance(item, Mapping | list | tuple):
                 _collect_contracts(item, out)
+
+
+def has_contract(value: object, contract_id: str) -> bool:
+    """Return whether a nested JSON value references *contract_id*."""
+    found: set[str] = set()
+    _collect_contracts(value, found)
+    return contract_id in found
+
+
+def _row_references(row: Any, column: str, contract_id: str) -> bool:
+    """Read one JSON column and check whether it references *contract_id*."""
+    try:
+        payload = _load_mapping(row[column])
+    except Exception as ex:  # noqa: BLE001 — a broken row is not proof of a lease
+        logger.bind(
+            contract_id=contract_id,
+            column=column,
+            error=str(ex),
+            error_type=type(ex).__name__,
+        ).warning("Строка производства не разобрана при проверке аренды сервера")
+        return False
+    return has_contract(payload, contract_id)
+
+
+def contract_in_use(
+    connection: Connection,
+    contract_id: str,
+    *,
+    exclude: Set[tuple[str, str, str]] = frozenset(),
+) -> bool:
+    """Return whether another unfinished item still references *contract_id*.
+
+    Rows of *exclude* (profile, variant and item key) are the batch that is
+    about to release the server: their own running and done rows do not keep
+    the lease alive. Any other unfinished item whose state, inputs or saved
+    outputs mention the contract still needs the server.
+    """
+    rows = connection.execute(
+        """
+        SELECT profile_id, variant_id, item_key, state, inputs
+        FROM production_items WHERE status IN (?, ?)
+        """,
+        (STATUS_QUEUED, STATUS_RUNNING),
+    ).fetchall()
+    unfinished: set[tuple[str, str, str]] = set()
+    for row in rows:
+        identity = (str(row["profile_id"]), str(row["variant_id"]), str(row["item_key"]))
+        if identity in exclude:
+            continue
+        unfinished.add(identity)
+        if _row_references(row, "state", contract_id):
+            return True
+        if _row_references(row, "inputs", contract_id):
+            return True
+    done = connection.execute(
+        """
+        SELECT profile_id, variant_id, item_key, outputs
+        FROM production_items WHERE status = ?
+        """,
+        (STATUS_DONE,),
+    ).fetchall()
+    for row in done:
+        identity = (str(row["profile_id"]), str(row["variant_id"]), str(row["item_key"]))
+        if identity in exclude or identity not in unfinished:
+            continue
+        if _row_references(row, "outputs", contract_id):
+            return True
+    return False

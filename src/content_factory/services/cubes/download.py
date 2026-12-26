@@ -48,6 +48,8 @@ from content_factory.services.cubes.state import (
     checkpoint,
     clear_server_state,
     load_state,
+    release_server,
+    server_busy,
 )
 from content_factory.services.cubes.validation import validate_unique_items
 
@@ -311,7 +313,7 @@ class DownloadCube:
                     settings=self._settings,
                     block_on_fail=False,
                 )
-            return self._execute(plans, None, context)
+            return self._finish(plans, None, context, chosen)
         if context.servers is not None:
             adopted = adopt_server(
                 context,
@@ -326,7 +328,25 @@ class DownloadCube:
             if adopted.link is not None:
                 with contextlib.suppress(_ArtifactError):
                     chosen = parse_link(adopted.link)
-        return self._execute(plans, self._connection(chosen), context)
+        return self._finish(plans, self._connection(chosen), context, chosen)
+
+    def _finish(
+        self,
+        plans: Sequence[_DownloadPlan],
+        connection: ServerConnection | None,
+        context: CubeContext,
+        chosen: _ServerRef,
+    ) -> CubeResult:
+        """Execute the plans and release the lease once no other item needs it."""
+        result = self._execute(plans, connection, context)
+        complete = all(outcome.status is CubeOutcomeStatus.OK for outcome in result.outcomes)
+        if (
+            complete
+            and context.servers is not None
+            and not server_busy(context, chosen.contract_id)
+        ):
+            release_server(context, chosen.contract_id, reason="выходы скачаны")
+        return result
 
     def _health_probe(self) -> Callable[[_ServerRef], bool]:
         """Build the persisted-link health probe using this cube's transport."""

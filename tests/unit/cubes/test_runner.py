@@ -1135,6 +1135,72 @@ def test_step_marker_missing_prior_row_or_future_reference_fails(
         connection.close()
 
 
+@pytest.mark.parametrize("prior_status", ["queued", "running"])
+def test_dependent_step_waits_for_an_unfinished_prior_step(
+    tmp_path: Path,
+    prior_status: str,
+) -> None:
+    """A queued or running prior step keeps the dependent row queued, never failed."""
+    connection = connect(tmp_path / "db" / "db.sqlite3")
+    try:
+        variant = _variant(
+            _step("gen"),
+            _step("post", inputs={"x": {"$step": "gen", "output": "value"}}),
+        )
+        _enqueue_one(connection, variant)
+        queue.enqueue(
+            connection,
+            profile_id=_PROFILE,
+            variant_id="main",
+            item_key="item-1",
+            step_id="post",
+            inputs={"x": {"$step": "gen", "output": "value"}},
+            now=_NOW,
+        )
+        if prior_status == "running":
+            queue.claim(
+                connection,
+                profile_id=_PROFILE,
+                variant_id="main",
+                step_id="gen",
+                owner="other-worker",
+                now=_NOW,
+                limit=1,
+            )
+        connection.commit()
+        calls: list[str] = []
+
+        def fail(_items: tuple[CubeItem, ...]) -> CubeResult:
+            calls.append("called")
+            raise AssertionError("cube must not be called")
+
+        cube, _ = _fake_cube(fail)
+        report = run_step_pass(
+            connection,
+            _PROFILE,
+            variant,
+            variant.steps[1],
+            cube,
+            {},
+            _context(tmp_path),
+            5,
+            _NOW,
+        )
+
+        assert report.retry == 1
+        assert report.failed == 0
+        assert calls == []
+        row = _row(connection, "item-1", "post")
+        assert row is not None
+        assert row.status == queue.STATUS_QUEUED
+        assert row.reason is not None
+        assert "ждёт завершения" in row.reason
+        assert "'gen'" in row.reason
+        assert prior_status in row.reason
+    finally:
+        connection.close()
+
+
 def test_old_owner_cannot_overwrite_after_takeover(
     tmp_path: Path,
     log_records: list[dict[str, Any]],

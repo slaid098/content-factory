@@ -21,6 +21,7 @@ from content_factory.schemas.cubes.contract import (
 from content_factory.schemas.generator.server import ServerConnection
 from content_factory.schemas.generator.ssh import SshKey
 from content_factory.services.cubes.server import ServerCube
+from content_factory.services.cubes.server_profile import _parse_profile
 from content_factory.services.cubes.server_shell import (
     COMFY_EMBEDDINGS_DIR,
     COMFY_INPUT_DIR,
@@ -31,6 +32,7 @@ from content_factory.services.cubes.server_shell import (
     SshKeyStore,
     SshServerShell,
 )
+from content_factory.services.cubes.server_tracker import PassServerTracker
 from content_factory.services.generator import vast
 from content_factory.services.generator.vast_cli import (
     _VastFatal,
@@ -1072,3 +1074,84 @@ def test_key_store_sweep_keeps_only_unfinished_contracts(tmp_path: Path) -> None
     assert not Path(drop).exists()
     assert not Path(pending.private).exists()
     assert not Path(f"{pending.private}.pub").exists()
+
+
+_H3_CONFIG: dict[str, Any] = {
+    "profile": {
+        "name": "dating/h3_video",
+        "gpu": "RTX 5090",
+        "image": "ghcr.io/example/h3-comfy:1",
+        "max_cost": 1.5,
+        "retain": True,
+    },
+}
+
+
+def test_h3_video_profile_parses_retain_and_ssh_flags() -> None:
+    profile = _parse_profile(
+        {
+            "profile": {
+                "name": "dating/h3_video",
+                "gpu": "RTX 5090",
+                "image": "ghcr.io/example/h3-comfy:1",
+                "max_cost": 1.5,
+                "ssh": True,
+                "retain": True,
+            }
+        }
+    )
+
+    assert profile.name == "dating/h3_video"
+    assert (profile.gpu, profile.image, profile.max_cost) == (
+        "RTX 5090",
+        "ghcr.io/example/h3-comfy:1",
+        1.5,
+    )
+    assert profile.ssh is True
+    assert profile.retain is True
+    with pytest.raises(CubePermanentError):
+        _parse_profile(
+            {
+                "profile": {
+                    "name": "dating/h3_video",
+                    "gpu": "RTX 5090",
+                    "image": "ghcr.io/example/h3-comfy:1",
+                    "max_cost": 1.5,
+                    "retain": "yes",
+                }
+            }
+        )
+
+
+def test_retained_lease_survives_steps_and_retry_until_download(tmp_path: Path) -> None:
+    provider = _Provider()
+    journal = _Journal()
+    tracker = PassServerTracker(provider=provider)
+    context = CubeContext(
+        data_dir=tmp_path / "data",
+        work_dir=tmp_path / "work",
+        servers=tracker,
+    )
+
+    first = _cube(tmp_path, provider, journal).run([CubeItem(key="a")], _H3_CONFIG, context=context)
+
+    assert first.outcomes[0].status is CubeOutcomeStatus.OK
+    link = dict(first.outcomes[0].outputs["server"])
+    assert link["retain"] is True
+    tracker.destroy_all()
+    assert provider.destroyed == []
+    assert tracker.lease.retained() == ("c1",)
+
+    retry = _cube(tmp_path, provider, journal).run(
+        [CubeItem(key="a", inputs={"server": link})],
+        _H3_CONFIG,
+        context=context,
+    )
+
+    assert retry.outcomes[0].status is CubeOutcomeStatus.OK
+    assert len(provider.created) == 1
+    tracker.destroy_all()
+    assert provider.destroyed == []
+    assert tracker.lease.release("c1", reason="выходы скачаны") is True
+    assert provider.destroyed == ["c1"]
+    assert tracker.lease.retained() == ()

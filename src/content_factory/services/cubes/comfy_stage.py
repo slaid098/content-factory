@@ -51,6 +51,7 @@ class _StageOutcome:
     status: CubeOutcomeStatus
     outputs: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     reason: str = ""
+    dead: bool = False
 
 
 @dataclass(frozen=True, slots=True)

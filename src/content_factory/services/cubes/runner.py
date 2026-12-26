@@ -71,13 +71,14 @@ class _ResolveContext:
     prior_ids: frozenset[str]
 
 
-class _ItemPermanentError(Exception):
-    """One item cannot be executed because its inputs or chain are broken."""
+class _ItemInputError(Exception):
+    """One item cannot be executed because its inputs are not ready or broken."""
 
-    def __init__(self, reason: str) -> None:
-        """Store a non-empty permanent failure reason."""
+    def __init__(self, reason: str, *, pending: bool = False) -> None:
+        """Store the failure reason and whether the item must only wait."""
         super().__init__(reason)
         self.reason = reason
+        self.pending = pending
 
 
 def enqueue_items(
@@ -207,9 +208,10 @@ def _prepare_items(
     prior_ids: frozenset[str],
     lease_owner: str,
     now: datetime,
-) -> tuple[list[CubeItem], dict[str, queue.ProductionItem], int]:
-    """Build resolved cube inputs; permanently fail rows with broken inputs."""
+) -> tuple[list[CubeItem], dict[str, queue.ProductionItem], int, int]:
+    """Build resolved cube inputs; wait for queued prior steps, fail broken ones."""
     failed = 0
+    retried = 0
     cube_items: list[CubeItem] = []
     by_key: dict[str, queue.ProductionItem] = {}
     for row in claimed:
@@ -221,21 +223,23 @@ def _prepare_items(
         )
         try:
             inputs = _build_item_inputs(connection, row, step, resolve_ctx)
-        except _ItemPermanentError as ex:
+        except _ItemInputError as ex:
             applied = _change_reason(
                 connection,
                 row,
                 owner=lease_owner,
                 now=now,
-                action=queue.mark_failed,
+                action=queue.mark_retry if ex.pending else queue.mark_failed,
                 reason=ex.reason,
             )
-            if applied:
+            if applied and ex.pending:
+                retried += 1
+            elif applied:
                 failed += 1
             continue
         cube_items.append(CubeItem(key=row.item_key, inputs=inputs, state=row.state))
         by_key[row.item_key] = row
-    return cube_items, by_key, failed
+    return cube_items, by_key, failed, retried
 
 
 def _handle_batch_error(
@@ -547,7 +551,7 @@ def _run_claimed(
     released: int,
 ) -> StepPassReport:
     """Prepare and execute one claimed batch, returning its counters."""
-    cube_items, by_key, failed = _prepare_items(
+    cube_items, by_key, failed, retried = _prepare_items(
         connection,
         claimed=claimed,
         step=step,
@@ -556,7 +560,12 @@ def _run_claimed(
         now=now,
     )
     if not cube_items:
-        return StepPassReport(claimed=len(claimed), failed=failed, released=released)
+        return StepPassReport(
+            claimed=len(claimed),
+            retry=retried,
+            failed=failed,
+            released=released,
+        )
     ok, rejected, retry, batch_failed = _execute_batch(
         connection,
         cube_items=cube_items,
@@ -573,7 +582,7 @@ def _run_claimed(
         claimed=len(claimed),
         ok=ok,
         rejected=rejected,
-        retry=retry,
+        retry=retry + retried,
         failed=failed + batch_failed,
         released=released,
     )
@@ -817,14 +826,14 @@ def _build_item_inputs(
     """Build resolved cube inputs of one claimed item row."""
     merged = _merge_node(row.inputs, step.inputs)
     if not isinstance(merged, Mapping):
-        raise _ItemPermanentError("входы шага должны остаться JSON-объектом")
+        raise _ItemInputError("входы шага должны остаться JSON-объектом")
     resolved = _resolve_node(connection, merged, ctx)
     if not isinstance(resolved, Mapping):
-        raise _ItemPermanentError("входы шага должны остаться JSON-объектом")
+        raise _ItemInputError("входы шага должны остаться JSON-объектом")
     try:
         return queue.validate_json_mapping(resolved, "inputs")
     except ValueError as ex:
-        raise _ItemPermanentError(str(ex)) from ex
+        raise _ItemInputError(str(ex)) from ex
 
 
 def _resolve_node(
@@ -850,19 +859,19 @@ def _resolve_marker(
     """Resolve one ``$step`` marker against a prior step output."""
     extra = sorted(str(key) for key in marker if key not in _MARKER_KEYS)
     if extra:
-        raise _ItemPermanentError(f"лишние ключи в маркере $step: {', '.join(extra)}")
+        raise _ItemInputError(f"лишние ключи в маркере $step: {', '.join(extra)}")
     reference = marker.get("$step")
     if not isinstance(reference, str) or not reference.strip():
-        raise _ItemPermanentError("$step должен ссылаться на id шага")
+        raise _ItemInputError("$step должен ссылаться на id шага")
     if reference not in ctx.prior_ids:
-        raise _ItemPermanentError(
+        raise _ItemInputError(
             f"$step {reference!r} не ссылается на более ранний шаг варианта {ctx.variant_id!r}"
         )
     output: object = None
     if "output" in marker:
         output = marker["output"]
         if not isinstance(output, str) or not output.strip():
-            raise _ItemPermanentError("$step.output должен быть непустой строкой")
+            raise _ItemInputError("$step.output должен быть непустой строкой")
     reference_row = queue.get_item(
         connection,
         profile_id=ctx.profile_id,
@@ -871,16 +880,18 @@ def _resolve_marker(
         step_id=reference,
     )
     if reference_row is None:
-        raise _ItemPermanentError(f"нет строки шага {reference!r} для элемента {ctx.item_key!r}")
+        raise _ItemInputError(f"нет строки шага {reference!r} для элемента {ctx.item_key!r}")
     if reference_row.status != queue.STATUS_DONE:
-        raise _ItemPermanentError(
-            f"шаг {reference!r} элемента {ctx.item_key!r} не завершён: "
-            f"статус {reference_row.status}"
+        pending = reference_row.status in (queue.STATUS_QUEUED, queue.STATUS_RUNNING)
+        prefix = "ждёт завершения" if pending else "не завершён"
+        raise _ItemInputError(
+            f"шаг {reference!r} элемента {ctx.item_key!r} {prefix}: статус {reference_row.status}",
+            pending=pending,
         )
     if output is None:
         return _clone_value(reference_row.outputs)
     if output not in reference_row.outputs:
-        raise _ItemPermanentError(
+        raise _ItemInputError(
             f"у шага {reference!r} элемента {ctx.item_key!r} нет выхода {output!r}"
         )
     return _clone_value(reference_row.outputs[output])
@@ -893,7 +904,7 @@ def _clone_value(value: object) -> object:
     if isinstance(value, (list, tuple)):
         return [_clone_value(item) for item in value]
     if isinstance(value, float) and not math.isfinite(value):
-        raise _ItemPermanentError("выход предыдущего шага не является JSON-значением")
+        raise _ItemInputError("выход предыдущего шага не является JSON-значением")
     return value
 
 

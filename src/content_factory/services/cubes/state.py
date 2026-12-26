@@ -11,12 +11,15 @@ from __future__ import annotations
 
 import contextlib
 import copy
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
+from loguru import logger
+
 from content_factory.db import audio_rotation as audio_rotation_db
 from content_factory.db import production_items as queue
+from content_factory.db import production_state
 from content_factory.db import text_bank as text_bank_db
 from content_factory.db.item_store import EVENT_STATE
 from content_factory.exceptions.cubes import CubeTransientError
@@ -93,6 +96,40 @@ class ItemStatePort:
         self._rows = {}
         self._owner = ""
         self._now = None
+
+    def contract_busy(self, contract_id: str) -> bool:
+        """Return whether another unfinished item still references the server."""
+        connection = self._connection
+        if connection is None:
+            return False
+        exclude = {(row.profile_id, row.variant_id, row.item_key) for row in self._rows.values()}
+        return production_state.contract_in_use(connection, contract_id, exclude=exclude)
+
+    def rewind_contract(self, contract_id: str, *, reason: str = DEFAULT_REASON) -> int:
+        """Return completed rows that produced *contract_id* to the queue."""
+        connection = self._connection
+        now = self._now
+        if connection is None or now is None:
+            return 0
+        total = 0
+        try:
+            for row in self._rows.values():
+                total += queue.rewind_contract(
+                    connection,
+                    profile_id=row.profile_id,
+                    variant_id=row.variant_id,
+                    item_key=row.item_key,
+                    contract_id=contract_id,
+                    now=now,
+                    reason=reason,
+                )
+            if total:
+                connection.commit()
+        except Exception:
+            with contextlib.suppress(Exception):
+                connection.rollback()
+            raise
+        return total
 
     def checkpoint(
         self,
@@ -221,6 +258,7 @@ def record_server(
     link: Mapping[str, Any] | None = None,
     primary: bool = True,
     validated: bool = True,
+    retain: bool | None = None,
 ) -> None:
     """Register a rented or adopted server in the per-pass tracker."""
     tracker = context.servers
@@ -250,6 +288,7 @@ def record_server(
         server_id=server_id,
         primary=primary,
         validated=validated,
+        retain=retain,
     )
 
 
@@ -281,6 +320,89 @@ def forget_server(context: CubeContext, contract_id: str) -> None:
     method = getattr(tracker, "forget", None)
     if callable(method):
         method(contract_id)
+
+
+def _lease_of(tracker: Any) -> Any:
+    """Return the lease helper of a pass tracker, when present."""
+    return getattr(tracker, "lease", None)
+
+
+def allow_renewal(
+    context: CubeContext,
+    contract_id: str,
+    *,
+    ttl: float | None = None,
+) -> bool:
+    """Extend the lease of a tracked server and return whether it is held."""
+    tracker = context.servers
+    if tracker is None:
+        return False
+    method = getattr(_lease_of(tracker), "allow_renewal", None)
+    if not callable(method):
+        return False
+    try:
+        return bool(method(contract_id) if ttl is None else method(contract_id, ttl=ttl))
+    except Exception:  # noqa: BLE001 — a broken tracker never holds a lease
+        return False
+
+
+def release_server(context: CubeContext, contract_id: str, *, reason: str = "") -> bool:
+    """Release the lease of one server after its work is saved."""
+    tracker = context.servers
+    if tracker is None:
+        return False
+    method = getattr(_lease_of(tracker), "release", None)
+    if not callable(method):
+        return False
+    try:
+        return bool(method(contract_id, reason=reason))
+    except Exception:  # noqa: BLE001 — a failed release stays for the idle sweep
+        return False
+
+
+def server_busy(context: CubeContext, contract_id: str) -> bool:
+    """Return whether another unfinished item still needs *contract_id*."""
+    port = context.state
+    method = getattr(port, "contract_busy", None)
+    if not callable(method):
+        return False
+    try:
+        return bool(method(contract_id))
+    except Exception:  # noqa: BLE001 — unknown references must keep the lease
+        return True
+
+
+def retire_server(context: CubeContext, contract_id: str, *, reason: str = "") -> bool:
+    """Release a dead server and return its completed steps to the queue."""
+    released = release_server(context, contract_id, reason=reason)
+    port = context.state
+    method = getattr(port, "rewind_contract", None)
+    if callable(method):
+        try:
+            method(contract_id, reason=reason or DEFAULT_REASON)
+        except Exception as ex:  # noqa: BLE001 — retry stays queued for the next tick
+            logger.bind(error=str(ex), error_type=type(ex).__name__).warning(
+                "Не удалось вернуть шаги сервера {} в очередь: {}", contract_id, ex
+            )
+    return released
+
+
+def release_idle(
+    context: CubeContext,
+    *,
+    protected: Iterable[str] = (),
+) -> tuple[str, ...]:
+    """Release retained servers whose lease expired, sparing active recipes."""
+    tracker = context.servers
+    if tracker is None:
+        return ()
+    method = getattr(_lease_of(tracker), "release_idle", None)
+    if not callable(method):
+        return ()
+    try:
+        return tuple(method(protected=protected))
+    except Exception:  # noqa: BLE001 — an unswept lease is retried next tick
+        return ()
 
 
 def server_gone(context: CubeContext, contract_id: str) -> bool:
@@ -330,6 +452,7 @@ def clear_server_state(state: dict[str, Any]) -> dict[str, Any]:
             "ssh_port",
             "ssh_user",
             "ssh_key",
+            "retain",
         ):
             state.pop(key, None)
     return state
@@ -339,6 +462,7 @@ __all__ = [
     "DEFAULT_REASON",
     "STATE_SAVE_EVENT",
     "ItemStatePort",
+    "allow_renewal",
     "checkpoint",
     "block_rent",
     "clear_server_state",
@@ -349,5 +473,9 @@ __all__ = [
     "mark_server_lost",
     "record_server",
     "record_session",
+    "release_idle",
+    "release_server",
+    "retire_server",
+    "server_busy",
     "server_gone",
 ]

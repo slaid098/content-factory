@@ -412,3 +412,225 @@ def test_production_state_active_contracts_skips_broken_and_collects_nested() ->
         {"contract_id": " ", "nested": ({"contract_id": "x"},)}, found
     )
     assert found == {"x"}
+
+
+def test_tracker_retains_renews_releases_and_sweeps_the_idle_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    class _Provider:
+        def show_instance(self, contract_id: str) -> dict[str, Any]:
+            return {"id": contract_id, "label": "content-factory-generator"}
+
+    monkeypatch.setattr(
+        generator_ports,
+        "destroy_verified",
+        lambda provider, contract_id, sleep: calls.append(contract_id),
+    )
+    tracker = PassServerTracker(
+        provider=_Provider(),
+        sleep=lambda _seconds: None,
+        wall_clock=lambda: 100.0,
+    )
+    link = {**_REF.link(full=True), "retain": True}
+    tracker.record_link(link, provider=tracker.provider_for("c1"))
+
+    assert tracker.lease.retained() == ("c1",)
+    tracker.destroy_all()
+    assert calls == []
+    assert tracker.lease.retained() == ("c1",)
+
+    assert tracker.lease.allow_renewal("c1", now=200.0, ttl=10) is True
+    entry = tracker._tracked("c1")
+    assert entry is not None and entry.lease_until == 210.0
+    assert tracker.lease.release_idle(now=205.0) == ()
+    assert tracker.lease.release_idle(now=211.0) == ("c1",)
+    assert calls == ["c1"]
+    assert tracker.lease.retained() == ()
+    assert tracker.lease.release("c1") is False
+
+    guarded = PassServerTracker(provider=_Provider(), sleep=lambda _seconds: None)
+    guarded.record_link({**_REF.link(full=True), "retain": True})
+    assert guarded.lease.release_idle(now=10**9, protected={"c1"}) == ()
+    assert guarded.lease.release("c1", reason="выходы скачаны") is True
+    assert calls == ["c1", "c1"]
+
+
+def test_state_lease_helpers_delegate_and_tolerate_a_broken_tracker(tmp_path: Path) -> None:
+    calls: list[tuple[str, object]] = []
+    tracker = SimpleNamespace(
+        lease=SimpleNamespace(
+            allow_renewal=lambda contract_id, **kwargs: (
+                calls.append(("renew", kwargs.get("ttl"))) or True
+            ),
+            release=lambda contract_id, **kwargs: (
+                calls.append(("release", kwargs.get("reason"))) or True
+            ),
+            release_idle=lambda **kwargs: (
+                calls.append(("idle", kwargs.get("protected"))) or ("c1",)
+            ),
+        )
+    )
+    context = _ctx(tmp_path, servers=tracker)
+    assert state.allow_renewal(context, "c1", ttl=5) is True
+    assert state.release_server(context, "c1", reason="download") is True
+    assert state.release_idle(context, protected={"c1"}) == ("c1",)
+    assert calls == [("renew", 5), ("release", "download"), ("idle", {"c1"})]
+
+    broken = SimpleNamespace(
+        lease=SimpleNamespace(
+            allow_renewal=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("renew")),
+            release=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("release")),
+            release_idle=lambda **k: (_ for _ in ()).throw(RuntimeError("idle")),
+        )
+    )
+    broken_context = _ctx(tmp_path, servers=broken)
+    assert state.allow_renewal(broken_context, "c1") is False
+    assert state.release_server(broken_context, "c1") is False
+    assert state.release_idle(broken_context) == ()
+
+    bare = _ctx(tmp_path)
+    assert state.allow_renewal(bare, "c1") is False
+    assert state.release_server(bare, "c1") is False
+    assert state.release_idle(bare) == ()
+
+
+def test_retire_server_releases_and_rewinds_the_dead_contract(tmp_path: Path) -> None:
+    calls: list[tuple[str, str, object]] = []
+    tracker = SimpleNamespace(
+        lease=SimpleNamespace(
+            release=lambda contract_id, **kwargs: (
+                calls.append(("release", contract_id, kwargs.get("reason"))) or True
+            )
+        )
+    )
+    port = SimpleNamespace(
+        rewind_contract=lambda contract_id, **kwargs: (
+            calls.append(("rewind", contract_id, kwargs.get("reason"))) or 2
+        )
+    )
+    context = _ctx(tmp_path, servers=tracker, state=port)
+
+    assert state.retire_server(context, "c1", reason="сервер потерян") is True
+    assert calls == [
+        ("release", "c1", "сервер потерян"),
+        ("rewind", "c1", "сервер потерян"),
+    ]
+
+    broken = _ctx(
+        tmp_path,
+        servers=SimpleNamespace(
+            lease=SimpleNamespace(release=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+        ),
+        state=SimpleNamespace(
+            rewind_contract=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("rewind"))
+        ),
+    )
+    assert state.retire_server(broken, "c1") is False
+
+
+def test_server_busy_fails_closed_on_an_unreadable_port(tmp_path: Path) -> None:
+    assert state.server_busy(_ctx(tmp_path), "c1") is False
+    assert (
+        state.server_busy(
+            _ctx(tmp_path, state=SimpleNamespace(contract_busy=lambda _cid: True)), "c1"
+        )
+        is True
+    )
+    broken = _ctx(
+        tmp_path,
+        state=SimpleNamespace(contract_busy=lambda _cid: (_ for _ in ()).throw(RuntimeError("db"))),
+    )
+    assert state.server_busy(broken, "c1") is True
+
+
+def test_item_state_port_contract_busy_excludes_the_claimed_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, object] = {}
+
+    def _fake(connection: Any, contract_id: str, *, exclude: set[tuple[str, str, str]]) -> bool:
+        del connection
+        seen["contract_id"] = contract_id
+        seen["exclude"] = exclude
+        return True
+
+    monkeypatch.setattr(state.production_state, "contract_in_use", _fake)
+    port = state.ItemStatePort()
+    assert port.contract_busy("c1") is False
+
+    row = SimpleNamespace(profile_id="p", variant_id="v", item_key="item", step_id="s")
+    port.bind(_DbStub(), [row], owner="worker", now=_NOW)  # type: ignore[arg-type]
+
+    assert port.contract_busy("c1") is True
+    assert seen == {"contract_id": "c1", "exclude": {("p", "v", "item")}}
+
+
+def test_item_state_port_rewinds_and_commits_only_changed_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def _fake(connection: Any, **kwargs: Any) -> int:
+        del connection
+        calls.append((kwargs["item_key"], kwargs["contract_id"]))
+        return 1 if kwargs["item_key"] == "item" else 0
+
+    monkeypatch.setattr(state.queue, "rewind_contract", _fake)
+    connection = _DbStub()
+    rows = [
+        SimpleNamespace(profile_id="p", variant_id="v", item_key=key, step_id="s")
+        for key in ("item", "other")
+    ]
+    port = state.ItemStatePort()
+    port.bind(connection, rows, owner="worker", now=_NOW)  # type: ignore[arg-type]
+
+    assert port.rewind_contract("c1", reason="сервер потерян") == 1
+    assert connection.commits == 1
+    assert calls == [("item", "c1"), ("other", "c1")]
+    assert state.ItemStatePort().rewind_contract("c1") == 0
+
+
+def test_generate_tick_seeds_the_retained_server_and_sweeps_the_idle_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from content_factory.db import generator_runs, generator_servers
+    from content_factory.services.steps import generate_tick
+
+    def _row(contract_id: str, *, lease: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=f"row-{contract_id}",
+            run_id="worker",
+            profile="supplier/h3",
+            status=generator_servers.READY,
+            contract_id=contract_id,
+            ip="1.1.1.1",
+            port=40000,
+            gpu="RTX 5090",
+            image="ghcr.io/example/h3-comfy:1",
+            cost_per_hour=1.5,
+            created_at="2026-12-21T10:00:00+00:00",
+            updated_at="2026-12-21T10:00:00+00:00",
+            destroyed_at=None,
+            last_error=None,
+            lease_until=lease,
+        )
+
+    fresh = _row("fresh", lease="2026-12-21T12:30:00+00:00")
+    idle = _row("idle", lease="2026-12-21T11:00:00+00:00")
+    monkeypatch.setattr(generator_servers, "list_unfinished", lambda connection: [idle, fresh])
+    monkeypatch.setattr(generator_runs, "list_unfinished_runs", lambda connection: [])
+    monkeypatch.setattr(adoption, "resolve_default_provider", lambda *a, **k: None)
+    tracker = PassServerTracker(run_id="worker", wall_clock=lambda: 0.0)
+
+    generate_tick._seed_candidate(object(), tracker, None, "h3", _NOW, set())  # type: ignore[arg-type]
+
+    assert tracker._pass_occupied() is False
+    candidate = tracker.take_candidate(profile="supplier/h3")
+    assert candidate is not None
+    assert candidate.link["contract_id"] == "fresh"
+    assert candidate.link["retain"] is True
+    assert [contract_id for contract_id, _entry in tracker._cleanup] == ["idle"]
+    tracker.destroy_all()
+    assert tracker._cleanup == []

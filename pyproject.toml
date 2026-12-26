@@ -325,6 +325,11 @@ reason = "миграция подключается по строке из MIGRA
 
 [[tool.audit.ignore]]
 check_id = "dead_module"
+path = "src/content_factory/db/migrations/0038_server_lease.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
+[[tool.audit.ignore]]
+check_id = "dead_module"
 path = "src/content_factory/db/migrations/0007_generator_seed_bigint.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
 

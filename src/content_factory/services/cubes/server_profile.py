@@ -32,6 +32,7 @@ _CONFIG_KEYS = (
             "rent_options",
             "run_id",
             "ssh",
+            "retain",
         }
     )
     | _RENT_KEYS
@@ -39,7 +40,8 @@ _CONFIG_KEYS = (
 _INT_RENT_KEYS = ("disk_space", "gpu_ram", "inet_down")
 _FLOAT_RENT_KEYS = ("inet_up_cost", "inet_down_cost")
 _PROFILE_KEYS = (
-    frozenset({"name", "gpu", "image", "max_cost", "rent", "rent_options", "ssh"}) | _RENT_KEYS
+    frozenset({"name", "gpu", "image", "max_cost", "rent", "rent_options", "ssh", "retain"})
+    | _RENT_KEYS
 )
 
 
@@ -171,6 +173,7 @@ def _parse_profile(config: Mapping[str, Any]) -> _CubeRentProfile:
         max_cost=float(max_cost),
         rent=rent,
         ssh=_parse_flag_option(_pick_field(nested, config, "ssh"), "ssh"),
+        retain=_parse_flag_option(_pick_field(nested, config, "retain"), "retain"),
     )
 
 

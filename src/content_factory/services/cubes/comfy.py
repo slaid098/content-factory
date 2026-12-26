@@ -62,6 +62,7 @@ from content_factory.services.cubes.state import (
     clear_server_state,
     load_state,
     mark_server_lost,
+    retire_server,
     server_gone,
 )
 from content_factory.services.cubes.validation import validate_unique_items
@@ -261,28 +262,42 @@ class ComfyCube:
     ) -> None:
         """Clear a lost server link and leave a retry marker in item state."""
         for item, _ref, _error in plans:
-            state = load_state(item)
-            clear_server_state(state)
-            bucket = state.get("comfy")
-            if not isinstance(bucket, dict):
-                bucket = {}
-                state["comfy"] = bucket
-            bucket["server_lost"] = True
-            try:
-                self._save_state(
-                    context,
-                    item,
-                    state,
-                    "сервер потерян",
-                    {"server_lost": True, "reason": reason},
-                )
-            except Exception as ex:  # noqa: BLE001 — loss outcome stays retry
-                logger.bind(
-                    item=item.key,
-                    error=str(ex),
-                    error_type=type(ex).__name__,
-                ).warning("Не удалось сохранить отметку потерянного сервера: {}", ex)
-                continue
+            self._drop_item_state(context, item, reason)
+
+    def _drop_item_state(self, context: CubeContext, item: CubeItem, reason: str) -> None:
+        """Clear the server link of one item and persist a retry marker."""
+        state = load_state(item)
+        clear_server_state(state)
+        bucket = state.get("comfy")
+        if not isinstance(bucket, dict):
+            bucket = {}
+            state["comfy"] = bucket
+        bucket["server_lost"] = True
+        try:
+            self._save_state(
+                context,
+                item,
+                state,
+                "сервер потерян",
+                {"server_lost": True, "reason": reason},
+            )
+        except Exception as ex:  # noqa: BLE001 — loss outcome stays retry
+            logger.bind(
+                item=item.key,
+                error=str(ex),
+                error_type=type(ex).__name__,
+            ).warning("Не удалось сохранить отметку потерянного сервера: {}", ex)
+
+    def _retire_dead(
+        self,
+        context: CubeContext,
+        item: CubeItem,
+        ref: _ServerRef,
+        reason: str,
+    ) -> None:
+        """Return a dead server item to the rental step and release its lease."""
+        self._drop_item_state(context, item, reason)
+        retire_server(context, ref.contract_id, reason=reason or "сервер потерян")
 
     def _execute(
         self,
@@ -388,6 +403,8 @@ class ComfyCube:
             else:
                 outcome = self._run_stage(client, runtime_stage, index, options)
             if outcome.status is not CubeOutcomeStatus.OK:
+                if outcome.dead:
+                    self._retire_dead(context, item, ref, outcome.reason)
                 return _outcome(item, outcome.status, reason=outcome.reason)
             for name, artifact in outcome.outputs.items():
                 outputs[name] = {**artifact, "server": dict(server_link)}
@@ -421,9 +438,13 @@ class ComfyCube:
             try:
                 history = self._wait_history(client, prompt_id, options)
             except _StageTimeout as ex:
-                return _StageOutcome(CubeOutcomeStatus.RETRY, reason=f"стадия {index}: {ex}")
+                dead = prompt_trace(client, prompt_id) == "present"
+                reason = f"стадия {index}: {ex}"
+                return _StageOutcome(CubeOutcomeStatus.RETRY, reason=reason, dead=dead)
             except _StageHealth as ex:
-                return _StageOutcome(CubeOutcomeStatus.RETRY, reason=f"стадия {index}: {ex}")
+                return _StageOutcome(
+                    CubeOutcomeStatus.RETRY, reason=f"стадия {index}: {ex}", dead=True
+                )
             except _StagePermanent as ex:
                 return _StageOutcome(CubeOutcomeStatus.FAILED, reason=f"стадия {index}: {ex}")
             except _StageTransient as ex:
@@ -649,7 +670,7 @@ class ComfyCube:
         return (
             None,
             last_reason,
-            _StageOutcome(CubeOutcomeStatus.RETRY, reason=reason),
+            _StageOutcome(CubeOutcomeStatus.RETRY, reason=reason, dead=trace == "present"),
             False,
         )
 
@@ -792,7 +813,7 @@ class ComfyCube:
                     "contract_id": contract,
                 },
             )
-        return _StageOutcome(CubeOutcomeStatus.RETRY, reason=reason)
+        return _StageOutcome(CubeOutcomeStatus.RETRY, reason=reason, dead=True)
 
     def _wait_history(
         self,

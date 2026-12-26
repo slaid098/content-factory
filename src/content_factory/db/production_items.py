@@ -54,7 +54,11 @@ from content_factory.db.item_store import (
     log_rejected_transition,
     validate_json_mapping,
 )
-from content_factory.db.production_state import active_server_contracts, update_state
+from content_factory.db.production_rewind import rewind_contract
+from content_factory.db.production_state import (
+    active_server_contracts,
+    update_state,
+)
 from content_factory.schemas.database.port import Connection
 from content_factory.utils.fields import require_text as _require_text
 
@@ -904,6 +908,7 @@ __all__ = [
     "mark_rejected",
     "mark_retry",
     "release_stale",
+    "rewind_contract",
     "update_state",
     "validate_json_mapping",
 ]

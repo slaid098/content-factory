@@ -19,6 +19,7 @@ from content_factory.schemas.cubes.durable import TrackedServer
 from content_factory.schemas.generator.journal import WORKER_RUN_ID
 from content_factory.services.cubes import generator_ports
 from content_factory.services.cubes._shared import nonblank_text
+from content_factory.services.cubes.server_lease import DEFAULT_LEASE_SECONDS, ServerLease
 
 _GONE_MARKERS = (
     "not found",
@@ -43,20 +44,30 @@ class PassServerTracker:
         run_id: str = WORKER_RUN_ID,
         provider: Any = None,
         journal: Any = None,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         """Create an empty tracker for one worker pass."""
         self._sleep = sleep or time.sleep
         self._run_id = run_id
         self._provider = provider
         self._journal = journal
+        self._wall_clock = wall_clock
         self._servers: dict[str, TrackedServer] = {}
         self._order: list[str] = []
         self._pending_sessions: list[Any] = []
         self._current: str | None = None
         self._candidates: list[tuple[TrackedServer, str | None]] = []
+        self._cleanup: list[tuple[str, TrackedServer]] = []
         self._rent_blocked = False
         self._rented_once = False
         self._lost: set[str] = set()
+        self.lease = ServerLease(
+            servers=self._servers,
+            order=self._order,
+            clock=self._wall_clock,
+            destroy=self._destroy_entry,
+            released=self._drop_current,
+        )
 
     def run_id(self) -> str:
         """Return the journal run id marker used by this worker."""
@@ -142,6 +153,7 @@ class PassServerTracker:
             adopted=True,
             server_id=server_id or nonblank_text(payload.get("server_id")),
             validated=False,
+            retain=_retain_of(payload),
         )
         self._candidates = [
             (existing, existing_profile)
@@ -169,28 +181,37 @@ class PassServerTracker:
         provider: Any = None,
         journal: Any = None,
         server_id: str | None = None,
+        block_rent: bool = True,
+        occupy: bool = True,
     ) -> None:
-        """Track an unfinished own server only for verified teardown."""
+        """Track an unfinished own server only for verified teardown.
+
+        ``occupy`` false records a stale server of an earlier pass that must be
+        destroyed at the end of the tick without blocking a fresh rental or the
+        adoption of the retained server of this pass.
+        """
         contract_id = nonblank_text(link.get("contract_id"))
         if contract_id is None:
             return
         payload = dict(link)
         if server_id is not None:
             payload.setdefault("server_id", server_id)
-        self._servers.setdefault(
-            contract_id,
-            TrackedServer(
-                link=payload,
-                provider=provider or self._provider,
-                journal=journal or self._journal,
-                adopted=True,
-                server_id=server_id or nonblank_text(payload.get("server_id")),
-                validated=False,
-            ),
+        entry = TrackedServer(
+            link=payload,
+            provider=provider or self._provider,
+            journal=journal or self._journal,
+            adopted=True,
+            server_id=server_id or nonblank_text(payload.get("server_id")),
+            validated=False,
         )
+        if not occupy:
+            self._cleanup.append((contract_id, entry))
+            return
+        self._servers.setdefault(contract_id, entry)
         if contract_id not in self._order:
             self._order.append(contract_id)
-        self._rent_blocked = True
+        if block_rent:
+            self._rent_blocked = True
 
     def record_session(self, session: Any) -> None:
         """Track a session before it opens so a failed open is still torn down."""
@@ -211,12 +232,14 @@ class PassServerTracker:
         server_id: str | None = None,
         primary: bool = True,
         validated: bool = True,
+        retain: bool | None = None,
     ) -> None:
         """Register a rented or adopted server of this pass.
 
         ``validated`` is false for a server recorded only so ``finally`` tears
         it down after a failed ownership or health check; such an entry is
-        never reused by later cubes as the pass server.
+        never reused by later cubes as the pass server. ``retain`` keeps the
+        lease alive across passes until :meth:`release` or the idle sweep.
         """
         contract_id = nonblank_text(link.get("contract_id"))
         if contract_id is None:
@@ -224,6 +247,7 @@ class PassServerTracker:
         if session is not None:
             with contextlib.suppress(ValueError):
                 self._pending_sessions.remove(session)
+        keep = _retain_of(link) if retain is None else bool(retain)
         existing = self._servers.get(contract_id)
         if existing is None:
             entry = TrackedServer(
@@ -234,6 +258,8 @@ class PassServerTracker:
                 adopted=adopted,
                 server_id=server_id or nonblank_text(link.get("server_id")),
                 validated=validated,
+                retain=keep,
+                lease_until=self.lease.deadline() if keep else None,
             )
             self._servers[contract_id] = entry
             self._order.append(contract_id)
@@ -245,6 +271,12 @@ class PassServerTracker:
             existing.adopted = adopted
             existing.server_id = server_id or existing.server_id
             existing.validated = existing.validated or validated
+            if retain is not None:
+                existing.retain = bool(retain)
+            else:
+                existing.retain = _retain_of(link) or existing.retain
+            if existing.retain and existing.lease_until is None:
+                existing.lease_until = self.lease.deadline()
         self._rented_once = True
         if validated and primary and (self._current is None or self._current in self._lost):
             self._current = contract_id
@@ -252,10 +284,14 @@ class PassServerTracker:
     def forget(self, contract_id: str) -> None:
         """Drop a server that must not be reused or torn down any more."""
         self._servers.pop(contract_id, None)
-        if self._current == contract_id:
-            self._current = None
+        self._drop_current(contract_id)
         with contextlib.suppress(ValueError):
             self._order.remove(contract_id)
+
+    def _drop_current(self, contract_id: str) -> None:
+        """Forget the primary link once its server is released or dropped."""
+        if self._current == contract_id:
+            self._current = None
 
     def mark_lost(
         self,
@@ -290,19 +326,48 @@ class PassServerTracker:
         return shown is None
 
     def destroy_all(self) -> None:
-        """Tear down every server and pending session of the pass in order."""
+        """Tear down every server of the pass, keeping retained leases alive."""
+        kept: dict[str, TrackedServer] = {}
+        destroyed: set[str] = set()
         for contract_id in list(self._order):
-            entry = self._servers.pop(contract_id, None)
-            if entry is not None:
-                self._destroy_entry(contract_id, entry)
-        self._order.clear()
-        self._servers.clear()
-        self._current = None
+            entry = self._servers.get(contract_id)
+            if entry is None:
+                continue
+            if entry.retain:
+                entry.lease_until = self.lease.deadline()
+                kept[contract_id] = entry
+                retained_journal = entry.journal or self._journal
+                server_id = entry.server_id or _journal_row_id(retained_journal, contract_id)
+                _journal_retained(retained_journal, server_id, entry.lease_until)
+                logger.bind(contract_id=contract_id).info(
+                    "Аренда сервера {} удержана для следующего шага", contract_id
+                )
+                continue
+            self._servers.pop(contract_id, None)
+            self._destroy_entry(contract_id, entry)
+            destroyed.add(contract_id)
+        self._order = [contract_id for contract_id in self._order if contract_id in kept]
+        self._servers = kept
+        if self._current not in kept:
+            self._current = None
+        self._destroy_cleanup(kept, destroyed)
         for session in list(self._pending_sessions):
             with contextlib.suppress(ValueError):
                 self._pending_sessions.remove(session)
             self._destroy_session(session)
         self._candidates.clear()
+
+    def _destroy_cleanup(
+        self,
+        kept: Mapping[str, TrackedServer],
+        destroyed: set[str],
+    ) -> None:
+        """Destroy stale servers seeded for cleanup but not reused by the pass."""
+        for contract_id, entry in self._cleanup:
+            if contract_id in kept or contract_id in destroyed:
+                continue
+            self._destroy_entry(contract_id, entry)
+        self._cleanup.clear()
 
     def _provider_of(self, contract_id: str) -> Any:
         """Return the provider that owns *contract_id*, when known."""
@@ -462,6 +527,25 @@ def _journal_destroyed(journal: Any, server_id: str | None) -> None:
             method(server_id)
 
 
+def _retain_of(link: Mapping[str, Any]) -> bool:
+    """Return whether a server link asks to keep its lease."""
+    return link.get("retain") is True
+
+
+def _journal_retained(
+    journal: Any,
+    server_id: str | None,
+    lease_until: float | None,
+) -> None:
+    """Refresh the idle lease of a ready retained journal row."""
+    if server_id is None:
+        return
+    method = getattr(journal, "retained", None)
+    if callable(method):
+        with contextlib.suppress(Exception):
+            method(server_id, lease_until)
+
+
 def _profile_matches(candidate: str | None, wanted: str | None) -> bool:
     """Return whether a candidate journal profile fits the requested profile."""
     if candidate is None or wanted is None:
@@ -486,6 +570,7 @@ def _destroy_verified(provider: Any, contract_id: str, sleep: Callable[[float], 
 
 
 __all__ = [
+    "DEFAULT_LEASE_SECONDS",
     "WORKER_RUN_ID",
     "PassServerTracker",
     "TrackedServer",
