@@ -463,6 +463,22 @@ check_id = "dead_module"
 path = "src/content_factory/db/migrations/0036_profile_text_bank.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
 
+# Миграция 0037 подключается по строке из MIGRATION_MODULES, как остальные
+# миграции: прямой импорт модуля не требуется.
+[[tool.audit.ignore]]
+check_id = "dead_module"
+path = "src/content_factory/db/migrations/0037_audio_rotation.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
+# Курсор и клейм ротации музыки совпадают по форме с очередью text_bank: та же
+# схема «курсор на профиль + ключ, клейм на item», но другие таблицы, колонки и
+# смысл. Общий helper принимал бы имена таблиц и колонок параметрами, то есть
+# собирал бы SQL из строк и связывал две независимые версии схемы.
+[[tool.audit.ignore]]
+check_id = "duplicate_code"
+path = "src/content_factory/db/audio_rotation.py"
+reason = "курсор и клейм повторяют форму text_bank на своих таблицах; общий helper потребовал бы динамических имён SQL"
+
 # runner.py — сервисный адаптер между очередью production_items и контрактом
 # кубиков: он вызывает db.production_items в транзакциях шага. ORM-моделей и
 # обхода слоя здесь нет; путь services/cubes/runner.py закреплён issue #342.

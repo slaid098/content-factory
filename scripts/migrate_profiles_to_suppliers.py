@@ -1717,36 +1717,36 @@ def _video_title(data: Mapping[str, Any], profile_id: str) -> _TitleSource:
     )
 
 
-def _video_audio(directory: Path, data: Mapping[str, Any], profile_id: str) -> str | None:
-    """Return the single legacy music track or ``None`` for a silent final.
+def _video_audio(directory: Path, data: Mapping[str, Any], profile_id: str) -> tuple[str, ...]:
+    """Return the legacy music tracks or an empty tuple for a silent final.
 
     A programmatic source video is silent and legacy music is off by default,
     so the audio-off final is ``silent``; the overlay ``keep`` mode has no
-    legacy programmatic equivalent. Several tracks rotate in the legacy
-    producer, and an overlay plays one track, so that setting is rejected.
+    legacy programmatic equivalent. Several tracks rotate through the overlay
+    audio rotation, so the whole sorted list is kept.
     """
-    return _legacy_audio_track(directory, data, profile_id, default=False)
+    return _legacy_audio_tracks(directory, data, profile_id, default=False)
 
 
-def _generation_audio(directory: Path, data: Mapping[str, Any], profile_id: str) -> str | None:
-    """Return the single legacy music track or ``None`` for a stripped final.
+def _generation_audio(directory: Path, data: Mapping[str, Any], profile_id: str) -> tuple[str, ...]:
+    """Return the legacy music tracks or an empty tuple for a stripped final.
 
     A generation profile mixes music by default, unlike a programmatic one.
     """
-    return _legacy_audio_track(directory, data, profile_id, default=True)
+    return _legacy_audio_tracks(directory, data, profile_id, default=True)
 
 
-def _legacy_audio_track(
+def _legacy_audio_tracks(
     directory: Path,
     data: Mapping[str, Any],
     profile_id: str,
     *,
     default: bool,
-) -> str | None:
-    """Read the single legacy audio track with the method's default switch."""
+) -> tuple[str, ...]:
+    """Read the legacy audio tracks with the method's default switch."""
     raw = data.get("audio", default)
     if raw is None or raw is False:
-        return None
+        return ()
     if raw is not True:
         raise _ProfileError(
             f"audio профиля {profile_id} должен быть bool: "
@@ -1786,15 +1786,12 @@ def _legacy_audio_track(
     )
     if not tracks:
         raise _ProfileError(f"audio профиля {profile_id} включён, но в {folder} нет файлов mp3/wav")
-    if len(tracks) > 1:
-        raise _ProfileError(
-            f"у профиля {profile_id} несколько аудиотреков: overlay играет один трек, "
-            "ротация музыки не выражается конфигом"
-        )
-    track = tracks[0]
-    if track.is_symlink():
-        raise _ProfileError(f"аудиотрек профиля {profile_id} не может быть symlink: {track}")
-    return (relative / track.name).as_posix()
+    paths: list[str] = []
+    for track in tracks:
+        if track.is_symlink():
+            raise _ProfileError(f"аудиотрек профиля {profile_id} не может быть symlink: {track}")
+        paths.append((relative / track.name).as_posix())
+    return tuple(paths)
 
 
 def _video_looks(directory: Path, profile_id: str) -> tuple[_VideoLook, ...]:
@@ -1945,7 +1942,7 @@ def _video_profile_payload(
     theme: str,
     language: str,
     publish_profile: str,
-    audio: str | None,
+    audio: tuple[str, ...],
     text_asset: _TextAsset | None,
     title: _TitleSource,
 ) -> dict[str, Any]:
@@ -1984,7 +1981,7 @@ def _video_steps(
     theme: str,
     language: str,
     publish_profile: str,
-    audio: str | None,
+    audio: tuple[str, ...],
     text_asset: _TextAsset | None,
     title: _TitleSource,
 ) -> list[dict[str, Any]]:
@@ -2026,10 +2023,13 @@ def _video_steps(
         overlay_config["style"] = overlay_style
     if format_spec is not None:
         overlay_config["format"] = dict(format_spec)
-    if audio is not None:
+    if len(audio) == 1:
         overlay_config["audio"] = {"mode": "music"}
         overlay_config["audio_input"] = "music"
-        overlay_inputs["music"] = audio
+        overlay_inputs["music"] = audio[0]
+    elif audio:
+        overlay_config["audio"] = {"mode": "music"}
+        overlay_config["audio_tracks"] = list(audio)
     steps.append(
         {
             "id": "overlay",
@@ -2774,7 +2774,7 @@ def _generation_profile_payload(
     theme: str,
     language: str,
     publish_profile: str,
-    audio: str | None,
+    audio: tuple[str, ...],
     text_asset: _TextAsset | None,
     title: _TitleSource,
 ) -> dict[str, Any]:

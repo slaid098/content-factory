@@ -108,11 +108,13 @@ class OverlayStyle:
 
 @dataclass(frozen=True, slots=True)
 class OverlayCubeConfig:
-    """Relative output path, audio input name, raw style and format/audio specs."""
+    """Relative output path, audio sources, raw style and format/audio specs."""
 
     output: str
     style: Mapping[str, Any] | None
     audio_input: str | None = None
+    audio_tracks: tuple[str, ...] = ()
+    audio_rotation: str = "music"
     format: Mapping[str, Any] | None = None
     audio: Mapping[str, Any] | None = None
 

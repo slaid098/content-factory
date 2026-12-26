@@ -72,6 +72,7 @@ def test_cli_applies_migrations_and_is_idempotent(
             "0034",
             "0035",
             "0036",
+            "0037",
         ]
     finally:
         connection.close()

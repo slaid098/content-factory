@@ -40,6 +40,12 @@ from content_factory.services.cubes._local import (
 from content_factory.services.cubes._local import (
     probe_video as _default_probe_video,
 )
+from content_factory.services.cubes._overlay_audio import (
+    _AudioRotationError,
+    parse_audio_tracks,
+    parse_rotation_key,
+    resolve_video_audio,
+)
 from content_factory.services.cubes._overlay_fonts import (
     _emoji_font_source,
     _font_source,
@@ -72,7 +78,9 @@ _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg"})
 _VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".mkv"})
 _OUTPUT_VIDEO_SUFFIXES = frozenset({".mp4"})
 _OUTPUT_SUFFIXES = _IMAGE_SUFFIXES | _OUTPUT_VIDEO_SUFFIXES
-_CONFIG_KEYS = frozenset({"output", "style", "audio_input", "format", "audio"})
+_CONFIG_KEYS = frozenset(
+    {"output", "style", "audio_input", "audio_tracks", "audio_rotation", "format", "audio"}
+)
 _FILE_MODE = 0o644
 _MAX_STDERR = 400
 
@@ -113,6 +121,8 @@ def _parse_config(
             output=relative,
             style=dict(style) if isinstance(style, Mapping) else None,
             audio_input=audio_input.strip() if isinstance(audio_input, str) else None,
+            audio_tracks=parse_audio_tracks(config.get("audio_tracks")),
+            audio_rotation=parse_rotation_key(config.get("audio_rotation")),
             format=dict(format_spec) if isinstance(format_spec, Mapping) else None,
             audio=dict(audio_spec) if isinstance(audio_spec, Mapping) else None,
         ),
@@ -398,10 +408,23 @@ class OverlayCube:
         parsed, output_path = _parse_config(config, context)
         format_spec = _parse_format(parsed.format)
         audio_spec = _parse_audio(parsed.audio)
-        if audio_spec is not None and audio_spec.mode == "music" and parsed.audio_input is None:
-            raise CubePermanentError("config.audio.mode=music требует audio_input")
+        if parsed.audio_tracks and parsed.audio_input is not None:
+            raise CubePermanentError(
+                "config.audio_tracks и config.audio_input взаимоисключающи: выберите один режим"
+            )
+        if parsed.audio_tracks and audio_spec is not None and audio_spec.mode != "music":
+            raise CubePermanentError("config.audio_tracks требует audio.mode=music")
+        if (
+            audio_spec is not None
+            and audio_spec.mode == "music"
+            and parsed.audio_input is None
+            and not parsed.audio_tracks
+        ):
+            raise CubePermanentError("config.audio.mode=music требует audio_input или audio_tracks")
         if audio_spec is not None and output_path.suffix.lower() in _IMAGE_SUFFIXES:
             raise CubePermanentError("config.audio допустим только для видео")
+        if parsed.audio_tracks and output_path.suffix.lower() in _IMAGE_SUFFIXES:
+            raise CubePermanentError("config.audio_tracks допустим только для видео")
         raw_style = parsed.style if parsed.style else None
         try:
             style = parse_style(raw_style) if raw_style is not None else None
@@ -699,10 +722,10 @@ class OverlayCube:
                 )
             values = raw_values
         try:
-            audio = self._resolve_video_audio(item, config, audio_spec, context)
+            audio = resolve_video_audio(item, config, audio_spec, context)
         except InputPathError as ex:
             return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
-        except FileNotFoundError as ex:
+        except (FileNotFoundError, _AudioRotationError) as ex:
             return _outcome(item, CubeOutcomeStatus.RETRY, reason=str(ex))
         facts, failure = self._probe_item(item, media)
         if failure is not None or facts is None:
@@ -729,31 +752,6 @@ class OverlayCube:
             )
         except StyleError as ex:
             return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
-
-    def _resolve_video_audio(
-        self,
-        item: CubeItem,
-        config: OverlayCubeConfig,
-        audio_spec: _AudioSpec | None,
-        context: CubeContext,
-    ) -> Path | None:
-        """Resolve the external audio path for the requested audio mode."""
-        need_music = audio_spec is not None and audio_spec.mode == "music"
-        if audio_spec is not None and audio_spec.mode in {"keep", "silent"}:
-            return None
-        if config.audio_input is None:
-            if need_music:
-                raise InputPathError("config.audio.mode=music требует audio_input")
-            return None
-        raw = item.inputs.get(config.audio_input)
-        if raw is None or raw == "":
-            if need_music:
-                raise InputPathError("config.audio.mode=music требует путь аудио в inputs")
-            return None
-        path = resolve_input_path(raw, context, label="аудио")
-        if not path.is_file():
-            raise FileNotFoundError(f"аудиодорожка не найдена: {raw}")
-        return path
 
     def _probe_item(
         self,

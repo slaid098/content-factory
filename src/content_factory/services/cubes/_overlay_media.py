@@ -35,6 +35,7 @@ _X264_PRESETS = frozenset(
 _FORMAT_KEYS = frozenset({"width", "height", "crop", "fps", "start", "duration", "crf", "preset"})
 _AUDIO_KEYS = frozenset({"mode", "volume", "fade_in", "loop", "codec", "bitrate"})
 _AUDIO_MODES = frozenset({"music", "keep", "silent"})
+_AUDIO_MAX_SECONDS = 6.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,19 +258,46 @@ def _source_inputs(
     return audio_index
 
 
-def _music_output_args(audio_index: int, audio_spec: _AudioSpec | None) -> list[str]:
-    """Return the audio mapping/filter arguments for the music mode."""
+def _audio_cut_duration(format_spec: _FormatSpec, facts: VideoFacts | None) -> float:
+    """Return the music length: the trimmed clip length capped at six seconds.
+
+    The video chain trims ``start`` seconds first, so the clip is shorter than
+    the source by that amount; an explicit ``duration`` is itself limited by
+    the remaining source length. The music must end with the clip, but it must
+    never stretch the final video beyond the clip length.
+    """
+    length = format_spec.duration
+    source_duration = None if facts is None else facts.duration
+    if source_duration is not None:
+        remaining = max(0.0, float(source_duration) - format_spec.start)
+        length = remaining if length is None else min(float(length), remaining)
+    if length is None:
+        return _AUDIO_MAX_SECONDS
+    return min(float(length), _AUDIO_MAX_SECONDS)
+
+
+def _music_output_args(
+    audio_index: int,
+    audio_spec: _AudioSpec | None,
+    duration: float,
+) -> list[str]:
+    """Return the audio mapping/filter arguments for the music mode.
+
+    Only the audio stream is trimmed: output-level ``-t``/``-shortest`` would
+    cut the video as well, and a long clip must keep its full length. The
+    filter ends the music exactly with the clip and caps it at six seconds.
+    """
     mix = audio_spec or _AudioSpec(mode="music")
     return [
         "-map",
         f"{audio_index}:a",
         "-af",
-        f"volume={mix.volume:g},afade=t=in:st=0:d={mix.fade_in:g}",
+        f"volume={mix.volume:g},afade=t=in:st=0:d={mix.fade_in:g},"
+        f"atrim=end={duration:g},asetpts=PTS-STARTPTS",
         "-c:a",
         mix.codec,
         "-b:a",
         mix.bitrate,
-        "-shortest",
     ]
 
 
@@ -321,7 +349,11 @@ def _ffmpeg_command(
     audio_index = _source_inputs(command, layer, audio, mode, audio_spec)
     command += ["-filter_complex", _video_filters(layer, spec, facts), "-map", "[v]"]
     if mode == "music" and audio_index is not None:
-        command += _music_output_args(audio_index, audio_spec)
+        command += _music_output_args(
+            audio_index,
+            audio_spec,
+            _audio_cut_duration(spec, facts),
+        )
     elif mode == "keep":
         command += _keep_output_args(spec, audio_spec)
     else:

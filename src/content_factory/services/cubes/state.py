@@ -15,6 +15,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
+from content_factory.db import audio_rotation as audio_rotation_db
 from content_factory.db import production_items as queue
 from content_factory.db import text_bank as text_bank_db
 from content_factory.db.item_store import EVENT_STATE
@@ -79,6 +80,12 @@ class ItemStatePort:
         """Return the text bank adapter bound to the current batch, if any."""
         connection = self._connection
         return None if connection is None else text_bank_db.TextBankStore(connection)
+
+    @property
+    def audio_rotation(self) -> audio_rotation_db.AudioRotationStore | None:
+        """Return the music rotation adapter bound to the current batch, if any."""
+        connection = self._connection
+        return None if connection is None else audio_rotation_db.AudioRotationStore(connection)
 
     def release(self) -> None:
         """Drop the binding after the cube batch finishes."""
