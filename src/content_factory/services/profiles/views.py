@@ -26,6 +26,7 @@ from content_factory.schemas.profiles.api import (
     ProfileRentSettings,
     ProfileResponse,
     ProfileSettings,
+    ProfileSupplier,
     ProfileTextSettings,
     ProfileVideoSettings,
 )
@@ -45,6 +46,7 @@ from content_factory.schemas.steps.settings import (
     default_settings,
     is_applicable,
 )
+from content_factory.schemas.suppliers.registry import is_safe_supplier_id
 from content_factory.services import production
 from content_factory.services.profiles.prompt_store import load_profile_checks
 from content_factory.services.profiles.prompts import profile_prompt_counts
@@ -285,6 +287,35 @@ def _recipe_step_ids(raw: Mapping[str, Any]) -> tuple[str, ...]:
     """Return unique recipe step ids in declaration order."""
     ids = (step.get("id") for step in _recipe_steps(raw))
     return tuple(dict.fromkeys(step_id for step_id in ids if isinstance(step_id, str) and step_id))
+
+
+def _supplier_bindings(raw: Mapping[str, Any]) -> tuple[ProfileSupplier, ...]:
+    """Return suppliers named by claim steps of the recipe in declaration order.
+
+    The claim config keeps the supplier id and, when declared, the supplier
+    variant; a malformed config is skipped because the recipe itself does not
+    reach production. Duplicate supplier and variant pairs collapse into one
+    entry that keeps its first position.
+    """
+    bindings: list[ProfileSupplier] = []
+    seen: set[tuple[str, str | None]] = set()
+    for step in _recipe_steps(raw):
+        if step.get("cube") != "claim":
+            continue
+        config = step.get("config")
+        if not isinstance(config, Mapping):
+            continue
+        supplier_id = config.get("supplier")
+        if not is_safe_supplier_id(supplier_id):
+            continue
+        variant = config.get("variant")
+        variant_id = variant if isinstance(variant, str) and variant else None
+        key = (str(supplier_id), variant_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        bindings.append(ProfileSupplier(id=key[0], variant=variant_id))
+    return tuple(bindings)
 
 
 def _prompt_counts(profile: ProfileInfo) -> dict[str, int]:
@@ -757,6 +788,7 @@ def _extras(
     prompt_summary = _prompt_summary(counts)
     check_summary = _check_summary(profile, context)
     audio_label = _audio_label(profile, raw)
+    suppliers = _supplier_bindings(raw)
     return {
         "number": _profile_number(profile),
         "deliverable": profile.deliverable,
@@ -775,6 +807,8 @@ def _extras(
         "flow": _flow(profile, context),
         "format_options": (_FORMAT_OPTIONS if profile.profile_type is ProfileType.POSTS else None),
         "default_role": _default_role(counts),
+        "supplier": suppliers[0] if suppliers else None,
+        "suppliers": suppliers,
         "yt": None,
     }
 
