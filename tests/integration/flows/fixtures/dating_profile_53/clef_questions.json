@@ -1,0 +1,22 @@
+{
+  "questions": {
+    "anatomy": {
+      "type": "noul",
+      "instructions": "Are the face, hands, body proportions and limbs free of visible defects?"
+    },
+    "background": {
+      "type": "noul",
+      "instructions": "Is the background realistic and free of artifacts or distortions?"
+    },
+    "sharp": {
+      "type": "noul",
+      "instructions": "Is the video sharp and free of blur, noise and smearing?"
+    }
+  },
+  "thresholds": {
+    "anatomy": 0.7,
+    "background": 0.7,
+    "sharp": 0.7
+  },
+  "frames": 12
+}
