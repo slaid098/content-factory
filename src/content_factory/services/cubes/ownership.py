@@ -115,6 +115,15 @@ def fill_from_instance(
         if connection.gpu and connection.gpu != "Unknown":
             values["gpu"] = connection.gpu
         values["image"] = connection.image
+        ssh_host = getattr(connection, "ssh_host", "")
+        if isinstance(ssh_host, str) and ssh_host:
+            values["ssh_host"] = ssh_host
+        ssh_port = getattr(connection, "ssh_port", None)
+        if isinstance(ssh_port, int) and not isinstance(ssh_port, bool) and 1 <= ssh_port <= 65535:
+            values["ssh_port"] = ssh_port
+        ssh_user = getattr(connection, "ssh_user", "")
+        if isinstance(ssh_user, str) and ssh_user:
+            values["ssh_user"] = ssh_user
     else:
         raw_ip = source.get("ip") or source.get("public_ipaddr")
         if isinstance(raw_ip, str) and raw_ip.strip():

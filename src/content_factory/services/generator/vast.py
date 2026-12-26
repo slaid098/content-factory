@@ -16,6 +16,10 @@ from loguru import logger
 from content_factory.config.settings import GeneratorSettings
 from content_factory.exceptions.generator import JournalError, RentError
 from content_factory.schemas.generator.server import RentProfile, ServerConnection, ServerInfo
+from content_factory.services.generator.connection import (
+    connection_from_instance as connection_from_instance,
+)
+from content_factory.services.generator.connection import instance_env as _instance_env
 from content_factory.services.generator.health import _healthy as _healthy
 from content_factory.services.generator.vast_cli import (
     VastProvider,
@@ -29,7 +33,6 @@ if TYPE_CHECKING:
 
 GENERATOR_LABEL = "content-factory-generator"
 _LABEL = GENERATOR_LABEL
-_COMFY_PORT = 8188
 _RELIABILITY_MIN = 0.80
 _CUDA_MIN = 12.6
 _DESTROY_ATTEMPTS = 3
@@ -72,6 +75,7 @@ class VastSession:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         healthy: Callable[[ServerConnection], bool] | None = None,
+        ssh_key: str = "",
     ) -> None:
         """Store the profile, journal and timings; no network call happens here."""
         self._profile = profile
@@ -82,6 +86,7 @@ class VastSession:
         self._sleep = sleep
         self._clock = clock
         self._healthy = healthy
+        self._ssh_key = ssh_key
         self._lock = threading.Lock()
         self._contract_id: str | None = None
         self._contracts: set[str] = set()
@@ -493,7 +498,7 @@ class VastSession:
                 "offer_id": offer_id,
                 "image": self._profile.image,
                 "disk": self._profile.rent.disk_space,
-                "env": {"OPEN_BUTTON_TOKEN": "comfy"},
+                "env": _instance_env(self._profile),
                 "label": _LABEL,
                 "onstart_cmd": "bash /start.sh",
             }
@@ -694,7 +699,7 @@ class VastSession:
                 gone_since = None
                 gone_error = None
             if instance is not None:
-                connection = connection_from_instance(contract_id, instance)
+                connection = connection_from_instance(contract_id, instance, ssh_key=self._ssh_key)
                 if connection is not None:
                     return self._wait_health(connection, stop=stop)
                 if instance.get("actual_status") == "running":
@@ -728,29 +733,6 @@ class VastSession:
         raise RentError(
             f"ComfyUI не ожил за {self._settings.comfy_health_timeout} с — сервер дохлый"
         )
-
-
-def connection_from_instance(
-    contract_id: str, instance: Mapping[str, Any]
-) -> ServerConnection | None:
-    """Build the ComfyUI connection from one instance JSON, if the port is open."""
-    ip = instance.get("public_ipaddr")
-    ports = instance.get("ports")
-    entries = ports.get(f"{_COMFY_PORT}/tcp", []) if isinstance(ports, Mapping) else []
-    port = entries[0].get("HostPort") if isinstance(entries, list) and entries else None
-    if not ip or not port:
-        return None
-    try:
-        port_number = int(str(port))
-    except ValueError:
-        return None
-    return ServerConnection(
-        contract_id=str(contract_id),
-        ip=str(ip),
-        port=port_number,
-        gpu=str(instance.get("gpu_name") or "Unknown"),
-        image=str(instance.get("image_uuid") or instance.get("image") or ""),
-    )
 
 
 def reap_stale(

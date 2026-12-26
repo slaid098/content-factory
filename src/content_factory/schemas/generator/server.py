@@ -47,14 +47,41 @@ class RentProfile(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class CubeRentProfile:
+    """Validated rental profile of the server cube.
+
+    The cube config supplies the profile identity, offer filters and the
+    ``ssh`` flag; a rental replaces ``ssh_public_key`` with the public half of
+    its per-rental key before asking Vast.ai to create the instance.
+    """
+
+    name: str
+    gpu: str
+    image: str
+    max_cost: float
+    rent: RentOptions
+    ssh: bool = False
+    ssh_public_key: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class ServerConnection:
-    """Address and identity of a ready ComfyUI server."""
+    """Address and identity of a ready ComfyUI server.
+
+    ``ssh_host``/``ssh_port``/``ssh_user``/``ssh_key`` describe the key-only
+    SSH access of the same instance. They stay optional: HTTP stages work
+    without SSH, and only the file-transition stage requires them.
+    """
 
     contract_id: str
     ip: str
     port: int
     gpu: str
     image: str
+    ssh_host: str = ""
+    ssh_port: int | None = None
+    ssh_user: str = "root"
+    ssh_key: str = ""
 
     def url(self) -> str:
         """Return the base URL of the ComfyUI HTTP API."""

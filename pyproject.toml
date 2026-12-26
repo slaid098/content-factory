@@ -110,6 +110,12 @@ exclude_lines = [
 ]
 
 [tool.audit]
+# server_shell — примитив SSH-перехода encode→sample внутри ComfyUI. Модуль
+# нужен уже в h3-server-ssh (R52) и покрыт тестами, но вызывающий шаг
+# перехода появится в следующем H3 work order; до него модуль не достижим из
+# service.py/двери. Осознанное исключение, а не мёртвый файл.
+reachability_allowlist = ["services/cubes/server_shell.py"]
+
 # ConfigError наследует ContentFactoryError — осознанная иерархия ошибок
 # сервиса, чтобы вызывающий код мог ловить общий тип. DatabaseError — база
 # порта БД: IntegrityError и OperationalError уточняют её, а не доменную

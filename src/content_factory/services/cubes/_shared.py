@@ -28,6 +28,10 @@ _SERVER_REF_KEYS = (
     "journal_id",
     "row_id",
     "label",
+    "ssh_host",
+    "ssh_port",
+    "ssh_user",
+    "ssh_key",
 )
 _MAX_SEGMENT_BYTES = 255
 
@@ -38,7 +42,11 @@ class _ArtifactError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class _ServerRef:
-    """Parsed reference to one rented ComfyUI server."""
+    """Parsed reference to one rented ComfyUI server.
+
+    ``ssh_host``/``ssh_port``/``ssh_user``/``ssh_key`` carry the key-only SSH
+    access used by the encode-to-sample file transition.
+    """
 
     contract_id: str
     ip: str = ""
@@ -47,6 +55,10 @@ class _ServerRef:
     image: str = ""
     server_id: str | None = None
     label: str | None = None
+    ssh_host: str = ""
+    ssh_port: int | None = None
+    ssh_user: str = "root"
+    ssh_key: str = ""
 
     def connection(self) -> ServerConnection:
         """Return the complete server connection or raise a reference error."""
@@ -58,6 +70,10 @@ class _ServerRef:
             port=self.port,
             gpu=self.gpu,
             image=self.image,
+            ssh_host=self.ssh_host,
+            ssh_port=self.ssh_port,
+            ssh_user=self.ssh_user,
+            ssh_key=self.ssh_key,
         )
 
     def link(self, *, full: bool = True) -> dict[str, Any]:
@@ -70,6 +86,14 @@ class _ServerRef:
         if full:
             result["gpu"] = self.gpu
             result["image"] = self.image
+        if self.ssh_host:
+            result["ssh_host"] = self.ssh_host
+        if self.ssh_port is not None:
+            result["ssh_port"] = self.ssh_port
+        if (self.ssh_host or self.ssh_key) and self.ssh_user:
+            result["ssh_user"] = self.ssh_user
+        if self.ssh_key:
+            result["ssh_key"] = self.ssh_key
         return result
 
 
@@ -99,17 +123,28 @@ def _require_text(value: object, label: str) -> str:
     return value
 
 
-def _parse_port(raw: object) -> int | None:
+def _parse_port(raw: object, label: str = "port сервера") -> int | None:
     """Parse an optional TCP port, rejecting booleans and invalid numbers."""
     if raw is None:
         return None
     if isinstance(raw, str) and raw.strip().isdigit():
         raw = int(raw.strip())
     if isinstance(raw, bool) or not isinstance(raw, int):
-        raise _ArtifactError("port сервера должен быть целым")
+        raise _ArtifactError(f"{label} должен быть целым")
     if not 1 <= raw <= 65535:
-        raise _ArtifactError("port сервера вне диапазона 1..65535")
+        raise _ArtifactError(f"{label} вне диапазона 1..65535")
     return raw
+
+
+def _parse_text_field(raw: object, label: str) -> str:
+    """Parse an optional text field of a server reference into a string."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise _ArtifactError(f"{label} должен быть строкой")
+    if "\x00" in raw:
+        raise _ArtifactError(f"{label} содержит NUL")
+    return raw.strip()
 
 
 def _parse_server_mapping(raw: Mapping[str, Any]) -> _ServerRef | None:
@@ -146,6 +181,10 @@ def _parse_server_mapping(raw: Mapping[str, Any]) -> _ServerRef | None:
         image=image,
         server_id=server_id,
         label=label,
+        ssh_host=_parse_text_field(raw.get("ssh_host"), "ssh_host сервера"),
+        ssh_port=_parse_port(raw.get("ssh_port"), "ssh_port сервера"),
+        ssh_user=_parse_text_field(raw.get("ssh_user"), "ssh_user сервера") or "root",
+        ssh_key=_parse_text_field(raw.get("ssh_key"), "ssh_key сервера"),
     )
 
 
@@ -185,7 +224,18 @@ def parse_server_ref(raw: object) -> _ServerRef | None:
     if obj_contract is None:
         raise _ArtifactError("ссылка на сервер должна быть словарём, строкой или ServerConnection")
     fields: dict[str, Any] = {"contract_id": obj_contract}
-    for key in ("ip", "port", "gpu", "image", "label", "server_id"):
+    for key in (
+        "ip",
+        "port",
+        "gpu",
+        "image",
+        "label",
+        "server_id",
+        "ssh_host",
+        "ssh_port",
+        "ssh_user",
+        "ssh_key",
+    ):
         value = getattr(raw, key, None)
         if value is not None:
             fields[key] = value

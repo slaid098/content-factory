@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -16,7 +17,19 @@ from content_factory.schemas.cubes.contract import (
     CubeItem,
     CubeOutcomeStatus,
 )
+from content_factory.schemas.generator.server import ServerConnection
+from content_factory.schemas.generator.ssh import SshKey
 from content_factory.services.cubes.server import ServerCube
+from content_factory.services.cubes.server_shell import (
+    COMFY_EMBEDDINGS_DIR,
+    COMFY_INPUT_DIR,
+    COMFY_OUTPUT_DIR,
+    ShellConfigError,
+    ShellPermanentError,
+    ShellTransientError,
+    SshKeyStore,
+    SshServerShell,
+)
 from content_factory.services.generator import vast
 from content_factory.services.generator.vast_cli import (
     _VastFatal,
@@ -690,3 +703,248 @@ def test_flat_profile_config_and_rent_keys_are_accepted(tmp_path: Path) -> None:
         [CubeItem(key="a")], config, context=_context(tmp_path)
     )
     assert result.outcomes[0].status is CubeOutcomeStatus.OK
+
+
+def _ssh_instance(contract_id: str = "c1") -> dict[str, Any]:
+    instance = _instance(contract_id)
+    instance["ssh_host"] = "ssh4.vast.ai"
+    instance["ssh_port"] = "12345"
+    instance["ssh_user"] = "root"
+    return instance
+
+
+class _SshSession:
+    """Fake rental session returning one SSH-ready server."""
+
+    def __init__(self, connection: ServerConnection | None = None) -> None:
+        self.connection = connection or ServerConnection(
+            contract_id="c1",
+            ip="1.2.3.4",
+            port=40000,
+            gpu="L40S",
+            image="ghcr.io/example/comfy:1",
+            ssh_host="ssh4.vast.ai",
+            ssh_port=12345,
+            ssh_key="/keys/c1.key",
+        )
+
+    def open(self) -> Any:
+        return SimpleNamespace(connection=self.connection)
+
+    def server_id_for(self, contract_id: str) -> None:
+        del contract_id
+        return None
+
+
+def _fake_keygen(path: Path) -> SshKey:
+    path.write_text("private", encoding="utf-8")
+    Path(f"{path}.pub").write_text("ssh-ed25519 AAAA content-factory", encoding="utf-8")
+    return SshKey(private=path, public="ssh-ed25519 AAAA content-factory")
+
+
+def test_rent_creates_and_finalizes_the_per_rental_ssh_key(tmp_path: Path) -> None:
+    store = SshKeyStore(tmp_path / "data" / "ssh", keygen=_fake_keygen)
+    profiles: list[Any] = []
+    session = _SshSession()
+
+    def session_factory(profile: Any, settings: GeneratorSettings) -> Any:
+        del settings
+        profiles.append(profile)
+        return session
+
+    config = {**_CONFIG, "ssh": True}
+    cube = ServerCube(
+        _settings(tmp_path),
+        provider=_Provider(),
+        journal=_Journal(),
+        session_factory=session_factory,
+        key_store=store,
+        healthy=lambda connection: True,
+        sleep=lambda seconds: None,
+    )
+    result = cube.run([CubeItem(key="a")], config, context=_context(tmp_path))
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.OK
+    assert profiles[0].ssh_public_key == "ssh-ed25519 AAAA content-factory"
+    link = dict(result.outcomes[0].outputs["server"])
+    assert link["ssh_host"] == "ssh4.vast.ai"
+    assert link["ssh_port"] == 12345
+    assert link["ssh_user"] == "root"
+    assert link["ssh_key"] == str(store.path_for("c1"))
+    assert Path(link["ssh_key"]).is_file()
+    assert not list(store.directory.glob("pending-*"))
+
+
+def test_rent_drops_the_pending_key_when_the_rental_fails(tmp_path: Path) -> None:
+    store = SshKeyStore(tmp_path / "data" / "ssh", keygen=_fake_keygen)
+
+    def failing_factory(profile: Any, settings: GeneratorSettings) -> Any:
+        del profile, settings
+        raise RentError("server is gone")
+
+    cube = ServerCube(
+        _settings(tmp_path),
+        provider=_Provider(),
+        journal=_Journal(),
+        session_factory=failing_factory,
+        key_store=store,
+        healthy=lambda connection: True,
+        sleep=lambda seconds: None,
+    )
+
+    result = cube.run([CubeItem(key="a")], {**_CONFIG, "ssh": True}, context=_context(tmp_path))
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
+    assert not list(store.directory.glob("pending-*.key"))
+    assert not list(store.directory.glob("pending-*.pub"))
+
+
+def _ssh_connection(tmp_path: Path) -> ServerConnection:
+    key = tmp_path / "c1.key"
+    key.write_text("private", encoding="utf-8")
+    return ServerConnection(
+        contract_id="c1",
+        ip="1.2.3.4",
+        port=40000,
+        gpu="L40S",
+        image="img",
+        ssh_host="1.2.3.4",
+        ssh_port=2222,
+        ssh_key=str(key),
+    )
+
+
+class _Runner:
+    """Capture ssh argv and return one fixed process result."""
+
+    def __init__(
+        self,
+        *,
+        returncode: int = 0,
+        stdout: str = "",
+        stderr: str = "",
+        error: Exception | None = None,
+    ) -> None:
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+        self.error = error
+        self.calls: list[tuple[list[str], float]] = []
+
+    def __call__(self, argv: Any, timeout: float) -> Any:
+        self.calls.append((list(argv), timeout))
+        if self.error is not None:
+            raise self.error
+        return subprocess.CompletedProcess(list(argv), self.returncode, self.stdout, self.stderr)
+
+
+def test_server_shell_move_creates_the_loader_dir_and_moves_the_file(tmp_path: Path) -> None:
+    runner = _Runner()
+    shell = SshServerShell(run=runner)
+    connection = _ssh_connection(tmp_path)
+
+    shell.move(
+        connection,
+        COMFY_OUTPUT_DIR + "/h3enc_01.safetensors",
+        COMFY_EMBEDDINGS_DIR + "/h3enc_01.safetensors",
+    )
+
+    assert len(runner.calls) == 1
+    argv, timeout = runner.calls[0]
+    assert argv[:2] == ["ssh", "-i"]
+    assert connection.ssh_key in argv
+    assert "2222" in argv
+    assert "root@1.2.3.4" in argv
+    assert (
+        "mkdir -p -- /workspace/ComfyUI/models/embeddings && "
+        "mv -f -- /workspace/ComfyUI/output/h3enc_01.safetensors "
+        "/workspace/ComfyUI/models/embeddings/h3enc_01.safetensors"
+    ) in argv[-1]
+    assert timeout == 30.0
+
+
+def test_server_shell_newest_lists_the_output_root(tmp_path: Path) -> None:
+    runner = _Runner(stdout="/workspace/ComfyUI/output/h3enc_02.safetensors\n")
+    shell = SshServerShell(run=runner)
+
+    found = shell.newest(_ssh_connection(tmp_path), COMFY_OUTPUT_DIR, "h3enc", ".safetensors")
+
+    assert found == "/workspace/ComfyUI/output/h3enc_02.safetensors"
+    assert "h3enc_*.safetensors" in runner.calls[0][0][-1]
+
+
+def test_server_shell_exists_is_false_on_a_transient_failure(tmp_path: Path) -> None:
+    runner = _Runner(returncode=255, stderr="Connection reset by peer")
+    shell = SshServerShell(run=runner)
+
+    assert shell.exists(_ssh_connection(tmp_path), COMFY_INPUT_DIR + "/a.latent") is False
+
+
+def test_server_shell_rejects_a_path_outside_the_comfy_roots(tmp_path: Path) -> None:
+    shell = SshServerShell(run=_Runner())
+    connection = _ssh_connection(tmp_path)
+
+    with pytest.raises(ShellPermanentError, match="вне каталогов ComfyUI"):
+        shell.move(connection, "/etc/passwd", COMFY_INPUT_DIR + "/passwd")
+    with pytest.raises(ShellPermanentError, match="вне каталогов ComfyUI"):
+        shell.exists(connection, "/workspace/ComfyUI/output/../../etc/passwd")
+
+
+def test_server_shell_without_a_key_is_a_transient_config_error(tmp_path: Path) -> None:
+    shell = SshServerShell(run=_Runner())
+    connection = _ssh_connection(tmp_path)
+    Path(connection.ssh_key).unlink()
+
+    with pytest.raises(ShellConfigError):
+        shell.run(connection, "true")
+
+
+def test_server_shell_permission_denied_is_permanent(tmp_path: Path) -> None:
+    runner = _Runner(returncode=1, stderr="mv: Permission denied")
+    shell = SshServerShell(run=runner)
+
+    with pytest.raises(ShellPermanentError, match="Permission denied"):
+        shell.move(
+            _ssh_connection(tmp_path),
+            COMFY_OUTPUT_DIR + "/a",
+            COMFY_INPUT_DIR + "/a",
+        )
+
+
+@pytest.mark.parametrize("code", [401, 403, 404])
+def test_server_shell_http_client_error_is_permanent(tmp_path: Path, code: int) -> None:
+    runner = _Runner(returncode=1, stderr=f"loader: HTTP {code}")
+    shell = SshServerShell(run=runner)
+
+    with pytest.raises(ShellPermanentError):
+        shell.run(_ssh_connection(tmp_path), "true")
+
+
+def test_server_shell_timeout_is_transient(tmp_path: Path) -> None:
+    runner = _Runner(error=subprocess.TimeoutExpired(["ssh"], 30.0))
+    shell = SshServerShell(run=runner)
+
+    with pytest.raises(ShellTransientError, match="не ответил"):
+        shell.run(_ssh_connection(tmp_path), "true")
+
+
+def test_server_shell_missing_binary_is_permanent(tmp_path: Path) -> None:
+    runner = _Runner(error=FileNotFoundError("ssh"))
+    shell = SshServerShell(run=runner)
+
+    with pytest.raises(ShellPermanentError, match="ssh недоступен"):
+        shell.run(_ssh_connection(tmp_path), "true")
+
+
+def test_key_store_sweep_keeps_only_unfinished_contracts(tmp_path: Path) -> None:
+    store = SshKeyStore(tmp_path / "ssh", keygen=_fake_keygen)
+    keep = store.finalize(store.create(), "c1")
+    drop = store.finalize(store.create(), "c2")
+    pending = store.create()
+
+    store.sweep({"c1"})
+
+    assert Path(keep).is_file()
+    assert not Path(drop).exists()
+    assert not Path(pending.private).exists()
+    assert not Path(f"{pending.private}.pub").exists()

@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 from loguru import logger
@@ -23,13 +23,16 @@ from content_factory.schemas.cubes.contract import (
     CubeResult,
     WorkType,
 )
-from content_factory.schemas.generator.server import RentOptions, ServerConnection, ServerInfo
+from content_factory.schemas.generator.server import (
+    CubeRentProfile as _CubeRentProfile,
+)
+from content_factory.schemas.generator.server import ServerConnection, ServerInfo
+from content_factory.schemas.generator.ssh import SshKey
 from content_factory.services.cubes import ownership
 from content_factory.services.cubes._shared import (
     _OWN_LABEL,
     _ArtifactError,
     _ServerRef,
-    is_finite_number,
     parse_server_ref,
     resolve_client,
 )
@@ -44,6 +47,22 @@ from content_factory.services.cubes.generator_ports import (
 )
 from content_factory.services.cubes.generator_ports import (
     default_vast_provider as default_vast_provider,
+)
+from content_factory.services.cubes.server_keys import SshKeyStore
+from content_factory.services.cubes.server_profile import (
+    _build_rent as _build_rent,
+)
+from content_factory.services.cubes.server_profile import (
+    _cost_option as _cost_option,
+)
+from content_factory.services.cubes.server_profile import (
+    _int_option as _int_option,
+)
+from content_factory.services.cubes.server_profile import (
+    _parse_profile as _parse_profile,
+)
+from content_factory.services.cubes.server_profile import (
+    _parse_rent as _parse_rent,
 )
 from content_factory.services.cubes.state import (
     block_rent,
@@ -61,159 +80,6 @@ from content_factory.services.cubes.validation import validate_unique_items
 
 if TYPE_CHECKING:
     from content_factory.schemas.generator.journal import ServerJournal
-
-_RENT_KEYS = frozenset({"disk_space", "gpu_ram", "inet_down", "inet_up_cost", "inet_down_cost"})
-_CONFIG_KEYS = (
-    frozenset(
-        {
-            "profile",
-            "name",
-            "profile_name",
-            "gpu",
-            "image",
-            "max_cost",
-            "rent",
-            "rent_options",
-            "run_id",
-        }
-    )
-    | _RENT_KEYS
-)
-_INT_RENT_KEYS = ("disk_space", "gpu_ram", "inet_down")
-_FLOAT_RENT_KEYS = ("inet_up_cost", "inet_down_cost")
-_PROFILE_KEYS = frozenset({"name", "gpu", "image", "max_cost", "rent", "rent_options"}) | _RENT_KEYS
-
-
-@dataclass(frozen=True, slots=True)
-class _CubeRentProfile:
-    """Rent profile fields compatible with ``VastSession`` without ``_Profile``."""
-
-    name: str
-    gpu: str
-    image: str
-    max_cost: float
-    rent: RentOptions
-
-
-def _int_option(raw: object, key: str, minimum: int) -> int:
-    """Validate one integer rental filter."""
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        raise CubePermanentError(f"config.rent.{key} должен быть целым")
-    if raw < minimum:
-        raise CubePermanentError(f"config.rent.{key} должен быть >= {minimum}")
-    return raw
-
-
-def _cost_option(raw: object, key: str) -> float:
-    """Validate one non-negative rental price filter."""
-    if not is_finite_number(raw):
-        raise CubePermanentError(f"config.rent.{key} должен быть числом")
-    value = float(raw)
-    if value < 0:
-        raise CubePermanentError(f"config.rent.{key} не может быть отрицательным")
-    return value
-
-
-def _parse_rent(raw: object) -> RentOptions:
-    """Validate optional rental filters and fill the shared defaults."""
-    if raw is None:
-        return RentOptions()
-    if isinstance(raw, RentOptions):
-        return raw
-    if not isinstance(raw, Mapping):
-        raise CubePermanentError("config.rent должен быть словарём")
-    unknown = sorted(str(key) for key in raw if key not in _RENT_KEYS)
-    if unknown:
-        raise CubePermanentError(f"config.rent: неизвестные ключи {', '.join(unknown)}")
-    defaults = RentOptions()
-    values: dict[str, Any] = {}
-    for key in _INT_RENT_KEYS:
-        values[key] = (
-            _int_option(raw[key], key, 1 if key == "disk_space" else 0)
-            if key in raw
-            else getattr(defaults, key)
-        )
-    for key in _FLOAT_RENT_KEYS:
-        values[key] = _cost_option(raw[key], key) if key in raw else getattr(defaults, key)
-    return RentOptions(**values)
-
-
-def _pick_field(nested: Mapping[str, Any], config: Mapping[str, Any], *names: str) -> object:
-    """Return the first present non-null field from nested or flat config."""
-    for source in (nested, config):
-        for name in names:
-            if name in source and source[name] is not None:
-                return source[name]
-    return None
-
-
-def _build_rent(
-    nested: Mapping[str, Any],
-    config: Mapping[str, Any],
-    rent_raw: object,
-) -> RentOptions:
-    """Merge nested rent options and flat rental keys into validated options."""
-    flat_rent: dict[str, Any] = {}
-    for source in (nested, config):
-        for key in _RENT_KEYS:
-            if key in source and source[key] is not None:
-                flat_rent[key] = source[key]
-    if isinstance(rent_raw, Mapping):
-        merged_rent: object = {**rent_raw, **flat_rent}
-    elif rent_raw is None:
-        merged_rent = flat_rent or None
-    else:
-        if flat_rent:
-            raise CubePermanentError("config.rent и отдельные параметры аренды расходятся")
-        merged_rent = rent_raw
-    return _parse_rent(merged_rent)
-
-
-def _parse_profile(config: Mapping[str, Any]) -> _CubeRentProfile:
-    """Validate the profile identity and rental parameters of the config."""
-    extra = sorted(
-        str(key) for key in config if not isinstance(key, str) or key not in _CONFIG_KEYS
-    )
-    if extra:
-        raise CubePermanentError(f"config кубика server: неизвестные ключи {', '.join(extra)}")
-    profile_raw = config.get("profile")
-    nested: Mapping[str, Any] = {}
-    if isinstance(profile_raw, Mapping):
-        nested = profile_raw
-        extra_profile = sorted(str(key) for key in nested if key not in _PROFILE_KEYS)
-        if extra_profile:
-            raise CubePermanentError(
-                f"config.profile: неизвестные ключи {', '.join(extra_profile)}"
-            )
-    elif profile_raw is not None and not isinstance(profile_raw, str):
-        raise CubePermanentError("config.profile должен быть строкой или словарём")
-    if isinstance(profile_raw, str):
-        for alias in ("name", "profile_name"):
-            other = config.get(alias)
-            if other is not None and other != profile_raw:
-                raise CubePermanentError(f"config.profile и config.{alias} расходятся")
-        name: object = profile_raw
-    else:
-        name = _pick_field(nested, config, "name", "profile_name")
-    if not isinstance(name, str) or not name.strip():
-        raise CubePermanentError("config кубика server: не задано имя профиля")
-    gpu = _pick_field(nested, config, "gpu")
-    if not isinstance(gpu, str) or not gpu.strip():
-        raise CubePermanentError("config кубика server: gpu должен быть непустой строкой")
-    image = _pick_field(nested, config, "image")
-    if not isinstance(image, str) or not image.strip():
-        raise CubePermanentError("config кубика server: image должен быть непустой строкой")
-    max_cost = _pick_field(nested, config, "max_cost")
-    if not is_finite_number(max_cost) or float(max_cost) <= 0:
-        raise CubePermanentError("config кубика server: max_cost должен быть положительным числом")
-    rent = _build_rent(nested, config, _pick_field(nested, config, "rent", "rent_options"))
-    return _CubeRentProfile(
-        name=name.strip(),
-        gpu=gpu.strip(),
-        image=image.strip(),
-        max_cost=float(max_cost),
-        rent=rent,
-    )
 
 
 def _parse_run_id(config: Mapping[str, Any], fallback: str | None) -> str | None:
@@ -268,6 +134,10 @@ def _connection_of(info: Any) -> ServerConnection:
                 port=port_number,
                 gpu=str(connection.get("gpu") or ""),
                 image=str(connection.get("image") or ""),
+                ssh_host=str(connection.get("ssh_host") or ""),
+                ssh_port=_optional_port(connection.get("ssh_port")),
+                ssh_user=str(connection.get("ssh_user") or "root"),
+                ssh_key=str(connection.get("ssh_key") or ""),
             )
     if all(hasattr(connection, name) for name in ("contract_id", "ip", "port")):
         return ServerConnection(
@@ -276,8 +146,23 @@ def _connection_of(info: Any) -> ServerConnection:
             port=int(connection.port),
             gpu=str(getattr(connection, "gpu", "")),
             image=str(getattr(connection, "image", "")),
+            ssh_host=str(getattr(connection, "ssh_host", "") or ""),
+            ssh_port=_optional_port(getattr(connection, "ssh_port", None)),
+            ssh_user=str(getattr(connection, "ssh_user", "") or "root"),
+            ssh_key=str(getattr(connection, "ssh_key", "") or ""),
         )
     raise TypeError("сессия аренды вернула неизвестный тип соединения")
+
+
+def _optional_port(raw: object) -> int | None:
+    """Parse an optional SSH port of a session response."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, str) and raw.strip().isdigit():
+        raw = int(raw.strip())
+    if not isinstance(raw, int) or not 1 <= raw <= 65535:
+        return None
+    return raw
 
 
 class ServerCube:
@@ -298,6 +183,7 @@ class ServerCube:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         run_id: str | None = None,
+        key_store: SshKeyStore | None = None,
     ) -> None:
         """Store settings and optional external ports for hermetic tests."""
         self._settings = settings
@@ -311,6 +197,7 @@ class ServerCube:
         self._sleep = sleep
         self._clock = clock
         self._run_id = run_id
+        self._key_store = key_store
         self._last_session: Any = None
 
     @property
@@ -508,26 +395,78 @@ class ServerCube:
         context: CubeContext,
     ) -> CubeResult:
         """Rent one server through VastSession and share its link."""
+        key = self._create_key(profile, context)
         try:
             provider = self._rent_provider(settings, context)
-            session = self._build_session(profile, settings, provider, journal, run_id)
+            rent_profile = replace(profile, ssh_public_key=key.public) if key else profile
+            session = self._build_session(rent_profile, settings, provider, journal, run_id)
             record_session(context, session)
             info = session.open()
         except CubePermanentError:
+            self._drop_key(key, context)
             raise
         except RentError as ex:
+            self._drop_key(key, context)
             if self._is_permanent_rent_error(ex):
                 raise CubePermanentError(str(ex)) from ex
             return _outcomes(items, CubeOutcomeStatus.RETRY, str(ex))
         except JournalError as ex:
+            self._drop_key(key, context)
             return _outcomes(items, CubeOutcomeStatus.RETRY, str(ex))
         except Exception as ex:  # noqa: BLE001 — every item gets an explicit verdict
+            self._drop_key(key, context)
             return _outcomes(
                 items,
                 CubeOutcomeStatus.RETRY,
                 f"{type(ex).__name__}: {ex}",
             )
-        return self._finish_rent(items, info, provider, journal, session, context)
+        return self._finish_rent(items, info, provider, journal, session, key, context)
+
+    def _key_store_for(self, context: CubeContext) -> SshKeyStore:
+        """Return the per-rental key store of the context data directory."""
+        if self._key_store is None:
+            self._key_store = SshKeyStore(context.data_dir / "ssh")
+        return self._key_store
+
+    def _create_key(self, profile: _CubeRentProfile, context: CubeContext) -> SshKey | None:
+        """Generate a pending per-rental key when the profile asks for SSH."""
+        if not profile.ssh:
+            return None
+        try:
+            return self._key_store_for(context).create()
+        except Exception as ex:  # noqa: BLE001 — no key means no encode transition
+            logger.bind(error=str(ex), error_type=type(ex).__name__).warning(
+                "Не удалось создать SSH-ключ аренды: {}", ex
+            )
+            return None
+
+    def _drop_key(self, key: SshKey | None, context: CubeContext) -> None:
+        """Delete a pending key of a rental that never became usable."""
+        if key is not None:
+            self._key_store_for(context).delete(key.private)
+
+    def _forget_key(
+        self,
+        key: SshKey | None,
+        contract_id: str,
+        context: CubeContext,
+    ) -> None:
+        """Delete a key whose finalization may have failed halfway."""
+        store = self._key_store_for(context)
+        if key is not None:
+            store.delete(key.private)
+        store.delete(store.path_for(contract_id))
+
+    def _finalize_key(
+        self,
+        key: SshKey | None,
+        contract_id: str,
+        context: CubeContext,
+    ) -> str:
+        """Move a pending key to its contract name and return its path."""
+        if key is None:
+            return ""
+        return self._key_store_for(context).finalize(key, contract_id)
 
     def _rent_provider(
         self,
@@ -546,19 +485,34 @@ class ServerCube:
         provider: Any,
         journal: ServerJournal,
         session: Any,
+        key: SshKey | None,
         context: CubeContext,
     ) -> CubeResult:
         """Register and persist the server returned by a successful rental."""
         try:
             connection = _connection_of(info)
         except Exception as ex:  # noqa: BLE001 — a broken session response is permanent
+            self._drop_key(key, context)
             return _outcomes(items, CubeOutcomeStatus.FAILED, f"{type(ex).__name__}: {ex}")
+        try:
+            ssh_key = self._finalize_key(key, connection.contract_id, context)
+        except Exception as ex:  # noqa: BLE001 — a paid server without a key is recoverable
+            self._forget_key(key, connection.contract_id, context)
+            return _outcomes(
+                items,
+                CubeOutcomeStatus.RETRY,
+                f"не удалось закрепить SSH-ключ аренды: {type(ex).__name__}: {ex}",
+            )
         ref = _ServerRef(
             contract_id=connection.contract_id,
             ip=connection.ip,
             port=connection.port,
             gpu=connection.gpu,
             image=connection.image,
+            ssh_host=connection.ssh_host,
+            ssh_port=connection.ssh_port,
+            ssh_user=connection.ssh_user,
+            ssh_key=ssh_key or connection.ssh_key,
         )
         server_id = self._server_id(session, journal, ref.contract_id)
         link = self._link_payload(ref, server_id)
@@ -751,6 +705,7 @@ class ServerCube:
     ) -> CubeResult:
         """Probe and register an existing own server confirmed by the provider."""
         filled = self._fill_from_instance(ref, instance)
+        filled = self._with_profile(filled, profile, context)
         if not filled.gpu:
             filled = replace(filled, gpu=profile.gpu)
         if not filled.image:
@@ -899,6 +854,20 @@ class ServerCube:
     ) -> _ServerRef:
         """Replace connection fields with the provider-confirmed instance only."""
         return ownership.fill_from_instance(ref, instance)
+
+    def _with_profile(
+        self,
+        ref: _ServerRef,
+        profile: _CubeRentProfile,
+        context: CubeContext | None,
+    ) -> _ServerRef:
+        """Restore the per-rental SSH key an adoption link does not carry."""
+        ssh_key = ref.ssh_key
+        if profile.ssh and not ssh_key and context is not None:
+            candidate = self._key_store_for(context).path_for(ref.contract_id)
+            if candidate.is_file():
+                ssh_key = str(candidate)
+        return replace(ref, ssh_key=ssh_key)
 
     def _mark_lost(self, journal: ServerJournal, ref: _ServerRef, reason: str) -> None:
         """Mark the row bound to the verified contract_id lost."""
