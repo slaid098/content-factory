@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import warnings
 from collections.abc import Callable, Mapping, Sequence
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,21 @@ _VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".mkv"})
 _OUTPUT_VIDEO_SUFFIXES = frozenset({".mp4"})
 _OUTPUT_SUFFIXES = _IMAGE_SUFFIXES | _OUTPUT_VIDEO_SUFFIXES
 _SYSTEM_FONT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_SYSTEM_FONT_DIRS = (
+    Path("/usr/share/fonts"),
+    Path("/usr/local/share/fonts"),
+    Path.home() / ".fonts",
+    Path.home() / ".local/share/fonts",
+)
+_EMOJI_FONT_NAMES = (
+    "NotoColorEmoji.ttf",
+    "NotoEmoji-Regular.ttf",
+    "AppleColorEmoji.ttf",
+    "SegoeUIEmoji.ttf",
+    "TwemojiMozilla.ttf",
+    "Symbola.ttf",
+    "DejaVuSans.ttf",
+)
 _CONFIG_KEYS = frozenset({"output", "style", "audio_input", "format", "audio"})
 _FILE_MODE = 0o644
 _MAX_STDERR = 400
@@ -168,6 +184,21 @@ def _font_candidate(root: Path, raw: str) -> Path | None:
     return candidate if candidate.is_relative_to(root) else None
 
 
+@lru_cache(maxsize=64)
+def _find_font_file(name: str) -> Path | None:
+    """Find a font file by base name in the standard system font directories."""
+    for root in _SYSTEM_FONT_DIRS:
+        if not root.is_dir():
+            continue
+        try:
+            for candidate in root.rglob(name):
+                if candidate.is_file():
+                    return candidate
+        except OSError:
+            continue
+    return None
+
+
 def _font_source(raw: str, context: CubeContext) -> str | Path:
     """Resolve a font path inside allowed roots or a safe system font name."""
     if "\x00" in raw or not raw.strip():
@@ -184,6 +215,9 @@ def _font_source(raw: str, context: CubeContext) -> str | Path:
                 return candidate
         if not _SYSTEM_FONT_RE.fullmatch(raw) or raw in {".", ".."}:
             raise StyleError(f"небезопасное имя системного шрифта {raw!r}")
+        system = _find_font_file(raw)
+        if system is not None:
+            return system
         return raw
     candidate = Path(raw)
     if not candidate.is_absolute():
@@ -197,6 +231,28 @@ def _font_source(raw: str, context: CubeContext) -> str | Path:
     if not resolved.is_file():
         raise StyleError(f"шрифт не найден: {raw}")
     return resolved
+
+
+def _emoji_font_source(requested: str | None, context: CubeContext) -> str | Path | None:
+    """Find an emoji font in work/data roots, then in system font directories."""
+    if requested is not None:
+        try:
+            return _font_source(requested, context)
+        except StyleError:
+            return None
+    for root in (
+        context.work_dir.resolve(strict=False),
+        context.data_dir.resolve(strict=False),
+    ):
+        for name in _EMOJI_FONT_NAMES:
+            candidate = _font_candidate(root, name)
+            if candidate is not None and candidate.is_file():
+                return candidate
+    for name in _EMOJI_FONT_NAMES:
+        found = _find_font_file(name)
+        if found is not None:
+            return found
+    return None
 
 
 def _call_probe(probe: object, path: Path, timeout: float) -> object:
@@ -299,11 +355,20 @@ def _render_styled_image(
     style_font: str,
     values: Mapping[str, Any],
     font_for: Callable[[str, float], ImageFont.FreeTypeFont | ImageFont.ImageFont],
+    emoji_font_for: Callable[[float], ImageFont.FreeTypeFont | ImageFont.ImageFont | None]
+    | None = None,
 ) -> Image.Image:
     """Composite the modern style and/or legacy card over an image."""
     combined = base
     if style is not None:
-        layer = render_layer(size[0], size[1], style, values, font_for)
+        layer = render_layer(
+            size[0],
+            size[1],
+            style,
+            values,
+            font_for,
+            emoji_font_for=emoji_font_for,
+        )
         combined = Image.alpha_composite(base, layer)
     if legacy is not None:
         legacy_layer = render_legacy_card(
@@ -546,16 +611,44 @@ class OverlayCube:
         """Build a cached font loader bound to the allowed roots."""
 
         cache: dict[tuple[str, int], Any] = {}
+        sources: dict[str, str | Path] = {}
 
         def load(raw: str, size: float) -> Any:
             key = (raw, int(round(size)))
             if key in cache:
                 return cache[key]
             try:
-                source = _font_source(raw, context)
+                source = sources.get(raw)
+                if source is None:
+                    source = _font_source(raw, context)
+                    sources[raw] = source
                 font = self._font_loader(source, size)
             except OSError as ex:
                 raise StyleError(f"не удалось открыть шрифт {raw}") from ex
+            cache[key] = font
+            return font
+
+        return load
+
+    def _emoji_font_for(
+        self,
+        requested: str | None,
+        context: CubeContext,
+    ) -> Callable[[float], ImageFont.FreeTypeFont | ImageFont.ImageFont | None] | None:
+        """Build a cached emoji font loader, returning ``None`` when unavailable."""
+        source = _emoji_font_source(requested, context)
+        if source is None:
+            return None
+        cache: dict[int, Any] = {}
+
+        def load(size: float) -> Any:
+            key = int(round(size))
+            if key in cache:
+                return cache[key]
+            try:
+                font = self._font_loader(source, size)
+            except (OSError, ValueError):
+                return None
             cache[key] = font
             return font
 
@@ -649,8 +742,18 @@ class OverlayCube:
             base, size = loaded
             combined = base
             if style is not None or legacy is not None:
+                emoji_font_for = (
+                    self._emoji_font_for(style.emoji_font, context) if style is not None else None
+                )
                 combined = _render_styled_image(
-                    base, size, style, legacy, style_font, values, self._font_for(context)
+                    base,
+                    size,
+                    style,
+                    legacy,
+                    style_font,
+                    values,
+                    self._font_for(context),
+                    emoji_font_for,
                 )
             combined = _fit_image_format(combined, format_spec, size)
             _write_image(output_path, combined)
@@ -799,8 +902,18 @@ class OverlayCube:
         if style is None and legacy is None:
             return None
         font_for = self._font_for(context)
+        emoji_font_for = (
+            self._emoji_font_for(style.emoji_font, context) if style is not None else None
+        )
         layer = (
-            render_layer(facts.width, facts.height, style, values, font_for)
+            render_layer(
+                facts.width,
+                facts.height,
+                style,
+                values,
+                font_for,
+                emoji_font_for=emoji_font_for,
+            )
             if style is not None
             else Image.new("RGBA", (facts.width, facts.height), (0, 0, 0, 0))
         )
