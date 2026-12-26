@@ -8,9 +8,12 @@ import type {
   ProfileRecipe,
   RecipeCheck,
   StepRunResult,
+  StepStatus,
+  SupplierSummary,
 } from "../../src/api";
 import { createDetail, type DetailElements } from "../../src/detail";
 import { ApiError, MESSAGES } from "../../src/lib/http";
+import { createSupplierView } from "../../src/suppliers";
 import { flush, node, resetPage } from "./helpers";
 
 function recipeCheck(overrides: Partial<RecipeCheck> = {}): RecipeCheck {
@@ -158,6 +161,9 @@ function detail(overrides: Partial<ProfileDetail> = {}): ProfileDetail {
     audio: true,
     stock: 0,
     target: 10,
+    mode: "auto",
+    refillAt: 1,
+    tripReason: null,
     number: 1,
     deliverable: true,
     audioLabel: "да",
@@ -172,6 +178,8 @@ function detail(overrides: Partial<ProfileDetail> = {}): ProfileDetail {
     flow: ["Генерация", "Сборка"],
     formatOptions: null,
     defaultRole: "text",
+    supplier: null,
+    suppliers: [],
     yt: null,
     stages: [],
     recipe: null,
@@ -235,6 +243,99 @@ function prompts(overrides: Partial<ProfilePromptsPayload> = {}): ProfilePrompts
   };
 }
 
+function stepStatus(overrides: Partial<StepStatus> = {}): StepStatus {
+  return {
+    step: "server",
+    mode: "auto",
+    target: 0,
+    refillAt: 0,
+    limit: 1,
+    errorStreak: 0,
+    idleTicks: 0,
+    trippedAt: null,
+    tripReason: null,
+    lastSuccessAt: null,
+    ...overrides,
+  };
+}
+
+function supplier(overrides: Partial<SupplierSummary> = {}): SupplierSummary {
+  return {
+    id: "dating_video",
+    description: "Dating video supplier",
+    target: 3,
+    refillAt: 1,
+    variants: [
+      {
+        id: "main",
+        type: "video",
+        steps: [
+          {
+            id: "patch",
+            cube: "patch",
+            workType: "local",
+            config: {
+              rules: [
+                {
+                  path: ["@prompt", "inputs", "text"],
+                  op: "fixed",
+                  value: "Сцена для ролика о знакомствах",
+                },
+              ],
+            },
+          },
+          {
+            id: "llm",
+            cube: "llm",
+            workType: "llm",
+            config: {
+              system: "Ты пишешь короткий текст для видео-знакомства.",
+              prompt: "Сгенерируй текст с вопросом зрителю в конце.",
+            },
+          },
+        ],
+      },
+    ],
+    status: {
+      mode: "auto",
+      tripReason: null,
+      steps: [
+        stepStatus({ step: "patch", mode: "auto", limit: 1 }),
+        stepStatus({ step: "llm", mode: "auto", limit: 2 }),
+      ],
+      variants: [{ variantId: "main", type: "video", raw: 2, claimed: 1, pending: 0 }],
+    },
+    ...overrides,
+  };
+}
+
+function setupSupplier(): {
+  toast: { show: ReturnType<typeof vi.fn> };
+  onToggle: ReturnType<typeof vi.fn<(item: SupplierSummary) => Promise<void>>>;
+  onReset: ReturnType<typeof vi.fn<(item: SupplierSummary) => Promise<void>>>;
+  onRun: ReturnType<
+    typeof vi.fn<(item: SupplierSummary, stepId: string) => Promise<StepRunResult>>
+  >;
+  view: ReturnType<typeof createSupplierView>;
+} {
+  const toast = { show: vi.fn() };
+  const onToggle = vi.fn<(item: SupplierSummary) => Promise<void>>().mockResolvedValue(undefined);
+  const onReset = vi.fn<(item: SupplierSummary) => Promise<void>>().mockResolvedValue(undefined);
+  const onRun = vi
+    .fn<(item: SupplierSummary, stepId: string) => Promise<StepRunResult>>()
+    .mockResolvedValue({
+      profileId: "supplier/dating_video",
+      step: "llm",
+      status: "started",
+      flowRunId: "flow-run-1",
+    });
+  const view = createSupplierView(
+    { list: node("supplier-list") },
+    { toast, onToggle, onReset, onRun },
+  );
+  return { toast, onToggle, onReset, onRun, view };
+}
+
 function setup() {
   const toast = { show: vi.fn() };
   const back = node<HTMLButtonElement>("back");
@@ -250,6 +351,11 @@ function setup() {
     dTitle: node("d-title"),
     dType: node("d-type"),
     dStock: node("d-stock"),
+    dMode: node<HTMLButtonElement>("d-mode"),
+    dModeLabel: node("d-mode-label"),
+    dTrip: node("d-trip"),
+    dTripText: node("d-trip-text"),
+    dReset: node<HTMLButtonElement>("d-reset"),
     tabButtons: Array.from(document.querySelectorAll<HTMLButtonElement>("#d-tabs button")),
     panes: {
       overview: node("pane-overview"),
@@ -896,6 +1002,87 @@ describe("profile detail", () => {
     expect(elements.panes.prompts?.querySelector(".prompt-text")?.textContent).toBe("Текст 30");
   });
 
+  it("switches the whole profile mode, resets the guard and reports failures", async () => {
+    const { view, elements, toast } = setup();
+    let resolveMode = (): void => {};
+    const onProfileMode = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveMode = resolve;
+        }),
+    );
+    const onProfileReset = vi.fn().mockResolvedValue(undefined);
+
+    view.open(detail({ mode: "manual", tripReason: "guard: ошибки подряд" }), prompts(), {
+      onProfileMode,
+      onProfileReset,
+    });
+
+    expect(elements.dMode.textContent).toBe("▶ Запустить");
+    expect(elements.dMode.dataset.mode).toBe("manual");
+    expect(elements.dModeLabel.textContent).toBe("manual");
+    expect(elements.dTrip.classList.contains("hidden")).toBe(false);
+    expect(elements.dTripText.textContent).toBe("предохранитель: guard: ошибки подряд");
+
+    elements.dMode.click();
+    expect(onProfileMode).toHaveBeenCalledWith("auto");
+    expect(elements.dMode.disabled).toBe(true);
+    resolveMode();
+    await flush();
+    expect(elements.dMode.disabled).toBe(false);
+    expect(elements.dMode.textContent).toBe("⏸ Пауза");
+    expect(elements.dModeLabel.textContent).toBe("auto");
+    expect(elements.dTrip.classList.contains("hidden")).toBe(false);
+
+    elements.dReset.click();
+    await flush();
+    expect(onProfileReset).toHaveBeenCalledTimes(1);
+    expect(elements.dTrip.classList.contains("hidden")).toBe(true);
+    expect(elements.dTripText.textContent).toBe("");
+    expect(toast.show).toHaveBeenCalledWith("Предохранитель сброшен");
+
+    onProfileMode.mockRejectedValueOnce(new Error("mode failed"));
+    elements.dMode.click();
+    await flush();
+    expect(toast.show).toHaveBeenCalledWith("mode failed");
+    expect(elements.dMode.disabled).toBe(false);
+
+    onProfileReset.mockRejectedValueOnce(new Error("reset failed"));
+    elements.dReset.click();
+    await flush();
+    expect(toast.show).toHaveBeenCalledWith("reset failed");
+    expect(elements.dReset.disabled).toBe(false);
+  });
+
+  it("shows the profile supplier and falls back to an empty assignment", () => {
+    const { view, elements } = setup();
+    view.open(
+      detail({
+        supplier: { id: "dating_video", variant: "main" },
+        suppliers: [{ id: "dating_video", variant: "main" }],
+      }),
+      prompts(),
+    );
+
+    const panel = elements.panes.overview?.querySelector<HTMLElement>('[data-section="supplier"]');
+    expect(panel?.querySelector("h3")?.textContent).toBe("Поставщик");
+    expect(panel?.querySelector(".supplier-row")?.getAttribute("data-supplier")).toBe(
+      "dating_video",
+    );
+    expect(panel?.querySelector(".supplier-row")?.textContent).toContain("вариант main");
+
+    view.open(detail({ supplier: null, suppliers: [] }), prompts());
+    expect(
+      elements.panes.overview?.querySelector('[data-section="supplier"]')?.textContent,
+    ).toContain("Не назначен");
+
+    view.open(detail({ supplier: { id: "h3_square", variant: null }, suppliers: [] }), prompts());
+    expect(
+      elements.panes.overview?.querySelector('[data-section="supplier"] .supplier-row')
+        ?.textContent,
+    ).toContain("вариант не задан");
+  });
+
   it("keeps missing panes harmless", () => {
     resetPage();
     const toast = { show: vi.fn() };
@@ -909,6 +1096,11 @@ describe("profile detail", () => {
         dTitle: node("d-title"),
         dType: node("d-type"),
         dStock: node("d-stock"),
+        dMode: node<HTMLButtonElement>("d-mode"),
+        dModeLabel: node("d-mode-label"),
+        dTrip: node("d-trip"),
+        dTripText: node("d-trip-text"),
+        dReset: node<HTMLButtonElement>("d-reset"),
         tabButtons: [],
         panes: {},
       },
@@ -920,5 +1112,165 @@ describe("profile detail", () => {
     const elements = setup().elements;
     elements.back.click();
     expect(elements.detail.classList.contains("hidden")).toBe(true);
+  });
+});
+
+describe("supplier tab", () => {
+  it("renders supplier mode, target, variant stock, prompts and step status", () => {
+    const { view } = setupSupplier();
+    view.render([supplier()]);
+
+    const card = document.querySelector<HTMLElement>("#supplier-list .supplier-card");
+    expect(card).not.toBeNull();
+    expect(card?.dataset).toMatchObject({ supplier: "dating_video", mode: "auto" });
+    expect(card?.querySelector(".card-title")?.textContent).toBe("dating_video");
+    expect(card?.querySelector(".type-tag")?.textContent).toBe("video");
+    expect(card?.querySelector(".mode-tag")?.textContent).toBe("auto");
+    expect(card?.querySelector("[data-supplier-toggle]")?.textContent).toBe("⏸ Пауза");
+    expect(card?.querySelector(".supplier-actions .stock")?.textContent).toBe("target 3");
+    expect(
+      Array.from(card?.querySelectorAll(".spec-grid .spec-label") ?? []).map(
+        (item) => item.textContent,
+      ),
+    ).toEqual(["Режим", "Цель добора", "Порог добора", "Варианты"]);
+    expect(
+      Array.from(card?.querySelectorAll(".spec-grid .spec-val") ?? []).map(
+        (item) => item.textContent,
+      ),
+    ).toEqual(["auto", "target 3", "refill_at 1", "1"]);
+    expect(card?.querySelector(".variant-row")?.getAttribute("data-variant")).toBe("main");
+    expect(card?.querySelector(".variant-row .sub")?.textContent).toBe(
+      "video · raw 2 · claimed 1 · pending 0",
+    );
+    expect(
+      card?.querySelector(".prompt-line[data-variant='main'][data-step='patch'] b")?.textContent,
+    ).toBe("main / patch · patch");
+    expect(
+      Array.from(card?.querySelectorAll(".prompt-line[data-step='patch'] .prompt-text") ?? []).map(
+        (item) => item.textContent,
+      ),
+    ).toEqual(["@prompt.inputs.text · fixed · Сцена для ролика о знакомствах"]);
+    expect(
+      Array.from(card?.querySelectorAll(".prompt-line[data-step='llm'] .prompt-text") ?? []).map(
+        (item) => item.textContent,
+      ),
+    ).toEqual([
+      "Ты пишешь короткий текст для видео-знакомства.",
+      "Сгенерируй текст с вопросом зрителю в конце.",
+    ]);
+    expect(
+      Array.from(card?.querySelectorAll(".supplier-steps .check-line") ?? []).map((item) =>
+        item.textContent?.replace("Выполнить", "").trim(),
+      ),
+    ).toEqual(["patchauto · limit 1", "llmauto · limit 2"]);
+    expect(card?.querySelectorAll(".supplier-steps [data-run-supplier-step]")).toHaveLength(2);
+
+    view.render([
+      supplier({
+        id: "h3_square",
+        status: {
+          mode: "manual",
+          tripReason: "guard: пустой ответ",
+          steps: [],
+          variants: [],
+        },
+        variants: [],
+      }),
+    ]);
+    const second = document.querySelector<HTMLElement>("#supplier-list .supplier-card");
+    expect(second?.querySelector(".mode-tag")?.textContent).toBe("manual");
+    expect(second?.querySelector("[data-supplier-toggle]")?.textContent).toBe("▶ Запустить");
+    expect(second?.querySelector(".trip-line")?.textContent).toContain("guard: пустой ответ");
+    expect(second?.querySelector("[data-supplier-reset]")).not.toBeNull();
+    expect(second?.textContent).toContain("Промптов нет");
+    expect(second?.textContent).toContain("Шагов нет");
+
+    view.render([]);
+    expect(node("supplier-list").querySelector(".empty")?.textContent).toBe("Поставщиков нет");
+  });
+
+  it("toggles and resets a supplier through callbacks with busy and error states", async () => {
+    const { view, onToggle, onReset, toast } = setupSupplier();
+    let resolveToggle = (): void => {};
+    onToggle.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveToggle = resolve;
+        }),
+    );
+    const item = supplier({ status: { ...supplier().status, mode: "manual" } });
+    view.render([item]);
+
+    const toggle = document.querySelector<HTMLButtonElement>("[data-supplier-toggle]");
+    expect(toggle?.textContent).toBe("▶ Запустить");
+    toggle?.click();
+    expect(onToggle).toHaveBeenCalledWith(item);
+    expect(toggle?.disabled).toBe(true);
+    expect(
+      Array.from(document.querySelectorAll<HTMLButtonElement>("#supplier-list button")).every(
+        (button) => button.disabled,
+      ),
+    ).toBe(true);
+    resolveToggle();
+    await flush();
+    expect(toast.show).toHaveBeenCalledWith("Режим: auto");
+
+    const tripItem = supplier({
+      status: {
+        ...supplier().status,
+        mode: "manual",
+        tripReason: "guard: ошибки подряд",
+      },
+    });
+    view.render([tripItem]);
+    document.querySelector<HTMLButtonElement>("[data-supplier-reset]")?.click();
+    expect(onReset).toHaveBeenCalledWith(tripItem);
+    await flush();
+    expect(toast.show).toHaveBeenCalledWith("Предохранитель сброшен");
+
+    onToggle.mockRejectedValueOnce(new Error("toggle failed"));
+    document.querySelector<HTMLButtonElement>("[data-supplier-toggle]")?.click();
+    await flush();
+    expect(toast.show).toHaveBeenCalledWith("toggle failed");
+  });
+
+  it("runs one supplier step manually and shows busy, result and failure states", async () => {
+    const { view, onRun, toast } = setupSupplier();
+    view.render([supplier()]);
+    const button = document.querySelector<HTMLButtonElement>('[data-run-supplier-step="llm"]');
+    const result = document.querySelector<HTMLElement>('[data-run-result="llm"]');
+    expect(button?.textContent).toBe("Выполнить");
+
+    button?.click();
+    expect(onRun).toHaveBeenCalledWith(expect.objectContaining({ id: "dating_video" }), "llm");
+    expect(button?.disabled).toBe(true);
+    expect(result?.textContent).toBe("Запуск…");
+    await flush();
+    expect(result?.textContent).toBe("Запущено · flow-run-1");
+
+    onRun.mockResolvedValueOnce({
+      profileId: "supplier/dating_video",
+      step: "llm",
+      status: "started",
+      flowRunId: null,
+    });
+    document.querySelector<HTMLButtonElement>('[data-run-supplier-step="llm"]')?.click();
+    await flush();
+    expect(document.querySelector<HTMLElement>('[data-run-result="llm"]')?.textContent).toBe(
+      "Запущено",
+    );
+
+    onRun.mockRejectedValueOnce(new Error("run failed"));
+    document.querySelector<HTMLButtonElement>('[data-run-supplier-step="llm"]')?.click();
+    await flush();
+    expect(document.querySelector<HTMLElement>('[data-run-result="llm"]')?.textContent).toBe(
+      "run failed",
+    );
+    expect(toast.show).toHaveBeenCalledWith("run failed");
+    expect(
+      Array.from(document.querySelectorAll<HTMLButtonElement>("#supplier-list button")).every(
+        (item) => !item.disabled,
+      ),
+    ).toBe(true);
   });
 });

@@ -26,6 +26,9 @@ function profile(overrides: Partial<ProfileSummary> = {}): ProfileSummary {
     audio: true,
     stock: 0,
     target: 10,
+    mode: "auto",
+    refillAt: 1,
+    tripReason: null,
     number: 1,
     deliverable: true,
     audioLabel: "да · audio_approved",
@@ -37,6 +40,8 @@ function profile(overrides: Partial<ProfileSummary> = {}): ProfileSummary {
     flow: [],
     formatOptions: null,
     defaultRole: "video",
+    supplier: null,
+    suppliers: [],
     yt: null,
     ...overrides,
   };
@@ -167,6 +172,9 @@ describe("profile catalog", () => {
     expect(cards[0]?.querySelector(".profile-num")?.textContent).toBe("Профиль 1");
     expect(cards[0]?.querySelector(".card-title")?.textContent).toBe("Красные флаги");
     expect(cards[0]?.querySelector(".type-tag")?.textContent).toBe("Шортсы");
+    expect(cards[0]?.querySelector(".mode-tag")?.textContent).toBe("auto");
+    expect(cards[0]?.querySelector(".mode-tag")?.className).toBe("mode-tag auto");
+    expect(cards[0]?.querySelector(".trip-line")).toBeNull();
     expect(cards[0]?.querySelector(".stock")?.textContent).toBe("0 / 10");
     expect(
       Array.from(cards[0]?.querySelectorAll(".spec-grid .spec-label") ?? []).map(
@@ -182,12 +190,12 @@ describe("profile catalog", () => {
       Array.from(cards[0]?.querySelectorAll(".fact-grid .spec-label") ?? []).map(
         (n) => n.textContent,
       ),
-    ).toEqual(["Промпты", "Проверки", "Пайплайн"]);
+    ).toEqual(["Поставщик", "Промпты", "Проверки", "Пайплайн"]);
     expect(
       Array.from(cards[0]?.querySelectorAll(".fact-grid .spec-val") ?? []).map(
         (n) => n.textContent,
       ),
-    ).toEqual(["видео 10 · текст 3 · QA 2", "Clef · Jade", "Генерация → Текст → Сборка"]);
+    ).toEqual(["", "видео 10 · текст 3 · QA 2", "Clef · Jade", "Генерация → Текст → Сборка"]);
     expect(cards[0]?.querySelector(".chev")?.textContent).toBe("›");
     expect(cards[1]?.querySelector(".type-tag")?.textContent).toBe("Посты");
     expect(cards[1]?.querySelector(".spec-grid .spec-val")?.textContent).toBe("Генерация");
@@ -196,6 +204,54 @@ describe("profile catalog", () => {
     expect(cards[2]?.querySelector(".spec-grid")?.textContent).toContain("custom");
     expect(cards[3]?.querySelector(".profile-num")?.textContent).toBe("Профиль");
     expect(node("profile-count").textContent).toBe("4 профиля");
+  });
+
+  it("shows manual pause status, guard trip and the supplier fact on a card", () => {
+    setup({
+      profiles: [
+        profile({
+          mode: "manual",
+          tripReason: "guard: ошибки подряд",
+          supplier: { id: "dating_video", variant: "main" },
+          suppliers: [{ id: "dating_video", variant: "main" }],
+        }),
+        profile({
+          id: "profile_2",
+          canonicalId: "profile_2",
+          title: "Без варианта",
+          mode: "auto",
+          supplier: { id: "h3_square", variant: null },
+          suppliers: [],
+        }),
+      ],
+    });
+
+    const cards = Array.from(document.querySelectorAll<HTMLButtonElement>("#profile-list .card"));
+    expect(cards[0]?.querySelector(".mode-tag")?.textContent).toBe("manual");
+    expect(cards[0]?.querySelector(".mode-tag")?.className).toBe("mode-tag manual");
+    expect(cards[0]?.querySelector(".trip-line")?.textContent).toBe(
+      "предохранитель: guard: ошибки подряд",
+    );
+    expect(cards[0]?.querySelector(".fact-grid .spec-val")?.textContent).toBe(
+      "dating_video · main",
+    );
+    expect(cards[1]?.querySelector(".mode-tag")?.textContent).toBe("auto");
+    expect(cards[1]?.querySelector(".trip-line")).toBeNull();
+    expect(cards[1]?.querySelector(".fact-grid .spec-val")?.textContent).toBe("h3_square");
+  });
+
+  it("shows an empty catalog state and restores cards after it", () => {
+    const { catalog } = setup();
+    catalog.render([]);
+
+    expect(node("profile-list").querySelector(".empty")?.textContent).toBe("Профилей нет");
+    expect(node("profile-count").textContent).toBe("0 профилей");
+    expect(document.querySelectorAll("#profile-list .card")).toHaveLength(0);
+
+    catalog.render([profile()]);
+    expect(node("profile-list").querySelector(".empty")).toBeNull();
+    expect(document.querySelectorAll("#profile-list .card")).toHaveLength(1);
+    expect(node("profile-count").textContent).toBe("1 профиль");
   });
 
   it("builds the fixed filter chips and toggles the panel", () => {

@@ -10,6 +10,7 @@ import {
   recipeDetailPayload,
   settingsOverviewPayload,
   stockPayload,
+  suppliersPayload,
 } from "./parity-fixtures";
 
 const FROZEN_MS = Date.parse("2026-12-15T19:36:00Z");
@@ -78,6 +79,24 @@ async function mockApi(
     }
     if (path === "/api/v1/content/settings/overview") {
       await route.fulfill(jsonRoute(settingsOverviewPayload()));
+      return;
+    }
+    if (path === "/api/v1/production/suppliers") {
+      await route.fulfill(jsonRoute(suppliersPayload()));
+      return;
+    }
+    if (path.startsWith("/api/v1/production/suppliers/")) {
+      if (method === "POST" && path.endsWith("/run")) {
+        await route.fulfill(
+          jsonRoute({ profile_id: "supplier/h3_square", step: "server", status: "started" }),
+        );
+        return;
+      }
+      await route.fulfill(jsonRoute({ steps: [] }));
+      return;
+    }
+    if (path.startsWith("/api/v1/production/profiles/")) {
+      await route.fulfill(jsonRoute({ steps: [] }));
       return;
     }
     if (path === "/api/v1/content/profiles") {
@@ -167,12 +186,18 @@ test("renders mockup catalog, controls and read-only settings without errors", a
 
   await expect(page).toHaveTitle("Content Factory");
   await expect(page.locator(".brand")).toHaveText("CONTENT FACTORY");
-  await expect(page.locator("[data-nav]")).toHaveText(["Профили", "Выдача", "Настройки"]);
+  await expect(page.locator("[data-nav]")).toHaveText([
+    "Профили",
+    "Поставщики",
+    "Выдача",
+    "Настройки",
+  ]);
   await expect(page.locator("[data-nav='profiles']")).toHaveClass(/active/);
   await expect(page.locator("#page-title")).toHaveText("Профили");
   await expect(page.locator("#profile-count")).toHaveText("4 профиля");
   await expect(page.locator("#filters-toggle")).toContainText("Фильтры · 0");
   await expect(page.locator("#filters-panel")).toBeHidden();
+  await expect(page.locator("#view-suppliers")).toHaveClass(/hidden/);
   await expect(page.locator("#view-delivery")).toHaveClass(/hidden/);
   await expect(page.locator("#view-settings")).toHaveClass(/hidden/);
 
@@ -180,8 +205,11 @@ test("renders mockup catalog, controls and read-only settings without errors", a
   await expect(cards.nth(0).locator(".profile-num")).toHaveText("Профиль 1");
   await expect(cards.nth(0).locator(".card-title")).toHaveText("Красные флаги");
   await expect(cards.nth(0).locator(".type-tag")).toHaveText("Шортсы");
+  await expect(cards.nth(0).locator(".mode-tag")).toHaveText("manual");
+  await expect(cards.nth(0).locator(".trip-line")).toContainText("guard: ошибки подряд");
   await expect(cards.nth(0).locator(".stock")).toHaveText("0 / 10");
   await expect(cards.nth(0).locator(".fact-grid .spec-val")).toHaveText([
+    "dating_video · main",
     "видео 10 · текст 3 · QA 2",
     "Clef · Jade · check_video",
     "Генерация → Текст → Сборка",
@@ -217,6 +245,41 @@ test("renders mockup catalog, controls and read-only settings without errors", a
     .filter({ has: page.locator(".set-key", { hasText: "OPENAI_API_KEY" }) });
   await expect(secretRow.locator(".set-val")).toContainText("скрыт");
   await expect(page.locator("#view-settings")).not.toContainText("SUPER_SECRET_TOKEN_VALUE");
+
+  await expect(page.locator("#supplier-list .supplier-card")).toHaveCount(2);
+  await page.locator('[data-nav="suppliers"]').click();
+  await expect(page.locator("#page-title")).toHaveText("Поставщики");
+  await expect(page.locator("#view-suppliers")).not.toHaveClass(/hidden/);
+  await expect(page.locator("#view-profiles")).toHaveClass(/hidden/);
+  const supplierCards = page.locator("#supplier-list .supplier-card");
+  await expect(supplierCards.nth(0).locator(".card-title")).toHaveText("h3_square");
+  await expect(supplierCards.nth(0).locator("[data-supplier-toggle]")).toHaveText("▶ Запустить");
+  await expect(supplierCards.nth(1).locator("[data-supplier-toggle]")).toHaveText("⏸ Пауза");
+  await expect(supplierCards.nth(1).locator(".supplier-prompts")).toContainText(
+    "Сцена для ролика о знакомствах",
+  );
+  await expect(supplierCards.nth(1).locator(".supplier-prompts")).toContainText(
+    "very-long-unbroken-token",
+  );
+  await expect(supplierCards.nth(1)).toContainText("very-long-unbroken-description");
+  const supplierOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(supplierOverflow).toBeLessThanOrEqual(18);
+  await expect(supplierCards.nth(1).locator(".supplier-variants")).toContainText("raw 2");
+  const backgrounds = await page.evaluate(() => {
+    const nodes = [document.documentElement, document.body, document.getElementById("cf")];
+    return nodes.map((node) => {
+      if (node === null) {
+        return "missing";
+      }
+      return getComputedStyle(node).backgroundColor;
+    });
+  });
+  expect(backgrounds.every((color) => color !== "rgb(255, 255, 255)")).toBe(true);
+  expect(backgrounds.every((color) => color !== "rgba(0, 0, 0, 0)")).toBe(true);
+  await page.locator('[data-nav="profiles"]').click();
+  await expect(page.locator("#page-title")).toHaveText("Профили");
 
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,

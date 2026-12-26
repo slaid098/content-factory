@@ -31,6 +31,9 @@ function profile(overrides: Partial<ProfileSummary> = {}): ProfileSummary {
     audio: true,
     stock: 0,
     target: 10,
+    mode: "auto",
+    refillAt: 1,
+    tripReason: null,
     number: 1,
     deliverable: true,
     audioLabel: "да",
@@ -42,6 +45,8 @@ function profile(overrides: Partial<ProfileSummary> = {}): ProfileSummary {
     flow: [],
     formatOptions: null,
     defaultRole: "video",
+    supplier: null,
+    suppliers: [],
     yt: null,
     ...overrides,
   };

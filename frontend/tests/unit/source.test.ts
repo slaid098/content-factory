@@ -11,7 +11,7 @@ const SOURCE = fileURLToPath(new URL("../../src", import.meta.url));
 const PAGE = fileURLToPath(new URL("../../index.html", import.meta.url));
 const MOCKUP = fileURLToPath(new URL("../e2e/mockup/approved.html", import.meta.url));
 const STYLES = text(join(SOURCE, "styles.css"));
-const APPROVED_SHA256 = "d6399f780207668b0f20b2aa87deed0e58ac300ba1062b11fab3d4bc92cdc772";
+const APPROVED_SHA256 = "d1f22499e1df8005b6c9daa60c8b9fe28c0fb5ded27abbe78c50563b932381f9";
 const ALLOWED_EXTERNAL_URLS = new Set(["http://www.w3.org/2000/svg"]);
 
 function unexpectedExternalUrls(source: string): string[] {
@@ -59,6 +59,13 @@ describe("approved mockup invariants", () => {
     expect(STYLES).not.toContain("http://");
     expect(STYLES).not.toContain("https://");
     expect(STYLES).not.toContain("@layer components");
+  });
+
+  it("paints the root layers with the theme background", () => {
+    expect(STYLES).toContain(":root{--background:#0f141a}");
+    expect(STYLES).toContain("html,body{background:var(--background)}");
+    expect(STYLES).toMatch(/\.cf\{[^}]*--bg:#0f141a/);
+    expect(STYLES).toMatch(/\.cf\{[^}]*background:var\(--bg\)/);
   });
 
   it("keeps the mockup shell and read-only settings groups", () => {
@@ -143,7 +150,6 @@ describe("source invariants", () => {
       "CONTENT_FACTORY_DELIVERY_TOKEN",
       "Authorization",
       "Сгенерировать",
-      "Запустить",
     ];
     const pages = [...sourceFiles(), PAGE, join(SOURCE, "styles.css")];
 

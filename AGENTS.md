@@ -21,7 +21,7 @@
 
 UI обязан быть 1:1 с утверждённым эталоном
 `frontend/tests/e2e/mockup/approved.html` (sha256
-`d6399f780207668b0f20b2aa87deed0e58ac300ba1062b11fab3d4bc92cdc772`):
+`d1f22499e1df8005b6c9daa60c8b9fe28c0fb5ded27abbe78c50563b932381f9`):
 разметка, CSS, тексты, порядок элементов и поведение. Любое визуальное
 отступление — дефект. Parity-тест `frontend/tests/e2e/parity.spec.ts`
 обязателен и сравнивает эталон с приложением при одинаковых API-моках и

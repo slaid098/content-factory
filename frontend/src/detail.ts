@@ -29,6 +29,11 @@ export interface DetailElements {
   dTitle: HTMLElement;
   dType: HTMLElement;
   dStock: HTMLElement;
+  dMode: HTMLButtonElement;
+  dModeLabel: HTMLElement;
+  dTrip: HTMLElement;
+  dTripText: HTMLElement;
+  dReset: HTMLButtonElement;
   tabButtons: HTMLButtonElement[];
   panes: Record<string, HTMLElement>;
 }
@@ -45,6 +50,8 @@ export interface DetailOpenOptions {
   itemsError?: string | null;
   journalError?: string | null;
   onRunStep?: ((stepId: string) => Promise<StepRunResult>) | null;
+  onProfileMode?: ((mode: string) => Promise<void>) | null;
+  onProfileReset?: (() => Promise<void>) | null;
 }
 
 export interface DetailView {
@@ -70,6 +77,9 @@ export function createDetail(elements: DetailElements, options: DetailOptions): 
   let promptsPayload: ProfilePromptsPayload | null = null;
   let activeRole = "";
   let activePrompt = 0;
+  let currentMode = "auto";
+  let currentTrip: string | null = null;
+  let currentOptions: DetailOpenOptions = {};
 
   for (const button of elements.tabButtons) {
     button.addEventListener("click", () => {
@@ -82,6 +92,54 @@ export function createDetail(elements: DetailElements, options: DetailOptions): 
   elements.back.addEventListener("click", () => {
     options.onBack();
   });
+  elements.dMode.addEventListener("click", () => {
+    const next = currentMode === "manual" ? "auto" : "manual";
+    void changeMode(next, elements.dMode);
+  });
+  elements.dReset.addEventListener("click", () => {
+    void resetGuard(elements.dReset);
+  });
+
+  function applyStatus(mode: string, tripReason: string | null): void {
+    currentMode = mode === "manual" ? "manual" : "auto";
+    currentTrip = tripReason;
+    elements.dMode.textContent = currentMode === "manual" ? "▶ Запустить" : "⏸ Пауза";
+    elements.dMode.dataset.mode = currentMode;
+    elements.dMode.className = `btn mode-btn ${currentMode}`;
+    elements.dModeLabel.textContent = currentMode;
+    elements.dModeLabel.className = `mode-tag ${currentMode}`;
+    setHidden(elements.dTrip, tripReason === null);
+    elements.dTripText.textContent = tripReason === null ? "" : `предохранитель: ${tripReason}`;
+  }
+
+  async function changeMode(mode: string, button: HTMLButtonElement): Promise<void> {
+    button.disabled = true;
+    button.classList.add("busy");
+    try {
+      await currentOptions.onProfileMode?.(mode);
+      applyStatus(mode, currentTrip);
+    } catch (error) {
+      options.toast.show(errorMessage(error));
+    } finally {
+      button.disabled = false;
+      button.classList.remove("busy");
+    }
+  }
+
+  async function resetGuard(button: HTMLButtonElement): Promise<void> {
+    button.disabled = true;
+    button.classList.add("busy");
+    try {
+      await currentOptions.onProfileReset?.();
+      applyStatus("auto", null);
+      options.toast.show("Предохранитель сброшен");
+    } catch (error) {
+      options.toast.show(errorMessage(error));
+    } finally {
+      button.disabled = false;
+      button.classList.remove("busy");
+    }
+  }
 
   function open(
     detail: ProfileDetail,
@@ -91,10 +149,12 @@ export function createDetail(elements: DetailElements, options: DetailOptions): 
     promptsPayload = prompts;
     activeRole = chooseRole(detail, prompts);
     activePrompt = 0;
+    currentOptions = openOptions;
     setText(elements.dNum, detail.number === null ? "Профиль" : `Профиль ${detail.number}`);
     setText(elements.dTitle, detail.title);
     setText(elements.dType, profileTypeLabel(detail.profileType));
     setText(elements.dStock, detail.stockSummary);
+    applyStatus(detail.mode, detail.tripReason);
     renderOverview(detail, openOptions);
     renderPrompts();
     renderPipeline(detail);
@@ -164,11 +224,38 @@ export function createDetail(elements: DetailElements, options: DetailOptions): 
       nodes.push(renderFormatPanel(detail));
     }
     nodes.push(renderYoutubePanel(detail));
+    nodes.push(renderSupplierPanel(detail));
     if (detail.recipe !== null) {
       nodes.push(renderRecipePanel(detail.recipe, openOptions.onRunStep ?? null));
       nodes.push(renderJournalPanel(openOptions));
     }
     pane.replaceChildren(...nodes);
+  }
+
+  function renderSupplierPanel(detail: ProfileDetail): HTMLElement {
+    const panel = el("div", "panel");
+    panel.dataset.section = "supplier";
+    panel.setAttribute("style", "margin-top:10px");
+    panel.append(el("h3", "", "Поставщик"));
+    const items = detail.suppliers.length > 0 ? detail.suppliers : [];
+    const single = detail.supplier;
+    if (items.length === 0 && single === null) {
+      panel.append(el("p", "sub", "Не назначен"));
+      return panel;
+    }
+    const list = el("div", "supplier-list");
+    const rows = items.length > 0 ? items : single === null ? [] : [single];
+    for (const item of rows) {
+      const row = el("div", "supplier-row");
+      row.dataset.supplier = item.id;
+      row.append(
+        el("b", "", item.id),
+        el("span", "sub", item.variant === null ? "вариант не задан" : `вариант ${item.variant}`),
+      );
+      list.append(row);
+    }
+    panel.append(list);
+    return panel;
   }
 
   function renderFormatPanel(detail: ProfileDetail): HTMLElement {

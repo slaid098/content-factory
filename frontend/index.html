@@ -16,6 +16,7 @@
     <h1 id="page-title">Профили</h1>
     <div class="nav">
       <button class="active" data-nav="profiles" type="button">Профили</button>
+      <button data-nav="suppliers" type="button">Поставщики</button>
       <button data-nav="delivery" type="button">Выдача</button>
       <button data-nav="settings" type="button">Настройки</button>
     </div>
@@ -44,7 +45,14 @@
           <div class="profile-num" id="d-num"></div>
           <div class="title-row"><h2 id="d-title"></h2><span class="type-tag" id="d-type"></span></div>
         </div>
-        <div class="card-stock"><span class="spec-label">Готово</span><span class="stock" id="d-stock"></span></div>
+        <div class="detail-actions">
+          <div class="card-stock"><span class="spec-label">Готово</span><span class="stock" id="d-stock"></span></div>
+          <div class="mode-row">
+            <button class="btn mode-btn auto" id="d-mode" type="button">⏸ Пауза</button>
+            <span class="mode-tag auto" id="d-mode-label">auto</span>
+          </div>
+          <div class="trip-line hidden" id="d-trip"><span id="d-trip-text"></span><button class="btn tiny" id="d-reset" type="button">Сбросить</button></div>
+        </div>
       </div>
       <div class="tabs" id="d-tabs">
         <button class="active" data-tab="overview" type="button">Обзор</button>
@@ -55,6 +63,10 @@
       <div class="pane hidden" id="pane-prompts"></div>
       <div class="pane hidden" id="pane-pipeline"></div>
     </div>
+  </section>
+
+  <section id="view-suppliers" class="hidden">
+    <div class="suppliers" id="supplier-list"></div>
   </section>
 
   <section id="view-delivery" class="hidden">

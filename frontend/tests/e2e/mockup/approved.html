@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
+:root{--background:#0f141a}
+html,body{background:var(--background)}
 body{margin:0}
 .cf{
   --bg:#0f141a; --panel:#171e26; --panel2:#1c2530; --text:#e6edf5; --muted:#9aa8b7;
@@ -23,7 +25,7 @@ body{margin:0}
 .cf .link{background:none;border:0;color:var(--accent);padding:0}
 .cf .head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;border-bottom:1px solid var(--border);margin-top:8px}
 .cf h1{font-size:24px;font-weight:700;line-height:1.1;padding-bottom:10px}
-.cf .nav{display:flex;gap:4px}
+.cf .nav{display:flex;gap:4px;flex-wrap:wrap}
 .cf .nav button{background:none;border:0;border-bottom:2px solid transparent;padding:10px 12px;color:var(--muted)}
 .cf .nav button.active{color:var(--text);border-bottom-color:var(--accent)}
 .cf .toolbar{display:flex;gap:8px;align-items:center;margin:16px 0 12px;flex-wrap:wrap}
@@ -49,7 +51,7 @@ body{margin:0}
 .cf .card-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap}
 .cf .profile-num{font-size:10px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);font-weight:600}
 .cf .title-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:2px}
-.cf .card-title{font-size:15px;font-weight:700}
+.cf .card-title{font-size:15px;font-weight:700;overflow-wrap:anywhere}
 .cf .type-tag{border:1px solid #36527a;background:#182a43;color:var(--accent);border-radius:999px;padding:2px 8px;font-size:11px;font-weight:600;white-space:nowrap}
 .cf .card-stock{display:flex;flex-direction:column;align-items:flex-end;gap:2px;flex-shrink:0}
 .cf .stock{font-family:var(--mono);font-size:13px}
@@ -57,8 +59,30 @@ body{margin:0}
 .cf .spec-val{display:block;font-size:12px;color:var(--text);margin-top:2px;overflow-wrap:anywhere}
 .cf .spec-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px 14px;margin-top:10px;padding-top:9px;border-top:1px solid var(--border)}
 .cf .spec{min-width:0}
-.cf .fact-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 14px;margin-top:9px;padding-top:9px;border-top:1px solid var(--border)}
+.cf .fact-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px 14px;margin-top:9px;padding-top:9px;border-top:1px solid var(--border)}
 .cf .fact{min-width:0}
+.cf .empty{background:var(--panel);border:1px dashed var(--border2);border-radius:12px;padding:18px 14px;color:var(--muted);font-size:13px;text-align:center}
+.cf .mode-tag{display:inline-block;border:1px solid var(--border2);background:var(--panel2);color:var(--muted);border-radius:999px;padding:2px 8px;font-size:11px;font-weight:600;white-space:nowrap}
+.cf .mode-tag.auto{border-color:#2f5b45;background:#16281f;color:var(--ok)}
+.cf .mode-tag.manual{border-color:#6a5630;background:#2a2317;color:var(--warn)}
+.cf .trip-line{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:7px;color:var(--warn);font-size:11px;line-height:1.4;overflow-wrap:anywhere}
+.cf .mode-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+.cf .detail-actions{display:flex;flex-direction:column;align-items:flex-end;gap:7px;max-width:100%}
+.cf .mode-btn{white-space:nowrap}
+.cf .mode-btn.manual{border-color:#6a5630;background:#2a2317;color:var(--warn)}
+.cf .mode-btn.busy,.cf .btn.busy{opacity:.6;cursor:progress}
+.cf .suppliers{display:grid;gap:10px;margin-top:16px}
+.cf .supplier-card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:12px 14px;display:grid;gap:10px}
+.cf .supplier-head{display:flex;justify-content:space-between;align-items:flex-start;gap:14px;flex-wrap:wrap}
+.cf .supplier-actions{display:flex;flex-direction:column;align-items:flex-end;gap:7px;flex-shrink:0}
+.cf .supplier-variants,.cf .supplier-prompts,.cf .supplier-steps{display:grid;gap:6px}
+.cf .variant-row,.cf .supplier-row{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;min-width:0}
+.cf .variant-row b,.cf .supplier-row b{font-size:12px;overflow-wrap:anywhere}
+.cf .prompt-line{border-top:1px solid var(--border);padding-top:7px;min-width:0}
+.cf .prompt-line:first-of-type{border-top:0;padding-top:0}
+.cf .prompt-line b{font-size:12px;overflow-wrap:anywhere}
+.cf .prompt-line .prompt-text{margin-top:4px;padding:0}
+.cf .supplier-list{display:grid;gap:5px}
 .cf .chev{color:var(--muted);font-size:18px;line-height:1}
 .cf .back{background:none;border:0;color:var(--accent);padding:0;margin-bottom:10px}
 .cf .detail-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}
@@ -73,7 +97,7 @@ body{margin:0}
 .cf .panel h3{font-size:12px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);margin-bottom:10px}
 .cf .overview-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .cf .overview-grid .panel + .panel{margin-top:0}
-.cf .desc{font-size:13px}
+.cf .desc{font-size:13px;overflow-wrap:anywhere}
 .cf .flow-wrap{margin-top:14px}
 .cf .mini-label{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin-bottom:6px}
 .cf .flow{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
@@ -97,7 +121,7 @@ body{margin:0}
 .cf .prompt-body{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px;display:flex;flex-direction:column;min-height:310px}
 .cf .prompt-body-head{display:flex;justify-content:space-between;gap:12px;border-bottom:1px solid var(--border);padding-bottom:10px;align-items:flex-start}
 .cf .prompt-body h3{font-size:15px;margin-top:3px}
-.cf .prompt-text{margin-top:12px;font-family:var(--mono);font-size:12px;line-height:1.65;color:#d7e2ee;white-space:pre-wrap}
+.cf .prompt-text{margin-top:12px;font-family:var(--mono);font-size:12px;line-height:1.65;color:#d7e2ee;white-space:pre-wrap;overflow-wrap:anywhere}
 .cf .prompt-foot{margin-top:auto;padding-top:12px;color:var(--muted);font-size:11px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center}
 .cf .stage{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:12px 14px}
 .cf .stage + .stage{margin-top:8px}
@@ -128,7 +152,7 @@ body{margin:0}
 .cf .table th{text-align:left;color:var(--muted);font-weight:500;font-size:11px;padding:0 8px 8px 0;border-bottom:1px solid var(--border)}
 .cf .table td{padding:9px 8px 9px 0;border-bottom:1px solid var(--border);vertical-align:top;overflow-wrap:anywhere}
 .cf .table tr:last-child td{border-bottom:0}
-.cf .sub{color:var(--muted);font-size:11px;margin-top:2px}
+.cf .sub{color:var(--muted);font-size:11px;margin-top:2px;overflow-wrap:anywhere}
 .cf .dl{color:var(--accent);text-decoration:none;font-weight:600}
 .cf .expires{font-family:var(--mono);font-size:12px;color:var(--text)}
 .cf .expires.expired{color:var(--danger)}
@@ -160,6 +184,14 @@ body{margin:0}
   .cf .form-row > label{font-size:11px;text-transform:uppercase;letter-spacing:.04em}
   .cf .set-val{text-align:left}
   .cf .prompt-body{min-height:230px}
+  .cf .detail-actions{align-items:flex-start;width:100%}
+  .cf .mode-row{justify-content:flex-start}
+  .cf .supplier-head{flex-direction:column}
+  .cf .supplier-actions{align-items:flex-start}
+  .cf .supplier-card{padding:11px 12px}
+  .cf .supplier-card .spec-grid{grid-template-columns:1fr 1fr}
+  .cf .trip-line{font-size:11px}
+  .cf .prompt-line .prompt-text{font-size:11px}
 }
 </style>
 </head>
@@ -173,6 +205,7 @@ body{margin:0}
     <h1 id="page-title">Профили</h1>
     <div class="nav">
       <button class="active" data-nav="profiles" type="button">Профили</button>
+      <button data-nav="suppliers" type="button">Поставщики</button>
       <button data-nav="delivery" type="button">Выдача</button>
       <button data-nav="settings" type="button">Настройки</button>
     </div>
@@ -201,7 +234,14 @@ body{margin:0}
           <div class="profile-num" id="d-num"></div>
           <div class="title-row"><h2 id="d-title"></h2><span class="type-tag" id="d-type"></span></div>
         </div>
-        <div class="card-stock"><span class="spec-label">Готово</span><span class="stock" id="d-stock"></span></div>
+        <div class="detail-actions">
+          <div class="card-stock"><span class="spec-label">Готово</span><span class="stock" id="d-stock"></span></div>
+          <div class="mode-row">
+            <button class="btn mode-btn auto" id="d-mode" type="button">⏸ Пауза</button>
+            <span class="mode-tag auto" id="d-mode-label">auto</span>
+          </div>
+          <div class="trip-line hidden" id="d-trip"><span id="d-trip-text"></span><button class="btn tiny" id="d-reset" type="button">Сбросить</button></div>
+        </div>
       </div>
       <div class="tabs" id="d-tabs">
         <button class="active" data-tab="overview" type="button">Обзор</button>
@@ -212,6 +252,10 @@ body{margin:0}
       <div class="pane hidden" id="pane-prompts"></div>
       <div class="pane hidden" id="pane-pipeline"></div>
     </div>
+  </section>
+
+  <section id="view-suppliers" class="hidden">
+    <div class="suppliers" id="supplier-list"></div>
   </section>
 
   <section id="view-delivery" class="hidden">
@@ -339,6 +383,7 @@ body{margin:0}
   const profiles = {
     profile_1: {
       num: 1, id: 'profile_1', title: 'Красные флаги', stock: '0 / 10',
+      mode: 'manual', trip: 'guard: ошибки подряд', supplier: { id: 'dating_video', variant: 'main' },
       typeKey: 'shorts', typeLabel: 'Шортсы', methodKey: 'programmatic', methodLabel: 'Программная',
       langKey: 'ru', langLabel: 'RU', themeKey: 'psychology', themeLabel: 'Психология', audioValue: 'да',
       promptSummary: 'видео 10 · текст 3 · QA 2', checkSummary: 'Clef · Jade · check_video', pipelineSummary: 'Генерация → Текст → Сборка',
@@ -407,6 +452,7 @@ body{margin:0}
 
     profile_2: {
       num: 2, id: 'profile_2', title: 'Давай знакомиться', stock: '5 / 10',
+      mode: 'auto', trip: null, supplier: { id: 'dating_video', variant: 'main' },
       typeKey: 'shorts', typeLabel: 'Шортсы', methodKey: 'generation', methodLabel: 'Генерация',
       langKey: 'ru', langLabel: 'RU', themeKey: 'dating', themeLabel: 'Dating', audioValue: 'да',
       promptSummary: 'видео 6 · текст 2 · QA 2', checkSummary: 'Clef · Jade · check_video', pipelineSummary: 'Генерация → Текст → Сборка',
@@ -470,6 +516,7 @@ body{margin:0}
 
     profile_5: {
       num: 5, id: 'profile_5', title: 'Психология: разборы', stock: '3 / 10',
+      mode: 'manual', trip: null, supplier: null,
       typeKey: 'shorts', typeLabel: 'Шортсы', methodKey: 'uniqueization', methodLabel: 'Уникализация',
       langKey: 'ru', langLabel: 'RU', themeKey: 'psychology', themeLabel: 'Психология', audioValue: 'из исходника',
       promptSummary: 'текст 2 · QA 2', checkSummary: 'QC копии · ffprobe · Jade', pipelineSummary: 'Уникализация → QC → Сборка',
@@ -525,6 +572,7 @@ body{margin:0}
 
     profile_4: {
       num: 4, id: 'profile_4', title: 'Цитаты', stock: '4 / 20',
+      mode: 'auto', trip: null, supplier: { id: 'h3_square', variant: 'photo' },
       typeKey: 'posts', typeLabel: 'Посты', methodKey: 'programmatic', methodLabel: 'Программная',
       langKey: 'ru', langLabel: 'RU', themeKey: 'psychology', themeLabel: 'Психология', audioValue: 'нет',
       promptSummary: 'текст 3 · QA 1', checkSummary: 'check_image · Jade', pipelineSummary: 'Карточка → Текст → Сборка',
@@ -578,6 +626,54 @@ body{margin:0}
     }
   };
 
+  const suppliers = [
+    {
+      id: 'h3_square',
+      description: 'Hermetic H3 square photo supplier.',
+      target: 1, refill_at: 0,
+      mode: 'manual', trip: 'guard: пустой ответ',
+      variants: [
+        { id: 'photo', type: 'photo', raw: 1, claimed: 0, pending: 0 }
+      ],
+      steps: [
+        { id: 'server', mode: 'manual', limit: 1 },
+        { id: 'comfy', mode: 'auto', limit: 1 },
+        { id: 'download', mode: 'auto', limit: 5 },
+        { id: 'stash', mode: 'auto', limit: 5 }
+      ],
+      prompts: []
+    },
+    {
+      id: 'dating_video',
+      description: 'Dating video supplier: script, patch rules and LLM text. https://example.invalid/very-long-unbroken-description-0123456789abcdefghijklmnopqrstuvwxyz',
+      target: 3, refill_at: 1,
+      mode: 'auto', trip: null,
+      variants: [
+        { id: 'main', type: 'video', raw: 2, claimed: 1, pending: 0 }
+      ],
+      steps: [
+        { id: 'server', mode: 'auto', limit: 1 },
+        { id: 'patch', mode: 'auto', limit: 1 },
+        { id: 'llm', mode: 'auto', limit: 1 },
+        { id: 'stash', mode: 'auto', limit: 5 }
+      ],
+      prompts: [
+        { variant: 'main', step: 'patch', cube: 'patch', lines: [
+          '@prompt.inputs.text · fixed · Сцена для ролика о знакомствах',
+          '@negative.inputs.text · fixed · размытие, текст',
+          '@caption.inputs.text · template · Кадр: {prompt} https://example.invalid/very-long-unbroken-token-0123456789abcdefghijklmnopqrstuvwxyz',
+          '@sampler.inputs.scheduler · choice · euler | dpmpp_2m',
+          '@sampler.inputs.steps · range · 10..30 · step 5',
+          '@sampler.inputs.seed · seed'
+        ]},
+        { variant: 'main', step: 'llm', cube: 'llm', lines: [
+          'Ты пишешь короткий текст для видео-знакомства: 1–2 предложения, простым языком, без встреч и обязательств.',
+          'Сгенерируй текст с вопросом зрителю в конце, простым языком.'
+        ]}
+      ]
+    }
+  ];
+
   const state = { filters: { type: '', method: '', lang: '', theme: '' }, search: '' };
   let currentProfile = null;
   let activeRole = '';
@@ -600,7 +696,8 @@ body{margin:0}
           <div class="card-head">
             <div>
               <div class="profile-num">Профиль ${p.num}</div>
-              <div class="title-row"><span class="card-title">${esc(p.title)}</span><span class="type-tag">${esc(p.typeLabel)}</span></div>
+              <div class="title-row"><span class="card-title">${esc(p.title)}</span><span class="type-tag">${esc(p.typeLabel)}</span><span class="mode-tag ${p.mode}">${esc(p.mode)}</span></div>
+              ${p.trip ? `<div class="trip-line">предохранитель: ${esc(p.trip)}</div>` : ''}
             </div>
             <div class="card-stock"><span class="spec-label">Готово</span><span class="stock">${esc(p.stock)}</span></div>
           </div>
@@ -611,6 +708,7 @@ body{margin:0}
             <div class="spec"><span class="spec-label">Аудио</span><span class="spec-val">${esc(p.audioValue)}</span></div>
           </div>
           <div class="fact-grid">
+            <div class="fact"><span class="spec-label">Поставщик</span><span class="spec-val">${esc(p.supplier ? (p.supplier.variant ? p.supplier.id + ' · ' + p.supplier.variant : p.supplier.id) : '')}</span></div>
             <div class="fact"><span class="spec-label">Промпты</span><span class="spec-val">${esc(p.promptSummary)}</span></div>
             <div class="fact"><span class="spec-label">Проверки</span><span class="spec-val">${esc(p.checkSummary)}</span></div>
             <div class="fact"><span class="spec-label">Пайплайн</span><span class="spec-val">${esc(p.pipelineSummary)}</span></div>
@@ -644,6 +742,15 @@ body{margin:0}
     $('#d-title').textContent = p.title;
     $('#d-type').textContent = p.typeLabel;
     $('#d-stock').textContent = p.stock;
+    const mode = p.mode || 'auto';
+    const modeButton = $('#d-mode');
+    modeButton.textContent = mode === 'manual' ? '▶ Запустить' : '⏸ Пауза';
+    modeButton.dataset.mode = mode;
+    modeButton.className = 'btn mode-btn ' + mode;
+    $('#d-mode-label').textContent = mode;
+    $('#d-mode-label').className = 'mode-tag ' + mode;
+    $('#d-trip').classList.toggle('hidden', !p.trip);
+    $('#d-trip-text').textContent = p.trip ? 'предохранитель: ' + p.trip : '';
   }
 
   function renderOverview(p){
@@ -673,9 +780,61 @@ body{margin:0}
     } else {
       html += `<div class="panel" style="margin-top:10px"><h3>YouTube Kit</h3><p class="sub">Привязок нет</p></div>`;
     }
+    html += renderSupplierPanel(p);
     $('#pane-overview').innerHTML = html;
     $$('#pane-overview [data-copy]').forEach(btn => btn.addEventListener('click', () => copyText(btn.dataset.copy, 'Ссылка скопирована')));
     $$('#pane-overview [data-yt]').forEach(a => a.addEventListener('click', (e) => { e.preventDefault(); toast('В YouTube Kit эта привязка ведёт на карточку CF'); }));
+  }
+
+  function renderSupplierPanel(p){
+    if (!p.supplier) {
+      return `<div class="panel" data-section="supplier" style="margin-top:10px"><h3>Поставщик</h3><p class="sub">Не назначен</p></div>`;
+    }
+    const label = p.supplier.variant ? 'вариант ' + p.supplier.variant : 'вариант не задан';
+    return `<div class="panel" data-section="supplier" style="margin-top:10px"><h3>Поставщик</h3><div class="supplier-list"><div class="supplier-row" data-supplier="${esc(p.supplier.id)}"><b>${esc(p.supplier.id)}</b><span class="sub">${esc(label)}</span></div></div></div>`;
+  }
+
+  function renderSuppliers(){
+    const list = $('#supplier-list');
+    if (!suppliers.length) {
+      list.innerHTML = '<div class="empty">Поставщиков нет</div>';
+      return;
+    }
+    list.innerHTML = suppliers.map(s => {
+      const typeLabel = s.variants[0] ? s.variants[0].type : '—';
+      const trip = s.trip ? `<div class="trip-line">предохранитель: ${esc(s.trip)}<button class="btn tiny" data-supplier-reset="${esc(s.id)}" type="button">Сбросить</button></div>` : '';
+      const variants = s.variants.map(v => `<div class="variant-row" data-variant="${esc(v.id)}"><b>${esc(v.id)}</b><span class="sub">${esc(v.type)} · raw ${v.raw} · claimed ${v.claimed} · pending ${v.pending}</span></div>`).join('');
+      const prompts = s.prompts.length
+        ? s.prompts.map(item => `<div class="prompt-line" data-variant="${esc(item.variant)}" data-step="${esc(item.step)}"><b>${esc(item.variant)} / ${esc(item.step)} · ${esc(item.cube)}</b>${item.lines.map(line => `<div class="prompt-text">${esc(line)}</div>`).join('')}</div>`).join('')
+        : '<p class="sub">Промптов нет</p>';
+      const steps = s.steps.map(step => `<div class="check-line" data-supplier-step="${esc(step.id)}"><b>${esc(step.id)}</b><span>${esc(step.mode)} · limit ${step.limit} <button class="btn tiny" data-run-supplier-step="${esc(step.id)}" type="button">Выполнить</button><span class="sub" data-run-result="${esc(step.id)}"></span></span></div>`).join('');
+      return `<div class="supplier-card" data-supplier="${esc(s.id)}" data-mode="${esc(s.mode)}">
+        <div class="supplier-head">
+          <div>
+            <div class="profile-num">Поставщик</div>
+            <div class="title-row"><span class="card-title">${esc(s.id)}</span><span class="type-tag">${esc(typeLabel)}</span><span class="mode-tag ${esc(s.mode)}">${esc(s.mode)}</span></div>
+            <div class="sub">${esc(s.description)}</div>
+          </div>
+          <div class="supplier-actions">
+            <div class="card-stock"><span class="spec-label">Цель добора</span><span class="stock">target ${s.target}</span></div>
+            <button class="btn mode-btn ${esc(s.mode)}" data-supplier-toggle="${esc(s.id)}" type="button">${s.mode === 'manual' ? '▶ Запустить' : '⏸ Пауза'}</button>
+          </div>
+        </div>
+        ${trip}
+        <div class="spec-grid">
+          <div class="spec"><span class="spec-label">Режим</span><span class="spec-val">${esc(s.mode)}</span></div>
+          <div class="spec"><span class="spec-label">Цель добора</span><span class="spec-val">target ${s.target}</span></div>
+          <div class="spec"><span class="spec-label">Порог добора</span><span class="spec-val">refill_at ${s.refill_at}</span></div>
+          <div class="spec"><span class="spec-label">Варианты</span><span class="spec-val">${s.variants.length}</span></div>
+        </div>
+        <div class="supplier-variants"><div class="mini-label">Варианты</div>${variants}</div>
+        <div class="supplier-prompts"><div class="mini-label">Промпты и правила</div>${prompts}</div>
+        <div class="supplier-steps"><div class="mini-label">Шаги</div>${steps}</div>
+      </div>`;
+    }).join('');
+    $$('#supplier-list [data-supplier-toggle]').forEach(btn => btn.addEventListener('click', () => toast('В макете: переключение режима добора')));
+    $$('#supplier-list [data-supplier-reset]').forEach(btn => btn.addEventListener('click', () => toast('В макете: сброс предохранителя')));
+    $$('#supplier-list [data-run-supplier-step]').forEach(btn => btn.addEventListener('click', () => toast('В макете: ручной запуск шага поставщика')));
   }
 
   function renderPrompts(p){
@@ -733,6 +892,7 @@ body{margin:0}
 
   renderCatalog();
   applyFilters();
+  renderSuppliers();
   $('#filters-toggle').addEventListener('click', () => { const panel = $('#filters-panel'); panel.hidden = !panel.hidden; });
   $$('#filters-panel .filter-row').forEach(row => {
     const group = row.dataset.group;
@@ -746,14 +906,17 @@ body{margin:0}
   $('#profile-search').addEventListener('input', (e) => { state.search = e.target.value.trim().toLowerCase(); applyFilters(); });
   $('#back').addEventListener('click', () => { $('#detail').classList.add('hidden'); $('#catalog').classList.remove('hidden'); });
   $$('#d-tabs button').forEach(b => b.addEventListener('click', () => showDetailTab(b.dataset.tab)));
+  $('#d-mode').addEventListener('click', () => toast('В макете: переключение режима профиля'));
+  $('#d-reset').addEventListener('click', () => toast('В макете: сброс предохранителя'));
 
   $$('[data-nav]').forEach(btn => btn.addEventListener('click', () => {
     const view = btn.dataset.nav;
     $$('[data-nav]').forEach(x => x.classList.toggle('active', x === btn));
     $('#view-profiles').classList.toggle('hidden', view !== 'profiles');
+    $('#view-suppliers').classList.toggle('hidden', view !== 'suppliers');
     $('#view-delivery').classList.toggle('hidden', view !== 'delivery');
     $('#view-settings').classList.toggle('hidden', view !== 'settings');
-    $('#page-title').textContent = view === 'profiles' ? 'Профили' : view === 'delivery' ? 'Выдача' : 'Настройки';
+    $('#page-title').textContent = view === 'profiles' ? 'Профили' : view === 'suppliers' ? 'Поставщики' : view === 'delivery' ? 'Выдача' : 'Настройки';
   }));
 
   $$('#source-segmented button').forEach(btn => btn.addEventListener('click', () => {

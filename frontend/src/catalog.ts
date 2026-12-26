@@ -125,6 +125,11 @@ export function createCatalog(elements: CatalogElements, options: CatalogOptions
 
   function render(profiles: ProfileSummary[]): void {
     cards.clear();
+    if (profiles.length === 0) {
+      elements.list.replaceChildren(el("div", "empty", "Профилей нет"));
+      applyFilters();
+      return;
+    }
     const nodes = profiles.map((profile) => buildCard(profile));
     elements.list.replaceChildren(...nodes);
     applyFilters();
@@ -158,8 +163,12 @@ export function createCatalog(elements: CatalogElements, options: CatalogOptions
     titleRow.append(
       el("span", "card-title", profile.title),
       el("span", "type-tag", profileTypeLabel(profile.profileType)),
+      el("span", profile.mode === "manual" ? "mode-tag manual" : "mode-tag auto", profile.mode),
     );
     titleBlock.append(titleRow);
+    if (profile.tripReason !== null) {
+      titleBlock.append(el("div", "trip-line", `предохранитель: ${profile.tripReason}`));
+    }
     const stockBlock = el("div", "card-stock");
     stockBlock.append(
       el("span", "spec-label", "Готово"),
@@ -174,6 +183,7 @@ export function createCatalog(elements: CatalogElements, options: CatalogOptions
     appendSpec(specGrid, "Аудио", profile.audioLabel);
 
     const factGrid = el("div", "fact-grid");
+    appendSpec(factGrid, "Поставщик", supplierLabel(profile), "fact");
     appendSpec(factGrid, "Промпты", profile.promptSummary, "fact");
     appendSpec(factGrid, "Проверки", profile.checkSummary, "fact");
     appendSpec(factGrid, "Пайплайн", profile.pipelineSummary, "fact");
@@ -232,4 +242,17 @@ function appendSpec(parent: HTMLElement, label: string, value: string, className
   const block = el("div", className);
   block.append(el("span", "spec-label", label), el("span", "spec-val", value));
   parent.append(block);
+}
+
+/** Supplier line of one profile card: ids and variants as the API reports them. */
+function supplierLabel(profile: ProfileSummary): string {
+  const suppliers = profile.suppliers.length > 0 ? profile.suppliers : [];
+  const single = profile.supplier;
+  if (suppliers.length === 0 && single === null) {
+    return "";
+  }
+  const items = suppliers.length > 0 ? suppliers : single === null ? [] : [single];
+  return items
+    .map((item) => (item.variant === null ? item.id : `${item.id} · ${item.variant}`))
+    .join(", ");
 }

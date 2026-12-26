@@ -35,6 +35,11 @@ export interface ProfileYouTubeBinding {
   url: string;
 }
 
+export interface ProfileSupplier {
+  id: string;
+  variant: string | null;
+}
+
 export interface ProfileSummary {
   id: string;
   canonicalId: string;
@@ -51,6 +56,9 @@ export interface ProfileSummary {
   audio: boolean;
   stock: number;
   target: number;
+  mode: string;
+  refillAt: number;
+  tripReason: string | null;
   number: number | null;
   deliverable: boolean;
   audioLabel: string;
@@ -62,7 +70,66 @@ export interface ProfileSummary {
   flow: string[];
   formatOptions: ProfileFormatOptions | null;
   defaultRole: string | null;
+  supplier: ProfileSupplier | null;
+  suppliers: ProfileSupplier[];
   yt: ProfileYouTubeBinding | null;
+}
+
+export interface StepStatus {
+  step: string;
+  mode: string;
+  target: number;
+  refillAt: number;
+  limit: number;
+  errorStreak: number;
+  idleTicks: number;
+  trippedAt: string | null;
+  tripReason: string | null;
+  lastSuccessAt: string | null;
+}
+
+export interface SupplierRecipeStep {
+  id: string;
+  cube: string;
+  workType: string;
+  config: Record<string, unknown>;
+}
+
+export interface SupplierRecipeVariant {
+  id: string;
+  type: string;
+  steps: SupplierRecipeStep[];
+}
+
+export interface SupplierVariantStock {
+  variantId: string;
+  type: string;
+  raw: number;
+  claimed: number;
+  pending: number;
+}
+
+export interface SupplierStatus {
+  mode: string;
+  tripReason: string | null;
+  steps: StepStatus[];
+  variants: SupplierVariantStock[];
+}
+
+export interface SupplierSummary {
+  id: string;
+  description: string;
+  target: number;
+  refillAt: number;
+  variants: SupplierRecipeVariant[];
+  status: SupplierStatus;
+}
+
+export interface SupplierPrompt {
+  variantId: string;
+  stepId: string;
+  cube: string;
+  lines: string[];
 }
 
 export interface PipelineCheckLine {
@@ -316,6 +383,41 @@ export function stepRunUrl(profileId: string, stepId: string): string {
   return `/api/v1/production/steps/${parts.join("/")}/${encodeURIComponent(stepId)}/run`;
 }
 
+/** URL of the whole-profile mode endpoint. */
+export function profileModeUrl(profileId: string): string {
+  const parts = profileId.split("/").map((part) => encodeURIComponent(part));
+  return `/api/v1/production/profiles/${parts.join("/")}/mode`;
+}
+
+/** URL of the whole-profile guard reset endpoint. */
+export function profileResetUrl(profileId: string): string {
+  const parts = profileId.split("/").map((part) => encodeURIComponent(part));
+  return `/api/v1/production/profiles/${parts.join("/")}/reset`;
+}
+
+/** URL of the read-only supplier list. */
+export const SUPPLIERS_URL = "/api/v1/production/suppliers";
+
+/** URL of one supplier read-only detail. */
+export function supplierUrl(supplierId: string): string {
+  return `${SUPPLIERS_URL}/${encodeURIComponent(supplierId)}`;
+}
+
+/** URL of the mode endpoint of one supplier recipe step. */
+export function supplierStepModeUrl(supplierId: string, stepId: string): string {
+  return `${supplierUrl(supplierId)}/${encodeURIComponent(stepId)}/mode`;
+}
+
+/** URL of the guard reset endpoint of one supplier recipe step. */
+export function supplierStepResetUrl(supplierId: string, stepId: string): string {
+  return `${supplierUrl(supplierId)}/${encodeURIComponent(stepId)}/reset`;
+}
+
+/** URL of the manual run endpoint of one supplier recipe step. */
+export function supplierStepRunUrl(supplierId: string, stepId: string): string {
+  return `${supplierUrl(supplierId)}/${encodeURIComponent(stepId)}/run`;
+}
+
 /** Fetch the flat profile list with additive card summaries and filter catalog. */
 export async function fetchProfiles(filters: ProfileFilters = {}): Promise<ProfilesPayload> {
   const params = new URLSearchParams();
@@ -405,6 +507,213 @@ export async function runProfileStep(profileId: string, stepId: string): Promise
     status: textValue(body.status) || "started",
     flowRunId: textValue(body.flow_run_id) || null,
   };
+}
+
+/** Switch every pipeline step of one profile and return their effective settings. */
+export async function setProfileMode(profileId: string, mode: string): Promise<StepStatus[]> {
+  const body = objectOf(
+    await requestJson(profileModeUrl(profileId), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode }),
+    }),
+  );
+  return listOf(body.steps).map((item) => parseStepStatus(objectOf(item)));
+}
+
+/** Clear every pipeline guard of one profile and return the restored settings. */
+export async function resetProfile(profileId: string): Promise<StepStatus[]> {
+  const body = objectOf(await requestJson(profileResetUrl(profileId), { method: "POST" }));
+  return listOf(body.steps).map((item) => parseStepStatus(objectOf(item)));
+}
+
+/** Fetch every readable supplier with its variants, prompts and refill status. */
+export async function fetchSuppliers(): Promise<SupplierSummary[]> {
+  const body = objectOf(await requestJson(SUPPLIERS_URL));
+  return listOf(body.suppliers).map((item) => parseSupplier(objectOf(item)));
+}
+
+/** Fetch one supplier by id. */
+export async function fetchSupplier(id: string): Promise<SupplierSummary> {
+  return parseSupplier(objectOf(await requestJson(supplierUrl(id))));
+}
+
+/** Switch one supplier recipe step mode. */
+export async function setSupplierStepMode(
+  supplierId: string,
+  stepId: string,
+  mode: string,
+): Promise<StepStatus> {
+  const body = objectOf(
+    await requestJson(supplierStepModeUrl(supplierId, stepId), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode }),
+    }),
+  );
+  return parseStepStatus(body);
+}
+
+/** Switch every listed supplier recipe step to one mode. */
+export async function setSupplierMode(
+  supplierId: string,
+  stepIds: string[],
+  mode: string,
+): Promise<void> {
+  await Promise.all(stepIds.map((stepId) => setSupplierStepMode(supplierId, stepId, mode)));
+}
+
+/** Clear the guard of every listed supplier recipe step. */
+export async function resetSupplierSteps(supplierId: string, stepIds: string[]): Promise<void> {
+  await Promise.all(
+    stepIds.map((stepId) =>
+      requestJson(supplierStepResetUrl(supplierId, stepId), { method: "POST" }),
+    ),
+  );
+}
+
+/** Ask the server to start one manual run of a supplier recipe step. */
+export async function runSupplierStep(supplierId: string, stepId: string): Promise<StepRunResult> {
+  const body = objectOf(
+    await requestJson(supplierStepRunUrl(supplierId, stepId), { method: "POST" }),
+  );
+  return {
+    profileId: textValue(body.profile_id) || `supplier/${supplierId}`,
+    step: textValue(body.step) || stepId,
+    status: textValue(body.status) || "started",
+    flowRunId: textValue(body.flow_run_id) || null,
+  };
+}
+
+/**
+ * Prompts and rules declared by the recipe of one supplier.
+ *
+ * The read-only supplier API returns every step config as is. This helper only
+ * picks the declared prompt keys and formats them for display; it computes no
+ * rules of its own.
+ */
+export function supplierPrompts(supplier: SupplierSummary): SupplierPrompt[] {
+  const prompts: SupplierPrompt[] = [];
+  const seen = new Set<string>();
+  for (const variant of supplier.variants) {
+    for (const step of variant.steps) {
+      const key = `${variant.id}\u0000${step.id}`;
+      if (seen.has(key)) {
+        continue;
+      }
+      const lines = stepPromptLines(step.config);
+      if (lines.length === 0) {
+        continue;
+      }
+      seen.add(key);
+      prompts.push({ variantId: variant.id, stepId: step.id, cube: step.cube, lines });
+    }
+  }
+  return prompts;
+}
+
+function stepPromptLines(config: Record<string, unknown>): string[] {
+  const lines: string[] = [];
+  for (const key of ["system", "prompt", "negative_prompt", "template"]) {
+    const value = config[key];
+    if (typeof value === "string" && value.trim() !== "") {
+      lines.push(value);
+    }
+  }
+  for (const key of ["rules", "questions"]) {
+    const value = config[key];
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const text = displayValue(item);
+        if (text !== "") {
+          lines.push(text);
+        }
+      }
+      continue;
+    }
+    if (value === null || typeof value !== "object") {
+      continue;
+    }
+    for (const [name, item] of Object.entries(objectOf(value))) {
+      const body = objectOf(item);
+      const type = textValue(body.type);
+      const instructions = textValue(body.instructions);
+      const text =
+        instructions === ""
+          ? [name, displayValue(item)].filter((part) => part !== "").join(" · ")
+          : [name, type, instructions].filter((part) => part !== "").join(" · ");
+      if (text !== "") {
+        lines.push(text);
+      }
+    }
+  }
+  return lines;
+}
+
+function displayValue(value: unknown): string {
+  if (typeof value === "string") {
+    return value;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  if (value === null || value === undefined) {
+    return "";
+  }
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => displayValue(item))
+      .filter((item) => item !== "")
+      .join(" · ");
+  }
+  const body = objectOf(value);
+  const path = rulePath(body.path);
+  const op = textValue(body.op);
+  if (path !== "" || op !== "") {
+    return [path, op, rulePayload(body)].filter((part) => part !== "").join(" · ");
+  }
+  try {
+    return JSON.stringify(value) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function rulePath(raw: unknown): string {
+  if (typeof raw === "string") {
+    return raw;
+  }
+  if (!Array.isArray(raw)) {
+    return "";
+  }
+  return raw
+    .map((item) => textValue(item))
+    .filter((item) => item !== "")
+    .join(".");
+}
+
+function rulePayload(body: JsonObject): string {
+  if ("value" in body) {
+    return displayValue(body.value);
+  }
+  const template = textValue(body.template);
+  if (template !== "") {
+    return template;
+  }
+  if (Array.isArray(body.options)) {
+    return body.options
+      .map((item) => displayValue(item))
+      .filter((item) => item !== "")
+      .join(" | ");
+  }
+  const minimum = textValue(body.min);
+  const maximum = textValue(body.max);
+  if (minimum !== "" || maximum !== "") {
+    const range = [minimum, maximum].filter((part) => part !== "").join("..");
+    const step = textValue(body.step);
+    return step === "" ? range : `${range} · step ${step}`;
+  }
+  return "";
 }
 
 /** Fetch the read-only prompt library of one profile. */
@@ -525,6 +834,9 @@ function parseProfileSummary(body: JsonObject): ProfileSummary {
     audio,
     stock,
     target,
+    mode: textValue(body.mode) === "manual" ? "manual" : "auto",
+    refillAt: numberValue(body.refill_at) ?? 0,
+    tripReason: textValue(body.trip_reason) || null,
     number,
     deliverable: body.deliverable !== false,
     audioLabel: textValue(body.audio_label) || (audio ? "да" : "нет"),
@@ -543,7 +855,83 @@ function parseProfileSummary(body: JsonObject): ProfileSummary {
       .filter((item) => item !== ""),
     formatOptions: parseFormatOptions(body.format_options),
     defaultRole: textValue(body.default_role) || null,
+    supplier: parseProfileSupplier(body.supplier),
+    suppliers: listOf(body.suppliers)
+      .map((item) => parseProfileSupplier(item))
+      .filter((item): item is ProfileSupplier => item !== null),
     yt: parseYoutube(body.yt),
+  };
+}
+
+function parseProfileSupplier(value: unknown): ProfileSupplier | null {
+  if (value === null || value === undefined || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  const body = objectOf(value);
+  const id = textValue(body.id).trim();
+  if (id === "") {
+    return null;
+  }
+  return { id, variant: textValue(body.variant) || null };
+}
+
+function parseStepStatus(body: JsonObject): StepStatus {
+  return {
+    step: textValue(body.step),
+    mode: textValue(body.mode) === "manual" ? "manual" : "auto",
+    target: numberValue(body.target) ?? 0,
+    refillAt: numberValue(body.refill_at) ?? 0,
+    limit: numberValue(body.limit) ?? 1,
+    errorStreak: numberValue(body.error_streak) ?? 0,
+    idleTicks: numberValue(body.idle_ticks) ?? 0,
+    trippedAt: textValue(body.tripped_at) || null,
+    tripReason: textValue(body.trip_reason) || null,
+    lastSuccessAt: textValue(body.last_success_at) || null,
+  };
+}
+
+function parseSupplier(body: JsonObject): SupplierSummary {
+  return {
+    id: textValue(body.id),
+    description: textValue(body.description),
+    target: numberValue(body.target) ?? 0,
+    refillAt: numberValue(body.refill_at) ?? 0,
+    variants: listOf(body.variants).map((item) => parseSupplierVariant(objectOf(item))),
+    status: parseSupplierStatus(objectOf(body.status)),
+  };
+}
+
+function parseSupplierVariant(body: JsonObject): SupplierRecipeVariant {
+  return {
+    id: textValue(body.id),
+    type: textValue(body.type),
+    steps: listOf(body.steps).map((item) => {
+      const step = objectOf(item);
+      return {
+        id: textValue(step.id),
+        cube: textValue(step.cube),
+        workType: textValue(step.work_type),
+        config: objectOf(step.config),
+      };
+    }),
+  };
+}
+
+function parseSupplierStatus(body: JsonObject): SupplierStatus {
+  return {
+    mode: textValue(body.mode) === "manual" ? "manual" : "auto",
+    tripReason: textValue(body.trip_reason) || null,
+    steps: listOf(body.steps).map((item) => parseStepStatus(objectOf(item))),
+    variants: listOf(body.variants).map((item) => {
+      const row = objectOf(item);
+      return {
+        variantId: textValue(row.variant_id),
+        type: textValue(row.type),
+        raw: numberValue(row.raw) ?? 0,
+        claimed: numberValue(row.claimed) ?? 0,
+        pending: numberValue(row.pending) ?? 0,
+      };
+    }),
   };
 }
 
