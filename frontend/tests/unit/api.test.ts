@@ -10,14 +10,31 @@ import {
   fetchProfiles,
   fetchSettingsOverview,
   fetchStock,
+  fetchSupplier,
+  fetchSuppliers,
   profileItemsUrl,
   profileJournalUrl,
+  profileModeUrl,
   profilePromptsUrl,
+  profileResetUrl,
   profileRouteId,
   profileUrl,
+  resetProfile,
+  resetSupplierSteps,
   runProfileStep,
+  runSupplierStep,
+  SUPPLIERS_URL,
+  type SupplierSummary,
+  setProfileMode,
+  setSupplierMode,
+  setSupplierStepMode,
   startDeliveryJob,
   stepRunUrl,
+  supplierPrompts,
+  supplierStepModeUrl,
+  supplierStepResetUrl,
+  supplierStepRunUrl,
+  supplierUrl,
 } from "../../src/api";
 
 function json(body: unknown, status = 200): Response {
@@ -76,6 +93,26 @@ describe("API client normalization", () => {
         name: "profile_1",
       }),
     ).toBe("dating/profile_1");
+  });
+
+  it("builds profile mode, reset and supplier URLs", () => {
+    expect(profileModeUrl("dating/profile 1")).toBe(
+      "/api/v1/production/profiles/dating/profile%201/mode",
+    );
+    expect(profileResetUrl("dating/profile_1")).toBe(
+      "/api/v1/production/profiles/dating/profile_1/reset",
+    );
+    expect(SUPPLIERS_URL).toBe("/api/v1/production/suppliers");
+    expect(supplierUrl("h3 square")).toBe("/api/v1/production/suppliers/h3%20square");
+    expect(supplierStepModeUrl("h3_square", "server")).toBe(
+      "/api/v1/production/suppliers/h3_square/server/mode",
+    );
+    expect(supplierStepResetUrl("h3_square", "server")).toBe(
+      "/api/v1/production/suppliers/h3_square/server/reset",
+    );
+    expect(supplierStepRunUrl("h3_square", "server")).toBe(
+      "/api/v1/production/suppliers/h3_square/server/run",
+    );
   });
 
   it("normalizes the flat profile list with defaults", async () => {
@@ -143,6 +180,9 @@ describe("API client normalization", () => {
       audio: true,
       stock: 3,
       target: 10,
+      mode: "auto",
+      refillAt: 0,
+      tripReason: null,
       number: 1,
       deliverable: true,
       stockSummary: "3 / 10",
@@ -150,6 +190,8 @@ describe("API client normalization", () => {
       checkSummary: "Clef",
       pipelineSummary: "Генерация → Сборка",
       defaultRole: "video",
+      supplier: null,
+      suppliers: [],
     });
     expect(first?.facts).toEqual([{ label: "Тип", value: "Шортсы · видео" }]);
     expect(first).not.toHaveProperty("legacyId");
@@ -174,6 +216,9 @@ describe("API client normalization", () => {
       method: "generation",
       audio: false,
       audioLabel: "нет",
+      mode: "auto",
+      refillAt: 0,
+      tripReason: null,
       number: 2,
       deliverable: true,
       stockSummary: "0 / 0",
@@ -181,6 +226,8 @@ describe("API client normalization", () => {
       checkSummary: "—",
       pipelineSummary: "—",
       formatOptions: null,
+      supplier: null,
+      suppliers: [],
       yt: null,
       defaultRole: null,
     });
@@ -487,6 +534,356 @@ describe("API client normalization", () => {
       status: "started",
       flowRunId: null,
     });
+  });
+
+  it("switches a profile mode and resets every pipeline guard", async () => {
+    const mock = stubFetch([
+      {
+        steps: [
+          {
+            profile_id: "supplier/dating_video",
+            step: "generation",
+            mode: "manual",
+            target: 10,
+            refill_at: 2,
+            limit: 3,
+            error_streak: 4,
+            idle_ticks: 5,
+            tripped_at: "2026-12-15T19:30:00Z",
+            trip_reason: "guard: ошибки подряд",
+            last_success_at: "2026-12-15T19:00:00Z",
+          },
+        ],
+      },
+      { steps: [{ step: "generation", mode: "auto" }] },
+    ]);
+
+    const steps = await setProfileMode("dating/profile_1", "manual");
+    expect(mock.mock.calls[0]?.[0]).toBe("/api/v1/production/profiles/dating/profile_1/mode");
+    expect(mock.mock.calls[0]?.[1]).toMatchObject({ method: "PUT" });
+    expect(JSON.parse(String(mock.mock.calls[0]?.[1]?.body))).toEqual({ mode: "manual" });
+    expect(steps[0]).toEqual({
+      step: "generation",
+      mode: "manual",
+      target: 10,
+      refillAt: 2,
+      limit: 3,
+      errorStreak: 4,
+      idleTicks: 5,
+      trippedAt: "2026-12-15T19:30:00Z",
+      tripReason: "guard: ошибки подряд",
+      lastSuccessAt: "2026-12-15T19:00:00Z",
+    });
+
+    const restored = await resetProfile("dating/profile_1");
+    expect(mock.mock.calls[1]?.[0]).toBe("/api/v1/production/profiles/dating/profile_1/reset");
+    expect(mock.mock.calls[1]?.[1]).toMatchObject({ method: "POST" });
+    expect(restored[0]).toMatchObject({
+      step: "generation",
+      mode: "auto",
+      target: 0,
+      refillAt: 0,
+      limit: 1,
+      tripReason: null,
+    });
+  });
+
+  it("reads suppliers, switches their steps and formats declared prompts", async () => {
+    const supplierBody = {
+      id: "s1",
+      description: null,
+      target: 3,
+      refill_at: 1,
+      variants: [
+        {
+          id: "main",
+          type: "video",
+          steps: [
+            {
+              id: "patch",
+              cube: "patch",
+              work_type: "local",
+              config: {
+                rules: [
+                  {
+                    path: ["@prompt", "inputs", "text"],
+                    op: "fixed",
+                    value: "Сцена",
+                  },
+                  "plain",
+                ],
+              },
+            },
+            {
+              id: "llm",
+              cube: "llm",
+              work_type: "llm",
+              config: {
+                system: "sys",
+                prompt: "ask",
+                negative_prompt: "neg",
+                template: "tpl",
+                questions: ["q1"],
+              },
+            },
+          ],
+        },
+      ],
+      status: {
+        mode: "manual",
+        trip_reason: "guard: ошибки подряд",
+        steps: [
+          {
+            profile_id: "supplier/s1",
+            step: "patch",
+            mode: "manual",
+            target: 0,
+            refill_at: 0,
+            limit: 2,
+            error_streak: 1,
+            idle_ticks: 2,
+            tripped_at: "2026-12-15T19:30:00Z",
+            trip_reason: "guard: ошибки подряд",
+            last_success_at: null,
+          },
+        ],
+        variants: [{ variant_id: "main", type: "video", raw: 2, claimed: 1, pending: 0 }],
+      },
+    };
+    const supplierStep = {
+      profile_id: "supplier/s1",
+      step: "patch",
+      mode: "auto",
+      target: 0,
+      refill_at: 0,
+      limit: 2,
+      error_streak: 0,
+      idle_ticks: 0,
+      tripped_at: null,
+      trip_reason: null,
+      last_success_at: null,
+    };
+    const mock = stubFetch([
+      { suppliers: [supplierBody] },
+      supplierBody,
+      supplierStep,
+      supplierStep,
+      supplierStep,
+      {},
+      {},
+      { profile_id: "supplier/s1", step: "patch", status: "started" },
+    ]);
+
+    const suppliers = await fetchSuppliers();
+    expect(mock.mock.calls[0]?.[0]).toBe("/api/v1/production/suppliers");
+    expect(suppliers).toEqual([
+      {
+        id: "s1",
+        description: "",
+        target: 3,
+        refillAt: 1,
+        variants: [
+          {
+            id: "main",
+            type: "video",
+            steps: [
+              {
+                id: "patch",
+                cube: "patch",
+                workType: "local",
+                config: supplierBody.variants[0]?.steps[0]?.config,
+              },
+              {
+                id: "llm",
+                cube: "llm",
+                workType: "llm",
+                config: supplierBody.variants[0]?.steps[1]?.config,
+              },
+            ],
+          },
+        ],
+        status: {
+          mode: "manual",
+          tripReason: "guard: ошибки подряд",
+          steps: [
+            {
+              step: "patch",
+              mode: "manual",
+              target: 0,
+              refillAt: 0,
+              limit: 2,
+              errorStreak: 1,
+              idleTicks: 2,
+              trippedAt: "2026-12-15T19:30:00Z",
+              tripReason: "guard: ошибки подряд",
+              lastSuccessAt: null,
+            },
+          ],
+          variants: [{ variantId: "main", type: "video", raw: 2, claimed: 1, pending: 0 }],
+        },
+      },
+    ]);
+
+    const detail = await fetchSupplier("s 1");
+    expect(mock.mock.calls[1]?.[0]).toBe("/api/v1/production/suppliers/s%201");
+    expect(detail.id).toBe("s1");
+
+    const step = await setSupplierStepMode("s1", "patch", "auto");
+    expect(mock.mock.calls[2]?.[0]).toBe("/api/v1/production/suppliers/s1/patch/mode");
+    expect(mock.mock.calls[2]?.[1]).toMatchObject({ method: "PUT" });
+    expect(JSON.parse(String(mock.mock.calls[2]?.[1]?.body))).toEqual({ mode: "auto" });
+    expect(step).toMatchObject({ step: "patch", mode: "auto" });
+
+    await setSupplierMode("s1", ["patch", "llm"], "auto");
+    expect(mock.mock.calls[3]?.[0]).toBe("/api/v1/production/suppliers/s1/patch/mode");
+    expect(mock.mock.calls[4]?.[0]).toBe("/api/v1/production/suppliers/s1/llm/mode");
+    expect(JSON.parse(String(mock.mock.calls[4]?.[1]?.body))).toEqual({ mode: "auto" });
+
+    await resetSupplierSteps("s1", ["patch", "llm"]);
+    expect(mock.mock.calls[5]?.[0]).toBe("/api/v1/production/suppliers/s1/patch/reset");
+    expect(mock.mock.calls[5]?.[1]).toMatchObject({ method: "POST" });
+    expect(mock.mock.calls[6]?.[0]).toBe("/api/v1/production/suppliers/s1/llm/reset");
+
+    const run = await runSupplierStep("s1", "patch");
+    expect(mock.mock.calls[7]?.[0]).toBe("/api/v1/production/suppliers/s1/patch/run");
+    expect(mock.mock.calls[7]?.[1]).toMatchObject({ method: "POST" });
+    expect(run).toEqual({
+      profileId: "supplier/s1",
+      step: "patch",
+      status: "started",
+      flowRunId: null,
+    });
+
+    const first = suppliers[0] as SupplierSummary;
+    expect(supplierPrompts(first)).toEqual([
+      {
+        variantId: "main",
+        stepId: "patch",
+        cube: "patch",
+        lines: ["@prompt.inputs.text · fixed · Сцена", "plain"],
+      },
+      {
+        variantId: "main",
+        stepId: "llm",
+        cube: "llm",
+        lines: ["sys", "ask", "neg", "tpl", "q1"],
+      },
+    ]);
+    expect(supplierPrompts({ ...first, variants: [] })).toEqual([]);
+  });
+
+  it("keeps equal step ids across variants and formats every patch op payload", () => {
+    const supplier: SupplierSummary = {
+      id: "ltx",
+      description: "",
+      target: 1,
+      refillAt: 0,
+      variants: [
+        {
+          id: "silent",
+          type: "video",
+          steps: [
+            {
+              id: "patch",
+              cube: "patch",
+              workType: "local",
+              config: {
+                rules: [
+                  {
+                    path: ["@prompt", "inputs", "text"],
+                    op: "fixed",
+                    value: "Сцена для silent-ролика",
+                  },
+                  {
+                    path: "@sampler.inputs.seed",
+                    op: "seed",
+                    min: 1,
+                    max: 99,
+                  },
+                ],
+              },
+            },
+            {
+              id: "llm",
+              cube: "llm",
+              workType: "llm",
+              config: {
+                questions: {
+                  sharp: { type: "noul", instructions: "Is the image sharp?" },
+                },
+              },
+            },
+          ],
+        },
+        {
+          id: "voice",
+          type: "video",
+          steps: [
+            {
+              id: "patch",
+              cube: "patch",
+              workType: "local",
+              config: {
+                rules: [
+                  {
+                    path: ["@prompt", "inputs", "text"],
+                    op: "fixed",
+                    value: "Сцена для voice-ролика",
+                  },
+                  {
+                    path: ["@caption", "inputs", "text"],
+                    op: "template",
+                    template: "Кадр: {prompt}",
+                  },
+                  {
+                    path: ["@sampler", "inputs", "scheduler"],
+                    op: "choice",
+                    options: ["euler", "dpmpp_2m"],
+                  },
+                  {
+                    path: ["@sampler", "inputs", "steps"],
+                    op: "range",
+                    min: 10,
+                    max: 30,
+                    step: 5,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+      status: { mode: "auto", tripReason: null, steps: [], variants: [] },
+    };
+
+    expect(supplierPrompts(supplier)).toEqual([
+      {
+        variantId: "silent",
+        stepId: "patch",
+        cube: "patch",
+        lines: [
+          "@prompt.inputs.text · fixed · Сцена для silent-ролика",
+          "@sampler.inputs.seed · seed · 1..99",
+        ],
+      },
+      {
+        variantId: "silent",
+        stepId: "llm",
+        cube: "llm",
+        lines: ["sharp · noul · Is the image sharp?"],
+      },
+      {
+        variantId: "voice",
+        stepId: "patch",
+        cube: "patch",
+        lines: [
+          "@prompt.inputs.text · fixed · Сцена для voice-ролика",
+          "@caption.inputs.text · template · Кадр: {prompt}",
+          "@sampler.inputs.scheduler · choice · euler | dpmpp_2m",
+          "@sampler.inputs.steps · range · 10..30 · step 5",
+        ],
+      },
+    ]);
   });
 
   it("normalizes prompt roles and falls back to role keys order", async () => {

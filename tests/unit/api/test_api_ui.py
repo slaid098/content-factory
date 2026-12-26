@@ -44,8 +44,18 @@ def test_root_page_matches_the_approved_mockup_shell(client: TestClient) -> None
 
     assert '<div class="brand">CONTENT FACTORY</div>' in html
     assert '<h1 id="page-title">Профили</h1>' in html
-    assert re.findall(r'data-nav="([a-z]+)"', html) == ["profiles", "delivery", "settings"]
-    assert re.findall(r'id="view-([a-z]+)"', html) == ["profiles", "delivery", "settings"]
+    assert re.findall(r'data-nav="([a-z]+)"', html) == [
+        "profiles",
+        "suppliers",
+        "delivery",
+        "settings",
+    ]
+    assert re.findall(r'id="view-([a-z]+)"', html) == [
+        "profiles",
+        "suppliers",
+        "delivery",
+        "settings",
+    ]
     for control_id in (
         "profile-search",
         "filters-toggle",
@@ -55,9 +65,15 @@ def test_root_page_matches_the_approved_mockup_shell(client: TestClient) -> None
         "detail",
         "back",
         "d-tabs",
+        "d-mode",
+        "d-mode-label",
+        "d-trip",
+        "d-trip-text",
+        "d-reset",
         "pane-overview",
         "pane-prompts",
         "pane-pipeline",
+        "supplier-list",
         "delivery-lang",
         "delivery-profile",
         "delivery-count",
@@ -106,7 +122,7 @@ def test_profiles_view_is_open_by_default(client: TestClient) -> None:
     profiles = re.search(r'<section[^>]*id="view-profiles"[^>]*>', html)
     assert profiles is not None
     assert "hidden" not in profiles.group(0)
-    for name in ("delivery", "settings"):
+    for name in ("suppliers", "delivery", "settings"):
         panel = re.search(rf'<section[^>]*id="view-{name}"[^>]*>', html)
         assert panel is not None
         assert "hidden" in panel.group(0)

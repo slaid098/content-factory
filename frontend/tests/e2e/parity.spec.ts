@@ -11,6 +11,7 @@ import {
   promptsPayload,
   settingsOverviewPayload,
   stockPayload,
+  suppliersPayload,
 } from "./parity-fixtures";
 
 const MOCKUP_HTML = readFileSync(
@@ -71,6 +72,14 @@ async function handleApi(route: import("@playwright/test").Route): Promise<void>
     await route.fulfill(jsonRoute(settingsOverviewPayload()));
     return;
   }
+  if (path === "/api/v1/production/suppliers") {
+    await route.fulfill(jsonRoute(suppliersPayload()));
+    return;
+  }
+  if (path.startsWith("/api/v1/production/")) {
+    await route.fulfill(jsonRoute({ steps: [] }));
+    return;
+  }
   if (path === "/api/v1/content/deliveries/link" && route.request().method() === "POST") {
     await route.fulfill(
       jsonRoute({
@@ -116,16 +125,22 @@ const APP_READY = (): boolean => {
   const cards = document.querySelectorAll("#profile-list .card").length;
   const settingsRows = document.querySelectorAll("#view-settings .set-row").length;
   const archiveRows = document.querySelectorAll("#archive-rows tr").length;
+  const suppliers = document.querySelectorAll("#supplier-list .supplier-card").length;
   const updated = document.querySelector(".top-right span")?.textContent ?? "";
   return (
-    cards === 4 && settingsRows > 0 && archiveRows === 2 && updated.includes("15.12.2026, 19:36")
+    cards === 4 &&
+    settingsRows > 0 &&
+    archiveRows === 2 &&
+    suppliers === 2 &&
+    updated.includes("15.12.2026, 19:36")
   );
 };
 
 const MOCKUP_READY = (): boolean =>
   document.querySelectorAll("#profile-list .card").length === 4 &&
   document.querySelectorAll("#view-settings .set-row").length > 0 &&
-  document.querySelectorAll("#archive-rows tr").length === 2;
+  document.querySelectorAll("#archive-rows tr").length === 2 &&
+  document.querySelectorAll("#supplier-list .supplier-card").length === 2;
 
 async function preparePage(
   page: Page,
@@ -851,6 +866,24 @@ test.describe("1:1 parity with approved mockup", () => {
       await clickSelector(pair.app, '#d-tabs button[data-tab="pipeline"]');
       await clickSelector(pair.mockup, '#d-tabs button[data-tab="pipeline"]');
       await compareState(testInfo, pair, "profile pipeline checks");
+    } finally {
+      await pair.mockup.close();
+    }
+  });
+
+  test("suppliers tab shows refill status, pause buttons and prompts", async ({
+    context,
+    page,
+  }, testInfo) => {
+    const pair = await openPair(context, page);
+    try {
+      await clickSelector(pair.app, '[data-nav="suppliers"]');
+      await clickSelector(pair.mockup, '[data-nav="suppliers"]');
+      await compareState(testInfo, pair, "suppliers view");
+
+      await clickSelector(pair.app, '[data-nav="profiles"]');
+      await clickSelector(pair.mockup, '[data-nav="profiles"]');
+      await compareState(testInfo, pair, "profiles view after suppliers");
     } finally {
       await pair.mockup.close();
     }

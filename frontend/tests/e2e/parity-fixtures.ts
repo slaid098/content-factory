@@ -42,6 +42,9 @@ export interface MockProfile {
   checkSummary: string;
   pipelineSummary: string;
   summary: string;
+  mode: "auto" | "manual";
+  tripReason: string | null;
+  supplier: { id: string; variant: string | null } | null;
   facts: [string, string][];
   flow: string[];
   defaultRole: string;
@@ -59,6 +62,9 @@ const MOCK_PROFILES: Record<string, MockProfile> = {
     name: "profile_1",
     title: "Красные флаги",
     stock: "0 / 10",
+    mode: "manual",
+    tripReason: "guard: ошибки подряд",
+    supplier: { id: "dating_video", variant: "main" },
     typeKey: "shorts",
     typeLabel: "Шортсы",
     methodKey: "programmatic",
@@ -268,6 +274,9 @@ const MOCK_PROFILES: Record<string, MockProfile> = {
     name: "profile_2",
     title: "Давай знакомиться",
     stock: "5 / 10",
+    mode: "auto",
+    tripReason: null,
+    supplier: { id: "dating_video", variant: "main" },
     typeKey: "shorts",
     typeLabel: "Шортсы",
     methodKey: "generation",
@@ -452,6 +461,9 @@ const MOCK_PROFILES: Record<string, MockProfile> = {
     name: "profile_5",
     title: "Психология: разборы",
     stock: "3 / 10",
+    mode: "manual",
+    tripReason: null,
+    supplier: null,
     typeKey: "shorts",
     typeLabel: "Шортсы",
     methodKey: "uniqueization",
@@ -601,6 +613,9 @@ const MOCK_PROFILES: Record<string, MockProfile> = {
     name: "profile_4",
     title: "Цитаты",
     stock: "4 / 20",
+    mode: "auto",
+    tripReason: null,
+    supplier: { id: "h3_square", variant: "photo" },
     typeKey: "posts",
     typeLabel: "Посты",
     methodKey: "programmatic",
@@ -909,6 +924,11 @@ function summaryPayload(profile: MockProfile): Record<string, unknown> {
     deliverable: profile.id !== "profile_5",
     audio_label: profile.audioValue,
     stock_summary: profile.stock,
+    mode: profile.mode,
+    refill_at: profile.id === "profile_1" ? 2 : 1,
+    trip_reason: profile.tripReason,
+    supplier: profile.supplier,
+    suppliers: profile.supplier === null ? [] : [profile.supplier],
     prompt_summary: profile.promptSummary,
     check_summary: profile.checkSummary,
     pipeline_summary: profile.pipelineSummary,
@@ -1216,5 +1236,154 @@ export function settingsOverviewPayload(): Record<string, unknown> {
         src,
       })),
     })),
+  };
+}
+
+export function suppliersPayload(): Record<string, unknown> {
+  return {
+    suppliers: [
+      {
+        id: "h3_square",
+        description: "Hermetic H3 square photo supplier.",
+        target: 1,
+        refill_at: 0,
+        variants: [
+          {
+            id: "photo",
+            type: "photo",
+            steps: [
+              { id: "server", cube: "server", work_type: "generate", config: {} },
+              {
+                id: "comfy",
+                cube: "comfy",
+                work_type: "generate",
+                config: { outputs: { photo: "9" } },
+              },
+              { id: "download", cube: "download", work_type: "local", config: {} },
+              {
+                id: "stash",
+                cube: "stash",
+                work_type: "local",
+                config: { supplier_id: "h3_square", type: "photo" },
+              },
+            ],
+          },
+        ],
+        status: {
+          mode: "manual",
+          trip_reason: "guard: пустой ответ",
+          steps: [
+            supplierStepPayload("server", "manual", 1, "guard: пустой ответ"),
+            supplierStepPayload("comfy", "auto", 1),
+            supplierStepPayload("download", "auto", 5),
+            supplierStepPayload("stash", "auto", 5),
+          ],
+          variants: [{ variant_id: "photo", type: "photo", raw: 1, claimed: 0, pending: 0 }],
+        },
+      },
+      {
+        id: "dating_video",
+        description:
+          "Dating video supplier: script, patch rules and LLM text. https://example.invalid/very-long-unbroken-description-0123456789abcdefghijklmnopqrstuvwxyz",
+        target: 3,
+        refill_at: 1,
+        variants: [
+          {
+            id: "main",
+            type: "video",
+            steps: [
+              { id: "server", cube: "server", work_type: "generate", config: {} },
+              {
+                id: "patch",
+                cube: "patch",
+                work_type: "local",
+                config: {
+                  unpack: "graph",
+                  rules: [
+                    {
+                      path: ["@prompt", "inputs", "text"],
+                      op: "fixed",
+                      value: "Сцена для ролика о знакомствах",
+                    },
+                    {
+                      path: ["@negative", "inputs", "text"],
+                      op: "fixed",
+                      value: "размытие, текст",
+                    },
+                    {
+                      path: ["@caption", "inputs", "text"],
+                      op: "template",
+                      template:
+                        "Кадр: {prompt} https://example.invalid/very-long-unbroken-token-0123456789abcdefghijklmnopqrstuvwxyz",
+                    },
+                    {
+                      path: ["@sampler", "inputs", "scheduler"],
+                      op: "choice",
+                      options: ["euler", "dpmpp_2m"],
+                    },
+                    {
+                      path: ["@sampler", "inputs", "steps"],
+                      op: "range",
+                      min: 10,
+                      max: 30,
+                      step: 5,
+                    },
+                    {
+                      path: ["@sampler", "inputs", "seed"],
+                      op: "seed",
+                    },
+                  ],
+                },
+              },
+              {
+                id: "llm",
+                cube: "llm",
+                work_type: "llm",
+                config: {
+                  role: "generate",
+                  model: "writer",
+                  system:
+                    "Ты пишешь короткий текст для видео-знакомства: 1–2 предложения, простым языком, без встреч и обязательств.",
+                  prompt: "Сгенерируй текст с вопросом зрителю в конце, простым языком.",
+                },
+              },
+              { id: "stash", cube: "stash", work_type: "local", config: {} },
+            ],
+          },
+        ],
+        status: {
+          mode: "auto",
+          trip_reason: null,
+          steps: [
+            supplierStepPayload("server", "auto", 1),
+            supplierStepPayload("patch", "auto", 1),
+            supplierStepPayload("llm", "auto", 1),
+            supplierStepPayload("stash", "auto", 5),
+          ],
+          variants: [{ variant_id: "main", type: "video", raw: 2, claimed: 1, pending: 0 }],
+        },
+      },
+    ],
+  };
+}
+
+function supplierStepPayload(
+  step: string,
+  mode: string,
+  limit: number,
+  tripReason: string | null = null,
+): Record<string, unknown> {
+  return {
+    profile_id: "supplier/h3_square",
+    step,
+    mode,
+    target: 0,
+    refill_at: 0,
+    limit,
+    error_streak: tripReason === null ? 0 : 3,
+    idle_ticks: 0,
+    tripped_at: tripReason === null ? null : "2026-12-15T19:30:00Z",
+    trip_reason: tripReason,
+    last_success_at: null,
   };
 }

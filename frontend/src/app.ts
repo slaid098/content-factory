@@ -12,14 +12,21 @@ import {
   fetchProfiles,
   fetchSettingsOverview,
   fetchStock,
+  fetchSuppliers,
   type ProductionItemsPayload,
   type ProductionJournalPayload,
   type ProfileFilters,
   type ProfileSummary,
   profileRouteId,
+  resetProfile,
+  resetSupplierSteps,
   runProfileStep,
+  runSupplierStep,
   type SettingsPayload,
   type StockPayload,
+  type SupplierSummary,
+  setProfileMode,
+  setSupplierMode,
 } from "./api";
 import { type CatalogFilters, createCatalog } from "./catalog";
 import { createDeliveryView } from "./delivery";
@@ -29,9 +36,10 @@ import { formatDateTime } from "./lib/datetime";
 import { errorMessage } from "./lib/errors";
 import { MESSAGES } from "./lib/http";
 import { createSettingsView } from "./settings";
+import { createSupplierView } from "./suppliers";
 import { createToast } from "./toast";
 
-type ViewName = "profiles" | "delivery" | "settings";
+type ViewName = "profiles" | "suppliers" | "delivery" | "settings";
 
 interface HistoryState {
   view?: ViewName;
@@ -40,6 +48,7 @@ interface HistoryState {
 
 interface AppState {
   profiles: ProfileSummary[];
+  suppliers: SupplierSummary[];
   stock: StockPayload;
   archives: ArchiveItem[];
   settings: SettingsPayload;
@@ -69,6 +78,7 @@ export function startApp(): () => void {
   const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-nav]"));
   const views: Record<ViewName, HTMLElement> = {
     profiles: byId("view-profiles"),
+    suppliers: byId("view-suppliers"),
     delivery: byId("view-delivery"),
     settings: byId("view-settings"),
   };
@@ -104,6 +114,11 @@ export function startApp(): () => void {
       dTitle: byId("d-title"),
       dType: byId("d-type"),
       dStock: byId("d-stock"),
+      dMode: byId<HTMLButtonElement>("d-mode"),
+      dModeLabel: byId("d-mode-label"),
+      dTrip: byId("d-trip"),
+      dTripText: byId("d-trip-text"),
+      dReset: byId<HTMLButtonElement>("d-reset"),
       tabButtons,
       panes: {
         overview: byId("pane-overview"),
@@ -122,6 +137,25 @@ export function startApp(): () => void {
   const settingsView = createSettingsView({
     groups: Array.from(document.querySelectorAll<HTMLDetailsElement>("#view-settings details")),
   });
+
+  const supplierView = createSupplierView(
+    { list: byId("supplier-list") },
+    {
+      toast,
+      onToggle: async (supplier) => {
+        const stepIds = supplier.status.steps.map((step) => step.step);
+        const mode = supplier.status.mode === "manual" ? "auto" : "manual";
+        await setSupplierMode(supplier.id, stepIds, mode);
+        await loadSuppliers();
+      },
+      onReset: async (supplier) => {
+        const stepIds = supplier.status.steps.map((step) => step.step);
+        await resetSupplierSteps(supplier.id, stepIds);
+        await loadSuppliers();
+      },
+      onRun: (supplier, stepId) => runSupplierStep(supplier.id, stepId),
+    },
+  );
 
   const delivery = createDeliveryView(
     {
@@ -151,6 +185,7 @@ export function startApp(): () => void {
 
   const state: AppState = {
     profiles: [],
+    suppliers: [],
     stock: EMPTY_STOCK,
     archives: [],
     settings: EMPTY_SETTINGS,
@@ -190,7 +225,12 @@ export function startApp(): () => void {
   };
 
   function navView(value: string | undefined): ViewName | null {
-    if (value === "profiles" || value === "delivery" || value === "settings") {
+    if (
+      value === "profiles" ||
+      value === "suppliers" ||
+      value === "delivery" ||
+      value === "settings"
+    ) {
       return value;
     }
     return null;
@@ -201,12 +241,18 @@ export function startApp(): () => void {
     for (const button of navButtons) {
       button.classList.toggle("active", button.dataset.nav === view);
     }
-    for (const name of ["profiles", "delivery", "settings"] as ViewName[]) {
+    for (const name of ["profiles", "suppliers", "delivery", "settings"] as ViewName[]) {
       setHidden(views[name], name !== view);
     }
     setText(
       byId("page-title"),
-      view === "profiles" ? "Профили" : view === "delivery" ? "Выдача" : "Настройки",
+      view === "profiles"
+        ? "Профили"
+        : view === "suppliers"
+          ? "Поставщики"
+          : view === "delivery"
+            ? "Выдача"
+            : "Настройки",
     );
   }
 
@@ -321,6 +367,14 @@ export function startApp(): () => void {
         itemsError,
         journalError,
         onRunStep: detail.recipe === null ? null : (stepId) => runProfileStep(routeId, stepId),
+        onProfileMode: async (mode) => {
+          await setProfileMode(routeId, mode);
+          await Promise.allSettled([loadProfiles(), loadSuppliers()]);
+        },
+        onProfileReset: async () => {
+          await resetProfile(routeId);
+          await Promise.allSettled([loadProfiles(), loadSuppliers()]);
+        },
       });
       state.currentId = detail.canonicalId || canonical;
       if (options.recordHistory === true) {
@@ -397,7 +451,7 @@ export function startApp(): () => void {
     if (detailView.isOpen()) {
       leaveDetail({ restoreScroll: true });
     }
-    if (viewParam === "delivery" || viewParam === "settings") {
+    if (viewParam === "delivery" || viewParam === "settings" || viewParam === "suppliers") {
       applyView(viewParam);
     } else {
       applyView("profiles");
@@ -491,6 +545,17 @@ export function startApp(): () => void {
     }
   }
 
+  async function loadSuppliers(): Promise<void> {
+    try {
+      state.suppliers = await fetchSuppliers();
+      supplierView.render(state.suppliers);
+    } catch (error) {
+      state.suppliers = [];
+      supplierView.render([]);
+      toast.show(errorMessage(error));
+    }
+  }
+
   async function loadArchives(): Promise<void> {
     try {
       state.archives = await fetchArchives();
@@ -528,16 +593,14 @@ export function startApp(): () => void {
   }
 
   async function loadAll(): Promise<void> {
-    const [profilesResult, stockResult, archivesResult, settingsResult] = await Promise.allSettled([
+    const results = await Promise.allSettled([
       loadProfiles(),
+      loadSuppliers(),
       loadStock(),
       loadArchives(),
       loadSettings(),
     ]);
-    void profilesResult;
-    void stockResult;
-    void archivesResult;
-    void settingsResult;
+    void results;
     updateTimestamp();
     renderDelivery();
   }
@@ -548,7 +611,13 @@ export function startApp(): () => void {
     }
     state.refreshing = true;
     try {
-      await Promise.allSettled([loadProfiles(), loadStock(), loadArchives(), loadSettings()]);
+      await Promise.allSettled([
+        loadProfiles(),
+        loadSuppliers(),
+        loadStock(),
+        loadArchives(),
+        loadSettings(),
+      ]);
       updateTimestamp();
       renderDelivery();
       if (!options.silent) {
@@ -560,7 +629,7 @@ export function startApp(): () => void {
   }
 
   async function reloadAfterJob(): Promise<void> {
-    await Promise.allSettled([loadProfiles(), loadStock(), loadArchives()]);
+    await Promise.allSettled([loadProfiles(), loadSuppliers(), loadStock(), loadArchives()]);
     updateTimestamp();
     renderDelivery();
   }

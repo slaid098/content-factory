@@ -13,6 +13,7 @@ import {
   recipeDetailPayload,
   settingsOverviewPayload,
   stockPayload,
+  suppliersPayload,
 } from "../e2e/parity-fixtures";
 import {
   bodyOf,
@@ -98,6 +99,21 @@ function handler(options: ApiOptions = {}): FetchHandler {
     if (path === "/api/v1/content/settings/overview" && method === "GET") {
       return jsonResponse(options.settings ?? settingsOverviewPayload());
     }
+    if (path === "/api/v1/production/suppliers" && method === "GET") {
+      return jsonResponse(suppliersPayload());
+    }
+    if (path.startsWith("/api/v1/production/suppliers/") && method !== "GET") {
+      if (path.endsWith("/run")) {
+        return jsonResponse(stepRunPayload({ profile_id: "supplier/h3_square" }));
+      }
+      if (path.endsWith("/mode")) {
+        return jsonResponse(stepRunPayload({ profile_id: "supplier/h3_square", mode: "auto" }));
+      }
+      return jsonResponse(stepRunPayload({ profile_id: "supplier/h3_square" }));
+    }
+    if (path.startsWith("/api/v1/production/profiles/") && method !== "GET") {
+      return jsonResponse({ steps: [] });
+    }
     if (path === "/api/v1/content/profiles" && method === "GET") {
       return jsonResponse(options.profiles ?? profilesPayload(url.searchParams));
     }
@@ -146,7 +162,7 @@ function clickCard(card: HTMLButtonElement, keyboard = false): void {
   );
 }
 
-function navigate(view: "profiles" | "delivery" | "settings"): void {
+function navigate(view: "profiles" | "suppliers" | "delivery" | "settings"): void {
   document.querySelector<HTMLButtonElement>(`[data-nav="${view}"]`)?.click();
 }
 
@@ -196,12 +212,15 @@ describe("app boot and navigation", () => {
     expect(callsTo(fetched, "/api/v1/content/profiles")).toBe(1);
     expect(callsTo(fetched, "/api/v1/content/archives")).toBe(1);
     expect(callsTo(fetched, "/api/v1/content/settings/overview")).toBe(1);
+    expect(callsTo(fetched, "/api/v1/production/suppliers")).toBe(1);
     expect(cards()).toHaveLength(4);
     expect(node("profile-count").textContent).toBe("4 профиля");
     expect(node("page-title").textContent).toBe("Профили");
     expect(node("view-profiles").classList.contains("hidden")).toBe(false);
+    expect(node("view-suppliers").classList.contains("hidden")).toBe(true);
     expect(node("view-delivery").classList.contains("hidden")).toBe(true);
     expect(node("view-settings").classList.contains("hidden")).toBe(true);
+    expect(document.querySelectorAll("#supplier-list .supplier-card")).toHaveLength(2);
     expect(document.querySelector(".top-right span")?.textContent).toContain("обновлено");
     expect(document.querySelectorAll("#archive-rows tr")).toHaveLength(2);
     expect(document.querySelectorAll("#view-settings .set-row").length).toBeGreaterThan(0);
@@ -344,6 +363,13 @@ describe("app boot and navigation", () => {
   it("switches views, pushes URLs and follows popstate", async () => {
     await boot();
 
+    navigate("suppliers");
+    expect(node("page-title").textContent).toBe("Поставщики");
+    expect(node("view-suppliers").classList.contains("hidden")).toBe(false);
+    expect(node("view-profiles").classList.contains("hidden")).toBe(true);
+    expect(window.location.search).toBe("?view=suppliers");
+    expect(window.history.state).toEqual({ view: "suppliers" });
+
     navigate("delivery");
     expect(node("page-title").textContent).toBe("Выдача");
     expect(node("view-delivery").classList.contains("hidden")).toBe(false);
@@ -374,6 +400,12 @@ describe("app boot and navigation", () => {
     window.dispatchEvent(new PopStateEvent("popstate"));
     expect(node("view-settings").classList.contains("hidden")).toBe(false);
     expect(node("page-title").textContent).toBe("Настройки");
+
+    window.history.replaceState({ view: "suppliers" }, "", "/?view=suppliers");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    expect(node("view-suppliers").classList.contains("hidden")).toBe(false);
+    expect(node("view-settings").classList.contains("hidden")).toBe(true);
+    expect(node("page-title").textContent).toBe("Поставщики");
   });
 
   it("refreshes all sources manually and silently on the interval", async () => {
@@ -387,6 +419,7 @@ describe("app boot and navigation", () => {
     expect(callsTo(fetched, "/api/v1/content/profiles")).toBe(2);
     expect(callsTo(fetched, "/api/v1/content/archives")).toBe(2);
     expect(callsTo(fetched, "/api/v1/content/settings/overview")).toBe(2);
+    expect(callsTo(fetched, "/api/v1/production/suppliers")).toBe(2);
     expect(node("toast").textContent).toBe("Данные обновлены.");
     expect(node("toast").classList.contains("show")).toBe(true);
 
@@ -401,6 +434,7 @@ describe("app boot and navigation", () => {
     expect(callsTo(fetched, "/api/v1/content/profiles")).toBe(3);
     expect(callsTo(fetched, "/api/v1/content/archives")).toBe(3);
     expect(callsTo(fetched, "/api/v1/content/settings/overview")).toBe(3);
+    expect(callsTo(fetched, "/api/v1/production/suppliers")).toBe(3);
     expect(node("toast").classList.contains("show")).toBe(false);
   });
 
@@ -446,6 +480,8 @@ describe("app boot and navigation", () => {
     expect(callsTo(fetched, "/api/v1/content/profiles")).toBe(1);
     expect(cards()).toHaveLength(0);
     expect(node("profile-count").textContent).toBe("0 профилей");
+    expect(document.querySelectorAll("#supplier-list .supplier-card")).toHaveLength(0);
+    expect(node("supplier-list").querySelector(".empty")?.textContent).toBe("Поставщиков нет");
     expect(document.querySelectorAll("#archive-rows tr")).toHaveLength(0);
     expect(node("toast").textContent).toBe(MESSAGES.offline);
     expect(node("toast").classList.contains("show")).toBe(true);
@@ -952,5 +988,126 @@ describe("delivery and settings wiring", () => {
     );
     expect(secretRow?.querySelector(".set-val")?.textContent).toContain("скрыт");
     expect(groups[5]?.textContent).not.toContain("SUPER_SECRET_TOKEN_VALUE");
+  });
+});
+
+describe("pause and supplier wiring", () => {
+  it("switches a profile mode and resets its guard from the detail header", async () => {
+    const fetched = await boot();
+    clickCard(cards()[0] as HTMLButtonElement);
+    await flush();
+    await flush();
+    await flush();
+
+    expect(node("detail").classList.contains("hidden")).toBe(false);
+    expect(node("d-mode").textContent).toBe("▶ Запустить");
+    expect(node("d-mode-label").textContent).toBe("manual");
+    expect(node("d-trip").classList.contains("hidden")).toBe(false);
+
+    node<HTMLButtonElement>("d-mode").click();
+    await flush();
+    await flush();
+    await flush();
+
+    const put = fetched
+      .calls()
+      .find((call) => call.init?.method === "PUT" && call.url.endsWith("/mode"));
+    expect(put?.url).toBe("/api/v1/production/profiles/psychology/profile_1/mode");
+    expect(bodyOf(put?.init)).toEqual({ mode: "auto" });
+    expect(node("d-mode").textContent).toBe("⏸ Пауза");
+    expect(node("d-mode-label").textContent).toBe("auto");
+    expect(callsTo(fetched, "/api/v1/content/profiles")).toBe(2);
+    expect(callsTo(fetched, "/api/v1/production/suppliers")).toBe(2);
+
+    node<HTMLButtonElement>("d-reset").click();
+    await flush();
+    await flush();
+
+    const reset = fetched
+      .calls()
+      .find((call) => call.init?.method === "POST" && call.url.endsWith("/reset"));
+    expect(reset?.url).toBe("/api/v1/production/profiles/psychology/profile_1/reset");
+    expect(node("d-trip").classList.contains("hidden")).toBe(true);
+    expect(node("d-trip-text").textContent).toBe("");
+    expect(node("toast").textContent).toBe("Предохранитель сброшен");
+    expect(callsTo(fetched, "/api/v1/content/profiles")).toBe(3);
+    expect(callsTo(fetched, "/api/v1/production/suppliers")).toBe(3);
+  });
+
+  it("toggles, resets and runs supplier steps from the suppliers tab", async () => {
+    const fetched = await boot();
+    navigate("suppliers");
+    await flush();
+
+    expect(node("page-title").textContent).toBe("Поставщики");
+    expect(node("view-suppliers").classList.contains("hidden")).toBe(false);
+    const card = document.querySelector<HTMLElement>('#supplier-list [data-supplier="h3_square"]');
+    expect(card?.querySelector("[data-supplier-toggle]")?.textContent).toBe("▶ Запустить");
+    expect(card?.querySelector(".trip-line")?.textContent).toContain("guard: пустой ответ");
+
+    card?.querySelector<HTMLButtonElement>("[data-supplier-toggle]")?.click();
+    await flush();
+    await flush();
+    await flush();
+
+    const puts = fetched.calls().filter((call) => call.init?.method === "PUT");
+    expect(puts.map((call) => call.url)).toEqual([
+      "/api/v1/production/suppliers/h3_square/server/mode",
+      "/api/v1/production/suppliers/h3_square/comfy/mode",
+      "/api/v1/production/suppliers/h3_square/download/mode",
+      "/api/v1/production/suppliers/h3_square/stash/mode",
+    ]);
+    expect(puts.map((call) => bodyOf(call.init))).toEqual([
+      { mode: "auto" },
+      { mode: "auto" },
+      { mode: "auto" },
+      { mode: "auto" },
+    ]);
+    expect(node("toast").textContent).toBe("Режим: auto");
+    expect(callsTo(fetched, "/api/v1/production/suppliers")).toBe(2);
+
+    document
+      .querySelector<HTMLButtonElement>('[data-supplier="h3_square"] [data-supplier-reset]')
+      ?.click();
+    await flush();
+    await flush();
+    await flush();
+
+    const posts = fetched
+      .calls()
+      .filter(
+        (call) =>
+          call.init?.method === "POST" &&
+          call.url.startsWith("/api/v1/production/suppliers/h3_square/"),
+      );
+    expect(posts.map((call) => call.url)).toEqual([
+      "/api/v1/production/suppliers/h3_square/server/reset",
+      "/api/v1/production/suppliers/h3_square/comfy/reset",
+      "/api/v1/production/suppliers/h3_square/download/reset",
+      "/api/v1/production/suppliers/h3_square/stash/reset",
+    ]);
+    expect(node("toast").textContent).toBe("Предохранитель сброшен");
+    expect(callsTo(fetched, "/api/v1/production/suppliers")).toBe(3);
+
+    document
+      .querySelector<HTMLButtonElement>(
+        '[data-supplier="h3_square"] [data-run-supplier-step="server"]',
+      )
+      ?.click();
+    await flush();
+    await flush();
+
+    const run = fetched
+      .calls()
+      .find(
+        (call) =>
+          call.init?.method === "POST" &&
+          call.url === "/api/v1/production/suppliers/h3_square/server/run",
+      );
+    expect(run).toBeDefined();
+    expect(
+      document.querySelector<HTMLElement>('[data-supplier="h3_square"] [data-run-result="server"]')
+        ?.textContent,
+    ).toBe("Запущено · flow-run-1");
   });
 });
