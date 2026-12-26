@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -107,7 +108,13 @@ class _Client:
         self.stats_calls = 0
         self.closed = False
 
-    def submit(self, graph: dict[str, Any]) -> str:
+    def submit(
+        self,
+        graph: dict[str, Any],
+        *,
+        extra_data: Mapping[str, Any] | None = None,
+    ) -> str:
+        del extra_data
         if self.submit_errors:
             raise self.submit_errors.pop(0)
         self.submitted.append(graph)
@@ -191,6 +198,49 @@ def test_multistage_runs_sequentially_and_returns_declared_outputs(tmp_path: Pat
             },
         }
     }
+
+
+def test_completion_only_stage_runs_before_output_stage_and_returns_no_artifact(
+    tmp_path: Path,
+) -> None:
+    client = _Client(
+        histories=[
+            {"outputs": {"3": {"conditioning": [{"filename": "h3venc_01.safetensors"}]}}},
+            _history("10", {"filename": "h3v_00001_.mp4", "subfolder": "", "type": "output"}),
+        ]
+    )
+    config = _config(
+        {"graph": _graph("3"), "outputs": {}},
+        _stage("10", "video"),
+    )
+
+    result = ComfyCube(transport=client).run([_item()], config, context=_context(tmp_path))
+
+    outcome = result.outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.OK
+    assert [list(graph) for graph in client.submitted] == [["3"], ["10"]]
+    assert outcome.outputs == {
+        "outputs": {
+            "video": {
+                "filename": "h3v_00001_.mp4",
+                "subfolder": "",
+                "type": "output",
+                "server": _SERVER_LINK,
+            }
+        }
+    }
+
+
+def test_completion_only_stage_retries_when_history_outputs_are_empty(tmp_path: Path) -> None:
+    client = _Client(histories=[{"outputs": {}}])
+    result = ComfyCube(transport=client, attempts=1).run(
+        [_item()],
+        _config({"graph": _graph("3"), "outputs": {}}),
+        context=_context(tmp_path),
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
+    assert "пустой outputs" in (result.outcomes[0].reason or "")
 
 
 def test_multiple_items_run_all_stages_in_order(tmp_path: Path) -> None:
@@ -470,10 +520,15 @@ def test_failure_on_second_stage_does_not_return_partial_outputs(tmp_path: Path)
     config = _config(_stage("1", "first"), _stage("2", "second"))
 
     class _SecondFails(_Client):
-        def submit(self, graph: dict[str, Any]) -> str:
+        def submit(
+            self,
+            graph: dict[str, Any],
+            *,
+            extra_data: Mapping[str, Any] | None = None,
+        ) -> str:
             if "2" in graph:
                 raise ComfyError("ComfyUI: ошибка HTTP 403")
-            return super().submit(graph)
+            return super().submit(graph, extra_data=extra_data)
 
     failing = _SecondFails(histories=[_history("1")])
     result = ComfyCube(transport=failing, attempts=1).run(
@@ -493,7 +548,7 @@ def test_failure_on_second_stage_does_not_return_partial_outputs(tmp_path: Path)
         {"stages": [{}]},
         {"stages": [{"graph": _graph("1")}]},
         {"stages": [{"outputs": {"out": "1"}}]},
-        {"stages": [{"graph": _graph("1"), "outputs": {}}]},
+        {"stages": [{"graph": _graph("1"), "outputs": []}]},
         {"stages": [{"graph": _graph("1"), "outputs": {"out": "missing"}}]},
         {"stages": [{"graph": {}, "outputs": {"out": "1"}}]},
         {"stages": [{"graph": [], "outputs": {"out": "1"}}]},
@@ -640,8 +695,13 @@ class _TransitionClient(_Client):
         self.frees = 0
         self.info: list[str] = []
 
-    def submit(self, graph: dict[str, Any]) -> str:
-        prompt_id = super().submit(graph)
+    def submit(
+        self,
+        graph: dict[str, Any],
+        *,
+        extra_data: Mapping[str, Any] | None = None,
+    ) -> str:
+        prompt_id = super().submit(graph, extra_data=extra_data)
         self.events.append(f"submit:{list(graph)[0]}")
         return prompt_id
 
@@ -1045,6 +1105,30 @@ def test_lost_lease_during_wait_stops_stage_and_retires_server(tmp_path: Path) -
     assert len(client.submitted) == 1
     assert destroyed == ["c1"]
     assert tracker.lease.retained() == ()
+
+
+def test_comfy_client_submit_posts_item_extra_data() -> None:
+    connection = ServerConnection("c1", "1.2.3.4", 40000, "L40S", "img")
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.update(json.loads(request.content))
+        return httpx.Response(200, json={"prompt_id": "p1"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        client = ComfyClient(connection, client=http)
+        assert (
+            client.submit(
+                {"1": {"class_type": "X"}},
+                extra_data={"content_factory_item": "item-1"},
+            )
+            == "p1"
+        )
+
+    assert captured == {
+        "prompt": {"1": {"class_type": "X"}},
+        "extra_data": {"content_factory_item": "item-1"},
+    }
 
 
 def test_comfy_client_free_and_object_info_over_http() -> None:

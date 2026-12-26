@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -26,7 +27,12 @@ class _OutputFile:
 class _ComfyTransport(Protocol):
     """HTTP operations of ComfyUI used by the generation queue."""
 
-    def submit(self, workflow: dict[str, Any]) -> str:
+    def submit(
+        self,
+        workflow: dict[str, Any],
+        *,
+        extra_data: Mapping[str, Any] | None = None,
+    ) -> str:
         """Queue a workflow and return its prompt id."""
         ...
 
@@ -79,13 +85,21 @@ class ComfyClient:
         self._owned = client is None
         self._timeout = timeout
 
-    def submit(self, workflow: dict[str, Any]) -> str:
+    def submit(
+        self,
+        workflow: dict[str, Any],
+        *,
+        extra_data: Mapping[str, Any] | None = None,
+    ) -> str:
         """Queue a workflow; HTTP 400 carries the rejected graph body.
 
         Raises:
             ComfyError: ComfyUI rejected the graph or returned no prompt id.
         """
-        response = self._http().post(f"{self._connection.url()}/prompt", json={"prompt": workflow})
+        payload: dict[str, Any] = {"prompt": workflow}
+        if extra_data:
+            payload["extra_data"] = dict(extra_data)
+        response = self._http().post(f"{self._connection.url()}/prompt", json=payload)
         if response.status_code == 400:
             raise ComfyError(f"ComfyUI отверг workflow: {response.text[:_HTTP_ERROR_LIMIT]}")
         _raise_status(response, "постановка workflow")

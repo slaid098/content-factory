@@ -17,6 +17,7 @@ from content_factory.services.cubes._shared import (
 )
 
 _MEDIA_KEYS = ("gifs", "videos", "images")
+_ITEM_EXTRA_KEY = "content_factory_item"
 
 
 class _StageTransient(Exception):
@@ -254,6 +255,34 @@ def entry_graph(entry: object) -> object | None:
     return None
 
 
+def entry_extra_data(entry: object) -> dict[str, Any] | None:
+    """Extract the ``extra_data`` mapping of a ComfyUI queue or history entry."""
+    raw: object = None
+    if isinstance(entry, Mapping):
+        prompt = entry.get("prompt")
+        if isinstance(prompt, Sequence) and not isinstance(prompt, str | bytes):
+            if len(prompt) > 3:
+                raw = prompt[3]
+        elif "extra_data" in entry:
+            raw = entry.get("extra_data")
+    elif isinstance(entry, Sequence) and not isinstance(entry, str | bytes) and len(entry) > 3:
+        raw = entry[3]
+    if not isinstance(raw, Mapping):
+        return None
+    return {str(key): value for key, value in raw.items()}
+
+
+def item_extra_data(item_key: str) -> dict[str, str]:
+    """Build the ``extra_data`` marker binding a prompt to one cube item."""
+    return {_ITEM_EXTRA_KEY: item_key}
+
+
+def entry_owns_item(entry: object, item_key: str) -> bool:
+    """Return whether a queue or history entry belongs to *item_key*."""
+    extra = entry_extra_data(entry)
+    return extra is not None and extra.get(_ITEM_EXTRA_KEY) == item_key
+
+
 def state_prompts(item: CubeItem) -> set[str]:
     """Return prompt ids already recorded in the durable state of *item*."""
     raw_state = getattr(item, "state", None)
@@ -285,6 +314,10 @@ def extract_outputs(
         if wrapped is None:
             raise _StageTransient("в истории ComfyUI нет outputs")
         raw_outputs = wrapped
+    if not raw_outputs:
+        raise _StageTransient("в истории ComfyUI пустой outputs")
+    if not stage.outputs:
+        return {}
     normalized = {str(key): value for key, value in raw_outputs.items()}
     extracted: dict[str, dict[str, Any]] = {}
     for name, node_id in stage.outputs:
@@ -334,6 +367,8 @@ def discover_prompt(
     stage_fp: str,
     contract_id: str,
     taken: set[str],
+    *,
+    item_key: str | None = None,
 ) -> tuple[str, str | None, bool | None]:
     """Look for an own in-flight or completed prompt without submitting."""
     queue_fn = getattr(client, "queue", None)
@@ -349,7 +384,7 @@ def discover_prompt(
                 return "permanent", f"{type(ex).__name__}: {ex}", None
             errors.append((False, f"{type(ex).__name__}: {ex}"))
         else:
-            found = queue_candidate(payload, stage, contract_id, taken)
+            found = queue_candidate(payload, stage, contract_id, taken, item_key=item_key)
             if found is not None:
                 prompt_id, matched = found
                 return "found", prompt_id, not matched
@@ -361,7 +396,14 @@ def discover_prompt(
                 return "permanent", f"{type(ex).__name__}: {ex}", None
             errors.append((False, f"{type(ex).__name__}: {ex}"))
         else:
-            found = history_candidate(history_payload, stage, contract_id, stage_fp, taken)
+            found = history_candidate(
+                history_payload,
+                stage,
+                contract_id,
+                stage_fp,
+                taken,
+                item_key=item_key,
+            )
             if found is not None:
                 prompt_id, matched = found
                 return "found", prompt_id, not matched
@@ -375,6 +417,8 @@ def queue_candidate(
     stage: _Stage,
     contract_id: str,
     taken: set[str],
+    *,
+    item_key: str | None = None,
 ) -> tuple[str, bool] | None:
     """Return a prompt id from a ComfyUI queue payload and graph match."""
     if not isinstance(payload, Mapping):
@@ -388,6 +432,8 @@ def queue_candidate(
     for entry in entries:
         prompt_id = entry_prompt_id(entry)
         if prompt_id is None or prompt_id in taken:
+            continue
+        if item_key is not None and not entry_owns_item(entry, item_key):
             continue
         graph = entry_graph(entry)
         if graph is None:
@@ -403,6 +449,8 @@ def history_candidate(
     contract_id: str,
     stage_fp: str,
     taken: set[str],
+    *,
+    item_key: str | None = None,
 ) -> tuple[str, bool] | None:
     """Return a completed prompt id from a full history payload."""
     if not isinstance(payload, Mapping):
@@ -410,6 +458,8 @@ def history_candidate(
     for raw_id, entry in payload.items():
         prompt_id = str(raw_id).strip()
         if not prompt_id or prompt_id in taken or not isinstance(entry, Mapping):
+            continue
+        if item_key is not None and not entry_owns_item(entry, item_key):
             continue
         graph = entry_graph(entry)
         if graph is None:
@@ -474,13 +524,16 @@ __all__ = [
     "_StageTransient",
     "_Transition",
     "discover_prompt",
+    "entry_extra_data",
     "entry_graph",
+    "entry_owns_item",
     "entry_prompt_id",
     "extract_outputs",
     "graph_fingerprint",
     "graph_like",
     "health_failed",
     "history_candidate",
+    "item_extra_data",
     "prompt_trace",
     "queue_candidate",
     "read_history",

@@ -1,0 +1,48 @@
+{
+  "roles": {
+    "conditioning": "2",
+    "conditioning_output": "4",
+    "latent_output": "5"
+  },
+  "graph": {
+    "1": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "type": "minimax",
+        "device": "default"
+      }
+    },
+    "2": {
+      "class_type": "MiniMaxH3ImageToVideo",
+      "inputs": {
+        "clip": ["1", 0],
+        "vae": ["3", 0],
+        "prompt": "",
+        "width": 544,
+        "height": 960,
+        "length": 124
+      }
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
+      }
+    },
+    "4": {
+      "class_type": "SaveConditioning",
+      "inputs": {
+        "conditioning": ["2", 0],
+        "filename_prefix": "h3venc_01"
+      }
+    },
+    "5": {
+      "class_type": "SaveLatent",
+      "inputs": {
+        "samples": ["2", 1],
+        "filename_prefix": "h3vlatent_544x960"
+      }
+    }
+  }
+}

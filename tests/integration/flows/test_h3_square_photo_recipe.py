@@ -1042,7 +1042,13 @@ def test_server_crash_resume_adopts_prompt_and_verified_destroy(
         payload=b"png-bytes",
         history_all_payload={
             "p1": {
-                "prompt": [0, "p1", sample_graph, {}, ["9"]],
+                "prompt": [
+                    0,
+                    "p1",
+                    sample_graph,
+                    {"content_factory_item": "item-1"},
+                    ["9"],
+                ],
                 "outputs": {
                     "9": {
                         "images": [
@@ -1189,7 +1195,9 @@ def _seed_adopted_comfy(
         }
     }
     queue_payload = {
-        "queue_running": [["1", "p1", sample_graph, {}, ["9"]]] if queue_running else [],
+        "queue_running": [["1", "p1", sample_graph, {"content_factory_item": "item-1"}, ["9"]]]
+        if queue_running
+        else [],
         "queue_pending": [],
     }
     comfy = _GEN._FakeComfy(
@@ -1198,7 +1206,12 @@ def _seed_adopted_comfy(
         queue_payload=queue_payload,
         history_all_payload={}
         if queue_running
-        else {"p1": {"prompt": [0, "p1", sample_graph, {}, ["9"]], "outputs": history["outputs"]}},
+        else {
+            "p1": {
+                "prompt": [0, "p1", sample_graph, {"content_factory_item": "item-1"}, ["9"]],
+                "outputs": history["outputs"],
+            }
+        },
         payload=b"\x89PNG\r\n\x1a\ncomplete",
         stats_fail_after=stats_fail_after,
     )

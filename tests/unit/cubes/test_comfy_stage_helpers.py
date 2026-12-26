@@ -157,6 +157,15 @@ def test_extract_outputs_wrapped_and_failure_modes() -> None:
         comfy_stage.extract_outputs({"outputs": {"1": {"videos": ["bad"]}}}, _STAGE)
     with pytest.raises(_StageTransient):
         comfy_stage.extract_outputs({"outputs": {}}, _STAGE)
+
+
+def test_extract_outputs_of_completion_only_stage_returns_empty_after_history_check() -> None:
+    stage = _Stage(graph=_GRAPH, outputs=())
+    assert comfy_stage.extract_outputs({"outputs": {"1": _OUTPUT}}, stage) == {}
+    with pytest.raises(_StageTransient):
+        comfy_stage.extract_outputs({"outputs": {}}, stage)
+    with pytest.raises(_StageTransient):
+        comfy_stage.extract_outputs({"p1": "bad"}, stage)
     with pytest.raises(_StageTransient):
         comfy_stage.extract_outputs({"a": {}, "b": {}}, _STAGE)
     with pytest.raises(_StageTransient):
@@ -228,6 +237,63 @@ def test_history_candidate_matches_graph_and_weak_entries() -> None:
     assert comfy_stage.history_candidate(weak, _STAGE, "c1", fp, set()) is None
     assert comfy_stage.history_candidate({"bad": "x"}, _STAGE, "c1", fp, set()) is None
     assert comfy_stage.history_candidate("bad", _STAGE, "c1", fp, set()) is None
+
+
+def test_discover_prompt_scopes_completed_history_to_its_item() -> None:
+    fp = comfy_stage.stage_fingerprint(_STAGE, "c1")
+
+    class _Client:
+        def __init__(self, queue: Any, history: Any) -> None:
+            self._queue = queue
+            self._history = history
+
+        def queue(self) -> Any:
+            return self._queue
+
+        def history_all(self) -> Any:
+            return self._history
+
+    history = {
+        "p1": {
+            "prompt": [1, "p1", _GRAPH, comfy_stage.item_extra_data("item-1"), []],
+            "outputs": {},
+        },
+        "p2": {
+            "prompt": [1, "p2", _GRAPH, comfy_stage.item_extra_data("item-2"), []],
+            "outputs": {},
+        },
+    }
+    empty_queue = {"queue_running": [], "queue_pending": []}
+    client = _Client(empty_queue, history)
+    assert comfy_stage.discover_prompt(client, _STAGE, fp, "c1", set(), item_key="item-1")[:2] == (
+        "found",
+        "p1",
+    )
+    assert (
+        comfy_stage.discover_prompt(client, _STAGE, fp, "c1", {"p1"}, item_key="item-1")[0]
+        == "none"
+    )
+    foreign = {"p1": history["p1"]}
+    assert (
+        comfy_stage.discover_prompt(
+            _Client(empty_queue, foreign), _STAGE, fp, "c1", set(), item_key="item-2"
+        )[0]
+        == "none"
+    )
+    queue = {
+        "queue_running": [
+            [0, "p3", _GRAPH, comfy_stage.item_extra_data("item-3"), []],
+        ]
+    }
+    assert comfy_stage.discover_prompt(
+        _Client(queue, {}), _STAGE, fp, "c1", set(), item_key="item-3"
+    )[:2] == ("found", "p3")
+    assert (
+        comfy_stage.discover_prompt(_Client(queue, {}), _STAGE, fp, "c1", set(), item_key="item-4")[
+            0
+        ]
+        == "none"
+    )
 
 
 def test_prompt_trace_variants_and_errors() -> None:
@@ -302,12 +368,14 @@ def test_comfy_config_rejects_bad_graph_stage_and_options() -> None:
         "bad",
         {"outputs": {"a": "1"}},
         {"graph": _GRAPH},
-        {"graph": _GRAPH, "outputs": {}},
+        {"graph": _GRAPH, "outputs": []},
         {"graph": _GRAPH, "outputs": {" ": "1"}},
         {"graph": _GRAPH, "outputs": {"a": "9"}},
     ):
         with pytest.raises(CubePermanentError):
             comfy_config._parse_stage(bad_stage, 1)
+    completion_only = comfy_config._parse_stage({"graph": _GRAPH, "outputs": {}}, 1)
+    assert completion_only.outputs == ()
     for bad_node in (
         {1.5: {"class_type": "X", "inputs": {}}},
         {"1": {"inputs": {}}},

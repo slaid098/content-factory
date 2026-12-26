@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -134,7 +135,13 @@ class _ComfyClient:
         if not provide_history:
             self.history = None  # type: ignore[assignment]
 
-    def submit(self, graph: dict[str, Any]) -> str:
+    def submit(
+        self,
+        graph: dict[str, Any],
+        *,
+        extra_data: Mapping[str, Any] | None = None,
+    ) -> str:
+        del extra_data
         if self.submit_errors:
             raise self.submit_errors.pop(0)
         self.submitted.append(graph)
@@ -272,7 +279,13 @@ def _intent_state() -> dict[str, Any]:
 
 
 def _queue_graph_entry(prompt_id: str = "p1") -> list[Any]:
-    return ["1", prompt_id, _GRAPH, {}, ["1"]]
+    return [
+        "1",
+        prompt_id,
+        _GRAPH,
+        {"content_factory_item": "item-1"},
+        ["1"],
+    ]
 
 
 def test_comfy_durable_persists_intent_prompt_and_completion_in_order(tmp_path: Path) -> None:
@@ -355,7 +368,7 @@ def test_comfy_durable_intent_adopts_queue_prompt_without_submit(tmp_path: Path)
 def test_comfy_durable_intent_adopts_completed_history_without_submit(tmp_path: Path) -> None:
     port = _Port()
     history_entry = {
-        "prompt": [1, "p1", _GRAPH, {}, ["1"]],
+        "prompt": [1, "p1", _GRAPH, {"content_factory_item": "item-1"}, ["1"]],
         "outputs": _history()["outputs"],
     }
     client = _ComfyClient(
