@@ -1,0 +1,45 @@
+{
+  "font": "Montserrat-Black.ttf",
+  "colors": {
+    "white": "#ffffff",
+    "black": "#000000",
+    "plate": "rgba(10,10,10,255)"
+  },
+  "line_height": 1.12,
+  "blocks": [
+    {
+      "x": 55,
+      "y": 205,
+      "width": 970,
+      "height": 1285,
+      "size": 108,
+      "min_size": 54,
+      "template": "{title}",
+      "color": "white",
+      "align": "center",
+      "vertical_align": "bottom",
+      "line_height": 1.12,
+      "stroke": {"color": "black", "scale": 0.15, "min_width": 4},
+      "shadow": {"dx": 2, "dy": 5, "alpha": 120}
+    },
+    {
+      "x": 55,
+      "y": 1503,
+      "width": 970,
+      "height": 97,
+      "size": 58,
+      "template": "{punch}",
+      "color": "white",
+      "align": "center",
+      "line_height": 1.12,
+      "background": {
+        "color": "plate",
+        "radius": 22,
+        "outline": "white",
+        "stroke": 3,
+        "padding": [28, 16]
+      }
+    }
+  ],
+  "decorations": []
+}
