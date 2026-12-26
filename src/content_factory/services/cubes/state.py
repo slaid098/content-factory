@@ -16,6 +16,7 @@ from datetime import datetime
 from typing import Any
 
 from content_factory.db import production_items as queue
+from content_factory.db import text_bank as text_bank_db
 from content_factory.db.item_store import EVENT_STATE
 from content_factory.exceptions.cubes import CubeTransientError
 from content_factory.schemas.cubes.contract import CubeContext, CubeItem
@@ -72,6 +73,12 @@ class ItemStatePort:
     def now(self) -> datetime | None:
         """Return the pass timestamp bound to the current batch, if any."""
         return self._now
+
+    @property
+    def text_bank(self) -> text_bank_db.TextBankStore | None:
+        """Return the text bank adapter bound to the current batch, if any."""
+        connection = self._connection
+        return None if connection is None else text_bank_db.TextBankStore(connection)
 
     def release(self) -> None:
         """Drop the binding after the cube batch finishes."""

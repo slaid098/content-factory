@@ -74,6 +74,7 @@ class _FakePort:
 
     def __init__(self, connection: Any) -> None:
         self.connection = connection
+        self.text_bank = text_bank_db.TextBankStore(connection)
         self.now = _NOW
         self.checkpoints: list[tuple[str, dict[str, Any]]] = []
 

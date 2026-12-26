@@ -266,11 +266,86 @@ def claim_text(
         return claimed
 
 
+class TextBankStore:
+    """Connection-bound adapter of the profile text bank queue."""
+
+    __slots__ = ("_connection",)
+
+    def __init__(self, connection: Connection) -> None:
+        """Bind the adapter to an open connection of the operational database."""
+        self._connection = connection
+
+    @property
+    def connection(self) -> Connection:
+        """Return the connection the adapter writes through."""
+        return self._connection
+
+    def get_cursor(self, *, profile_id: str, bank_id: str) -> int:
+        """Return the stored rotation cursor, or ``0`` for a fresh bank."""
+        return get_cursor(self._connection, profile_id=profile_id, bank_id=bank_id)
+
+    def set_cursor(self, *, profile_id: str, bank_id: str, cursor: int, now: datetime) -> int:
+        """Store the rotation cursor and return it."""
+        return set_cursor(
+            self._connection,
+            profile_id=profile_id,
+            bank_id=bank_id,
+            cursor=cursor,
+            now=now,
+        )
+
+    def recent_texts(self, *, profile_id: str, window: int) -> list[str]:
+        """Return the newest *window* produced texts of the profile."""
+        return recent_texts(self._connection, profile_id=profile_id, window=window)
+
+    def count_ready(self, *, profile_id: str) -> int:
+        """Return how many unused texts wait in the profile queue."""
+        return count_ready(self._connection, profile_id=profile_id)
+
+    def enqueue(
+        self,
+        *,
+        profile_id: str,
+        bank_id: str,
+        source_id: str,
+        text: str,
+        text_key: str,
+        batch_id: str,
+        retried: bool,
+        now: datetime,
+    ) -> bool:
+        """Enqueue one paraphrase, ignoring an already known text of the bank."""
+        row = NewBankText(
+            source_id=source_id,
+            text=text,
+            text_key=text_key,
+            batch_id=batch_id,
+            retried=retried,
+        )
+        return enqueue_text(
+            self._connection,
+            profile_id=profile_id,
+            bank_id=bank_id,
+            row=row,
+            now=now,
+        )
+
+    def claim(self, *, profile_id: str, item_key: str, now: datetime) -> BankText | None:
+        """Atomically take the oldest ready text of the profile queue."""
+        return claim_text(
+            self._connection,
+            profile_id=profile_id,
+            item_key=item_key,
+            now=now,
+        )
+
+
 __all__ = [
     "READY",
     "USED",
     "BankText",
     "NewBankText",
+    "TextBankStore",
     "claim_text",
     "count_ready",
     "enqueue_text",

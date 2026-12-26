@@ -9,30 +9,13 @@ without a single valid source is a permanent recipe error.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
 
 from content_factory.exceptions.cubes import CubePermanentError
-from content_factory.services.cubes._texts_checks import TextChecks, check_text
+from content_factory.schemas.cubes.texts import BankSource, TextBank, TextChecks
+from content_factory.services.cubes._texts_checks import check_text
 
 _BANK_KEYS = frozenset({"id", "texts"})
 _SOURCE_KEYS = frozenset({"id", "text"})
-
-
-@dataclass(frozen=True, slots=True)
-class BankSource:
-    """One valid source text of the bank."""
-
-    source_id: str
-    text: str
-
-
-@dataclass(frozen=True, slots=True)
-class TextBank:
-    """Parsed bank ready for the circular rotation."""
-
-    bank_id: str
-    sources: tuple[BankSource, ...]
-    rejected: tuple[str, ...]
 
 
 def _bank_id(raw: object) -> str:
@@ -118,4 +101,4 @@ def pick_sources(
     return tuple(picked)
 
 
-__all__ = ["BankSource", "TextBank", "parse_bank", "pick_sources"]
+__all__ = ["parse_bank", "pick_sources"]

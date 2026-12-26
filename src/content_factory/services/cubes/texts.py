@@ -18,7 +18,6 @@ from datetime import datetime
 from typing import Any
 
 from content_factory.config.settings import GeneratorSettings
-from content_factory.db import text_bank as text_bank_db
 from content_factory.exceptions.cubes import CubePermanentError
 from content_factory.schemas.cubes.contract import (
     CubeContext,
@@ -29,16 +28,10 @@ from content_factory.schemas.cubes.contract import (
     CubeResult,
     WorkType,
 )
-from content_factory.schemas.database.port import Connection
+from content_factory.schemas.cubes.texts import BankSource, TextBank, TextChecks
 from content_factory.services.cubes._raw_pool_common import _connection_and_now
-from content_factory.services.cubes._texts_bank import (
-    BankSource,
-    TextBank,
-    parse_bank,
-    pick_sources,
-)
+from content_factory.services.cubes._texts_bank import parse_bank, pick_sources
 from content_factory.services.cubes._texts_checks import (
-    TextChecks,
     _int_value,
     check_text,
     normalize_text,
@@ -187,7 +180,7 @@ def _saved_outputs(item: CubeItem) -> dict[str, Any] | None:
     return {"text": text, "data": dict(data)}
 
 
-def _text_data(row: text_bank_db.BankText) -> dict[str, Any]:
+def _text_data(row: Any) -> dict[str, Any]:
     """Build the ``data`` output of one handed-out text."""
     return {
         "bank_id": row.bank_id,
@@ -204,6 +197,14 @@ def _owner_id(context: CubeContext) -> str:
     if not isinstance(owner, str) or not owner:
         raise CubePermanentError("кубик texts требует context.owner_id")
     return owner
+
+
+def _bank_store(context: CubeContext) -> Any:
+    """Return the text bank adapter bound to the current batch."""
+    store = getattr(context.state, "text_bank", None)
+    if store is None:
+        raise CubePermanentError("состояние пачки не привязано к базе текстов")
+    return store
 
 
 def _failure_outcome(item: CubeItem, failure: _Failure) -> CubeOutcome:
@@ -228,8 +229,7 @@ class TextsCube:
         transport: Any = None,
     ) -> None:
         """Store generator settings and an optional injected LLM transport."""
-        self._settings = settings
-        self._transport = transport
+        self._llm = LlmCube(settings=settings, transport=transport)
 
     @property
     def passport(self) -> CubePassport:
@@ -249,7 +249,8 @@ class TextsCube:
         if not items:
             return CubeResult(outcomes=())
         bank = _bank_input(items, parsed.checks)
-        connection, now = _connection_and_now(context)
+        store = _bank_store(context)
+        _, now = _connection_and_now(context)
         owner = _owner_id(context)
         outcomes: dict[str, CubeOutcome] = {}
         pending: list[CubeItem] = []
@@ -260,7 +261,7 @@ class TextsCube:
             else:
                 outcomes[item.key] = _outcome(item, CubeOutcomeStatus.OK, outputs=saved)
         self._serve_pending(
-            connection,
+            store,
             outcomes=outcomes,
             pending=pending,
             bank=bank,
@@ -273,7 +274,7 @@ class TextsCube:
 
     def _serve_pending(
         self,
-        connection: Connection,
+        store: Any,
         *,
         outcomes: dict[str, CubeOutcome],
         pending: Sequence[CubeItem],
@@ -286,7 +287,7 @@ class TextsCube:
         """Fill the queue and claim a text per pending item, keeping DB errors retryable."""
         try:
             failure = self._fill_queue(
-                connection,
+                store,
                 now=now,
                 owner=owner,
                 bank=bank,
@@ -297,7 +298,7 @@ class TextsCube:
             for item in pending:
                 outcomes[item.key] = self._claim_item(
                     item,
-                    connection,
+                    store,
                     now=now,
                     owner=owner,
                     failure=failure,
@@ -307,7 +308,7 @@ class TextsCube:
             raise
         except Exception as ex:  # noqa: BLE001 - DB errors are retryable for the item
             with contextlib.suppress(Exception):
-                connection.rollback()
+                store.connection.rollback()
             failure = _Failure(
                 CubeOutcomeStatus.RETRY,
                 f"не удалось выдать текст из банка: {ex}",
@@ -317,7 +318,7 @@ class TextsCube:
 
     def _fill_queue(
         self,
-        connection: Connection,
+        store: Any,
         *,
         now: datetime,
         owner: str,
@@ -327,23 +328,22 @@ class TextsCube:
         context: CubeContext,
     ) -> _Failure | None:
         """Generate one paraphrase batch when the ready queue is too short."""
-        if need <= 0 or text_bank_db.count_ready(connection, profile_id=owner) >= need:
+        if need <= 0 or store.count_ready(profile_id=owner) >= need:
             return None
-        cursor = text_bank_db.get_cursor(connection, profile_id=owner, bank_id=bank.bank_id)
+        cursor = store.get_cursor(profile_id=owner, bank_id=bank.bank_id)
         count = min(config.batch_size, len(bank.sources))
         picked = pick_sources(bank, cursor=cursor, count=count)
         accepted, failure = self._paraphrase(picked, config, context)
         if not accepted:
-            connection.rollback()
+            store.connection.rollback()
             reason = "модель не вернула ни одного текста"
             return failure or _Failure(CubeOutcomeStatus.RETRY, reason)
-        history = text_bank_db.recent_texts(
-            connection,
+        history = store.recent_texts(
             profile_id=owner,
             window=config.history_window,
         )
         stored, rejected = self._store(
-            connection,
+            store,
             now=now,
             owner=owner,
             bank=bank,
@@ -352,14 +352,13 @@ class TextsCube:
             history=history,
             config=config,
         )
-        text_bank_db.set_cursor(
-            connection,
+        store.set_cursor(
             profile_id=owner,
             bank_id=bank.bank_id,
             cursor=cursor + len(picked),
             now=now,
         )
-        connection.commit()
+        store.connection.commit()
         if stored == 0:
             return failure or _Failure(
                 CubeOutcomeStatus.RETRY,
@@ -390,7 +389,7 @@ class TextsCube:
         }
         if config.model is not None:
             llm_config["model"] = config.model
-        result = LlmCube(settings=self._settings, transport=self._transport).run(
+        result = self._llm.run(
             llm_items,
             llm_config,
             context=context,
@@ -417,7 +416,7 @@ class TextsCube:
 
     def _store(
         self,
-        connection: Connection,
+        store: Any,
         *,
         now: datetime,
         owner: str,
@@ -456,18 +455,14 @@ class TextsCube:
         retried = bool(rejected) or len(accepted) < len(picked) or len(valid) < len(accepted)
         stored = 0
         for source_id, candidate, key in valid:
-            row = text_bank_db.NewBankText(
+            if store.enqueue(
+                profile_id=owner,
+                bank_id=bank.bank_id,
                 source_id=source_id,
                 text=candidate,
                 text_key=hashlib.sha256(key.encode("utf-8")).hexdigest(),
                 batch_id=batch_id,
                 retried=retried,
-            )
-            if text_bank_db.enqueue_text(
-                connection,
-                profile_id=owner,
-                bank_id=bank.bank_id,
-                row=row,
                 now=now,
             ):
                 stored += 1
@@ -476,7 +471,7 @@ class TextsCube:
     def _claim_item(
         self,
         item: CubeItem,
-        connection: Connection,
+        store: Any,
         *,
         now: datetime,
         owner: str,
@@ -484,14 +479,13 @@ class TextsCube:
         context: CubeContext,
     ) -> CubeOutcome:
         """Atomically take one ready text for the item and checkpoint it."""
-        claimed = text_bank_db.claim_text(
-            connection,
+        claimed = store.claim(
             profile_id=owner,
             item_key=item.key,
             now=now,
         )
         if claimed is None:
-            connection.rollback()
+            store.connection.rollback()
             if failure is not None:
                 return _failure_outcome(item, failure)
             return _outcome(
@@ -499,7 +493,7 @@ class TextsCube:
                 CubeOutcomeStatus.RETRY,
                 reason="в очереди нет готовых текстов",
             )
-        connection.commit()
+        store.connection.commit()
         outputs = {"text": claimed.text, "data": _text_data(claimed)}
         state = load_state(item)
         state[_STATE_KEY] = outputs

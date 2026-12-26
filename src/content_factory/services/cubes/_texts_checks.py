@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
 
 from content_factory.exceptions.cubes import CubePermanentError
+from content_factory.schemas.cubes.texts import TextChecks
 
 _DEFAULT_FORBIDDEN = (
     "встреч",
@@ -62,18 +62,6 @@ _CHECK_KEYS = frozenset(
 )
 _MIN_LINES_MAX = 20
 _MAX_EMOJI_MAX = 10
-
-
-@dataclass(frozen=True, slots=True)
-class TextChecks:
-    """Validated rules applied to bank sources and paraphrased texts."""
-
-    forbidden: tuple[str, ...]
-    calls: tuple[str, ...]
-    min_lines: int
-    max_lines: int
-    max_emoji: int
-    first_person: bool
 
 
 def _text_list(raw: object, *, default: tuple[str, ...], label: str) -> tuple[str, ...]:
@@ -190,4 +178,4 @@ def check_text(text: str, checks: TextChecks) -> str | None:
     return None
 
 
-__all__ = ["TextChecks", "check_text", "normalize_text", "parse_checks"]
+__all__ = ["check_text", "normalize_text", "parse_checks"]
