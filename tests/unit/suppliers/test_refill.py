@@ -17,6 +17,7 @@ from content_factory.db.raw_pool import insert_raw_item
 from content_factory.db.steps import upsert_settings
 from content_factory.schemas.profiles.registry import ProfileInfo
 from content_factory.schemas.steps.settings import StepMode, StepName, StepSettings
+from content_factory.schemas.suppliers.registry import supplier_owner_id
 from content_factory.services.cubes.runner import EnqueueItem, enqueue_items
 from content_factory.services.profiles import list_profiles
 from content_factory.services.profiles.recipe_refill import (
@@ -137,6 +138,35 @@ def _set_recipe_step(
                 mode=mode,
                 target=target,
                 refill_at=refill_at,
+                limit=1,
+                max_errors=3,
+                max_idle_ticks=6,
+            ),
+            _NOW_TEXT,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _set_supplier_step(
+    data_dir: Path,
+    supplier_id: str,
+    step: str,
+    *,
+    mode: StepMode = StepMode.MANUAL,
+) -> None:
+    """Persist one supplier step settings row under its owner."""
+    connection = _connection(data_dir)
+    try:
+        upsert_settings(
+            connection,
+            StepSettings(
+                profile_id=supplier_owner_id(supplier_id),
+                step=step,
+                mode=mode,
+                target=0,
+                refill_at=0,
                 limit=1,
                 max_errors=3,
                 max_idle_ticks=6,
@@ -340,6 +370,92 @@ def test_supplier_refill_with_no_suppliers_is_noop(tmp_path: Path) -> None:
         assert run_supplier_refill(connection, tmp_path, now=_NOW) == 0
     finally:
         connection.close()
+
+
+def test_supplier_refill_stops_at_manual_step_and_resumes_at_auto(tmp_path: Path) -> None:
+    add_supplier(tmp_path, "feed", target=3, refill_at=1)
+    _set_supplier_step(tmp_path, "feed", "llm_step", mode=StepMode.MANUAL)
+
+    connection = _connection(tmp_path)
+    try:
+        assert run_supplier_refill(connection, tmp_path, now=_NOW) == 0
+    finally:
+        connection.close()
+
+    assert _items(tmp_path, _SUPPLIER_OWNER) == []
+
+    _set_supplier_step(tmp_path, "feed", "llm_step", mode=StepMode.AUTO)
+    connection = _connection(tmp_path)
+    try:
+        assert run_supplier_refill(connection, tmp_path, now=_NOW) == 3
+    finally:
+        connection.close()
+
+    assert [row[0] for row in _items(tmp_path, _SUPPLIER_OWNER)] == [
+        "refill-000001",
+        "refill-000002",
+        "refill-000003",
+    ]
+
+
+def test_supplier_refill_any_manual_step_pauses_only_that_supplier(tmp_path: Path) -> None:
+    add_supplier(tmp_path, "feed", target=2, refill_at=0)
+    add_supplier(tmp_path, "other", target=2, refill_at=0)
+    _set_supplier_step(tmp_path, "feed", "llm_step", mode=StepMode.AUTO)
+    _set_supplier_step(tmp_path, "feed", "local_step", mode=StepMode.MANUAL)
+
+    connection = _connection(tmp_path)
+    try:
+        created = run_supplier_refill(connection, tmp_path, now=_NOW)
+    finally:
+        connection.close()
+
+    assert created == 2
+    assert _items(tmp_path, _SUPPLIER_OWNER) == []
+    assert [row[0] for row in _items(tmp_path, "supplier/other")] == [
+        "refill-000001",
+        "refill-000002",
+    ]
+
+
+def test_supplier_refill_continues_the_sequence_after_pause_and_auto(tmp_path: Path) -> None:
+    add_supplier(tmp_path, "feed", target=2, refill_at=0)
+    connection = _connection(tmp_path)
+    try:
+        assert run_supplier_refill(connection, tmp_path, now=_NOW) == 2
+        connection.execute(
+            """
+            UPDATE production_items SET status = 'failed'
+            WHERE profile_id = ? AND item_key = 'refill-000001'
+            """,
+            (_SUPPLIER_OWNER,),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    _set_supplier_step(tmp_path, "feed", "llm_step", mode=StepMode.MANUAL)
+    connection = _connection(tmp_path)
+    try:
+        assert run_supplier_refill(connection, tmp_path, now=_NOW) == 0
+    finally:
+        connection.close()
+
+    _set_supplier_step(tmp_path, "feed", "llm_step", mode=StepMode.AUTO)
+    connection = _connection(tmp_path)
+    try:
+        created = run_supplier_refill(connection, tmp_path, now=_NOW)
+        seq = next_supplier_seq(connection, _SUPPLIER_OWNER, "main")
+    finally:
+        connection.close()
+
+    assert created == 1
+    assert seq == 3
+    assert [row[0] for row in _items(tmp_path, _SUPPLIER_OWNER)] == [
+        "refill-000001",
+        "refill-000002",
+        "refill-000003",
+    ]
 
 
 # ---------------------------------------------------------------------------

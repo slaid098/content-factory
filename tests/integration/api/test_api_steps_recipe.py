@@ -28,6 +28,7 @@ from content_factory.schemas.steps.settings import (
     StepSettings,
     StepState,
 )
+from content_factory.services.profiles import list_profiles, run_recipe_refill
 
 step_service = import_module("content_factory.services.steps.service")
 steps_routes = import_module("content_factory.api.v1.routes.steps")
@@ -102,11 +103,13 @@ def test_list_returns_recipe_steps_with_work_type_defaults(data_dir: Path) -> No
         ("profile_1", "gen_step"),
         ("profile_1", "llm_step"),
         ("profile_1", "local_step"),
+        ("profile_1", "generation"),
     ]
     assert [(item["mode"], item["limit"], item["target"], item["refill_at"]) for item in steps] == [
         ("manual", 1, 0, 0),
         ("auto", 5, 0, 0),
         ("auto", 5, 0, 0),
+        ("manual", 1, 20, 2),
     ]
 
 
@@ -230,6 +233,143 @@ def test_recipe_profile_virtual_generation_mode_and_refill_at(data_dir: Path) ->
     assert reset_response.json()["step"] == "generation"
     assert reset_response.json()["mode"] == "auto"
     assert reset_response.json()["error_streak"] == 0
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/v1/production/profiles/profile_1/mode",
+        "/api/v1/production/profiles/dating/profile_1/mode",
+    ],
+)
+def test_profile_mode_pauses_recipe_steps_and_stops_refill(
+    data_dir: Path,
+    path: str,
+) -> None:
+    add_recipe_profile(data_dir)
+    client = _client()
+    start = _put(
+        client,
+        f"{_PREFIX}/dating/profile_1/generation",
+        {"mode": "auto", "target": 3, "refill_at": 1},
+    )
+    assert start.status_code == 200
+
+    response = _put(client, path, {"mode": "manual"})
+
+    assert response.status_code == 200
+    steps = response.json()["steps"]
+    assert [item["step"] for item in steps] == ["llm_step", "local_step", "generation"]
+    assert all(item["mode"] == "manual" for item in steps)
+    assert (steps[-1]["target"], steps[-1]["refill_at"]) == (3, 1)
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        assert run_recipe_refill(connection, data_dir, list_profiles(data_dir)) == 0
+        rows = connection.execute(
+            "SELECT COUNT(*) FROM production_items WHERE profile_id = ?",
+            ("dating/profile_1",),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert rows is not None and rows[0] == 0
+
+
+def test_repeated_profile_manual_is_idempotent_and_manual_run_keeps_pause(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_recipe_profile(data_dir)
+    client = _client()
+    path = "/api/v1/production/profiles/profile_1/mode"
+
+    first = _put(client, path, {"mode": "manual"})
+    second = _put(client, path, {"mode": "manual"})
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert second.json() == first.json()
+    calls: list[object] = []
+    monkeypatch.setattr(
+        steps_routes,
+        "start_tick_deployment",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or SimpleNamespace(id="run-1"),
+    )
+
+    response = _post(client, f"{_PREFIX}/dating/profile_1/llm_step/run")
+
+    assert response.status_code == 202
+    assert calls
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        stored = read_step_settings(connection, "dating/profile_1", "generation", _CONFIG)
+    finally:
+        connection.close()
+    assert stored.mode is StepMode.MANUAL
+
+
+def test_profile_reset_after_trip_returns_auto_and_refill_continues(data_dir: Path) -> None:
+    add_recipe_profile(data_dir)
+    client = _client()
+    assert (
+        _put(
+            client,
+            f"{_PREFIX}/dating/profile_1/generation",
+            {"mode": "auto", "target": 2, "refill_at": 0},
+        ).status_code
+        == 200
+    )
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        assert run_recipe_refill(connection, data_dir, list_profiles(data_dir)) == 2
+        connection.execute(
+            """
+            UPDATE production_items SET status = 'rejected'
+            WHERE profile_id = ? AND item_key = 'refill-video-000001'
+            """,
+            ("dating/profile_1",),
+        )
+        upsert_state(
+            connection,
+            "dating/profile_1",
+            "generation",
+            StepState(3, 6, _NOW, None, None, _NOW, "стоп"),
+            _NOW,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    paused = _put(client, "/api/v1/production/profiles/profile_1/mode", {"mode": "manual"})
+    assert paused.status_code == 200
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        assert run_recipe_refill(connection, data_dir, list_profiles(data_dir)) == 0
+    finally:
+        connection.close()
+
+    response = _post(client, "/api/v1/production/profiles/profile_1/reset")
+
+    assert response.status_code == 200
+    steps = {item["step"]: item for item in response.json()["steps"]}
+    assert steps["generation"]["mode"] == "auto"
+    assert steps["generation"]["trip_reason"] is None
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        created = run_recipe_refill(connection, data_dir, list_profiles(data_dir))
+        keys = [
+            row[0]
+            for row in connection.execute(
+                "SELECT item_key FROM production_items WHERE profile_id = ? ORDER BY item_key",
+                ("dating/profile_1",),
+            ).fetchall()
+        ]
+    finally:
+        connection.close()
+    assert created == 1
+    assert keys == [
+        "refill-video-000001",
+        "refill-video-000002",
+        "refill-video-000003",
+    ]
 
 
 def test_run_recipe_step_starts_the_work_type_deployment(
@@ -560,6 +700,7 @@ def test_long_recipe_step_id_does_not_break_list_or_profile_controls(data_dir: P
     assert [(item["profile_id"], item["step"]) for item in list_response.json()["steps"]] == [
         ("profile_1", "llm_step"),
         ("profile_1", "local_step"),
+        ("profile_1", "generation"),
     ]
     mode_response = _put(
         client,

@@ -84,31 +84,35 @@ def _card_count(profile: ProfileInfo) -> int | None:
 
 
 def profile_goal_step(profile: ProfileInfo) -> str | StepName:
-    """Return the step that owns the goal of a profile.
+    """Return the virtual generation step that owns the profile goal.
 
-    A uniqueization profile keeps its goal on the recipe step that produces
-    copies, so the goal does not fall back to the generation compatibility
-    row. Every other profile keeps the generation step.
+    ``recipe_refill`` reads the stored ``generation`` row for every recipe
+    profile, so the profile goal, target and refill threshold live there even
+    when the recipe steps use other ids.
     """
-    if profile.method is ProductionMethod.UNIQUEIZATION:
-        return _recipe_goal_step(_raw_profile_data(profile))
     return StepName.GENERATION
 
 
 def profile_steps(profile: ProfileInfo) -> tuple[str | StepName, ...]:
-    """Return every production step the profile declares.
+    """Return every production step the profile declares and its goal step.
 
     Recipe uniqueization controls the recipe step ids themselves: the
     pipeline declares the retained generation, text and assembly stages, but
     the work runs in ``uniq``/``uniq_qc`` and the other recipe steps. Every
     other profile keeps the pipeline-derived generation, text and assembly
-    rows.
+    rows. The virtual ``generation`` goal of ``recipe_refill`` is always part
+    of the view, matching the profile mode writes.
     """
     if profile.method is ProductionMethod.UNIQUEIZATION:
         recipe_steps = _recipe_step_ids(_raw_profile_data(profile))
         if recipe_steps:
+            if StepName.GENERATION.value not in recipe_steps:
+                recipe_steps = (*recipe_steps, StepName.GENERATION)
             return recipe_steps
-    return tuple(step for step in StepName if is_applicable(step, profile.pipeline))
+    steps = tuple(step for step in StepName if is_applicable(step, profile.pipeline))
+    if StepName.GENERATION not in steps:
+        steps = (*steps, StepName.GENERATION)
+    return steps
 
 
 def aggregate_settings(
@@ -281,17 +285,6 @@ def _recipe_step_ids(raw: Mapping[str, Any]) -> tuple[str, ...]:
     """Return unique recipe step ids in declaration order."""
     ids = (step.get("id") for step in _recipe_steps(raw))
     return tuple(dict.fromkeys(step_id for step_id in ids if isinstance(step_id, str) and step_id))
-
-
-def _recipe_goal_step(raw: Mapping[str, Any]) -> str | StepName:
-    """Return the recipe step that owns the goal of a profile."""
-    for step in _recipe_steps(raw):
-        if step.get("cube") == "uniq":
-            step_id = step.get("id")
-            if isinstance(step_id, str) and step_id:
-                return step_id
-    ids = _recipe_step_ids(raw)
-    return ids[0] if ids else StepName.GENERATION
 
 
 def _prompt_counts(profile: ProfileInfo) -> dict[str, int]:

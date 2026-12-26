@@ -241,12 +241,13 @@ def test_list_step_views_returns_recipe_steps_of_each_profile(tmp_path: Path) ->
 
     recipe = [view for view in views if view.profile_id == "profile_1"]
     generation = [view for view in views if view.profile_id == "profile_2"]
-    assert [view.step for view in recipe] == ["llm_step", "local_step"]
+    assert [view.step for view in recipe] == ["llm_step", "local_step", "generation"]
     assert [(view.mode, view.limit, view.target, view.refill_at) for view in recipe] == [
         (StepMode.AUTO, 5, 0, 0),
         (StepMode.AUTO, 5, 0, 0),
+        (StepMode.MANUAL, 1, 20, 2),
     ]
-    assert [view.step for view in generation] == ["vast", "clef", "mp4"]
+    assert [view.step for view in generation] == ["vast", "clef", "mp4", "generation"]
 
 
 def test_update_and_reset_dynamic_step_controls(tmp_path: Path) -> None:
@@ -270,7 +271,7 @@ def test_update_and_reset_dynamic_step_controls(tmp_path: Path) -> None:
         config=_CONFIG,
         now=_NOW,
     )
-    assert [view.step for view in updated_all] == ["llm_step", "local_step"]
+    assert [view.step for view in updated_all] == ["llm_step", "local_step", "generation"]
     assert all(view.mode is StepMode.AUTO for view in updated_all)
 
     connection = connect(tmp_path / "db" / "db.sqlite3")
@@ -299,7 +300,7 @@ def test_update_and_reset_dynamic_step_controls(tmp_path: Path) -> None:
     assert reset_one.trip_reason is None
 
     reset_all = reset_profile(tmp_path, "dating/profile_1", config=_CONFIG, now=_NOW)
-    assert [view.step for view in reset_all] == ["llm_step", "local_step"]
+    assert [view.step for view in reset_all] == ["llm_step", "local_step", "generation"]
     assert all(view.mode is StepMode.AUTO for view in reset_all)
 
 
@@ -363,6 +364,7 @@ def test_list_step_views_logs_and_skips_a_broken_recipe_profile(
     assert [(view.profile_id, view.step) for view in views] == [
         ("profile_1", "llm_step"),
         ("profile_1", "local_step"),
+        ("profile_1", "generation"),
     ]
 
 
@@ -397,6 +399,7 @@ def test_long_recipe_step_id_is_rejected_as_a_broken_profile(
     assert [(view.profile_id, view.step) for view in views] == [
         ("profile_1", "llm_step"),
         ("profile_1", "local_step"),
+        ("profile_1", "generation"),
     ]
 
 

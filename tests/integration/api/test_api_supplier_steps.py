@@ -27,6 +27,7 @@ from content_factory.schemas.steps.settings import (
     StepState,
 )
 from content_factory.schemas.suppliers.registry import supplier_owner_id
+from content_factory.services.suppliers import run_supplier_refill
 
 steps_routes = import_module("content_factory.api.v1.routes.steps")
 
@@ -363,6 +364,57 @@ def test_reset_supplier_step_clears_guard_and_restores_default(data_dir: Path) -
         assert get_state(connection, _OWNER, "llm_step") == EMPTY_STATE
     finally:
         connection.close()
+
+
+def test_supplier_manual_step_pauses_refill_and_reset_resumes(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_supplier(data_dir, "feed", target=3, refill_at=1, variants=_recipes_variants())
+    client = _client()
+    path = f"{_PREFIX}/feed/llm_step"
+
+    paused = _put(client, path, {"mode": "manual"})
+    assert paused.status_code == 200
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        assert run_supplier_refill(connection, data_dir) == 0
+        rows = connection.execute(
+            "SELECT COUNT(*) FROM production_items WHERE profile_id = ?",
+            (_OWNER,),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert rows is not None and rows[0] == 0
+
+    calls: list[object] = []
+    monkeypatch.setattr(
+        steps_routes,
+        "start_tick_deployment",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or SimpleNamespace(id="run-1"),
+    )
+    run = _post(client, f"{_PREFIX}/feed/llm_step/run")
+    assert run.status_code == 202
+    assert calls
+
+    reset = _post(client, f"{_PREFIX}/feed/llm_step/reset")
+
+    assert reset.status_code == 200
+    assert reset.json()["mode"] == "auto"
+    connection = connect(data_dir / DB_DIR / DB_FILENAME)
+    try:
+        created = run_supplier_refill(connection, data_dir)
+        keys = [
+            row[0]
+            for row in connection.execute(
+                "SELECT item_key FROM production_items WHERE profile_id = ? ORDER BY item_key",
+                (_OWNER,),
+            ).fetchall()
+        ]
+    finally:
+        connection.close()
+    assert created == 3
+    assert keys == ["refill-000001", "refill-000002", "refill-000003"]
 
 
 def test_supplier_step_mode_storage_failure_returns_500(
