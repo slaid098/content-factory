@@ -23,6 +23,7 @@ from content_factory.schemas.cubes.contract import (
     WorkType,
 )
 from content_factory.schemas.generator.server import ServerConnection
+from content_factory.schemas.generator.ssh import ServerShell
 from content_factory.services.cubes._shared import (
     _ArtifactError,
     _ServerRef,
@@ -37,6 +38,7 @@ from content_factory.services.cubes.comfy_config import (
     _parse_options,
     _parse_stages,
 )
+from content_factory.services.cubes.comfy_renew import StageLease
 from content_factory.services.cubes.comfy_stage import (
     _Options,
     _Stage,
@@ -54,8 +56,10 @@ from content_factory.services.cubes.comfy_stage import (
 from content_factory.services.cubes.comfy_stage import (
     state_prompts as _state_prompts,
 )
+from content_factory.services.cubes.comfy_transition import apply_transition
 from content_factory.services.cubes.cube_support import _outcome
 from content_factory.services.cubes.generator_ports import default_comfy_client
+from content_factory.services.cubes.server_shell import SshServerShell
 from content_factory.services.cubes.state import (
     block_rent,
     checkpoint,
@@ -90,6 +94,7 @@ class _StageRun:
     record: dict[str, Any]
     taken: set[str]
     options: _Options
+    lease: StageLease
 
 
 class ComfyCube:
@@ -112,6 +117,7 @@ class ComfyCube:
         health_fail_limit: int | None = None,
         poll_interval: float = _POLL_INTERVAL,
         fail_limit: int | None = None,
+        shell: ServerShell | None = None,
     ) -> None:
         """Store optional ComfyUI ports and timing settings for tests."""
         self._settings = settings
@@ -122,6 +128,7 @@ class ComfyCube:
         self._client = client
         self._clock = clock
         self._sleep = sleep
+        self._shell = shell
         default_timeout = (
             float(settings.comfy_job_timeout) if settings is not None else _JOB_TIMEOUT
         )
@@ -254,6 +261,12 @@ class ComfyCube:
             client_factory=self._client_factory,
         )
 
+    def _shell_for(self) -> ServerShell:
+        """Return the SSH shell of the transition, creating the default lazily."""
+        if self._shell is None:
+            self._shell = SshServerShell()
+        return self._shell
+
     def _drop_lost_state(
         self,
         context: CubeContext,
@@ -368,26 +381,13 @@ class ComfyCube:
         server_link = ref.link(full=False)
         durable = context.state is not None
         item_state = load_state(item)
+        lease = StageLease(context, ref.contract_id, clock=self._clock)
         outputs: dict[str, Any] = {}
         for index, stage in enumerate(stages, start=1):
-            runtime_stage = stage
-            if stage.graph_input is not None:
-                raw_graph = item.inputs.get(stage.graph_input)
-                try:
-                    graph = _parse_graph(raw_graph, index)
-                except CubePermanentError as ex:
-                    return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
-                for output_name, node_id in stage.outputs:
-                    if node_id not in graph:
-                        return _outcome(
-                            item,
-                            CubeOutcomeStatus.FAILED,
-                            reason=(
-                                f"стадия {index}: выход {output_name!r} ссылается "
-                                f"на отсутствующий узел {node_id!r}"
-                            ),
-                        )
-                runtime_stage = _Stage(graph=graph, outputs=stage.outputs)
+            lease.renew(force=True)
+            runtime_stage, error = self._runtime_stage(item, stage, index)
+            if error is not None:
+                return _outcome(item, CubeOutcomeStatus.FAILED, reason=error)
             if durable:
                 outcome = self._run_stage_durable(
                     item,
@@ -399,9 +399,10 @@ class ComfyCube:
                     ref,
                     item_state,
                     taken if taken is not None else set(),
+                    lease,
                 )
             else:
-                outcome = self._run_stage(client, runtime_stage, index, options)
+                outcome = self._run_stage(client, runtime_stage, index, options, ref, lease)
             if outcome.status is not CubeOutcomeStatus.OK:
                 if outcome.dead:
                     self._retire_dead(context, item, ref, outcome.reason)
@@ -414,14 +415,50 @@ class ComfyCube:
             outputs={"outputs": outputs},
         )
 
+    def _runtime_stage(
+        self,
+        item: CubeItem,
+        stage: _Stage,
+        index: int,
+    ) -> tuple[_Stage, str | None]:
+        """Resolve the ``graph_input`` graph of a stage before it runs."""
+        if stage.graph_input is None:
+            return stage, None
+        raw_graph = item.inputs.get(stage.graph_input)
+        try:
+            graph = _parse_graph(raw_graph, index)
+        except CubePermanentError as ex:
+            return stage, str(ex)
+        for output_name, node_id in stage.outputs:
+            if node_id not in graph:
+                return stage, (
+                    f"стадия {index}: выход {output_name!r} ссылается "
+                    f"на отсутствующий узел {node_id!r}"
+                )
+        runtime = _Stage(
+            graph=graph,
+            outputs=stage.outputs,
+            transition=stage.transition,
+        )
+        return runtime, None
+
     def _run_stage(
         self,
         client: Any,
         stage: _Stage,
         index: int,
         options: _Options,
+        ref: _ServerRef,
+        lease: StageLease,
     ) -> _StageOutcome:
         """Submit and wait for one stage with bounded transient retries."""
+        if stage.transition is not None:
+            transition = apply_transition(stage.transition, ref, client, self._shell_for())
+            if transition is not None:
+                return _StageOutcome(
+                    transition.status,
+                    reason=f"стадия {index}: {transition.reason}",
+                )
         last_reason = "нет попыток"
         for _attempt in range(1, options.attempts + 1):
             try:
@@ -436,7 +473,7 @@ class ComfyCube:
                 last_reason = f"стадия {index}: ComfyUI не вернул prompt_id"
                 continue
             try:
-                history = self._wait_history(client, prompt_id, options)
+                history = self._wait_history(client, prompt_id, options, lease.on_tick)
             except _StageTimeout as ex:
                 dead = prompt_trace(client, prompt_id) == "present"
                 reason = f"стадия {index}: {ex}"
@@ -472,6 +509,7 @@ class ComfyCube:
         ref: _ServerRef,
         state: dict[str, Any],
         taken: set[str],
+        lease: StageLease,
     ) -> _StageOutcome:
         """Run one stage with durable intent, prompt adoption and resume."""
         bucket, _stages, record = stage_record(state, ref, stage, index)
@@ -494,7 +532,15 @@ class ComfyCube:
             record=record,
             taken=taken,
             options=options,
+            lease=lease,
         )
+        if stage.transition is not None:
+            transition = apply_transition(stage.transition, ref, client, self._shell_for())
+            if transition is not None:
+                return _StageOutcome(
+                    transition.status,
+                    reason=f"стадия {index}: {transition.reason}",
+                )
         error = self._persist_intent(run)
         if error is not None:
             return _StageOutcome(CubeOutcomeStatus.RETRY, reason=error)
@@ -625,7 +671,12 @@ class ComfyCube:
     ) -> tuple[Mapping[str, Any] | None, str, _StageOutcome | None, bool]:
         """Wait for a prompt result and classify timeout or transport errors."""
         try:
-            history = self._wait_history(run.client, prompt_id, run.options)
+            history = self._wait_history(
+                run.client,
+                prompt_id,
+                run.options,
+                run.lease.on_tick,
+            )
         except _StageTimeout as ex:
             return self._wait_timeout(run, prompt_id, ex, last_reason)
         except _StageHealth as ex:
@@ -820,9 +871,10 @@ class ComfyCube:
         client: Any,
         prompt_id: str,
         options: _Options,
+        on_tick: Callable[[], None] | None = None,
     ) -> Mapping[str, Any]:
         """Poll history until the prompt finishes, times out or health fails."""
-        return wait_history(self._clock, self._sleep, client, prompt_id, options)
+        return wait_history(self._clock, self._sleep, client, prompt_id, options, on_tick)
 
     def _extract_outputs(
         self,

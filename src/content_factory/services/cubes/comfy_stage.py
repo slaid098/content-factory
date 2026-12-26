@@ -36,12 +36,32 @@ class _StageHealth(Exception):
 
 
 @dataclass(frozen=True, slots=True)
+class _Move:
+    """One encode artifact moved from ComfyUI output into a loader folder."""
+
+    kind: str
+    prefix: str
+    destination: str
+    suffix: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Transition:
+    """Files and an optional reload the next stage needs before it runs."""
+
+    moves: tuple[_Move, ...] = ()
+    reload: bool = False
+    reload_command: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _Stage:
     """Validated graph and declared output nodes of one stage."""
 
     graph: Mapping[str, Any]
     outputs: tuple[tuple[str, str], ...]
     graph_input: str | None = None
+    transition: _Transition | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,12 +132,15 @@ def wait_history(
     client: Any,
     prompt_id: str,
     options: _Options,
+    on_tick: Callable[[], None] | None = None,
 ) -> Mapping[str, Any]:
-    """Poll history until the prompt finishes, times out or health fails."""
+    """Poll history and call *on_tick* on every pass before the sleep."""
     started = clock()
     last_health = started
     health_failures = 0
     while True:
+        if on_tick is not None:
+            on_tick()
         now = clock()
         if now - last_health >= options.health_interval:
             last_health = now
@@ -436,6 +459,7 @@ def prompt_trace(client: Any, prompt_id: str) -> str:
 
 
 __all__ = [
+    "_Move",
     "_Options",
     "_Stage",
     "_StageHealth",
@@ -443,6 +467,7 @@ __all__ = [
     "_StagePermanent",
     "_StageTimeout",
     "_StageTransient",
+    "_Transition",
     "discover_prompt",
     "entry_graph",
     "entry_prompt_id",

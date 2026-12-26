@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from content_factory.exceptions.cubes import CubePermanentError
-from content_factory.exceptions.generator import ComfyError
+from content_factory.exceptions.generator import ComfyError, ShellPermanentError
 from content_factory.schemas.cubes.contract import (
     CubeContext,
     CubeItem,
@@ -17,7 +19,12 @@ from content_factory.schemas.cubes.contract import (
 )
 from content_factory.schemas.generator.server import ServerConnection
 from content_factory.services.cubes.comfy import ComfyCube
+from content_factory.services.cubes.server_shell import (
+    COMFY_EMBEDDINGS_DIR,
+    COMFY_INPUT_DIR,
+)
 from content_factory.services.cubes.server_tracker import PassServerTracker
+from content_factory.services.generator.comfy_client import ComfyClient
 
 _SERVER = {
     "contract_id": "c1",
@@ -569,3 +576,284 @@ def test_graph_input_valid_graph_runs_and_returns_declared_output(tmp_path: Path
     )
     assert result.outcomes[0].status is CubeOutcomeStatus.OK
     assert len(client.submitted) == 1
+
+
+class _LocalComfyTree:
+    """Local stand-in of the remote ComfyUI tree used by the SSH fake."""
+
+    def __init__(self, root: Path, events: list[str], error: Exception | None = None) -> None:
+        self.root = root
+        self.events = events
+        self.error = error
+
+    def path(self, remote: str) -> Path:
+        return self.root / remote.removeprefix("/workspace/")
+
+    def newest(
+        self,
+        connection: ServerConnection,
+        directory: str,
+        prefix: str,
+        suffix: str,
+    ) -> str | None:
+        del connection
+        if self.error is not None:
+            raise self.error
+        matches = sorted(
+            self.path(directory).glob(f"{prefix}_*{suffix}"),
+            key=lambda path: path.stat().st_mtime_ns,
+        )
+        if not matches:
+            return None
+        return f"{directory}/{matches[-1].name}"
+
+    def exists(self, connection: ServerConnection, path: str) -> bool:
+        del connection
+        return self.path(path).is_file()
+
+    def move(self, connection: ServerConnection, source: str, destination: str) -> None:
+        del connection
+        target = self.path(destination)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self.path(source).replace(target)
+        self.events.append(f"move:{destination}")
+
+    def run(self, connection: ServerConnection, command: str) -> str:
+        del connection
+        self.events.append(f"run:{command}")
+        return ""
+
+
+class _TransitionClient(_Client):
+    """ComfyUI fake exposing free and object_info over a local loader tree."""
+
+    def __init__(
+        self,
+        root: Path,
+        events: list[str],
+        histories: list[Any] | None = None,
+    ) -> None:
+        super().__init__(histories=histories)
+        self.root = root
+        self.events = events
+        self.frees = 0
+        self.info: list[str] = []
+
+    def submit(self, graph: dict[str, Any]) -> str:
+        prompt_id = super().submit(graph)
+        self.events.append(f"submit:{list(graph)[0]}")
+        return prompt_id
+
+    def free(self) -> None:
+        self.frees += 1
+        self.events.append("free")
+
+    def object_info(self, node_class: str) -> dict[str, Any]:
+        self.info.append(node_class)
+        self.events.append(f"info:{node_class}")
+        folder = (
+            self.root / "ComfyUI" / "models" / "embeddings"
+            if node_class == "ConditioningLoader"
+            else self.root / "ComfyUI" / "input"
+        )
+        names = [path.name for path in sorted(folder.iterdir())]
+        input_name = "conditioning_name" if node_class == "ConditioningLoader" else "latent"
+        return {"input": {"required": {input_name: [names]}}}
+
+
+def _comfy_tree(tmp_path: Path) -> Path:
+    root = tmp_path / "remote"
+    for folder in (
+        root / "ComfyUI" / "output",
+        root / "ComfyUI" / "models" / "embeddings",
+        root / "ComfyUI" / "input",
+    ):
+        folder.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _transition_config() -> dict[str, Any]:
+    return {
+        "conditioning": {
+            "prefix": "h3venc_01",
+            "destination": "h3venc_01.safetensors",
+        },
+        "latent": {
+            "prefix": "h3vlatent_544x960",
+            "destination": "h3vlatent_544x960.latent",
+        },
+    }
+
+
+def _retained_tracker(destroyed: list[str]) -> PassServerTracker:
+    tracker = PassServerTracker()
+    tracker.record_link(
+        {**_SERVER, "retain": True},
+        session=SimpleNamespace(destroy=lambda: destroyed.append("c1")),
+        adopted=True,
+        validated=True,
+    )
+    return tracker
+
+
+def test_transition_moves_encode_artifacts_before_sample_and_keeps_lease(
+    tmp_path: Path,
+) -> None:
+    root = _comfy_tree(tmp_path)
+    output = root / "ComfyUI" / "output"
+    (output / "h3venc_01_00001_.safetensors").write_bytes(b"encode")
+    (output / "h3vlatent_544x960_00001_.latent").write_bytes(b"latent")
+    events: list[str] = []
+    client = _TransitionClient(
+        root,
+        events,
+        histories=[
+            _history("1", {"filename": "cond.bin", "subfolder": "", "type": "output"}),
+            _history("2", {"filename": "clip.mp4", "subfolder": "", "type": "output"}),
+        ],
+    )
+    config = _config(
+        {**_stage("1", "conditioning")},
+        {**_stage("2", "video"), "transition": _transition_config()},
+    )
+    destroyed: list[str] = []
+    tracker = _retained_tracker(destroyed)
+    context = CubeContext(
+        data_dir=tmp_path / "data",
+        work_dir=tmp_path / "work",
+        servers=tracker,
+    )
+
+    result = ComfyCube(transport=client, shell=_LocalComfyTree(root, events)).run(
+        [_item()], config, context=context
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.OK
+    assert [list(graph) for graph in client.submitted] == [["1"], ["2"]]
+    assert (root / "ComfyUI" / "models" / "embeddings" / "h3venc_01.safetensors").read_bytes() == (
+        b"encode"
+    )
+    assert (root / "ComfyUI" / "input" / "h3vlatent_544x960.latent").read_bytes() == b"latent"
+    assert client.frees == 1
+    assert client.info == ["ConditioningLoader", "LoadLatent"]
+    assert events == [
+        "submit:1",
+        f"move:{COMFY_EMBEDDINGS_DIR}/h3venc_01.safetensors",
+        f"move:{COMFY_INPUT_DIR}/h3vlatent_544x960.latent",
+        "free",
+        "info:ConditioningLoader",
+        "info:LoadLatent",
+        "submit:2",
+    ]
+    assert tracker.lease.retained() == ("c1",)
+    assert destroyed == []
+
+
+def test_transition_retry_keeps_the_retained_lease(tmp_path: Path) -> None:
+    root = _comfy_tree(tmp_path)
+    events: list[str] = []
+    client = _TransitionClient(root, events, histories=[_history("1", {"filename": "cond.bin"})])
+    config = _config(
+        {**_stage("1", "conditioning")},
+        {**_stage("2", "video"), "transition": _transition_config()},
+    )
+    destroyed: list[str] = []
+    tracker = _retained_tracker(destroyed)
+    context = CubeContext(
+        data_dir=tmp_path / "data",
+        work_dir=tmp_path / "work",
+        servers=tracker,
+    )
+
+    result = ComfyCube(transport=client, shell=_LocalComfyTree(root, events)).run(
+        [_item()], config, context=context
+    )
+
+    outcome = result.outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.RETRY
+    assert outcome.reason and "output" in outcome.reason
+    assert len(client.submitted) == 1
+    assert client.frees == 0
+    assert tracker.lease.retained() == ("c1",)
+    assert destroyed == []
+
+
+def test_transition_shell_4xx_is_permanent(tmp_path: Path) -> None:
+    root = _comfy_tree(tmp_path)
+    events: list[str] = []
+    client = _TransitionClient(root, events, histories=[_history("1", {"filename": "cond.bin"})])
+    config = _config(
+        {**_stage("1", "conditioning")},
+        {**_stage("2", "video"), "transition": _transition_config()},
+    )
+    shell = _LocalComfyTree(
+        root,
+        events,
+        error=ShellPermanentError("ssh отказал (код 255): Permission denied"),
+    )
+
+    result = ComfyCube(transport=client, shell=shell).run(
+        [_item()], config, context=_context(tmp_path)
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.FAILED
+    assert "encode→sample" in (result.outcomes[0].reason or "")
+    assert len(client.submitted) == 1
+    assert client.frees == 0
+
+
+def test_comfy_client_free_and_object_info_over_http() -> None:
+    connection = ServerConnection("c1", "1.2.3.4", 40000, "L40S", "img")
+    seen: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path))
+        if request.url.path == "/free":
+            assert json.loads(request.content) == {
+                "unload_models": True,
+                "free_memory": True,
+            }
+            return httpx.Response(200, json={})
+        if request.url.path in ("/object_info", "/object_info/LoadLatent"):
+            return httpx.Response(
+                200,
+                json={
+                    "ConditioningLoader": {"input": {}},
+                    "LoadLatent": {
+                        "input": {
+                            "required": {
+                                "latent": [
+                                    "COMBO",
+                                    {"options": ["h3vlatent_544x960.latent"]},
+                                ]
+                            }
+                        }
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        client = ComfyClient(connection, client=http)
+        client.free()
+        info = client.object_info("LoadLatent")
+        catalog = client.object_info()
+
+    assert seen == [
+        ("POST", "/free"),
+        ("GET", "/object_info/LoadLatent"),
+        ("GET", "/object_info"),
+    ]
+    assert info["input"]["required"]["latent"][1]["options"] == ["h3vlatent_544x960.latent"]
+    assert set(catalog) == {"ConditioningLoader", "LoadLatent"}
+
+    def broken(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(400, text="forbidden")
+
+    with httpx.Client(transport=httpx.MockTransport(broken)) as http:
+        client = ComfyClient(connection, client=http)
+        with pytest.raises(ComfyError, match="400"):
+            client.free()
+        with pytest.raises(ComfyError, match="400"):
+            client.object_info("LoadLatent")

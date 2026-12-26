@@ -2,22 +2,36 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from content_factory.exceptions.cubes import CubePermanentError
-from content_factory.schemas.cubes.contract import CubeItem
-from content_factory.services.cubes import comfy_config, comfy_stage
+from content_factory.schemas.cubes.contract import CubeContext, CubeItem
+from content_factory.services.cubes import comfy_config, comfy_renew, comfy_stage, comfy_transition
 from content_factory.services.cubes._shared import _ServerRef
 from content_factory.services.cubes.comfy_stage import (
+    _Move,
     _Options,
     _Stage,
     _StageHealth,
     _StagePermanent,
     _StageTimeout,
     _StageTransient,
+    _Transition,
+)
+from content_factory.services.cubes.comfy_transition import (
+    DEFAULT_RELOAD_COMMAND,
+    apply_transition,
+    node_combo_options,
+)
+from content_factory.services.cubes.server_shell import (
+    COMFY_EMBEDDINGS_DIR,
+    COMFY_INPUT_DIR,
+    COMFY_OUTPUT_DIR,
+    ShellTransientError,
 )
 
 _GRAPH = {"1": {"class_type": "Node", "inputs": {"x": 1}}}
@@ -327,3 +341,338 @@ def test_comfy_config_rejects_bad_graph_stage_and_options() -> None:
     )
     assert opts.health_fail_limit == 2
     assert opts.job_timeout == 3.0
+
+
+class _TransitionShell:
+    """SSH fake with an in-memory remote file tree."""
+
+    def __init__(
+        self,
+        files: dict[str, bytes] | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self.files = dict(files or {})
+        self.error = error
+        self.moves: list[tuple[str, str]] = []
+        self.runs: list[str] = []
+
+    def newest(
+        self,
+        connection: Any,
+        directory: str,
+        prefix: str,
+        suffix: str,
+    ) -> str | None:
+        del connection
+        if self.error is not None:
+            raise self.error
+        matches = [
+            path
+            for path in sorted(self.files)
+            if path.startswith(f"{directory}/{prefix}_") and path.endswith(suffix)
+        ]
+        return matches[-1] if matches else None
+
+    def exists(self, connection: Any, path: str) -> bool:
+        del connection
+        return path in self.files
+
+    def move(self, connection: Any, source: str, destination: str) -> None:
+        del connection
+        self.files[destination] = self.files.pop(source)
+        self.moves.append((source, destination))
+
+    def run(self, connection: Any, command: str) -> str:
+        del connection
+        self.runs.append(command)
+        return ""
+
+
+class _InfoClient:
+    """ComfyUI fake exposing free and object_info over a fixed file list."""
+
+    def __init__(self, options: list[str] | None = None, error: Exception | None = None) -> None:
+        self.options = list(options or [])
+        self.error = error
+        self.frees = 0
+        self.calls: list[str] = []
+
+    def free(self) -> None:
+        self.frees += 1
+
+    def object_info(self, node_class: str) -> dict[str, Any]:
+        if self.error is not None:
+            raise self.error
+        self.calls.append(node_class)
+        input_name = "conditioning_name" if node_class == "ConditioningLoader" else "latent"
+        return {"input": {"required": {input_name: [list(self.options)]}}}
+
+
+def _transition_ref() -> _ServerRef:
+    return _ServerRef(
+        contract_id="c1",
+        ip="1.2.3.4",
+        port=40000,
+        ssh_host="1.2.3.4",
+        ssh_port=22,
+        ssh_key="/keys/c1.key",
+    )
+
+
+def _encode_moves() -> _Transition:
+    return _Transition(
+        moves=(
+            _Move(
+                kind="conditioning",
+                prefix="h3venc_01",
+                destination="h3venc_01.safetensors",
+                suffix=".safetensors",
+            ),
+            _Move(
+                kind="latent",
+                prefix="h3vlatent_544x960",
+                destination="h3vlatent_544x960.latent",
+                suffix=".latent",
+            ),
+        )
+    )
+
+
+def test_parse_transition_maps_artifacts_to_loader_directories() -> None:
+    stage = comfy_config._parse_stage(
+        {
+            "graph": _GRAPH,
+            "outputs": {"out": "1"},
+            "transition": {
+                "conditioning": {
+                    "prefix": "h3venc_01",
+                    "destination": "h3venc_01.safetensors",
+                },
+                "latent": {
+                    "prefix": "h3vlatent_544x960",
+                    "destination": "h3vlatent_544x960.latent",
+                },
+            },
+        },
+        1,
+    )
+
+    assert "transition" in comfy_config._STAGE_KEYS
+    assert stage.transition == _encode_moves()
+    conditioning, latent = stage.transition.moves
+    assert comfy_transition._destination(conditioning) == (
+        f"{COMFY_EMBEDDINGS_DIR}/h3venc_01.safetensors"
+    )
+    assert comfy_transition._destination(latent) == (f"{COMFY_INPUT_DIR}/h3vlatent_544x960.latent")
+    assert comfy_transition._TRANSITION_KINDS == {
+        "conditioning": (".safetensors", "ConditioningLoader", "conditioning_name"),
+        "latent": (".latent", "LoadLatent", "latent"),
+    }
+
+
+def test_parse_transition_reload_contract_and_invalid_forms() -> None:
+    default = comfy_config._parse_transition({"reload": True}, 1)
+    custom = comfy_config._parse_transition({"reload": " restart-comfy "}, 1)
+    assert default is not None and default.reload is True
+    assert default.reload_command == DEFAULT_RELOAD_COMMAND
+    assert custom is not None and custom.reload is True
+    assert custom.reload_command == "restart-comfy"
+    assert comfy_config._parse_transition(None, 1) is None
+
+    for bad in (
+        {},
+        {"reload": False},
+        {"reload": ""},
+        {"reload": 1},
+        {"reload": "\x00"},
+        {"unknown": {}},
+        {"conditioning": {"prefix": "a"}},
+        {"conditioning": {"prefix": "a", "destination": "a.bin"}},
+        {"conditioning": {"prefix": "../a", "destination": "a.safetensors"}},
+        {"conditioning": {"prefix": "a", "destination": "dir/a.safetensors"}},
+        {"conditioning": {"prefix": "a", "destination": "a.safetensors", "extra": 1}},
+        {"latent": {"prefix": "l", "destination": "l.safetensors"}},
+        {"latent": "bad"},
+    ):
+        with pytest.raises(CubePermanentError):
+            comfy_config._parse_transition(bad, 1)
+
+
+def test_parse_stage_rejects_empty_outputs_with_transition() -> None:
+    with pytest.raises(CubePermanentError, match="outputs"):
+        comfy_config._parse_stage(
+            {
+                "graph": _GRAPH,
+                "outputs": {},
+                "transition": {"conditioning": {"prefix": "a", "destination": "a.safetensors"}},
+            },
+            1,
+        )
+
+
+def test_apply_transition_moves_artifacts_and_verifies_loaders() -> None:
+    shell = _TransitionShell(
+        {
+            f"{COMFY_OUTPUT_DIR}/h3venc_01_00001_.safetensors": b"enc",
+            f"{COMFY_OUTPUT_DIR}/h3venc_01_00002_.safetensors": b"new",
+            f"{COMFY_OUTPUT_DIR}/h3vlatent_544x960_00001_.latent": b"lat",
+        }
+    )
+    client = _InfoClient(["h3venc_01.safetensors", "h3vlatent_544x960.latent"])
+
+    outcome = apply_transition(_encode_moves(), _transition_ref(), client, shell)
+
+    assert outcome is None
+    assert shell.files[f"{COMFY_EMBEDDINGS_DIR}/h3venc_01.safetensors"] == b"new"
+    assert shell.files[f"{COMFY_INPUT_DIR}/h3vlatent_544x960.latent"] == b"lat"
+    assert client.frees == 1
+    assert client.calls == ["ConditioningLoader", "LoadLatent"]
+    assert [destination for _source, destination in shell.moves] == [
+        f"{COMFY_EMBEDDINGS_DIR}/h3venc_01.safetensors",
+        f"{COMFY_INPUT_DIR}/h3vlatent_544x960.latent",
+    ]
+
+
+def test_apply_transition_retries_missing_artifact_and_keeps_destination() -> None:
+    shell = _TransitionShell()
+    client = _InfoClient()
+    outcome = apply_transition(
+        _Transition(moves=(_encode_moves().moves[0],)), _transition_ref(), client, shell
+    )
+    assert outcome is not None
+    assert outcome.status.value == "retry"
+    assert "output" in outcome.reason
+    assert client.frees == 0
+
+    done = comfy_config._parse_stage(
+        {
+            "graph": _GRAPH,
+            "outputs": {"out": "1"},
+            "transition": {"conditioning": {"prefix": "a", "destination": "a.safetensors"}},
+        },
+        1,
+    )
+    assert done.transition is not None
+    shell.files[f"{COMFY_EMBEDDINGS_DIR}/a.safetensors"] = b"done"
+    client = _InfoClient(["a.safetensors"])
+    assert apply_transition(done.transition, _transition_ref(), client, shell) is None
+    assert shell.moves == []
+
+
+def test_apply_transition_classifies_shell_and_loader_failures() -> None:
+    missing = apply_transition(
+        _encode_moves(),
+        _transition_ref(),
+        _InfoClient(),
+        _TransitionShell(error=ShellTransientError("ssh не ответил")),
+    )
+    assert missing is not None and missing.status.value == "retry"
+    assert "encode→sample" in missing.reason
+
+    shell = _TransitionShell(
+        {
+            f"{COMFY_OUTPUT_DIR}/h3venc_01_00001_.safetensors": b"enc",
+            f"{COMFY_OUTPUT_DIR}/h3vlatent_544x960_00001_.latent": b"lat",
+        }
+    )
+    not_listed = apply_transition(
+        _encode_moves(),
+        _transition_ref(),
+        _InfoClient(["other.safetensors", "h3vlatent_544x960.latent"]),
+        shell,
+    )
+    assert not_listed is not None and not_listed.status.value == "retry"
+    assert "ConditioningLoader" in not_listed.reason
+
+    empty = apply_transition(
+        _encode_moves(),
+        _transition_ref(),
+        _InfoClient([]),
+        _TransitionShell(
+            {
+                f"{COMFY_OUTPUT_DIR}/h3venc_01_00001_.safetensors": b"enc",
+                f"{COMFY_OUTPUT_DIR}/h3vlatent_544x960_00001_.latent": b"lat",
+            }
+        ),
+    )
+    assert empty is not None and empty.status.value == "retry"
+
+
+def test_apply_transition_unknown_loader_is_permanent() -> None:
+    class _Unknown(_InfoClient):
+        def object_info(self, node_class: str) -> dict[str, Any]:
+            del node_class
+            self.calls.append("unknown")
+            return {}
+
+    shell = _TransitionShell({f"{COMFY_OUTPUT_DIR}/h3venc_01_00001_.safetensors": b"enc"})
+    outcome = apply_transition(
+        _Transition(moves=(_encode_moves().moves[0],)),
+        _transition_ref(),
+        _Unknown(),
+        shell,
+    )
+    assert outcome is not None
+    assert outcome.status.value == "failed"
+    assert "не знает узел" in outcome.reason
+
+
+def test_apply_transition_reload_runs_over_shell_before_loader_check() -> None:
+    shell = _TransitionShell()
+    client = _InfoClient()
+    outcome = apply_transition(
+        _Transition(reload=True, reload_command="restart-comfy"),
+        _transition_ref(),
+        client,
+        shell,
+    )
+    assert outcome is None
+    assert shell.runs == ["restart-comfy"]
+    assert client.frees == 1
+    assert client.calls == []
+
+
+def test_node_combo_options_reads_legacy_v3_and_optional_schemas() -> None:
+    assert node_combo_options(
+        {"input": {"required": {"conditioning_name": [["a.safetensors"]]}}},
+        "conditioning_name",
+    ) == ["a.safetensors"]
+    assert node_combo_options(
+        {"input": {"required": {"latent": ["COMBO", {"options": ["a.latent"]}]}}},
+        "latent",
+    ) == ["a.latent"]
+    assert node_combo_options(
+        {"input": {"optional": {"latent": [["b.latent"]]}}},
+        "latent",
+    ) == ["b.latent"]
+    assert node_combo_options({"input": {}}, "latent") == []
+    assert node_combo_options({}, "latent") == []
+
+
+def test_stage_lease_renews_at_interval_and_needs_a_tracker(tmp_path: Path) -> None:
+    calls: list[float | None] = []
+
+    class _Lease:
+        def allow_renewal(self, contract_id: str, **kwargs: Any) -> bool:
+            calls.append(kwargs.get("ttl"))
+            return contract_id == "c1"
+
+    tracker = SimpleNamespace(lease=_Lease())
+    context = CubeContext(data_dir=tmp_path, work_dir=tmp_path, servers=tracker)
+    now = [100.0]
+    lease = comfy_renew.StageLease(context, "c1", clock=lambda: now[0], interval=10, ttl=42)
+
+    assert lease.renew(force=True) is True
+    now[0] = 105.0
+    assert lease.renew() is True
+    now[0] = 111.0
+    assert lease.renew() is True
+    assert calls == [42, 42]
+
+    assert comfy_renew.renew_lease(context, "c1", ttl=7) is True
+    assert calls[-1] == 7
+    bare = CubeContext(data_dir=tmp_path, work_dir=tmp_path)
+    assert comfy_renew.renew_lease(bare, "c1") is True
+    lease = comfy_renew.StageLease(bare, "c1", clock=lambda: 0.0)
+    assert lease.renew(force=True) is True
+    assert lease.on_tick() is None
