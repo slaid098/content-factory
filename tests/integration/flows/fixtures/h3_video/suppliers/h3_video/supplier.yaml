@@ -14,6 +14,8 @@ recipe:
               gpu: RTX 5090
               image: img
               max_cost: 1.5
+              retain: true
+              ssh: true
         - id: patch
           cube: patch
           inputs:
@@ -51,6 +53,13 @@ recipe:
               - graph: {"$file": "h3_video_sample_graph.json"}
                 outputs:
                   video: "15"
+                transition:
+                  conditioning:
+                    prefix: h3venc_01
+                    destination: h3venc_01.safetensors
+                  latent:
+                    prefix: h3vlatent_544x960
+                    destination: h3vlatent_544x960.latent
         - id: download
           cube: download
           inputs:
@@ -78,6 +87,8 @@ recipe:
               gpu: RTX 5090
               image: img
               max_cost: 1.5
+              retain: true
+              ssh: true
         - id: patch
           cube: patch
           inputs:
@@ -115,6 +126,13 @@ recipe:
               - graph: {"$file": "h3_video_sample_graph.json"}
                 outputs:
                   video: "15"
+                transition:
+                  conditioning:
+                    prefix: h3venc_01
+                    destination: h3venc_01.safetensors
+                  latent:
+                    prefix: h3vlatent_544x960
+                    destination: h3vlatent_544x960.latent
         - id: download
           cube: download
           inputs:
@@ -142,6 +160,8 @@ recipe:
               gpu: RTX 5090
               image: img
               max_cost: 1.5
+              retain: true
+              ssh: true
         - id: patch
           cube: patch
           inputs:
@@ -179,6 +199,13 @@ recipe:
               - graph: {"$file": "h3_video_sample_graph.json"}
                 outputs:
                   video: "15"
+                transition:
+                  conditioning:
+                    prefix: h3venc_01
+                    destination: h3venc_01.safetensors
+                  latent:
+                    prefix: h3vlatent_544x960
+                    destination: h3vlatent_544x960.latent
         - id: download
           cube: download
           inputs:
@@ -206,6 +233,8 @@ recipe:
               gpu: RTX 5090
               image: img
               max_cost: 1.5
+              retain: true
+              ssh: true
         - id: patch
           cube: patch
           inputs:
@@ -243,6 +272,13 @@ recipe:
               - graph: {"$file": "h3_video_sample_graph.json"}
                 outputs:
                   video: "15"
+                transition:
+                  conditioning:
+                    prefix: h3venc_01
+                    destination: h3venc_01.safetensors
+                  latent:
+                    prefix: h3vlatent_544x960
+                    destination: h3vlatent_544x960.latent
         - id: download
           cube: download
           inputs:

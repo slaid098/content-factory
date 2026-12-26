@@ -25,9 +25,10 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# curl нужен healthcheck-у compose, ffmpeg/ffprobe — постобработке видео.
+# curl нужен healthcheck-у compose, ffmpeg/ffprobe — постобработке видео,
+# openssh-client — переходу encode→sample внутри контейнера ComfyUI.
 RUN apt-get update \
-    && apt-get install --no-install-recommends -y curl ffmpeg \
+    && apt-get install --no-install-recommends -y curl ffmpeg openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml README.md prefect.yaml ./

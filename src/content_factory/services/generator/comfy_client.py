@@ -126,6 +126,46 @@ class ComfyClient:
             )
         return _json_body(response, "проверка здоровья")
 
+    def free(self) -> None:
+        """Unload models and free memory so loader file lists are rescanned.
+
+        Raises:
+            ComfyError: The request failed or returned an HTTP error.
+        """
+        try:
+            response = self._http().post(
+                f"{self._connection.url()}/free",
+                json={"unload_models": True, "free_memory": True},
+            )
+        except httpx.HTTPError as ex:
+            raise ComfyError(
+                f"ComfyUI не ответил на этапе «освобождение памяти»: {type(ex).__name__}"
+            ) from ex
+        _raise_status(response, "освобождение памяти")
+
+    def object_info(self, node_class: str) -> dict[str, Any]:
+        """Return the ``/object_info`` entry of one node class.
+
+        Args:
+            node_class: ComfyUI node class name.
+
+        Returns:
+            Node description, or an empty mapping for an unknown class.
+
+        Raises:
+            ComfyError: The request failed or returned an HTTP error.
+        """
+        try:
+            response = self._http().get(f"{self._connection.url()}/object_info/{node_class}")
+        except httpx.HTTPError as ex:
+            raise ComfyError(
+                f"ComfyUI не ответил на этапе «описание узла»: {type(ex).__name__}"
+            ) from ex
+        _raise_status(response, "описание узла")
+        payload = _json_body(response, "описание узла")
+        entry = payload.get(node_class)
+        return entry if isinstance(entry, dict) else {}
+
     def download(self, output: _OutputFile) -> bytes:
         """Download one produced file from the server."""
         response = self._http().get(

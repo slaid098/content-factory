@@ -304,9 +304,35 @@ def clear_server_state(state: dict[str, Any]) -> dict[str, Any]:
     for key in ("server", "server_ref"):
         state.pop(key, None)
     if "contract_id" in state:
-        for key in ("contract_id", "ip", "port", "gpu", "image", "server_id", "label"):
+        for key in (
+            "contract_id",
+            "ip",
+            "port",
+            "gpu",
+            "image",
+            "server_id",
+            "label",
+            "ssh_host",
+            "ssh_port",
+            "ssh_key",
+            "retain",
+        ):
             state.pop(key, None)
     return state
+
+
+def release_server(context: CubeContext, contract_id: str) -> bool:
+    """Release a retained lease so pass teardown destroys its server."""
+    tracker = context.servers
+    if tracker is None:
+        return False
+    method = getattr(tracker, "release", None)
+    if not callable(method):
+        return False
+    try:
+        return bool(method(contract_id))
+    except Exception:  # noqa: BLE001 — a broken tracker keeps the lease safe
+        return False
 
 
 __all__ = [
@@ -323,5 +349,6 @@ __all__ = [
     "mark_server_lost",
     "record_server",
     "record_session",
+    "release_server",
     "server_gone",
 ]

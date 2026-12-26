@@ -36,12 +36,30 @@ class _StageHealth(Exception):
 
 
 @dataclass(frozen=True, slots=True)
+class _Move:
+    """One encode artifact moved from ComfyUI output into a loader folder."""
+
+    kind: str
+    prefix: str
+    destination: str
+    suffix: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Transition:
+    """Files the sample stage needs before it can load its inputs."""
+
+    moves: tuple[_Move, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _Stage:
     """Validated graph and declared output nodes of one stage."""
 
     graph: Mapping[str, Any]
     outputs: tuple[tuple[str, str], ...]
     graph_input: str | None = None
+    transition: _Transition | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,6 +457,7 @@ def prompt_trace(client: Any, prompt_id: str) -> str:
 
 
 __all__ = [
+    "_Move",
     "_Options",
     "_Stage",
     "_StageHealth",
@@ -446,6 +465,7 @@ __all__ = [
     "_StagePermanent",
     "_StageTimeout",
     "_StageTransient",
+    "_Transition",
     "discover_prompt",
     "entry_graph",
     "entry_prompt_id",

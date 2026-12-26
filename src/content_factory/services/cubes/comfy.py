@@ -37,6 +37,7 @@ from content_factory.services.cubes.comfy_config import (
     _parse_options,
     _parse_stages,
 )
+from content_factory.services.cubes.comfy_renew import _Renewed, renew_server
 from content_factory.services.cubes.comfy_stage import (
     _Options,
     _Stage,
@@ -54,8 +55,10 @@ from content_factory.services.cubes.comfy_stage import (
 from content_factory.services.cubes.comfy_stage import (
     state_prompts as _state_prompts,
 )
+from content_factory.services.cubes.comfy_transition import apply_transition
 from content_factory.services.cubes.cube_support import _outcome
 from content_factory.services.cubes.generator_ports import default_comfy_client
+from content_factory.services.cubes.server_shell import ServerShell, SshServerShell
 from content_factory.services.cubes.state import (
     block_rent,
     checkpoint,
@@ -111,6 +114,7 @@ class ComfyCube:
         health_fail_limit: int | None = None,
         poll_interval: float = _POLL_INTERVAL,
         fail_limit: int | None = None,
+        shell: ServerShell | None = None,
     ) -> None:
         """Store optional ComfyUI ports and timing settings for tests."""
         self._settings = settings
@@ -121,6 +125,7 @@ class ComfyCube:
         self._client = client
         self._clock = clock
         self._sleep = sleep
+        self._shell = shell
         default_timeout = (
             float(settings.comfy_job_timeout) if settings is not None else _JOB_TIMEOUT
         )
@@ -181,25 +186,15 @@ class ComfyCube:
                 settings=self._settings,
             )
             if not adopted.ok:
-                if adopted.status == "lost":
-                    self._drop_lost_state(context, plans, adopted.reason)
-                status = (
-                    CubeOutcomeStatus.FAILED
-                    if adopted.status == "failed"
-                    else CubeOutcomeStatus.RETRY
-                )
-                reason = adopted.reason or "сервер недоступен"
-                return CubeResult(
-                    outcomes=tuple(
-                        _outcome(
-                            item,
-                            CubeOutcomeStatus.FAILED if error is not None else status,
-                            reason=error if error is not None else reason,
-                        )
-                        for item, _ref, error in plans
-                    )
-                )
-            if adopted.link is not None:
+                if adopted.status != "lost":
+                    return self._adoption_failure(plans, adopted.status, adopted.reason)
+                self._drop_lost_state(context, plans, adopted.reason)
+                renewed = self._renew(context, items)
+                if not renewed.ok or renewed.ref is None:
+                    return self._renew_failure(plans, renewed)
+                plans = [(item, renewed.ref, None) for item in renewed.items]
+                chosen = renewed.ref
+            elif adopted.link is not None:
                 with contextlib.suppress(_ArtifactError):
                     chosen = parse_server_ref(adopted.link) or chosen
         try:
@@ -207,6 +202,63 @@ class ComfyCube:
         except _ArtifactError as ex:
             raise CubePermanentError(str(ex)) from ex
         return self._execute(plans, stages, connection, options, context)
+
+    def _adoption_failure(
+        self,
+        plans: Sequence[tuple[CubeItem, _ServerRef | None, str | None]],
+        status: str,
+        reason: str | None,
+    ) -> CubeResult:
+        """Map a non-lost adoption failure to failed or retry outcomes."""
+        outcome = CubeOutcomeStatus.FAILED if status == "failed" else CubeOutcomeStatus.RETRY
+        text = reason or "сервер недоступен"
+        return CubeResult(
+            outcomes=tuple(
+                _outcome(
+                    item,
+                    CubeOutcomeStatus.FAILED if error is not None else outcome,
+                    reason=error if error is not None else text,
+                )
+                for item, _ref, error in plans
+            )
+        )
+
+    def _renew(
+        self,
+        context: CubeContext,
+        items: Sequence[CubeItem],
+    ) -> _Renewed:
+        """Rent a replacement for a lost server from the saved profile."""
+        return renew_server(
+            context,
+            items,
+            settings=self._settings,
+            provider=self._provider,
+            journal=self._journal,
+            transport=self._transport,
+            client_factory=self._client_factory,
+            sleep=self._sleep,
+            clock=self._clock,
+        )
+
+    def _renew_failure(
+        self,
+        plans: Sequence[tuple[CubeItem, _ServerRef | None, str | None]],
+        renewed: _Renewed,
+    ) -> CubeResult:
+        """Map a failed replacement rental to failed or retry outcomes."""
+        outcome = CubeOutcomeStatus.FAILED if renewed.failed else CubeOutcomeStatus.RETRY
+        text = renewed.reason or "не удалось переарендовать сервер"
+        return CubeResult(
+            outcomes=tuple(
+                _outcome(
+                    item,
+                    CubeOutcomeStatus.FAILED if error is not None else outcome,
+                    reason=error if error is not None else text,
+                )
+                for item, _ref, error in plans
+            )
+        )
 
     def _plan_inputs(
         self,
@@ -252,6 +304,12 @@ class ComfyCube:
             client=self._client,
             client_factory=self._client_factory,
         )
+
+    def _shell_for(self) -> ServerShell:
+        """Return the SSH shell of the transition, creating the default lazily."""
+        if self._shell is None:
+            self._shell = SshServerShell()
+        return self._shell
 
     def _drop_lost_state(
         self,
@@ -372,7 +430,19 @@ class ComfyCube:
                                 f"на отсутствующий узел {node_id!r}"
                             ),
                         )
-                runtime_stage = _Stage(graph=graph, outputs=stage.outputs)
+                runtime_stage = _Stage(
+                    graph=graph,
+                    outputs=stage.outputs,
+                    transition=stage.transition,
+                )
+            if runtime_stage.transition is not None and not durable:
+                return _outcome(
+                    item,
+                    CubeOutcomeStatus.FAILED,
+                    reason=(
+                        f"стадия {index}: переход encode→sample требует durable-состояния элемента"
+                    ),
+                )
             if durable:
                 outcome = self._run_stage_durable(
                     item,
@@ -474,6 +544,13 @@ class ComfyCube:
             taken=taken,
             options=options,
         )
+        if stage.transition is not None:
+            transition = apply_transition(stage.transition, ref, client, self._shell_for())
+            if transition is not None:
+                return _StageOutcome(
+                    transition.status,
+                    reason=f"стадия {index}: {transition.reason}",
+                )
         error = self._persist_intent(run)
         if error is not None:
             return _StageOutcome(CubeOutcomeStatus.RETRY, reason=error)

@@ -11,6 +11,7 @@ from loguru import logger
 from content_factory.db.item_store import (
     _STATE_ITEM,
     EVENT_STATE,
+    STATUS_QUEUED,
     STATUS_RUNNING,
     _identity,
     _iso,
@@ -150,3 +151,37 @@ def _collect_contracts(value: object, out: set[str]) -> None:
         for item in value:
             if isinstance(item, Mapping | list | tuple):
                 _collect_contracts(item, out)
+
+
+def pending_server_contracts(connection: Connection) -> set[str]:
+    """Return contract ids referenced by rows that still wait for work.
+
+    A retained lease must survive as long as any queued or running row of the
+    chain carries its contract in state. The query is intentionally broad:
+    a contract referenced by any pending step keeps the server alive, while an
+    unknown contract never matches.
+
+    Args:
+        connection: Open connection to the operational database.
+
+    Returns:
+        Contract ids found in the saved state of queued and running rows.
+    """
+    rows = connection.execute(
+        """
+        SELECT state FROM production_items
+        WHERE status IN (?, ?)
+        """,
+        (STATUS_QUEUED, STATUS_RUNNING),
+    ).fetchall()
+    contracts: set[str] = set()
+    for row in rows:
+        try:
+            state = _load_mapping(row["state"])
+        except Exception as ex:  # noqa: BLE001 — a broken row keeps no lease proof
+            logger.bind(error=str(ex), error_type=type(ex).__name__).warning(
+                "Битое состояние ожидающего элемента пропущено: {}", ex
+            )
+            continue
+        _collect_contracts(state, contracts)
+    return contracts

@@ -8,9 +8,13 @@ from typing import Any
 
 from content_factory.exceptions.cubes import CubePermanentError
 from content_factory.services.cubes._shared import is_finite_number
-from content_factory.services.cubes.comfy_stage import _Options, _Stage
+from content_factory.services.cubes.comfy_stage import _Move, _Options, _Stage, _Transition
 
-_STAGE_KEYS = frozenset({"graph", "graph_input", "outputs"})
+_STAGE_KEYS = frozenset({"graph", "graph_input", "outputs", "transition"})
+_TRANSITION_KINDS = {
+    "conditioning": (".safetensors", "ConditioningLoader", "conditioning_name"),
+    "latent": (".latent", "LoadLatent", "latent"),
+}
 
 
 def _node_id(raw: object, label: str) -> str:
@@ -79,7 +83,61 @@ def _parse_stage(raw: object, index: int) -> _Stage:
         graph=graph,
         outputs=tuple(declared),
         graph_input=raw_graph_input,
+        transition=_parse_transition(raw.get("transition"), index),
     )
+
+
+def _parse_transition(raw: object, index: int) -> _Transition | None:
+    """Validate the encode-to-sample file transition of one stage."""
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping) or not raw:
+        raise CubePermanentError(f"стадия {index}: transition должен быть непустым словарём")
+    unknown = sorted(str(key) for key in raw if key not in _TRANSITION_KINDS)
+    if unknown:
+        raise CubePermanentError(
+            f"стадия {index}: transition: неизвестные ключи {', '.join(unknown)}"
+        )
+    moves: list[_Move] = []
+    for kind, (suffix, _node, _input) in _TRANSITION_KINDS.items():
+        if kind not in raw:
+            continue
+        move = _parse_move(raw[kind], index, kind, suffix)
+        moves.append(move)
+    if not moves:
+        raise CubePermanentError(f"стадия {index}: transition не описывает ни одного файла")
+    return _Transition(moves=tuple(moves))
+
+
+def _parse_move(raw: object, index: int, kind: str, suffix: str) -> _Move:
+    """Validate one file move of a stage transition."""
+    if not isinstance(raw, Mapping):
+        raise CubePermanentError(f"стадия {index}: transition.{kind} должен быть словарём")
+    unknown = sorted(str(key) for key in raw if key not in {"prefix", "destination"})
+    if unknown:
+        raise CubePermanentError(
+            f"стадия {index}: transition.{kind}: неизвестные ключи {', '.join(unknown)}"
+        )
+    prefix = _basename(raw.get("prefix"), f"стадия {index}: transition.{kind}.prefix")
+    destination = _basename(
+        raw.get("destination"),
+        f"стадия {index}: transition.{kind}.destination",
+    )
+    if not destination.endswith(suffix):
+        raise CubePermanentError(
+            f"стадия {index}: transition.{kind}.destination должен оканчиваться на {suffix}"
+        )
+    return _Move(kind=kind, prefix=prefix, destination=destination, suffix=suffix)
+
+
+def _basename(raw: object, label: str) -> str:
+    """Require a safe file-name component without path separators."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise CubePermanentError(f"{label} должен быть непустой строкой")
+    value = raw.strip()
+    if value in (".", "..") or "/" in value or "\\" in value or "\x00" in value:
+        raise CubePermanentError(f"{label} должен быть именем файла без путей")
+    return value
 
 
 def _parse_stages(config: Mapping[str, Any]) -> tuple[_Stage, ...]:

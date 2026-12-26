@@ -15,7 +15,16 @@ from content_factory.schemas.cubes.contract import (
     CubeOutcomeStatus,
 )
 from content_factory.schemas.generator.server import ServerConnection
+from content_factory.services.cubes._shared import _ServerRef
 from content_factory.services.cubes.comfy import ComfyCube
+from content_factory.services.cubes.comfy_stage import _Move, _Transition
+from content_factory.services.cubes.comfy_transition import apply_transition, node_combo_options
+from content_factory.services.cubes.server_shell import (
+    COMFY_EMBEDDINGS_DIR,
+    COMFY_INPUT_DIR,
+    COMFY_OUTPUT_DIR,
+    ShellTransientError,
+)
 
 _SERVER = {
     "contract_id": "c1",
@@ -466,6 +475,33 @@ def test_failure_on_second_stage_does_not_return_partial_outputs(tmp_path: Path)
         {"stages": [{"graph": {"1": {"class_type": "X", "inputs": []}}, "outputs": {"out": "1"}}]},
         {"stages": [{"graph": _graph("1"), "outputs": {"": "1"}}]},
         {"stages": [{"graph": _graph("1"), "outputs": {"out": "1"}, "extra": 1}]},
+        {
+            "stages": [
+                {
+                    "graph": _graph("1"),
+                    "outputs": {"out": "1"},
+                    "transition": {
+                        "conditioning": {"prefix": "p", "destination": "p.mp4"},
+                    },
+                }
+            ]
+        },
+        {
+            "stages": [
+                {
+                    "graph": _graph("1"),
+                    "outputs": {"out": "1"},
+                    "transition": {
+                        "conditioning": {
+                            "prefix": "p",
+                            "destination": "p.safetensors",
+                            "extra": 1,
+                        },
+                    },
+                }
+            ]
+        },
+        {"stages": [{"graph": _graph("1"), "outputs": {"out": "1"}, "transition": {}}]},
         {"stages": [_stage("1", "out"), _stage("2", "out")]},
     ],
 )
@@ -541,3 +577,260 @@ def test_graph_input_valid_graph_runs_and_returns_declared_output(tmp_path: Path
     )
     assert result.outcomes[0].status is CubeOutcomeStatus.OK
     assert len(client.submitted) == 1
+
+
+class _TransitionShell:
+    """SSH shell fake moving files inside a local ComfyUI tree."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.moves: list[tuple[str, str]] = []
+
+    def _path(self, remote: str) -> Path:
+        return self.root / remote.removeprefix("/workspace/ComfyUI/")
+
+    def newest(
+        self,
+        connection: ServerConnection,
+        directory: str,
+        prefix: str,
+        suffix: str,
+    ) -> str | None:
+        del connection
+        matches = sorted(self._path(directory).glob(f"{prefix}_*{suffix}"))
+        if not matches:
+            return None
+        return f"{directory}/{matches[-1].name}"
+
+    def exists(self, connection: ServerConnection, path: str) -> bool:
+        del connection
+        return self._path(path).is_file()
+
+    def move(self, connection: ServerConnection, source: str, destination: str) -> None:
+        del connection
+        target = self._path(destination)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self._path(source).replace(target)
+        self.moves.append((source, destination))
+
+
+class _TransitionClient:
+    """ComfyUI fake exposing free/object_info over loader folders."""
+
+    def __init__(self, embeddings: Path, inputs: Path) -> None:
+        self.embeddings = embeddings
+        self.inputs = inputs
+        self.frees = 0
+        self.object_info_calls = 0
+
+    def free(self) -> None:
+        self.frees += 1
+
+    def object_info(self, node_class: str) -> dict[str, Any]:
+        self.object_info_calls += 1
+        if node_class == "ConditioningLoader":
+            names = [path.name for path in sorted(self.embeddings.iterdir())]
+            return {"input": {"required": {"conditioning_name": [names]}}}
+        if node_class == "LoadLatent":
+            names = [path.name for path in sorted(self.inputs.iterdir())]
+            return {"input": {"required": {"latent": ["COMBO", {"options": names}]}}}
+        return {}
+
+
+class _EmptyConditioningClient(_TransitionClient):
+    """ComfyUI fake whose ConditioningLoader still lists an old folder."""
+
+    def object_info(self, node_class: str) -> dict[str, Any]:
+        self.object_info_calls += 1
+        if node_class == "ConditioningLoader":
+            return {"input": {"required": {"conditioning_name": [[]]}}}
+        return super().object_info(node_class)
+
+
+class _BrokenInfoClient(_TransitionClient):
+    """ComfyUI fake failing object_info with a permanent HTTP error."""
+
+    def object_info(self, node_class: str) -> dict[str, Any]:
+        raise ComfyError(f"ComfyUI: ошибка HTTP 400: {node_class}")
+
+
+class _BrokenShell(_TransitionShell):
+    """SSH fake whose newest listing fails transiently."""
+
+    def newest(
+        self,
+        connection: ServerConnection,
+        directory: str,
+        prefix: str,
+        suffix: str,
+    ) -> str | None:
+        del connection, directory, prefix, suffix
+        raise ShellTransientError("ssh не ответил")
+
+
+_MOVES = (
+    _Move(
+        kind="conditioning",
+        prefix="enc",
+        destination="enc.safetensors",
+        suffix=".safetensors",
+    ),
+    _Move(kind="latent", prefix="lat", destination="lat.latent", suffix=".latent"),
+)
+_TRANSITION = _Transition(moves=_MOVES)
+_TRANSITION_CONFIG = {
+    "conditioning": {"prefix": "enc", "destination": "enc.safetensors"},
+    "latent": {"prefix": "lat", "destination": "lat.latent"},
+}
+
+
+def _transition_tree(tmp_path: Path) -> tuple[_TransitionShell, _TransitionClient, Path]:
+    root = tmp_path / "remote" / "ComfyUI"
+    output = root / "output"
+    embeddings = root / "models" / "embeddings"
+    inputs = root / "input"
+    for folder in (output, embeddings, inputs):
+        folder.mkdir(parents=True, exist_ok=True)
+    return _TransitionShell(root), _TransitionClient(embeddings, inputs), root
+
+
+def _remote(root: Path, path: str) -> Path:
+    return root / path.removeprefix("/workspace/ComfyUI/")
+
+
+def test_apply_transition_moves_newest_encode_files_and_frees_models(tmp_path: Path) -> None:
+    shell, client, root = _transition_tree(tmp_path)
+    output = _remote(root, COMFY_OUTPUT_DIR)
+    (output / "enc_00001_.safetensors").write_bytes(b"old")
+    (output / "enc_00002_.safetensors").write_bytes(b"new")
+    (output / "lat_00001_.latent").write_bytes(b"latent")
+
+    outcome = apply_transition(_TRANSITION, _ref(), client, shell)
+
+    assert outcome is None
+    assert _remote(root, f"{COMFY_EMBEDDINGS_DIR}/enc.safetensors").read_bytes() == b"new"
+    assert _remote(root, f"{COMFY_INPUT_DIR}/lat.latent").is_file()
+    assert client.frees == 1
+    assert client.object_info_calls == 2
+    assert len(shell.moves) == 2
+
+
+def test_apply_transition_retries_when_output_artifact_is_missing(tmp_path: Path) -> None:
+    shell, client, root = _transition_tree(tmp_path)
+
+    outcome = apply_transition(_TRANSITION, _ref(), client, shell)
+
+    assert outcome is not None
+    assert outcome.status is CubeOutcomeStatus.RETRY
+    assert "output" in outcome.reason
+    assert client.frees == 0
+
+
+def test_apply_transition_is_idempotent_when_destination_exists(tmp_path: Path) -> None:
+    shell, client, root = _transition_tree(tmp_path)
+    (_remote(root, COMFY_EMBEDDINGS_DIR) / "enc.safetensors").write_bytes(b"done")
+    (_remote(root, COMFY_INPUT_DIR) / "lat.latent").write_bytes(b"done")
+
+    outcome = apply_transition(_TRANSITION, _ref(), client, shell)
+
+    assert outcome is None
+    assert client.frees == 0
+    assert shell.moves == []
+
+
+def test_apply_transition_retries_when_loader_does_not_list_file(tmp_path: Path) -> None:
+    shell, _client, root = _transition_tree(tmp_path)
+    (_remote(root, COMFY_EMBEDDINGS_DIR) / "enc.safetensors").write_bytes(b"done")
+    (_remote(root, COMFY_INPUT_DIR) / "lat.latent").write_bytes(b"done")
+    client = _EmptyConditioningClient(
+        _remote(root, COMFY_EMBEDDINGS_DIR),
+        _remote(root, COMFY_INPUT_DIR),
+    )
+
+    outcome = apply_transition(_TRANSITION, _ref(), client, shell)
+
+    assert outcome is not None
+    assert outcome.status is CubeOutcomeStatus.RETRY
+    assert "ConditioningLoader" in outcome.reason
+
+
+def test_apply_transition_fails_on_unknown_loader_node(tmp_path: Path) -> None:
+    shell, _client, root = _transition_tree(tmp_path)
+    (_remote(root, COMFY_EMBEDDINGS_DIR) / "enc.safetensors").write_bytes(b"done")
+    (_remote(root, COMFY_INPUT_DIR) / "lat.latent").write_bytes(b"done")
+    client = _TransitionClient(_remote(root, COMFY_EMBEDDINGS_DIR), _remote(root, COMFY_INPUT_DIR))
+    client.object_info = lambda _node: {}  # type: ignore[method-assign]
+
+    outcome = apply_transition(_TRANSITION, _ref(), client, shell)
+
+    assert outcome is not None
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert "не знает узел" in outcome.reason
+
+
+def test_apply_transition_fails_on_permanent_object_info_error(tmp_path: Path) -> None:
+    shell, _client, root = _transition_tree(tmp_path)
+    (_remote(root, COMFY_EMBEDDINGS_DIR) / "enc.safetensors").write_bytes(b"done")
+    (_remote(root, COMFY_INPUT_DIR) / "lat.latent").write_bytes(b"done")
+    client = _BrokenInfoClient(
+        _remote(root, COMFY_EMBEDDINGS_DIR),
+        _remote(root, COMFY_INPUT_DIR),
+    )
+
+    outcome = apply_transition(_TRANSITION, _ref(), client, shell)
+
+    assert outcome is not None
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert "400" in outcome.reason
+
+
+def test_apply_transition_retries_on_shell_failure(tmp_path: Path) -> None:
+    _shell, client, _root = _transition_tree(tmp_path)
+    shell = _BrokenShell(tmp_path / "remote" / "ComfyUI")
+
+    outcome = apply_transition(_TRANSITION, _ref(), client, shell)
+
+    assert outcome is not None
+    assert outcome.status is CubeOutcomeStatus.RETRY
+    assert "encode→sample" in outcome.reason
+
+
+def test_node_combo_options_reads_legacy_and_v3_schemas() -> None:
+    legacy = {"input": {"required": {"conditioning_name": [["a.safetensors"]]}}}
+    v3 = {"input": {"required": {"latent": ["COMBO", {"options": ["a.latent"]}]}}}
+    optional = {"input": {"optional": {"latent": [["b.latent"]]}}}
+
+    assert node_combo_options(legacy, "conditioning_name") == ["a.safetensors"]
+    assert node_combo_options(v3, "latent") == ["a.latent"]
+    assert node_combo_options(optional, "latent") == ["b.latent"]
+    assert node_combo_options({"input": {}}, "latent") == []
+
+
+def test_transition_without_durable_state_fails_without_submit(tmp_path: Path) -> None:
+    client = _Client(histories=[_history("1")])
+    stage = {**_stage("1", "out"), "transition": _TRANSITION_CONFIG}
+
+    result = ComfyCube(transport=client).run(
+        [_item()],
+        _config(stage),
+        context=_context(tmp_path),
+    )
+
+    outcome = result.outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert outcome.reason and "durable" in outcome.reason
+    assert client.submitted == []
+
+
+def _ref() -> _ServerRef:
+    """Return a server reference carrying an SSH endpoint for the transition."""
+    return _ServerRef(
+        contract_id="c1",
+        ip="1.2.3.4",
+        port=40000,
+        gpu="L40S",
+        image="img",
+        ssh_host="1.2.3.4",
+        ssh_port=22,
+        ssh_key="/keys/c1.key",
+    )

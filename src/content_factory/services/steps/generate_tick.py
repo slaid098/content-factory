@@ -16,6 +16,7 @@ from typing import Any
 from loguru import logger
 
 from content_factory.db import generator_runs, generator_servers
+from content_factory.db.production_state import pending_server_contracts
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.cubes.contract import CubeContext, WorkType
 from content_factory.schemas.database.port import Connection
@@ -23,6 +24,7 @@ from content_factory.schemas.profiles.registry import ProfileInfo
 from content_factory.schemas.steps.tick import RecipeTickReport
 from content_factory.schemas.suppliers.registry import SupplierInfo, is_safe_supplier_id
 from content_factory.services.cubes import CubeRegistry
+from content_factory.services.cubes.server_shell import SshKeyStore
 from content_factory.services.cubes.service import (
     ItemStatePort,
     PassServerTracker,
@@ -79,6 +81,7 @@ def run_generate_tick(
     port = state_port if state_port is not None else ItemStatePort()
     try:
         _configure_defaults(data_dir, servers)
+        _sweep_keys(connection, data_dir, servers)
         _seed_candidate(connection, servers, profile, supplier)
         profile_report = RecipeTickReport()
         supplier_report = RecipeTickReport()
@@ -110,11 +113,44 @@ def run_generate_tick(
             )
         return RecipeTickReport(results=profile_report.results + supplier_report.results)
     finally:
+        _release_idle(connection, servers)
         servers.destroy_all()
 
 
+def _release_idle(connection: Connection, tracker: PassServerTracker) -> None:
+    """Release retained servers no unfinished queue row references any more."""
+    try:
+        pending = pending_server_contracts(connection)
+    except Exception as ex:  # noqa: BLE001 — keeping a lease is safer than killing it
+        logger.bind(error=str(ex), error_type=type(ex).__name__).warning(
+            "Не удалось прочитать ожидающие элементы для освобождения серверов: {}", ex
+        )
+        return
+    released = tracker.release_idle(pending)
+    if released:
+        logger.bind(contracts=released).info(
+            "Тик генерации освободил серверы без ожидающей работы: {}",
+            ", ".join(released),
+        )
+
+
+def _sweep_keys(connection: Connection, data_dir: Path, tracker: PassServerTracker) -> None:
+    """Delete SSH keys of contracts no unfinished row or journal entry uses."""
+    try:
+        rows = generator_servers.list_unfinished(connection)
+        keep = {row.contract_id for row in rows if row.contract_id}
+        keep.update(pending_server_contracts(connection))
+    except Exception as ex:  # noqa: BLE001 — leftover keys are harmless
+        logger.bind(error=str(ex), error_type=type(ex).__name__).warning(
+            "Не удалось собрать контракты для чистки SSH-ключей: {}", ex
+        )
+        return
+    SshKeyStore(data_dir / "ssh").sweep(keep)
+
+
 def _configure_defaults(data_dir: Path, tracker: PassServerTracker) -> None:
-    """Fill missing pass-level provider and journal ports from the environment."""
+    """Fill missing pass-level provider, journal and key ports from the environment."""
+    tracker._configure(ssh_keys=SshKeyStore(data_dir / "ssh"))
     if tracker.journal_for("") is None:
         journal = resolve_default_journal(data_dir)
         if journal is not None:

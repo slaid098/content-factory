@@ -19,6 +19,7 @@ from content_factory.schemas.cubes.durable import TrackedServer
 from content_factory.schemas.generator.journal import WORKER_RUN_ID
 from content_factory.services.cubes import generator_ports
 from content_factory.services.cubes._shared import nonblank_text
+from content_factory.services.cubes.server_shell import SshKeyStore
 
 _GONE_MARKERS = (
     "not found",
@@ -43,12 +44,14 @@ class PassServerTracker:
         run_id: str = WORKER_RUN_ID,
         provider: Any = None,
         journal: Any = None,
+        ssh_keys: SshKeyStore | None = None,
     ) -> None:
         """Create an empty tracker for one worker pass."""
         self._sleep = sleep or time.sleep
         self._run_id = run_id
         self._provider = provider
         self._journal = journal
+        self._ssh_keys = ssh_keys
         self._servers: dict[str, TrackedServer] = {}
         self._order: list[str] = []
         self._pending_sessions: list[Any] = []
@@ -62,12 +65,20 @@ class PassServerTracker:
         """Return the journal run id marker used by this worker."""
         return self._run_id
 
-    def _configure(self, *, provider: Any = None, journal: Any = None) -> None:
+    def _configure(
+        self,
+        *,
+        provider: Any = None,
+        journal: Any = None,
+        ssh_keys: SshKeyStore | None = None,
+    ) -> None:
         """Set pass-level external ports used for adoption and teardown."""
         if provider is not None:
             self._provider = provider
         if journal is not None:
             self._journal = journal
+        if ssh_keys is not None:
+            self._ssh_keys = ssh_keys
 
     def provider_for(self, contract_id: str) -> Any:
         """Return a provider able to check and destroy *contract_id*."""
@@ -114,6 +125,40 @@ class PassServerTracker:
     def block_rent(self) -> None:
         """Forbid a new rental in this pass after a failed adoption."""
         self._rent_blocked = True
+
+    def allow_renewal(self) -> None:
+        """Permit one fresh rental after a retained server was declared lost."""
+        self._rent_blocked = False
+        self._rented_once = False
+        self._lost.clear()
+
+    def release(self, contract_id: str) -> bool:
+        """Drop the retain mark so pass teardown destroys *contract_id*."""
+        entry = self._servers.get(contract_id)
+        if entry is None or entry.link.get("retain") is not True:
+            return False
+        entry.link.pop("retain", None)
+        logger.bind(contract_id=contract_id).info(
+            "Сервер {} больше не нужен цепочке: освобождён для гашения", contract_id
+        )
+        return True
+
+    def release_idle(self, pending: set[str]) -> list[str]:
+        """Release retained servers that no unfinished queue row references.
+
+        A retained lease spans worker ticks, so the teardown of the current
+        pass must keep it while any queued row of the chain still carries its
+        contract. Once the chain finished or failed, the lease is released
+        here and :meth:`destroy_all` tears the server down in the same
+        ``finally``.
+        """
+        released: list[str] = []
+        for contract_id, entry in list(self._servers.items()):
+            if entry.link.get("retain") is not True or contract_id in pending:
+                continue
+            if self.release(contract_id):
+                released.append(contract_id)
+        return released
 
     def current_ref(self) -> dict[str, Any] | None:
         """Return the primary validated server link of this pass, if any."""
@@ -252,10 +297,16 @@ class PassServerTracker:
     def forget(self, contract_id: str) -> None:
         """Drop a server that must not be reused or torn down any more."""
         self._servers.pop(contract_id, None)
+        self._candidates = [
+            (candidate, profile)
+            for candidate, profile in self._candidates
+            if nonblank_text(candidate.link.get("contract_id")) != contract_id
+        ]
         if self._current == contract_id:
             self._current = None
         with contextlib.suppress(ValueError):
             self._order.remove(contract_id)
+        self._delete_key(contract_id)
 
     def mark_lost(
         self,
@@ -290,11 +341,24 @@ class PassServerTracker:
         return shown is None
 
     def destroy_all(self) -> None:
-        """Tear down every server and pending session of the pass in order."""
+        """Tear down every server and pending session of the pass in order.
+
+        A retained lease outlives the pass: its entry is dropped here without
+        a destroy call, and the next pass re-adopts it from the journal. The
+        lease is released earlier by :meth:`release_idle` or by the last GPU
+        step of the chain.
+        """
         for contract_id in list(self._order):
             entry = self._servers.pop(contract_id, None)
-            if entry is not None:
-                self._destroy_entry(contract_id, entry)
+            if entry is None:
+                continue
+            if entry.link.get("retain") is True:
+                logger.bind(contract_id=contract_id).info(
+                    "Сервер {} удержан для следующего тика цепочки", contract_id
+                )
+                continue
+            self._delete_key(contract_id)
+            self._destroy_entry(contract_id, entry)
         self._order.clear()
         self._servers.clear()
         self._current = None
@@ -303,6 +367,12 @@ class PassServerTracker:
                 self._pending_sessions.remove(session)
             self._destroy_session(session)
         self._candidates.clear()
+
+    def _delete_key(self, contract_id: str) -> None:
+        """Delete the per-rental SSH key of a server that is no longer used."""
+        if self._ssh_keys is None:
+            return
+        self._ssh_keys.delete(self._ssh_keys.path_for(contract_id))
 
     def _provider_of(self, contract_id: str) -> Any:
         """Return the provider that owns *contract_id*, when known."""

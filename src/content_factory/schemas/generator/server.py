@@ -48,13 +48,21 @@ class RentProfile(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class ServerConnection:
-    """Address and identity of a ready ComfyUI server."""
+    """Address and identity of a ready ComfyUI server.
+
+    ``ssh_host``/``ssh_port``/``ssh_key`` describe the key-only SSH access of
+    the same instance. They stay optional: HTTP stages work without SSH, and
+    only the file-transition stage requires them.
+    """
 
     contract_id: str
     ip: str
     port: int
     gpu: str
     image: str
+    ssh_host: str = ""
+    ssh_port: int | None = None
+    ssh_key: str = ""
 
     def url(self) -> str:
         """Return the base URL of the ComfyUI HTTP API."""

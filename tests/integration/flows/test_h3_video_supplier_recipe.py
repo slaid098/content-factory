@@ -1,7 +1,10 @@
 """Hermetic H3 video supplier: encode then sample on one 5090 server.
 
 The recipe under test is a fixture only: no Vast.ai account, ComfyUI server
-or GPU is contacted. Rental, ComfyUI history and downloads are injected.
+or GPU is contacted. Rental, ComfyUI history, SSH and downloads are injected.
+The full-chain test starts from a refill of the queue, walks the real worker
+ticks (server, local patch, comfy, local stash) and proves that one retained
+lease stays alive through encode and sample and is destroyed at the end.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ from content_factory.schemas.cubes.contract import (
     CubeOutcomeStatus,
     WorkType,
 )
+from content_factory.schemas.generator.server import ServerConnection
 from content_factory.schemas.steps.settings import StepMode, StepSettings
 from content_factory.services.cubes import (
     ClaimCube,
@@ -43,7 +47,15 @@ from content_factory.services.cubes import (
     StashCube,
     plan_variants,
 )
+from content_factory.services.cubes import server_shell as shell_module
 from content_factory.services.cubes.patch import PatchCube
+from content_factory.services.cubes.server_shell import (
+    COMFY_EMBEDDINGS_DIR,
+    COMFY_INPUT_DIR,
+    COMFY_OUTPUT_DIR,
+    SshKey,
+    SshKeyStore,
+)
 from content_factory.services.cubes.server_tracker import PassServerTracker
 from content_factory.services.steps.generate_tick import run_generate_tick
 from content_factory.services.steps.supplier_tick import run_supplier_tick
@@ -62,6 +74,15 @@ _NOW_TEXT = _NOW.isoformat()
 _CONFIG = GeneratorConfig(target=4, refill_at=1)
 _VARIANTS = ("shy", "attractive", "coquette", "home")
 _STEP_IDS = ("server", "patch", "comfy", "download", "stash")
+_ENCODE_PREFIX = "h3venc_01"
+_LATENT_PREFIX = "h3vlatent_544x960"
+_CONDITIONING_FILE = f"{_ENCODE_PREFIX}.safetensors"
+_LATENT_FILE = f"{_LATENT_PREFIX}.latent"
+_TRANSITION = {
+    "conditioning": {"prefix": _ENCODE_PREFIX, "destination": _CONDITIONING_FILE},
+    "latent": {"prefix": _LATENT_PREFIX, "destination": _LATENT_FILE},
+}
+_FAKE_PUBLIC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIContentFactoryH3Test content-factory"
 _PROMPTS = {
     "shy": (
         "A 30-year-old Slavic woman with an hourglass figure, natural posture and a shy "
@@ -101,6 +122,13 @@ def _load_module(name: str, filename: str) -> Any:
 _GEN = _load_module("_h3_video_generate_tick", "test_generate_tick.py")
 
 
+def _fake_keygen(path: Path) -> SshKey:
+    """Write a deterministic key pair instead of invoking ssh-keygen."""
+    path.write_text("private-key", encoding="utf-8")
+    Path(f"{path}.pub").write_text(f"{_FAKE_PUBLIC_KEY}\n", encoding="utf-8")
+    return SshKey(private=path, public=_FAKE_PUBLIC_KEY)
+
+
 def _app_data_snapshot(path: Path) -> tuple[Any, ...] | None:
     """Return a metadata/content snapshot of app_data, or ``None`` if absent."""
     if not path.exists():
@@ -126,6 +154,7 @@ def _flow_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]
             monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("CONTENT_FACTORY_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("GENERATOR_OUTPUT_DIR", str(tmp_path / "generated"))
+    monkeypatch.setattr(shell_module, "_run_keygen", _fake_keygen)
     get_settings.cache_clear()
     app_data_before = _app_data_snapshot(_REPO_ROOT / "app_data")
     yield
@@ -261,13 +290,25 @@ def _seed_done_step(
         connection.close()
 
 
-def _server_link() -> dict[str, Any]:
+def _seed_key(data_dir: Path, contract_id: str = "c1") -> Path:
+    """Write the per-rental key file the transition expects to find."""
+    path = data_dir / "ssh" / f"{contract_id}.key"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("private-key", encoding="utf-8")
+    return path
+
+
+def _server_link(data_dir: Path) -> dict[str, Any]:
     return {
         "contract_id": "c1",
         "ip": "1.2.3.4",
         "port": 40000,
         "gpu": "RTX 5090",
         "image": "img",
+        "ssh_host": "1.2.3.4",
+        "ssh_port": 22,
+        "ssh_key": str(_seed_key(data_dir)),
+        "retain": True,
     }
 
 
@@ -287,32 +328,100 @@ def _live_instance() -> dict[str, Any]:
         "image_uuid": "img",
         "label": "content-factory-generator",
         "start_date": 1_700_000_000.0,
+        "ssh_host": "1.2.3.4",
+        "ssh_port": 22,
     }
 
 
-class _H3Comfy(_GEN._FakeComfy):
-    """ComfyUI port answering encode and sample stages per variant."""
+class _Remote:
+    """Local stand-in for the ComfyUI folder tree of a rented server."""
 
-    def __init__(self) -> None:
+    def __init__(self, data_dir: Path) -> None:
+        self.root = data_dir / "remote" / "ComfyUI"
+        self.output = self.root / "output"
+        self.embeddings = self.root / "models" / "embeddings"
+        self.input = self.root / "input"
+        for folder in (self.output, self.embeddings, self.input):
+            folder.mkdir(parents=True, exist_ok=True)
+
+    def local(self, remote: str) -> Path:
+        """Map one absolute ComfyUI path to the local fake tree."""
+        for prefix, folder in (
+            (COMFY_OUTPUT_DIR, self.output),
+            (COMFY_EMBEDDINGS_DIR, self.embeddings),
+            (COMFY_INPUT_DIR, self.input),
+        ):
+            if remote == prefix:
+                return folder
+            if remote.startswith(f"{prefix}/"):
+                return folder / remote[len(prefix) + 1 :]
+        raise AssertionError(f"remote path outside ComfyUI roots: {remote}")
+
+
+class _H3Comfy(_GEN._FakeComfy):
+    """ComfyUI port writing encode artifacts and checking sample loaders."""
+
+    def __init__(
+        self,
+        remote: _Remote,
+        provider: _GEN._Provider,
+        *,
+        sample_outputs: dict[str, Any] | None = None,
+        sample_errors: list[Exception] | None = None,
+    ) -> None:
         super().__init__(auto_history=False)
+        self.remote = remote
+        self.provider = provider
+        self.sample_outputs = sample_outputs
+        self.sample_errors = list(sample_errors or [])
         self.pending: str | None = None
+        self.encode_counter = 0
+        self.frees = 0
+        self.alive_checks = 0
 
     def submit(self, graph: dict[str, Any]) -> str:
-        prompt_id = super().submit(graph)
+        assert self.provider.instances, "server must stay alive while ComfyUI runs"
+        self.alive_checks += 1
         classes = {node.get("class_type") for node in graph.values()}
         if "MiniMaxH3ImageToVideo" in classes:
-            node = graph["2"]
-            self.pending = _PROMPT_TO_VARIANT[node["inputs"]["prompt"]]
-            self.histories[prompt_id] = {
-                "outputs": {
-                    "4": {"conditioning": [{"filename": "h3venc_01.safetensors"}]},
-                    "5": {"latent": [{"filename": "h3vlatent_544x960.latent"}]},
-                }
+            return self._submit_encode(graph)
+        return self._submit_sample(graph)
+
+    def _submit_encode(self, graph: dict[str, Any]) -> str:
+        prompt_id = super().submit(graph)
+        variant = _PROMPT_TO_VARIANT[graph["2"]["inputs"]["prompt"]]
+        self.pending = variant
+        self.encode_counter += 1
+        for node_id, suffix in (("4", ".safetensors"), ("5", ".latent")):
+            prefix = graph[node_id]["inputs"]["filename_prefix"]
+            name = f"{prefix}_{self.encode_counter:05d}_{suffix}"
+            (self.remote.output / name).write_bytes(b"encode")
+        self.histories[prompt_id] = {
+            "outputs": {
+                "4": {"conditioning": [{"filename": _CONDITIONING_FILE}]},
+                "5": {"latent": [{"filename": _LATENT_FILE}]},
             }
+        }
+        return prompt_id
+
+    def _submit_sample(self, graph: dict[str, Any]) -> str:
+        if self.sample_errors:
+            raise self.sample_errors.pop(0)
+        variant = self.pending or "shy"
+        self.pending = None
+        for node_id, input_name, folder in (
+            ("3", "conditioning_name", self.remote.embeddings),
+            ("5", "latent", self.remote.input),
+        ):
+            name = graph[node_id]["inputs"][input_name]
+            if not (folder / name).is_file():
+                raise _GEN.ComfyError(
+                    f"ComfyUI: ошибка HTTP 400 на этапе «проверка combo»: {node_id} не видит {name}"
+                )
+        prompt_id = super().submit(graph)
+        if self.sample_outputs is not None:
+            self.histories[prompt_id] = {"outputs": dict(self.sample_outputs)}
         else:
-            variant = self.pending
-            assert variant is not None
-            self.pending = None
             self.histories[prompt_id] = {
                 "outputs": {
                     "15": {
@@ -328,10 +437,89 @@ class _H3Comfy(_GEN._FakeComfy):
             }
         return prompt_id
 
+    def object_info(self, node_class: str) -> dict[str, Any]:
+        if node_class == "ConditioningLoader":
+            names = sorted(path.name for path in self.remote.embeddings.iterdir())
+            return {"input": {"required": {"conditioning_name": [names]}}}
+        if node_class == "LoadLatent":
+            names = sorted(path.name for path in self.remote.input.iterdir())
+            return {"input": {"required": {"latent": ["COMBO", {"options": names}]}}}
+        return {}
+
+    def free(self) -> None:
+        self.frees += 1
+
     def download(self, output: Any) -> bytes:
+        assert self.provider.instances, "server must stay alive until download"
+        self.alive_checks += 1
         self.downloads.append(output)
         variant = Path(output.filename).stem.split("_")[1]
         return _PAYLOADS[variant]
+
+
+class _H3Shell:
+    """SSH shell moving artifacts inside the local fake server tree."""
+
+    def __init__(self, remote: _Remote, provider: _GEN._Provider) -> None:
+        self.remote = remote
+        self.provider = provider
+        self.checked: list[str] = []
+        self.moves: list[tuple[str, str]] = []
+
+    def _check(self, connection: ServerConnection) -> None:
+        assert connection.contract_id in self.provider.instances, "server destroyed too early"
+        assert connection.ssh_host, "ssh_host is missing in the server link"
+        assert connection.ssh_port, "ssh_port is missing in the server link"
+        assert connection.ssh_key, "ssh_key is missing in the server link"
+        assert Path(connection.ssh_key).is_file(), "ssh key file is missing"
+        self.checked.append(connection.contract_id)
+
+    def newest(
+        self,
+        connection: ServerConnection,
+        directory: str,
+        prefix: str,
+        suffix: str,
+    ) -> str | None:
+        self._check(connection)
+        matches = sorted(self.remote.local(directory).glob(f"{prefix}_*{suffix}"))
+        if not matches:
+            return None
+        return f"{directory}/{matches[-1].name}"
+
+    def exists(self, connection: ServerConnection, path: str) -> bool:
+        self._check(connection)
+        return self.remote.local(path).is_file()
+
+    def move(self, connection: ServerConnection, source: str, destination: str) -> None:
+        self._check(connection)
+        target = self.remote.local(destination)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self.remote.local(source).replace(target)
+        self.moves.append((source, destination))
+
+
+class _CheckpointPort:
+    """Minimal durable state port for direct cube runs."""
+
+    def __init__(self) -> None:
+        self.saved: list[tuple[str, dict[str, Any]]] = []
+
+    def checkpoint(self, key: str, state: Mapping[str, Any], **_kwargs: Any) -> bool:
+        self.saved.append((key, dict(state)))
+        return True
+
+
+class _H3Provider(_GEN._Provider):
+    """In-memory Vast.ai account publishing an SSH endpoint per instance."""
+
+    def create_instance(self, config: dict[str, Any]) -> str:
+        contract_id = super().create_instance(config)
+        instance = self.instances[contract_id]
+        instance["gpu_name"] = "RTX 5090"
+        instance["ssh_host"] = instance["public_ipaddr"]
+        instance["ssh_port"] = 22
+        return contract_id
 
 
 class _RecordingProvider(_GEN._Provider):
@@ -357,8 +545,48 @@ class _JumpClock:
         return self.value
 
 
-def _registry(data_dir: Path, provider: Any, journal: Any, comfy: Any) -> Any:
+def _registry(
+    data_dir: Path,
+    provider: Any,
+    journal: Any,
+    comfy: Any,
+    shell: Any,
+) -> Any:
+    settings = _GEN._settings(data_dir)
+    key_store = SshKeyStore(data_dir / "ssh")
+
+    def server_factory() -> ServerCube:
+        return ServerCube(
+            settings,
+            provider=provider,
+            journal=journal,
+            transport=comfy,
+            sleep=lambda _seconds: None,
+            key_store=key_store,
+        )
+
+    def comfy_factory() -> ComfyCube:
+        return ComfyCube(
+            settings,
+            provider=provider,
+            journal=journal,
+            transport=comfy,
+            sleep=lambda _seconds: None,
+            shell=shell,
+        )
+
+    def download_factory() -> DownloadCube:
+        return DownloadCube(
+            settings,
+            provider=provider,
+            journal=journal,
+            transport=comfy,
+        )
+
     registry = _GEN._registry(data_dir, provider, journal, comfy)
+    registry.register("server", server_factory)
+    registry.register("comfy", comfy_factory)
+    registry.register("download", download_factory)
     registry.register("patch", lambda: PatchCube())
     registry.register("claim", lambda: ClaimCube())
     registry.register("stash", lambda: StashCube())
@@ -402,7 +630,12 @@ def _run_generate(
             step=step,
             registry=registry,
             now=_NOW,
-            tracker=PassServerTracker(provider=provider, journal=journal, sleep=lambda _s: None),
+            tracker=PassServerTracker(
+                provider=provider,
+                journal=journal,
+                sleep=lambda _s: None,
+                ssh_keys=SshKeyStore(data_dir / "ssh"),
+            ),
         )
     finally:
         connection.close()
@@ -446,6 +679,16 @@ def _submitted(comfy: Any, class_type: str) -> list[dict[str, Any]]:
     ]
 
 
+def _journal_status(data_dir: Path, contract_id: str) -> str:
+    return _GEN._journal_by_contract(data_dir, contract_id).status
+
+
+def _queued_state(data_dir: Path, step: str) -> list[dict[str, Any]]:
+    return [
+        dict(item.state) for item in _supplier_items(data_dir, "queued") if item.step_id == step
+    ]
+
+
 def test_h3_video_fixture_contract_and_clean_data(data_dir: Path) -> None:
     app_data = _REPO_ROOT / "app_data"
     app_data_before = _app_data_snapshot(app_data)
@@ -476,7 +719,10 @@ def test_h3_video_fixture_contract_and_clean_data(data_dir: Path) -> None:
         server = steps[0]["config"]["profile"]
         assert server["gpu"] == "RTX 5090"
         assert 0 < server["max_cost"] <= 2
+        assert server["retain"] is True
+        assert server["ssh"] is True
         assert steps[1]["config"]["rules"][0]["value"] == _PROMPTS[name]
+        assert steps[2]["config"]["stages"][1]["transition"] == _TRANSITION
         stash = steps[-1]["config"]
         assert stash == {
             "supplier_id": _SUPPLIER_ID,
@@ -503,8 +749,10 @@ def test_h3_video_fixture_contract_and_clean_data(data_dir: Path) -> None:
     assert 108 <= encode_node["inputs"]["length"] <= 132
     assert encode["graph"]["4"]["class_type"] == "SaveConditioning"
     assert encode["graph"]["4"]["inputs"]["conditioning"] == ["2", 0]
+    assert encode["graph"]["4"]["inputs"]["filename_prefix"] == _ENCODE_PREFIX
     assert encode["graph"]["5"]["class_type"] == "SaveLatent"
     assert encode["graph"]["5"]["inputs"]["samples"] == ["2", 1]
+    assert encode["graph"]["5"]["inputs"]["filename_prefix"] == _LATENT_PREFIX
     _assert_acyclic(_graph_edges(encode["graph"]))
 
     classes = {node["class_type"] for node in sample.values()}
@@ -528,7 +776,8 @@ def test_h3_video_fixture_contract_and_clean_data(data_dir: Path) -> None:
     assert sample["1"]["inputs"]["unet_name"] == (
         "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
     )
-    assert sample["5"]["inputs"]["latent"] == "h3vlatent_544x960.latent"
+    assert sample["3"]["inputs"]["conditioning_name"] == _CONDITIONING_FILE
+    assert sample["5"]["inputs"]["latent"] == _LATENT_FILE
     assert sample["7"]["inputs"]["noise_seed"] == 60001
     assert sample["8"]["inputs"]["sampler_name"] == "res_multistep"
     assert sample["9"]["inputs"]["scheduler"] == "simple"
@@ -573,11 +822,12 @@ def test_h3_video_fixture_contract_and_clean_data(data_dir: Path) -> None:
         assert patched["2"]["inputs"]["width"] == 544
         assert patched["2"]["inputs"]["height"] == 960
         assert patched["2"]["inputs"]["length"] == encode_node["inputs"]["length"]
-        assert patched["4"]["inputs"]["filename_prefix"] == "h3venc_01"
-        assert patched["5"]["inputs"]["filename_prefix"] == "h3vlatent_544x960"
+        assert patched["4"]["inputs"]["filename_prefix"] == _ENCODE_PREFIX
+        assert patched["5"]["inputs"]["filename_prefix"] == _LATENT_PREFIX
         stages = steps["comfy"].config["stages"]
         assert stages[0]["graph_input"] == "document"
         assert stages[0]["outputs"] == {}
+        assert stages[0].get("transition") is None
         assert stages[1]["graph"] == sample
         assert stages[1]["outputs"] == {"video": "15"}
         assert steps["comfy"].inputs == {
@@ -629,54 +879,67 @@ def test_h3_video_fixture_contract_and_clean_data(data_dir: Path) -> None:
         assert not app_data.exists()
 
 
-def test_h3_video_full_chain_stashes_four_variants(
+def test_h3_video_full_chain_keeps_one_lease_through_encode_sample(
     data_dir: Path,
 ) -> None:
     supplier = _setup_supplier(data_dir)
-    link = _server_link()
-    for name in _VARIANTS:
-        _seed_done_step(
-            data_dir,
-            name,
-            "server",
-            {"server": dict(link)},
-            state={"server": dict(link)},
-        )
-        _enqueue_step(data_dir, name, "patch")
-    provider = _GEN._Provider(instances={"c1": _live_instance()})
-    _GEN._seed_journal(data_dir, status="ready")
-    comfy = _H3Comfy()
+    remote = _Remote(data_dir)
+    provider = _H3Provider()
+    comfy = _H3Comfy(remote, provider)
+    shell = _H3Shell(remote, provider)
     journal = _GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME)
-    registry = _registry(data_dir, provider, journal, comfy)
+    registry = _registry(data_dir, provider, journal, comfy, shell)
+    connection = _connection(data_dir)
+    try:
+        assert run_supplier_refill(connection, data_dir, suppliers=[supplier], now=_NOW) == 4
+    finally:
+        connection.close()
+    assert {item.step_id for item in _supplier_items(data_dir, "queued")} == {"server"}
 
-    patched = _run_local(data_dir, registry, "patch")
-    assert patched.code() == "done", [
+    server_tick = _run_generate(data_dir, registry, provider, journal)
+    assert server_tick.code() == "done", [
         (item.step_id, item.status, item.reason) for item in _supplier_items(data_dir)
     ]
-    assert sorted(
-        (item.variant_id, item.status)
-        for item in _supplier_items(data_dir)
-        if item.step_id == "patch"
-    ) == [(name, "done") for name in sorted(_VARIANTS)]
-    assert sorted(item.variant_id for item in _supplier_items(data_dir, "queued")) == sorted(
-        _VARIANTS
-    )
+    assert len(provider.created) == 1
+    assert set(provider.instances) == {"c1"}
+    assert provider.created[0]["env"]["SSH_PUBLIC_KEY"] == _FAKE_PUBLIC_KEY
+    key = data_dir / "ssh" / "c1.key"
+    assert key.is_file()
+    assert _journal_status(data_dir, "c1") == _GEN.generator_servers.READY
+    assert {item.step_id for item in _supplier_items(data_dir, "done")} == {"server"}
+    assert {item.step_id for item in _supplier_items(data_dir, "queued")} == {"patch"}
+    queued_state = _queued_state(data_dir, "patch")
+    assert len(queued_state) == 4
+    for state in queued_state:
+        assert state["server"]["contract_id"] == "c1"
+        assert state["server"]["retain"] is True
+        assert state["server"]["ssh_key"] == str(key)
+        assert state["server_profile"]["retain"] is True
+        assert state["server_profile"]["ssh"] is True
+
+    patch_tick = _run_local(data_dir, registry, "patch")
+    assert patch_tick.code() == "done", [
+        (item.step_id, item.status, item.reason) for item in _supplier_items(data_dir)
+    ]
+    assert set(provider.instances) == {"c1"}
     assert {item.step_id for item in _supplier_items(data_dir, "queued")} == {"comfy"}
 
-    generated = _run_generate(data_dir, registry, provider, journal)
-    assert generated.code() == "done", [
+    work_tick = _run_generate(data_dir, registry, provider, journal)
+    assert work_tick.code() == "done", [
         (item.step_id, item.status, item.reason) for item in _supplier_items(data_dir)
     ]
-    done = _supplier_items(data_dir, "done")
-    assert {(item.step_id, item.variant_id) for item in done if item.step_id != "patch"} == {
-        (step, name) for name in _VARIANTS for step in ("comfy", "download", "server")
-    }
-    assert [item.step_id for item in _supplier_items(data_dir, "queued")] == ["stash"] * 4
-    assert _supplier_items(data_dir, "failed") == []
-    assert provider.created == []
+
+    assert len(provider.created) == 1
     assert provider.destroyed == ["c1"]
     assert provider.instances == {}
-    assert _GEN._journal_by_contract(data_dir, "c1").status == _GEN.generator_servers.DESTROYED
+    assert not key.exists()
+    assert list((data_dir / "ssh").glob("*")) == []
+    assert _journal_status(data_dir, "c1") == _GEN.generator_servers.DESTROYED
+    assert _supplier_items(data_dir, "failed") == []
+    assert [item.step_id for item in _supplier_items(data_dir, "queued")] == ["stash"] * 4
+    assert shell.checked, "the transition must use the SSH endpoint of the lease"
+    assert comfy.frees == 4
+    assert comfy.alive_checks >= 12
 
     encode_submissions = _submitted(comfy, "MiniMaxH3ImageToVideo")
     sample_submissions = _submitted(comfy, "SaveVideo")
@@ -694,6 +957,8 @@ def test_h3_video_full_chain_stashes_four_variants(
         assert graph["4"]["class_type"] == "SaveConditioning"
         assert graph["5"]["class_type"] == "SaveLatent"
     for graph in sample_submissions:
+        assert graph["3"]["inputs"]["conditioning_name"] == _CONDITIONING_FILE
+        assert graph["5"]["inputs"]["latent"] == _LATENT_FILE
         assert graph["12"]["inputs"] == {
             "image": ["11", 0],
             "width": 540,
@@ -707,11 +972,19 @@ def test_h3_video_full_chain_stashes_four_variants(
         assert graph["14"]["inputs"]["fps"] == 24.0
         assert graph["15"]["class_type"] == "SaveVideo"
 
+    assert (remote.embeddings / _CONDITIONING_FILE).is_file()
+    assert (remote.input / _LATENT_FILE).is_file()
+    assert list(remote.output.iterdir()) == []
+
     work_dir = data_dir / "work" / "suppliers" / _SUPPLIER_ID
     for name in _VARIANTS:
         media = work_dir / f"h3_video_{name}.mp4"
         assert media.read_bytes() == _PAYLOADS[name]
-    download_done = {item.variant_id: item for item in done if item.step_id == "download"}
+    download_done = {
+        item.variant_id: item
+        for item in _supplier_items(data_dir, "done")
+        if item.step_id == "download"
+    }
     for name in _VARIANTS:
         outputs = download_done[name].outputs
         assert outputs["files"]["video"] == str((work_dir / f"h3_video_{name}.mp4").resolve())
@@ -738,7 +1011,7 @@ def test_h3_video_full_chain_stashes_four_variants(
     assert set(by_variant) == set(_VARIANTS)
     for name in _VARIANTS:
         raw = by_variant[name]
-        raw_id = hashlib.sha256(f"{_SUPPLIER_ID}:{name}:item-1".encode()).hexdigest()
+        raw_id = hashlib.sha256(f"{_SUPPLIER_ID}:{name}:refill-000001".encode()).hexdigest()
         relative = f"raw/{_SUPPLIER_ID}/{name}/{raw_id}.mp4"
         assert raw.raw_id == raw_id
         assert raw.content_type == "video"
@@ -746,6 +1019,170 @@ def test_h3_video_full_chain_stashes_four_variants(
         assert raw.meta == {"prompt_key": name}
         assert (data_dir / relative).read_bytes() == _PAYLOADS[name]
     assert not (data_dir / "content").exists()
+
+
+def test_h3_video_lost_lease_is_replaced_and_destroyed_after_download(
+    data_dir: Path,
+) -> None:
+    supplier = _setup_supplier(data_dir)
+    remote = _Remote(data_dir)
+    provider = _H3Provider()
+    comfy = _H3Comfy(remote, provider)
+    shell = _H3Shell(remote, provider)
+    journal = _GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME)
+    registry = _registry(data_dir, provider, journal, comfy, shell)
+    _prepare_comfy_queue(data_dir, supplier, registry, provider, journal)
+
+    old_key = data_dir / "ssh" / "c1.key"
+    assert old_key.is_file()
+    provider.instances.pop("c1")
+
+    recovered = _run_generate(data_dir, registry, provider, journal, step="comfy")
+
+    assert recovered.code() == "done", [
+        (item.step_id, item.status, item.reason) for item in _supplier_items(data_dir)
+    ]
+    assert len(provider.created) == 2
+    assert set(provider.instances) == {"c2"}
+    assert provider.created[1]["env"]["SSH_PUBLIC_KEY"] == _FAKE_PUBLIC_KEY
+    assert not old_key.exists()
+    assert (data_dir / "ssh" / "c2.key").is_file()
+    assert _journal_status(data_dir, "c1") == _GEN.generator_servers.LOST
+    assert len(_submitted(comfy, "MiniMaxH3ImageToVideo")) == 4
+    assert len(_submitted(comfy, "SaveVideo")) == 4
+    assert provider.destroyed == []
+    assert {item.step_id for item in _supplier_items(data_dir, "queued")} == {"download"}
+
+    downloaded = _run_generate(data_dir, registry, provider, journal, step="download")
+
+    assert downloaded.code() == "done", [
+        (item.step_id, item.status, item.reason) for item in _supplier_items(data_dir)
+    ]
+    assert provider.destroyed == ["c2"]
+    assert provider.instances == {}
+    assert list((data_dir / "ssh").glob("*")) == []
+    assert _journal_status(data_dir, "c2") == _GEN.generator_servers.DESTROYED
+
+
+def test_h3_video_comfy_retry_readopts_the_same_lease(data_dir: Path) -> None:
+    supplier = _setup_supplier(data_dir)
+    remote = _Remote(data_dir)
+    provider = _H3Provider()
+    comfy = _H3Comfy(
+        remote,
+        provider,
+        sample_errors=[_GEN.ComfyError("ComfyUI: ошибка HTTP 503") for _ in range(12)],
+    )
+    shell = _H3Shell(remote, provider)
+    journal = _GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME)
+    registry = _registry(data_dir, provider, journal, comfy, shell)
+    _prepare_comfy_queue(data_dir, supplier, registry, provider, journal)
+
+    retried = _run_generate(data_dir, registry, provider, journal, step="comfy")
+
+    assert retried.code() == "retry", [
+        (item.step_id, item.status, item.reason) for item in _supplier_items(data_dir)
+    ]
+    assert len(provider.created) == 1
+    assert set(provider.instances) == {"c1"}
+    assert (data_dir / "ssh" / "c1.key").is_file()
+    assert provider.destroyed == []
+    queued = [item for item in _supplier_items(data_dir, "queued") if item.step_id == "comfy"]
+    assert len(queued) == 4
+    assert all(item.reason and "503" in item.reason for item in queued)
+
+    recovered = _run_generate(data_dir, registry, provider, journal, step="comfy")
+
+    assert recovered.code() == "done", [
+        (item.step_id, item.status, item.reason) for item in _supplier_items(data_dir)
+    ]
+    assert len(provider.created) == 1
+    assert set(provider.instances) == {"c1"}
+    assert {item.step_id for item in _supplier_items(data_dir, "queued")} == {"download"}
+
+    downloaded = _run_generate(data_dir, registry, provider, journal, step="download")
+
+    assert downloaded.code() == "done", [
+        (item.step_id, item.status, item.reason) for item in _supplier_items(data_dir)
+    ]
+    assert provider.destroyed == ["c1"]
+    assert provider.instances == {}
+    assert list((data_dir / "ssh").glob("*")) == []
+
+
+def _prepare_comfy_queue(
+    data_dir: Path,
+    supplier: Any,
+    registry: Any,
+    provider: Any,
+    journal: Any,
+) -> None:
+    """Refill, rent one retained server and run the local patch tick."""
+    connection = _connection(data_dir)
+    try:
+        assert run_supplier_refill(connection, data_dir, suppliers=[supplier], now=_NOW) == 4
+    finally:
+        connection.close()
+    server_tick = _run_generate(data_dir, registry, provider, journal)
+    assert server_tick.code() == "done"
+    assert len(provider.created) == 1
+    assert set(provider.instances) == {"c1"}
+    patch_tick = _run_local(data_dir, registry, "patch")
+    assert patch_tick.code() == "done"
+    assert {item.step_id for item in _supplier_items(data_dir, "queued")} == {"comfy"}
+
+
+def test_h3_video_sample_without_transition_is_rejected(data_dir: Path) -> None:
+    remote = _Remote(data_dir)
+    provider = _H3Provider(instances={"c1": _live_instance()})
+    comfy = _H3Comfy(remote, provider)
+    shell = _H3Shell(remote, provider)
+    sample = json.loads(_SAMPLE_GRAPH.read_text(encoding="utf-8"))
+    cube = ComfyCube(_GEN._settings(data_dir), transport=comfy, shell=shell)
+    config = {"stages": [{"graph": sample, "outputs": {"video": "15"}}]}
+    context = CubeContext(data_dir=data_dir, work_dir=data_dir / "work")
+    result = cube.run(
+        [CubeItem(key="item-1", inputs={"server": _server_link(data_dir)})],
+        config,
+        context=context,
+    )
+    outcome = result.outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert outcome.reason and "400" in outcome.reason
+    assert comfy.submitted == []
+
+
+def test_h3_video_sample_with_transition_moves_encode_files(data_dir: Path) -> None:
+    remote = _Remote(data_dir)
+    provider = _H3Provider(instances={"c1": _live_instance()})
+    comfy = _H3Comfy(remote, provider)
+    shell = _H3Shell(remote, provider)
+    (remote.output / f"{_ENCODE_PREFIX}_00001_.safetensors").write_bytes(b"encode")
+    (remote.output / f"{_LATENT_PREFIX}_00001_.latent").write_bytes(b"encode")
+    sample = json.loads(_SAMPLE_GRAPH.read_text(encoding="utf-8"))
+    cube = ComfyCube(_GEN._settings(data_dir), transport=comfy, shell=shell)
+    config = {
+        "stages": [
+            {"graph": sample, "outputs": {"video": "15"}, "transition": _TRANSITION},
+        ]
+    }
+    context = CubeContext(
+        data_dir=data_dir,
+        work_dir=data_dir / "work",
+        state=_CheckpointPort(),
+    )
+    result = cube.run(
+        [CubeItem(key="item-1", inputs={"server": _server_link(data_dir)})],
+        config,
+        context=context,
+    )
+    outcome = result.outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.OK, outcome.reason
+    assert (remote.embeddings / _CONDITIONING_FILE).is_file()
+    assert (remote.input / _LATENT_FILE).is_file()
+    assert list(remote.output.iterdir()) == []
+    assert comfy.frees == 1
+    assert len(comfy.submitted) == 1
 
 
 def test_h3_video_refill_serves_all_four_variants(data_dir: Path) -> None:
@@ -801,15 +1238,17 @@ def test_h3_video_comfy_4xx_fails_item_and_destroys_server(
     data_dir: Path,
 ) -> None:
     _setup_supplier(data_dir)
-    link = _server_link()
+    remote = _Remote(data_dir)
+    provider = _H3Provider(instances={"c1": _live_instance()})
+    link = _server_link(data_dir)
     _seed_done_step(data_dir, "shy", "server", {"server": dict(link)}, state={"server": dict(link)})
     _seed_done_step(data_dir, "shy", "patch", {"document": _patched_document("shy")})
     _enqueue_step(data_dir, "shy", "comfy")
-    provider = _GEN._Provider(instances={"c1": _live_instance()})
     _GEN._seed_journal(data_dir, status="ready")
     comfy = _GEN._FakeComfy(submit_errors=[_GEN.ComfyError("ComfyUI: ошибка HTTP 400")])
     journal = _GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME)
-    registry = _registry(data_dir, provider, journal, comfy)
+    shell = _H3Shell(remote, provider)
+    registry = _registry(data_dir, provider, journal, comfy, shell)
 
     report = _run_generate(data_dir, registry, provider, journal, step="comfy")
 
@@ -821,25 +1260,25 @@ def test_h3_video_comfy_4xx_fails_item_and_destroys_server(
     assert comfy.submitted == []
     assert provider.destroyed == ["c1"]
     assert provider.instances == {}
+    assert list((data_dir / "ssh").glob("*")) == []
     assert _supplier_items(data_dir, "queued") == []
 
 
-def test_h3_video_comfy_empty_result_retries_without_failing(
+def test_h3_video_comfy_empty_result_retries_and_keeps_lease(
     data_dir: Path,
 ) -> None:
     _setup_supplier(data_dir)
-    link = _server_link()
+    remote = _Remote(data_dir)
+    provider = _H3Provider(instances={"c1": _live_instance()})
+    link = _server_link(data_dir)
     _seed_done_step(data_dir, "shy", "server", {"server": dict(link)}, state={"server": dict(link)})
     _seed_done_step(data_dir, "shy", "patch", {"document": _patched_document("shy")})
     _enqueue_step(data_dir, "shy", "comfy")
-    provider = _GEN._Provider(instances={"c1": _live_instance()})
     _GEN._seed_journal(data_dir, status="ready")
-    comfy = _GEN._FakeComfy(
-        histories={prompt: {"outputs": {}} for prompt in ("p1", "p2", "p3")},
-        auto_history=False,
-    )
+    comfy = _H3Comfy(remote, provider, sample_outputs={})
     journal = _GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME)
-    registry = _registry(data_dir, provider, journal, comfy)
+    shell = _H3Shell(remote, provider)
+    registry = _registry(data_dir, provider, journal, comfy, shell)
 
     report = _run_generate(data_dir, registry, provider, journal, step="comfy")
 
@@ -847,10 +1286,12 @@ def test_h3_video_comfy_empty_result_retries_without_failing(
     queued = _supplier_items(data_dir, "queued")
     assert len(queued) == 1
     assert queued[0].step_id == "comfy"
-    assert queued[0].reason
+    assert queued[0].reason and "стадия 2" in queued[0].reason
     assert _supplier_items(data_dir, "failed") == []
-    assert provider.destroyed == ["c1"]
-    assert provider.instances == {}
+    assert provider.destroyed == []
+    assert set(provider.instances) == {"c1"}
+    assert (data_dir / "ssh" / "c1.key").is_file()
+    assert comfy.frees == 1
 
 
 def test_h3_video_comfy_timeout_returns_retry(data_dir: Path) -> None:
@@ -865,7 +1306,7 @@ def test_h3_video_comfy_timeout_returns_retry(data_dir: Path) -> None:
     }
     context = CubeContext(data_dir=data_dir, work_dir=data_dir)
     result = cube.run(
-        [CubeItem(key="item-1", inputs={"server": _server_link()})],
+        [CubeItem(key="item-1", inputs={"server": _server_link(data_dir)})],
         config,
         context=context,
     )
@@ -910,8 +1351,10 @@ def test_h3_video_server_rents_5090_and_gives_up_when_system_stats_silent(
     assert query["dph_total"] == {"lte": 1.5}
     assert provider.created
     assert provider.created[0]["label"] == "content-factory-generator"
+    assert provider.created[0]["env"]["SSH_PUBLIC_KEY"] == _FAKE_PUBLIC_KEY
     assert provider.destroyed == ["c1"]
     assert provider.instances == {}
+    assert list((data_dir / "ssh").glob("*")) == []
 
 
 def _rewrite_graph_marker(data_dir: Path, marker: object) -> None:
