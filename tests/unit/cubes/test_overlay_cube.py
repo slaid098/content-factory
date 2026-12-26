@@ -17,7 +17,7 @@ from content_factory.schemas.cubes.contract import (
     CubeItem,
     CubeOutcomeStatus,
 )
-from content_factory.schemas.cubes.overlay import LegacyCardStyle
+from content_factory.schemas.cubes.overlay import LegacyCardStyle, OverlayBackground
 from content_factory.services.cubes import OverlayCube
 from content_factory.services.cubes import overlay as overlay_module
 from content_factory.services.cubes._local import (
@@ -28,7 +28,10 @@ from content_factory.services.cubes._local import (
 from content_factory.services.cubes._overlay_render import (
     StyleError,
     parse_legacy_card,
+    parse_style,
+    render_layer,
     render_legacy_card,
+    resolve_color,
 )
 
 
@@ -1256,3 +1259,387 @@ def test_legacy_card_keep_lines_fits_one_font_for_all_blocks() -> None:
     assert max(y for _, y in red_points) - min(y for _, y in red_points) + 1 == (
         expected_height + 1
     )
+
+
+def _style53(**overrides: Any) -> dict[str, Any]:
+    """Build the style-53 contract: main stroked text plus a punch plate."""
+    style: dict[str, Any] = {
+        "font": "Montserrat-Black.ttf",
+        "colors": {
+            "white": "#ffffff",
+            "black": "#000000",
+            "plate": "rgba(10,10,10,255)",
+        },
+        "line_height": 1.12,
+        "blocks": [
+            {
+                "x": 55,
+                "y": 205,
+                "width": 970,
+                "height": 1285,
+                "size": 108,
+                "min_size": 54,
+                "template": "{title}",
+                "color": "white",
+                "align": "center",
+                "vertical_align": "bottom",
+                "line_height": 1.12,
+                "stroke": {"color": "black", "scale": 0.15, "min_width": 4},
+                "shadow": {"dx": 2, "dy": 5, "alpha": 120},
+            },
+            {
+                "x": 55,
+                "y": 1503,
+                "width": 970,
+                "height": 97,
+                "size": 58,
+                "template": "{punch}",
+                "color": "white",
+                "align": "center",
+                "line_height": 1.12,
+                "background": {
+                    "color": "plate",
+                    "radius": 22,
+                    "outline": "white",
+                    "stroke": 3,
+                    "padding": [28, 16],
+                },
+            },
+        ],
+        "decorations": [],
+    }
+    style.update(overrides)
+    return style
+
+
+def _recording_loader(
+    calls: list[tuple[str, int]],
+) -> Any:
+    def load(source: str | Path, size: float) -> Any:
+        calls.append((str(source), int(round(size))))
+        return ImageFont.load_default(size=max(1, int(round(size))))
+
+    return load
+
+
+def _scan_colors(
+    layer: Image.Image,
+) -> tuple[
+    list[tuple[int, int]],
+    list[tuple[int, int]],
+    list[tuple[int, int]],
+    list[tuple[int, int]],
+]:
+    """Collect opaque black, opaque white, shadow-alpha and plate pixels."""
+    black: list[tuple[int, int]] = []
+    white: list[tuple[int, int]] = []
+    shadow: list[tuple[int, int]] = []
+    plate: list[tuple[int, int]] = []
+    pixels = layer.load()
+    for y in range(layer.height):
+        for x in range(layer.width):
+            pixel = pixels[x, y]
+            if pixel == (0, 0, 0, 255):
+                black.append((x, y))
+            elif pixel == (255, 255, 255, 255):
+                white.append((x, y))
+            elif pixel == (0, 0, 0, 120):
+                shadow.append((x, y))
+            elif pixel == (10, 10, 10, 255):
+                plate.append((x, y))
+    return black, white, shadow, plate
+
+
+def _row_bands(points: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Group pixel rows into contiguous bands."""
+    bands: list[tuple[int, int]] = []
+    for y in sorted({y for _, y in points}):
+        if bands and y == bands[-1][1] + 1:
+            bands[-1] = (bands[-1][0], y)
+        else:
+            bands.append((y, y))
+    return bands
+
+
+def _left_edge(layer: Image.Image, y: int, start: int = 300, end: int = 780) -> int:
+    pixels = layer.load()
+    for x in range(start, end):
+        if pixels[x, y][3] == 255:
+            return x
+    raise AssertionError(f"нет непрозрачных пикселей в строке {y}")
+
+
+def test_style53_dto_contract() -> None:
+    style = parse_style(_style53())
+    main, punch = style.blocks
+
+    assert style.line_height == pytest.approx(1.12)
+    assert len(style.blocks) == 2
+    assert style.decorations == ()
+    assert main.font == "Montserrat-Black.ttf"
+    assert main.size == 108
+    assert main.min_size == 54
+    assert main.line_height == pytest.approx(1.12)
+    assert main.align == "center"
+    assert main.vertical_align == "bottom"
+    assert (main.x, main.width) == (55, 970)
+    assert (main.y, main.y + main.height) == (205, 1490)
+    assert main.stroke is not None
+    assert main.stroke.width_for(108) == pytest.approx(16.2)
+    assert main.stroke.width_for(54) == pytest.approx(8.1)
+    assert main.shadow is not None
+    assert (main.shadow.dx, main.shadow.dy, main.shadow.alpha) == (2, 5, 120)
+
+    assert punch.y + punch.height == 1600
+    assert punch.y - (main.y + main.height) == 13
+    assert punch.background is not None
+    assert punch.background.color == "plate"
+    assert punch.background.radius == 22
+    assert punch.background.outline == "white"
+    assert punch.background.stroke == 3
+    assert punch.background.padding == (28, 16)
+    assert all("status" not in block.template for block in style.blocks)
+
+
+def test_style53_render_stroke_shadow_fit_and_punch_plate() -> None:
+    calls: list[tuple[str, int]] = []
+    style = parse_style(_style53())
+
+    layer = render_layer(
+        1080,
+        1920,
+        style,
+        {"title": "W" * 40, "punch": "Пиши мне"},
+        _recording_loader(calls),
+    )
+
+    sizes = [size for _source, size in calls]
+    assert max(sizes) == 108
+    assert 58 in sizes
+    assert min(sizes) == 54
+
+    black, white, shadow, plate = _scan_colors(layer)
+    black_main = [(x, y) for x, y in black if y < 1495]
+    white_main = [(x, y) for x, y in white if y < 1495]
+    assert black_main, "обводка основного текста не нарисована"
+    assert white_main, "заливка основного текста не нарисована"
+    assert min(y for _, y in black_main) >= 205
+    assert max(y for _, y in black_main) <= 1490
+    assert min(y for _, y in white_main) >= 205
+    assert len(_row_bands(white_main)) == 3, "длинный текст должен переноситься после fit"
+    assert shadow, "тень текста не нарисована"
+
+    plate_fill = [(x, y) for x, y in plate if y >= 1495]
+    assert plate_fill, "плашка панча не нарисована"
+    assert min(y for _, y in plate_fill) == 1506
+    assert max(y for _, y in plate_fill) == 1597
+
+    pixels = layer.load()
+    span = [
+        y
+        for y in range(1495, 1650)
+        if pixels[540, y][3] == 255 and pixels[540, y][:3] in {(10, 10, 10), (255, 255, 255)}
+    ]
+    assert span[0] == 1503
+    assert span[-1] == 1600
+    assert span[0] - (style.blocks[0].y + style.blocks[0].height) == 13
+    assert pixels[540, 1503][:3] == (255, 255, 255)
+    assert _left_edge(layer, 1503) > _left_edge(layer, 1550)
+    assert any(1506 <= y <= 1597 for _x, y in white)
+
+
+def test_style53_fit_keeps_short_text_and_wraps_explicit_lines() -> None:
+    calls: list[tuple[str, int]] = []
+    style = parse_style(_style53())
+    layer = render_layer(
+        1080,
+        1920,
+        style,
+        {"title": "Привет", "punch": "Пиши"},
+        _recording_loader(calls),
+    )
+    sizes = [size for _source, size in calls]
+    assert 108 in sizes
+    assert 54 not in sizes
+
+    calls.clear()
+    layer = render_layer(
+        1080,
+        1920,
+        style,
+        {"title": "Раз\nДва", "punch": "Пиши"},
+        _recording_loader(calls),
+    )
+    _black, white, _shadow, _plate = _scan_colors(layer)
+    assert len(_row_bands([(x, y) for x, y in white if y < 1495])) == 2
+
+    calls.clear()
+    layer = render_layer(
+        1080,
+        1920,
+        style,
+        {"title": "W" * 10, "punch": "Пиши"},
+        _recording_loader(calls),
+    )
+    sizes = [size for _source, size in calls]
+    assert 54 < min(sizes) < 108
+    _black, white, _shadow, _plate = _scan_colors(layer)
+    assert len(_row_bands([(x, y) for x, y in white if y < 1495])) == 1
+
+
+def test_style53_emoji_font_and_missing_font_are_safe() -> None:
+    style = parse_style(_style53(emoji_font="fonts/emoji.ttf"))
+    assert style.emoji_font == "fonts/emoji.ttf"
+    calls: list[tuple[str, int]] = []
+    emoji_calls: list[int] = []
+
+    def emoji_for(size: float) -> Any:
+        emoji_calls.append(int(round(size)))
+        return ImageFont.load_default(size=max(1, int(round(size))))
+
+    layer = render_layer(
+        1080,
+        1920,
+        style,
+        {"title": "Привет 🥰", "punch": "Пиши 🤗"},
+        _recording_loader(calls),
+        emoji_font_for=emoji_for,
+    )
+    assert emoji_calls
+    assert layer.getbbox() is not None
+
+    def broken_emoji(_size: float) -> Any:
+        raise OSError("emoji font is absent")
+
+    fallback = render_layer(
+        1080,
+        1920,
+        style,
+        {"title": "Привет 🥰", "punch": "Пиши 🤗"},
+        _recording_loader([]),
+        emoji_font_for=broken_emoji,
+    )
+    assert fallback.getbbox() is not None
+
+
+def test_style53_cube_resolves_montserrat_and_missing_font_fails(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    (context.work_dir / "Montserrat-Black.ttf").write_bytes(b"fake font")
+    source = context.work_dir / "source.png"
+    Image.new("RGB", (1080, 1920), (255, 255, 255)).save(source)
+    cube = OverlayCube(font_loader=_font_loader)
+
+    outcome = cube.run(
+        [
+            CubeItem(
+                key="a",
+                inputs={"media": source, "texts": {"title": "W" * 40, "punch": "Пиши мне"}},
+            )
+        ],
+        {"output": "style53.png", "style": _style53()},
+        context=context,
+    ).outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.OK, outcome.reason
+    with Image.open(context.work_dir / "style53.png") as rendered:
+        assert rendered.size == (1080, 1920)
+        assert rendered.convert("RGBA").getpixel((540, 1580))[:3] == (10, 10, 10)
+
+    def broken_font(_source: str | Path, _size: float) -> Any:
+        raise OSError("font is absent")
+
+    missing = (
+        OverlayCube(font_loader=broken_font)
+        .run(
+            _item(source, texts={"title": "Текст", "punch": "Пиши"}),
+            {
+                "output": "missing.png",
+                "style": _style53(font="Montserrat-Black-Missing.ttf"),
+            },
+            context=context,
+        )
+        .outcomes[0]
+    )
+    assert missing.status is CubeOutcomeStatus.FAILED
+    assert "шрифт" in str(missing.reason)
+    assert not (context.work_dir / "missing.png").exists()
+
+
+def test_overlay_rgba_colors_and_old_background_still_work(tmp_path: Path) -> None:
+    palette = {"plate": "#0a0a0a", "alias": "plate"}
+    assert resolve_color("rgba(10,10,10)", palette, "c") == (10, 10, 10, 255)
+    assert resolve_color("rgba(10,10,10,0.5)", {}, "c") == (10, 10, 10, 128)
+    assert resolve_color("rgba(10,10,10,120)", {}, "c") == (10, 10, 10, 120)
+    assert resolve_color("rgb(1, 2, 3)", {}, "c") == (1, 2, 3, 255)
+    assert resolve_color("alias", palette, "c") == (10, 10, 10, 255)
+    with pytest.raises(StyleError):
+        resolve_color("rgba(300,0,0)", {}, "c")
+
+    old_style = {
+        "font": "fonts/ui.ttf",
+        "blocks": [
+            {
+                "x": 0,
+                "y": 0,
+                "width": 20,
+                "height": 20,
+                "size": 10,
+                "template": "{title}",
+                "color": "#000000",
+                "background": "#ffffff",
+            }
+        ],
+    }
+    old = parse_style(old_style)
+    assert isinstance(old.blocks[0].background, OverlayBackground)
+    assert old.blocks[0].background.color == "#ffffff"
+
+    decorated = parse_style(
+        {
+            "font": "fonts/ui.ttf",
+            "blocks": [
+                {
+                    "x": 0,
+                    "y": 0,
+                    "width": 100,
+                    "height": 100,
+                    "size": 10,
+                    "template": "{title}",
+                    "color": "#000000",
+                }
+            ],
+            "decorations": [
+                {
+                    "type": "text",
+                    "x": 0,
+                    "y": 0,
+                    "width": 100,
+                    "height": 20,
+                    "size": 12,
+                    "template": "{title}",
+                    "color": "#000000",
+                    "stroke": {"color": "#000000", "width": 2},
+                    "shadow": {"dx": 1, "dy": 2, "alpha": 90},
+                }
+            ],
+        }
+    )
+    decoration = decorated.decorations[0]
+    assert decoration.text_stroke is not None
+    assert decoration.text_stroke.width == 2
+    assert decoration.shadow is not None
+    assert (decoration.shadow.dx, decoration.shadow.dy, decoration.shadow.alpha) == (1, 2, 90)
+
+    context = _context(tmp_path)
+    source = _image(context.work_dir / "source.png")
+    outcome = (
+        OverlayCube(font_loader=_font_loader)
+        .run(
+            _item(source, texts={"title": "X"}),
+            {"output": "old.png", "style": old_style},
+            context=context,
+        )
+        .outcomes[0]
+    )
+    assert outcome.status is CubeOutcomeStatus.OK
+    with Image.open(context.work_dir / "old.png") as rendered:
+        assert rendered.convert("RGBA").getpixel((5, 5))[:3] == (255, 255, 255)

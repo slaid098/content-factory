@@ -8,6 +8,43 @@ from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
+class OverlayStroke:
+    """Text outline colour and width, absolute and/or relative to the font size."""
+
+    color: Any
+    width: float = 0.0
+    scale: float = 0.0
+    min_width: float = 0.0
+
+    def width_for(self, size: float) -> float:
+        """Resolve the outline width for one font size."""
+        if self.scale > 0:
+            return max(self.min_width, self.scale * size)
+        return max(self.min_width, self.width)
+
+
+@dataclass(frozen=True, slots=True)
+class OverlayShadow:
+    """Text shadow offset, opacity and colour."""
+
+    dx: float = 0.0
+    dy: float = 0.0
+    alpha: int = 255
+    color: Any = "#000000"
+
+
+@dataclass(frozen=True, slots=True)
+class OverlayBackground:
+    """Block plate: fill, corner radius, outline and optional text-hugging padding."""
+
+    color: Any
+    radius: float = 0.0
+    outline: Any = None
+    stroke: float = 0.0
+    padding: tuple[float, float] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class OverlayBlock:
     """One text block with explicit geometry, font, colour and template."""
 
@@ -19,9 +56,13 @@ class OverlayBlock:
     template: str
     font: str
     color: Any
-    background: Any = None
+    background: OverlayBackground | None = None
     align: str = "left"
     line_height: float = 1.2
+    vertical_align: str = "center"
+    stroke: OverlayStroke | None = None
+    shadow: OverlayShadow | None = None
+    min_size: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +87,9 @@ class OverlayDecoration:
     outline: Any = None
     stroke: float = 1.0
     radius: float = 0.0
+    text_stroke: OverlayStroke | None = None
+    shadow: OverlayShadow | None = None
+    vertical_align: str = "center"
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +103,7 @@ class OverlayStyle:
     color: Any = None
     font_size: float | None = None
     line_height: float = 1.2
+    emoji_font: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,8 +150,11 @@ class LegacyCardStyle:
 
 __all__ = [
     "LegacyCardStyle",
+    "OverlayBackground",
     "OverlayBlock",
     "OverlayCubeConfig",
     "OverlayDecoration",
+    "OverlayShadow",
+    "OverlayStroke",
     "OverlayStyle",
 ]
