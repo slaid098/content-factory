@@ -6,12 +6,15 @@ The encode graph saves conditioning and latent artifacts into ComfyUI
 ComfyUI rescanned its loader folders. The cube calls this module before a
 stage that declares a ``transition``; a missing source, an unmoved destination
 or a loader that does not list the file keeps the item retryable, while a
-broken SSH path or a 4xx ComfyUI answer fails it permanently.
+broken SSH path or a 4xx ComfyUI answer fails it permanently. A reload is
+followed by a health backoff, and a repeated transition first proves that the
+loaders already see the files instead of restarting a healthy server again.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -35,6 +38,9 @@ from content_factory.services.cubes.server_shell import (
 DEFAULT_RELOAD_COMMAND = "supervisorctl restart comfyui"
 """Default restart of the ComfyUI process after a transition with ``reload: true``."""
 
+_RELOAD_TIMEOUT = 120.0
+_RELOAD_BASE_DELAY = 1.0
+_RELOAD_MAX_DELAY = 10.0
 _TRANSITION_KINDS: dict[str, tuple[str, str, str]] = {
     "conditioning": (".safetensors", "ConditioningLoader", "conditioning_name"),
     "latent": (".latent", "LoadLatent", "latent"),
@@ -55,6 +61,10 @@ def apply_transition(
     ref: _ServerRef,
     client: Any,
     shell: ServerShell,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+    reload_timeout: float = _RELOAD_TIMEOUT,
 ) -> _TransitionOutcome | None:
     """Move encode artifacts, free models and prove the loaders see them.
 
@@ -67,49 +77,49 @@ def apply_transition(
     except _ArtifactError as ex:
         return _TransitionOutcome(CubeOutcomeStatus.FAILED, str(ex))
     try:
-        failure = _move_all(transition, connection, shell)
+        pending, failure = _pending_moves(transition, connection, shell)
         if failure is not None:
             return failure
+        if not pending and transition.reload and transition.moves:
+            verified = _verify_loaders(client, transition)
+            if verified is None:
+                return None
+            if verified.status is CubeOutcomeStatus.FAILED:
+                return verified
+        for move, source in pending:
+            shell.move(connection, source, _destination(move))
         failure = _free_client(client)
         if failure is not None:
             return failure
         if transition.reload:
-            shell.run(connection, transition.reload_command or DEFAULT_RELOAD_COMMAND)
+            command = transition.reload_command or DEFAULT_RELOAD_COMMAND
+            shell.run(connection, command)
+            failure = _wait_ready(client, clock, sleep, reload_timeout)
+            if failure is not None:
+                return failure
     except ShellError as ex:
         return _shell_failure(ex)
     return _verify_loaders(client, transition)
 
 
-def _move_all(
+def _pending_moves(
     transition: _Transition,
     connection: ServerConnection,
     shell: ServerShell,
-) -> _TransitionOutcome | None:
-    """Move every declared artifact into its loader directory."""
+) -> tuple[list[tuple[_Move, str]], _TransitionOutcome | None]:
+    """Return moves with fresh output sources and reject missing artifacts."""
+    pending: list[tuple[_Move, str]] = []
     for move in transition.moves:
-        outcome = _apply_move(connection, move, shell)
-        if outcome is not None:
-            return outcome
-    return None
-
-
-def _apply_move(
-    connection: ServerConnection,
-    move: _Move,
-    shell: ServerShell,
-) -> _TransitionOutcome | None:
-    """Move the newest ``<prefix>_*<suffix>`` artifact over its destination."""
-    destination = _destination(move)
-    source = shell.newest(connection, COMFY_OUTPUT_DIR, move.prefix, move.suffix)
-    if source is not None:
-        shell.move(connection, source, destination)
-        return None
-    if shell.exists(connection, destination):
-        return None
-    return _TransitionOutcome(
-        CubeOutcomeStatus.RETRY,
-        f"в output нет файла {move.prefix}_*{move.suffix}",
-    )
+        destination = _destination(move)
+        source = shell.newest(connection, COMFY_OUTPUT_DIR, move.prefix, move.suffix)
+        if source is not None:
+            pending.append((move, source))
+        elif not shell.exists(connection, destination):
+            return [], _TransitionOutcome(
+                CubeOutcomeStatus.RETRY,
+                f"в output нет файла {move.prefix}_*{move.suffix}",
+            )
+    return pending, None
 
 
 def _destination(move: _Move) -> str:
@@ -131,6 +141,35 @@ def _free_client(client: Any) -> _TransitionOutcome | None:
     except Exception as ex:  # noqa: BLE001 — classify freed memory failure
         return _comfy_failure(ex, "освобождение памяти ComfyUI")
     return None
+
+
+def _wait_ready(
+    client: Any,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+    timeout: float,
+) -> _TransitionOutcome | None:
+    """Poll ``/system_stats`` with exponential backoff after a reload."""
+    stats = getattr(client, "system_stats", None)
+    if not callable(stats):
+        return None
+    started = clock()
+    delay = _RELOAD_BASE_DELAY
+    while True:
+        try:
+            stats()
+            return None
+        except Exception as ex:  # noqa: BLE001 — server is still restarting
+            elapsed = clock() - started
+            if elapsed >= timeout:
+                detail = str(ex)[:_ERROR_LIMIT]
+                return _TransitionOutcome(
+                    CubeOutcomeStatus.RETRY,
+                    f"ComfyUI не поднялся после reload за {timeout:g} с: "
+                    f"{type(ex).__name__}: {detail}",
+                )
+        sleep(delay)
+        delay = min(delay * 2, _RELOAD_MAX_DELAY)
 
 
 def _verify_loaders(client: Any, transition: _Transition) -> _TransitionOutcome | None:

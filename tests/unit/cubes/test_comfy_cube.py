@@ -19,6 +19,7 @@ from content_factory.schemas.cubes.contract import (
 )
 from content_factory.schemas.generator.server import ServerConnection
 from content_factory.services.cubes.comfy import ComfyCube
+from content_factory.services.cubes.comfy_stage import _Stage, stage_fingerprint
 from content_factory.services.cubes.server_shell import (
     COMFY_EMBEDDINGS_DIR,
     COMFY_INPUT_DIR,
@@ -661,6 +662,29 @@ class _TransitionClient(_Client):
         return {"input": {"required": {input_name: [names]}}}
 
 
+class _SlowReloadClient(_TransitionClient):
+    """Transition client whose server answers only after a restart delay."""
+
+    def __init__(
+        self,
+        root: Path,
+        events: list[str],
+        clock: Any,
+        ready_at: float,
+        histories: list[Any] | None = None,
+    ) -> None:
+        super().__init__(root, events, histories=histories)
+        self._clock = clock
+        self._ready_at = ready_at
+        self.stats_calls = 0
+
+    def system_stats(self) -> dict[str, Any]:
+        self.stats_calls += 1
+        if self._clock() < self._ready_at:
+            raise ComfyError("ComfyUI не отвечает после reload")
+        return {"system": {}}
+
+
 def _comfy_tree(tmp_path: Path) -> Path:
     root = tmp_path / "remote"
     for folder in (
@@ -694,6 +718,45 @@ def _retained_tracker(destroyed: list[str]) -> PassServerTracker:
         validated=True,
     )
     return tracker
+
+
+def _stage_fingerprint(stage: dict[str, Any]) -> str:
+    parsed = _Stage(graph=stage["graph"], outputs=tuple(stage["outputs"].items()))
+    return stage_fingerprint(parsed, "c1")
+
+
+def _state_with_second_record(
+    stage2: dict[str, Any],
+    **record: Any,
+) -> dict[str, Any]:
+    stage1 = _stage("1", "conditioning")
+    return {
+        "comfy": {
+            "contract_id": "c1",
+            "stages": {
+                "1": {
+                    "fingerprint": _stage_fingerprint(stage1),
+                    "status": "completed",
+                    "stage": 1,
+                    "persisted": True,
+                    "prompt_id": "p1",
+                    "outputs": {
+                        "conditioning": {
+                            "filename": "cond.bin",
+                            "subfolder": "",
+                            "type": "output",
+                        }
+                    },
+                },
+                "2": {
+                    "fingerprint": _stage_fingerprint(stage2),
+                    "stage": 2,
+                    "persisted": True,
+                    **record,
+                },
+            },
+        }
+    }
 
 
 def test_transition_moves_encode_artifacts_before_sample_and_keeps_lease(
@@ -749,6 +812,57 @@ def test_transition_moves_encode_artifacts_before_sample_and_keeps_lease(
     assert destroyed == []
 
 
+def test_transition_reload_waits_for_comfyui_before_sample_submit(tmp_path: Path) -> None:
+    root = _comfy_tree(tmp_path)
+    output = root / "ComfyUI" / "output"
+    (output / "h3venc_01_00001_.safetensors").write_bytes(b"encode")
+    (output / "h3vlatent_544x960_00001_.latent").write_bytes(b"latent")
+    now = [0.0]
+
+    def clock() -> float:
+        return now[0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    events: list[str] = []
+    client = _SlowReloadClient(
+        root,
+        events,
+        clock,
+        ready_at=5.0,
+        histories=[
+            _history("1", {"filename": "cond.bin", "subfolder": "", "type": "output"}),
+            _history("2", {"filename": "clip.mp4", "subfolder": "", "type": "output"}),
+        ],
+    )
+    transition = {**_transition_config(), "reload": "restart-comfy"}
+    config = _config(
+        {**_stage("1", "conditioning")},
+        {**_stage("2", "video"), "transition": transition},
+    )
+
+    result = ComfyCube(
+        transport=client,
+        shell=_LocalComfyTree(root, events),
+        clock=clock,
+        sleep=sleep,
+    ).run([_item()], config, context=_context(tmp_path))
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.OK
+    assert client.stats_calls == 4
+    assert events == [
+        "submit:1",
+        f"move:{COMFY_EMBEDDINGS_DIR}/h3venc_01.safetensors",
+        f"move:{COMFY_INPUT_DIR}/h3vlatent_544x960.latent",
+        "free",
+        "run:restart-comfy",
+        "info:ConditioningLoader",
+        "info:LoadLatent",
+        "submit:2",
+    ]
+
+
 def test_transition_retry_keeps_the_retained_lease(tmp_path: Path) -> None:
     root = _comfy_tree(tmp_path)
     events: list[str] = []
@@ -800,6 +914,137 @@ def test_transition_shell_4xx_is_permanent(tmp_path: Path) -> None:
     assert "encode→sample" in (result.outcomes[0].reason or "")
     assert len(client.submitted) == 1
     assert client.frees == 0
+
+
+def test_durable_saved_prompt_skips_transition_and_submit(tmp_path: Path) -> None:
+    root = _comfy_tree(tmp_path)
+    stage1 = _stage("1", "conditioning")
+    stage2 = {**_stage("2", "video"), "transition": _transition_config()}
+    state = _state_with_second_record(stage2, status="submitted", prompt_id="p2")
+    events: list[str] = []
+    client = _TransitionClient(
+        root,
+        events,
+        histories=[_history("2", {"filename": "clip.mp4", "subfolder": "", "type": "output"})],
+    )
+
+    result = ComfyCube(transport=client, shell=_LocalComfyTree(root, events)).run(
+        [CubeItem(key="a", inputs={"server": _SERVER}, state=state)],
+        _config(stage1, stage2),
+        context=CubeContext(
+            data_dir=tmp_path / "data",
+            work_dir=tmp_path / "work",
+            state=_RewindPort(),
+        ),
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.OK
+    assert client.submitted == []
+    assert client.frees == 0
+    assert events == []
+
+
+def test_durable_transition_marker_prevents_repeat_after_retry(tmp_path: Path) -> None:
+    root = _comfy_tree(tmp_path)
+    stage1 = _stage("1", "conditioning")
+    stage2 = {**_stage("2", "video"), "transition": _transition_config()}
+    state = _state_with_second_record(stage2, status="intent", transition_done=True)
+    events: list[str] = []
+    client = _TransitionClient(
+        root,
+        events,
+        histories=[_history("2", {"filename": "clip.mp4", "subfolder": "", "type": "output"})],
+    )
+
+    result = ComfyCube(transport=client, shell=_LocalComfyTree(root, events)).run(
+        [CubeItem(key="a", inputs={"server": _SERVER}, state=state)],
+        _config(stage1, stage2),
+        context=CubeContext(
+            data_dir=tmp_path / "data",
+            work_dir=tmp_path / "work",
+            state=_RewindPort(),
+        ),
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.OK
+    assert [list(graph) for graph in client.submitted] == [["2"]]
+    assert client.frees == 0
+    assert events == ["submit:2"]
+
+
+def test_lost_lease_before_stage_returns_retry_without_submit(tmp_path: Path) -> None:
+    destroyed: list[str] = []
+    tracker = _retained_tracker(destroyed)
+    tracker.lease.allow_renewal = lambda *args, **kwargs: False
+    client = _Client(histories=[_history("1")])
+
+    result = ComfyCube(transport=client).run(
+        [_item()],
+        _config(_stage("1", "out")),
+        context=CubeContext(
+            data_dir=tmp_path / "data",
+            work_dir=tmp_path / "work",
+            servers=tracker,
+        ),
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
+    assert "аренда" in (result.outcomes[0].reason or "")
+    assert client.submitted == []
+    assert destroyed == ["c1"]
+    assert tracker.lease.retained() == ()
+
+
+def test_lost_lease_during_wait_stops_stage_and_retires_server(tmp_path: Path) -> None:
+    destroyed: list[str] = []
+    tracker = _retained_tracker(destroyed)
+    original = tracker.lease.allow_renewal
+    calls = {"n": 0}
+
+    def flaky(
+        contract_id: str,
+        *,
+        now: float | None = None,
+        ttl: float | None = None,
+    ) -> bool:
+        calls["n"] += 1
+        if calls["n"] > 2:
+            return False
+        return original(contract_id, now=now, ttl=ttl)
+
+    tracker.lease.allow_renewal = flaky
+    now = [0.0]
+
+    def clock() -> float:
+        return now[0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    client = _Client(histories=[])
+    result = ComfyCube(
+        transport=client,
+        clock=clock,
+        sleep=sleep,
+        attempts=1,
+        poll_interval=700.0,
+        job_timeout=10000.0,
+        health_interval=10000.0,
+    ).run(
+        [_item()],
+        _config(_stage("1", "out")),
+        context=CubeContext(
+            data_dir=tmp_path / "data",
+            work_dir=tmp_path / "work",
+            servers=tracker,
+        ),
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
+    assert "аренда" in (result.outcomes[0].reason or "")
+    assert len(client.submitted) == 1
+    assert destroyed == ["c1"]
+    assert tracker.lease.retained() == ()
 
 
 def test_comfy_client_free_and_object_info_over_http() -> None:

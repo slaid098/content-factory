@@ -408,6 +408,22 @@ class _InfoClient:
         return {"input": {"required": {input_name: [list(self.options)]}}}
 
 
+class _ReloadClient(_InfoClient):
+    """ComfyUI fake whose ``system_stats`` succeeds only after ``ready_at``."""
+
+    def __init__(self, clock: Any, ready_at: float) -> None:
+        super().__init__()
+        self._clock = clock
+        self._ready_at = ready_at
+        self.stats_calls = 0
+
+    def system_stats(self) -> dict[str, Any]:
+        self.stats_calls += 1
+        if self._clock() < self._ready_at:
+            raise OSError("connection refused")
+        return {"system": {}}
+
+
 def _transition_ref() -> _ServerRef:
     return _ServerRef(
         contract_id="c1",
@@ -630,6 +646,86 @@ def test_apply_transition_reload_runs_over_shell_before_loader_check() -> None:
     assert shell.runs == ["restart-comfy"]
     assert client.frees == 1
     assert client.calls == []
+
+
+def test_apply_transition_waits_for_ready_with_backoff_after_reload() -> None:
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def clock() -> float:
+        return now[0]
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    client = _ReloadClient(clock, ready_at=5.0)
+    outcome = apply_transition(
+        _Transition(reload=True, reload_command="restart-comfy"),
+        _transition_ref(),
+        client,
+        _TransitionShell(),
+        clock=clock,
+        sleep=sleep,
+        reload_timeout=30.0,
+    )
+
+    assert outcome is None
+    assert client.stats_calls == 4
+    assert sleeps == [1.0, 2.0, 4.0]
+
+
+def test_apply_transition_returns_retry_when_reload_never_becomes_ready() -> None:
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def clock() -> float:
+        return now[0]
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    outcome = apply_transition(
+        _Transition(reload=True, reload_command="restart-comfy"),
+        _transition_ref(),
+        _ReloadClient(clock, ready_at=100.0),
+        _TransitionShell(),
+        clock=clock,
+        sleep=sleep,
+        reload_timeout=3.0,
+    )
+
+    assert outcome is not None
+    assert outcome.status.value == "retry"
+    assert "не поднялся" in outcome.reason
+    assert sleeps == [1.0, 2.0]
+
+
+def test_apply_transition_skips_reload_when_loaders_already_see_files() -> None:
+    shell = _TransitionShell(
+        {
+            f"{COMFY_EMBEDDINGS_DIR}/h3venc_01.safetensors": b"enc",
+            f"{COMFY_INPUT_DIR}/h3vlatent_544x960.latent": b"lat",
+        }
+    )
+    client = _InfoClient(["h3venc_01.safetensors", "h3vlatent_544x960.latent"])
+
+    outcome = apply_transition(
+        _Transition(
+            moves=_encode_moves().moves,
+            reload=True,
+            reload_command="restart-comfy",
+        ),
+        _transition_ref(),
+        client,
+        shell,
+    )
+
+    assert outcome is None
+    assert shell.runs == []
+    assert client.frees == 0
+    assert client.calls == ["ConditioningLoader", "LoadLatent"]
 
 
 def test_node_combo_options_reads_legacy_v3_and_optional_schemas() -> None:

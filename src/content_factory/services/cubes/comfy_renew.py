@@ -14,6 +14,7 @@ from collections.abc import Callable
 from loguru import logger
 
 from content_factory.schemas.cubes.contract import CubeContext
+from content_factory.services.cubes.comfy_stage import _StageLeaseLost
 from content_factory.services.cubes.state import allow_renewal
 
 DEFAULT_RENEW_INTERVAL = 600.0
@@ -69,8 +70,9 @@ class StageLease:
         return renew_lease(self._context, self._contract_id, ttl=self._ttl)
 
     def on_tick(self) -> None:
-        """Renew the lease on one history poll without raising."""
-        self.renew()
+        """Stop the stage when the retained lease was lost."""
+        if not self.renew():
+            raise _StageLeaseLost(f"аренда сервера {self._contract_id} потеряна")
 
 
 __all__ = ["DEFAULT_RENEW_INTERVAL", "StageLease", "renew_lease"]

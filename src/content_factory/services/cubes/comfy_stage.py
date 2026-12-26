@@ -35,6 +35,10 @@ class _StageHealth(Exception):
     """The ComfyUI server stopped answering health checks."""
 
 
+class _StageLeaseLost(Exception):
+    """The retained server lease was lost while a stage was running."""
+
+
 @dataclass(frozen=True, slots=True)
 class _Move:
     """One encode artifact moved from ComfyUI output into a loader folder."""
@@ -463,6 +467,7 @@ __all__ = [
     "_Options",
     "_Stage",
     "_StageHealth",
+    "_StageLeaseLost",
     "_StageOutcome",
     "_StagePermanent",
     "_StageTimeout",
