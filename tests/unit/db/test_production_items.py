@@ -572,7 +572,7 @@ def test_rewind_contract_returns_completed_steps_that_reference_it(tmp_path: Pat
     """A lost server rewinds its done producer rows to queued with empty outputs."""
     connection = _connect(tmp_path)
     try:
-        _enqueue(connection, step_id="server")
+        _enqueue(connection, step_id="server", state={"server": {"contract_id": "c1"}})
         claimed = _claim(connection, owner="w1", limit=1, now=_NOW, step_id="server")
         connection.commit()
         assert len(claimed) == 1
@@ -611,6 +611,7 @@ def test_rewind_contract_returns_completed_steps_that_reference_it(tmp_path: Pat
         assert server_row is not None
         assert server_row.status == queue.STATUS_QUEUED
         assert server_row.outputs == {}
+        assert server_row.state == {}
         assert server_row.reason == "сервер потерян"
         assert server_row.lease_owner is None
         comfy_row = queue.get_item(

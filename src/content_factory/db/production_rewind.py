@@ -91,29 +91,20 @@ def _rewind_done_row(
     reason: str,
 ) -> int:
     """Reset one done row whose outputs reference the lost contract."""
-    try:
-        outputs = _load_mapping(row["outputs"])
-    except Exception as ex:  # noqa: BLE001 — a broken output row cannot be trusted
-        logger.bind(
-            contract_id=contract,
-            step_id=row["step_id"],
-            error=str(ex),
-            error_type=type(ex).__name__,
-        ).warning("Выходы шага не разобраны при возврате серверного шага в очередь")
-        return 0
-    if not has_contract(outputs, contract):
+    if not _outputs_reference(row, contract):
         return 0
     step = _require_text(row["step_id"], "step_id")
     cursor = connection.execute(
         """
         UPDATE production_items
-        SET status = ?, outputs = ?, reason = ?, updated_at = ?,
+        SET status = ?, outputs = ?, state = ?, reason = ?, updated_at = ?,
             lease_owner = NULL, lease_until = NULL, leased_at = NULL
         WHERE profile_id = ? AND variant_id = ? AND item_key = ?
           AND step_id = ? AND status = ?
         """,
         (
             STATUS_QUEUED,
+            _json_text({}),
             _json_text({}),
             reason,
             moment,
@@ -138,6 +129,21 @@ def _rewind_done_row(
         data={"contract_id": contract},
     )
     return 1
+
+
+def _outputs_reference(row: Any, contract: str) -> bool:
+    """Return whether the saved outputs of one done row use *contract*."""
+    try:
+        outputs = _load_mapping(row["outputs"])
+    except Exception as ex:  # noqa: BLE001 — a broken output row cannot be trusted
+        logger.bind(
+            contract_id=contract,
+            step_id=row["step_id"],
+            error=str(ex),
+            error_type=type(ex).__name__,
+        ).warning("Выходы шага не разобраны при возврате серверного шага в очередь")
+        return False
+    return has_contract(outputs, contract)
 
 
 __all__ = ["rewind_contract"]
