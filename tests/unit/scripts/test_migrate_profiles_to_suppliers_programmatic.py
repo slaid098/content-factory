@@ -762,6 +762,29 @@ def test_audio_track_becomes_music(cli: ModuleType, tmp_path: Path) -> None:
     assert resolved.inputs["music"] == str((directory / "audio" / "loop.mp3").resolve())
 
 
+def test_several_audio_tracks_become_circular_rotation(cli: ModuleType, tmp_path: Path) -> None:
+    """Several legacy tracks become the overlay audio rotation list."""
+    _write_profile(
+        tmp_path,
+        audio=["loop.mp3", "second.wav"],
+        data=_legacy_video(audio=True),
+    )
+    report = _run(cli, tmp_path, apply=True)
+    assert report.errors == ()
+    directory = _profile_path(tmp_path).parent
+    overlay = _step(_variants(_profile_path(tmp_path))["main"]["steps"], "overlay")
+    assert overlay["config"]["audio"] == {"mode": "music"}
+    assert overlay["config"]["audio_tracks"] == ["audio/loop.mp3", "audio/second.wav"]
+    assert "audio_input" not in overlay["config"]
+    assert "music" not in overlay.get("inputs", {})
+    variant = read_variants(_yaml(_profile_path(tmp_path)), directory)[0]
+    resolved = next(step for step in variant.steps if step.id == "overlay")
+    assert resolved.config["audio_tracks"] == [
+        str((directory / "audio" / "loop.mp3").resolve()),
+        str((directory / "audio" / "second.wav").resolve()),
+    ]
+
+
 def test_custom_audio_dir_is_used(cli: ModuleType, tmp_path: Path) -> None:
     """``audio_dir`` of the legacy profile points at the music folder."""
     _write_profile(
@@ -788,7 +811,6 @@ def test_audio_disabled_is_silent(cli: ModuleType, tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("audio", "audio_dir", "message"),
     [
-        (["loop.mp3", "second.wav"], "audio", "несколько"),
         ([], "audio", "mp3/wav"),
         (None, "missing", "не найден"),
     ],
