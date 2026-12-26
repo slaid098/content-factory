@@ -1,15 +1,14 @@
-"""Style parsing, colour resolution and PIL rendering of the overlay cube."""
+"""PIL rendering of the overlay cube: text, plates, shadows and emoji runs."""
 
 from __future__ import annotations
 
-import math
 import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from loguru import logger
 from PIL import Image, ImageDraw, ImageFont
 
-from content_factory.exceptions.cubes import StyleError
 from content_factory.schemas.cubes.overlay import (
     OverlayBackground,
     OverlayBlock,
@@ -20,93 +19,20 @@ from content_factory.schemas.cubes.overlay import (
 )
 from content_factory.services.cubes._overlay_card import (
     LEGACY_CARD_KEYS,
-    _is_legacy_style,
     parse_legacy_card,
     render_legacy_card,
+)
+from content_factory.services.cubes._overlay_style import (
+    DEFAULT_LINE_HEIGHT,
+    StyleError,
+    parse_style,
+    resolve_color,
 )
 
 _Font = ImageFont.FreeTypeFont | ImageFont.ImageFont
 _FontFor = Callable[[str, float], _Font]
 _EmojiFontFor = Callable[[float], _Font | None] | None
 
-_STYLE_KEYS = frozenset(
-    {
-        "font",
-        "emoji_font",
-        "size",
-        "font_size",
-        "color",
-        "text_color",
-        "colors",
-        "blocks",
-        "decorations",
-        "line_height",
-    }
-)
-_BLOCK_KEYS = frozenset(
-    {
-        "x",
-        "y",
-        "width",
-        "height",
-        "size",
-        "font_size",
-        "min_size",
-        "template",
-        "text",
-        "color",
-        "background",
-        "align",
-        "vertical_align",
-        "valign",
-        "font",
-        "line_height",
-        "stroke",
-        "shadow",
-    }
-)
-_DECORATION_KEYS = frozenset(
-    {
-        "type",
-        "kind",
-        "x",
-        "y",
-        "width",
-        "height",
-        "x1",
-        "y1",
-        "x2",
-        "y2",
-        "color",
-        "fill",
-        "outline",
-        "stroke",
-        "thickness",
-        "shadow",
-        "size",
-        "font_size",
-        "template",
-        "text",
-        "align",
-        "vertical_align",
-        "valign",
-        "font",
-        "line_height",
-        "radius",
-    }
-)
-_STROKE_KEYS = frozenset({"color", "width", "scale", "min_width"})
-_SHADOW_KEYS = frozenset({"dx", "dy", "alpha", "color"})
-_BACKGROUND_KEYS = frozenset({"color", "fill", "radius", "outline", "stroke", "padding"})
-_PADDING_KEYS = frozenset({"x", "y"})
-_ALIGNMENTS = frozenset({"left", "center", "right"})
-_VERTICAL_ALIGNMENTS = frozenset({"top", "center", "bottom"})
-_HEX_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
-_RGB_RE = re.compile(
-    r"^(rgba?)\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})"
-    r"(?:\s*,\s*([0-9]*\.?[0-9]+))?\s*\)$",
-    re.IGNORECASE,
-)
 _EMOJI_RANGES = (
     "\U0001f000-\U0001faff"
     "\U00002600-\U000027bf"
@@ -119,516 +45,6 @@ _EMOJI_RANGES = (
 )
 _EMOJI_RE = re.compile(f"([{_EMOJI_RANGES}]+)")
 _PLACEHOLDER_RE = re.compile(r"\{([^{}]*)\}")
-DEFAULT_LINE_HEIGHT = 1.2
-
-
-def _number(raw: object, label: str, *, positive: bool = False) -> float:
-    """Validate a finite number."""
-    if isinstance(raw, bool) or not isinstance(raw, int | float):
-        raise StyleError(f"{label} должен быть числом")
-    value = float(raw)
-    if not math.isfinite(value) or (positive and value <= 0):
-        raise StyleError(
-            f"{label} должен быть положительным числом" if positive else f"{label} некорректен"
-        )
-    return value
-
-
-def _non_negative(raw: object, label: str) -> float:
-    """Validate a finite non-negative number."""
-    value = _number(raw, label)
-    if value < 0:
-        raise StyleError(f"{label} не может быть отрицательным")
-    return value
-
-
-def _alignment(raw: object, label: str) -> str:
-    """Validate a horizontal text alignment."""
-    if not isinstance(raw, str) or raw not in _ALIGNMENTS:
-        raise StyleError(f"{label} должен быть left, center или right")
-    return raw
-
-
-def _vertical_alignment(raw: object, label: str) -> str:
-    """Validate a vertical text alignment."""
-    if not isinstance(raw, str) or raw not in _VERTICAL_ALIGNMENTS:
-        raise StyleError(f"{label} должен быть top, center или bottom")
-    return raw
-
-
-def _reject_keys(mapping: Mapping[str, Any], allowed: frozenset[str], label: str) -> None:
-    """Reject unknown keys of a style object."""
-    unknown = sorted(str(key) for key in mapping if key not in allowed)
-    if unknown:
-        raise StyleError(f"{label}: неизвестные ключи {', '.join(unknown)}")
-
-
-def _palette(raw: object) -> Mapping[str, Any]:
-    """Validate the optional named colour palette."""
-    if raw is None:
-        return {}
-    if not isinstance(raw, Mapping):
-        raise StyleError("style.colors должен быть словарём")
-    if any(not isinstance(key, str) or not key.strip() for key in raw):
-        raise StyleError("имена цветов должны быть непустыми строками")
-    return dict(raw)
-
-
-def _rgb_tuple(match: re.Match[str], label: str) -> tuple[int, int, int, int]:
-    """Convert one literal ``rgb()`` or ``rgba()`` colour into RGBA."""
-    channels = [int(match.group(index)) for index in (2, 3, 4)]
-    if any(channel > 255 for channel in channels):
-        raise StyleError(f"{label}: канал цвета вне 0..255")
-    alpha_raw = match.group(5)
-    if match.group(1).lower() == "rgb":
-        if alpha_raw is not None:
-            raise StyleError(f"{label}: rgb не принимает альфа-канал")
-        return (channels[0], channels[1], channels[2], 255)
-    if alpha_raw is None:
-        return (channels[0], channels[1], channels[2], 255)
-    alpha_number = float(alpha_raw)
-    if "." in alpha_raw or alpha_number <= 1:
-        alpha = int(round(alpha_number * 255))
-    else:
-        alpha = int(alpha_number)
-    if not 0 <= alpha <= 255:
-        raise StyleError(f"{label}: альфа-канал вне 0..255")
-    return (channels[0], channels[1], channels[2], alpha)
-
-
-def _color_tuple(value: object, label: str) -> tuple[int, int, int, int]:
-    """Convert one literal colour value into RGBA."""
-    if isinstance(value, str):
-        if value == "transparent":
-            return (0, 0, 0, 0)
-        match = _RGB_RE.fullmatch(value)
-        if match is not None:
-            return _rgb_tuple(match, label)
-        if not _HEX_RE.fullmatch(value):
-            raise StyleError(f"{label}: неверный цвет {value!r}")
-        digits = value[1:]
-        if len(digits) in (3, 4):
-            channels = [int(char * 2, 16) for char in digits]
-        else:
-            channels = [int(digits[index : index + 2], 16) for index in range(0, len(digits), 2)]
-        if len(channels) == 3:
-            channels.append(255)
-        return (channels[0], channels[1], channels[2], channels[3])
-    if isinstance(value, list | tuple) and len(value) in (3, 4):
-        channels = []
-        for item in value:
-            if isinstance(item, bool) or not isinstance(item, int) or not 0 <= item <= 255:
-                raise StyleError(f"{label}: канал цвета вне 0..255")
-            channels.append(item)
-        if len(channels) == 3:
-            channels.append(255)
-        return (channels[0], channels[1], channels[2], channels[3])
-    raise StyleError(f"{label}: неверный формат цвета")
-
-
-def resolve_color(raw: object, palette: Mapping[str, Any], label: str) -> tuple[int, int, int, int]:
-    """Resolve a literal or named palette colour."""
-    seen: set[str] = set()
-    current = raw
-    while isinstance(current, str) and current in palette:
-        if current in seen:
-            raise StyleError(f"{label}: циклическая ссылка на цвет {current!r}")
-        seen.add(current)
-        current = palette[current]
-    return _color_tuple(current, label)
-
-
-def _parse_stroke(
-    raw: object,
-    label: str,
-    palette: Mapping[str, Any],
-) -> OverlayStroke | None:
-    """Parse an optional text outline: a width or a colour/width mapping."""
-    if raw is None:
-        return None
-    if isinstance(raw, bool) or not isinstance(raw, int | float | Mapping):
-        raise StyleError(f"{label} должен быть числом или словарём")
-    if not isinstance(raw, Mapping):
-        return OverlayStroke(color="#000000", width=_number(raw, label, positive=True))
-    _reject_keys(raw, _STROKE_KEYS, label)
-    color = raw.get("color", "#000000")
-    resolve_color(color, palette, f"{label}.color")
-    width = _non_negative(raw.get("width", 0), f"{label}.width")
-    scale = _non_negative(raw.get("scale", 0), f"{label}.scale")
-    min_width = _non_negative(raw.get("min_width", 0), f"{label}.min_width")
-    if width == 0 and scale == 0:
-        raise StyleError(f"{label}: нужна ширина width или scale")
-    return OverlayStroke(color=color, width=width, scale=scale, min_width=min_width)
-
-
-def _parse_shadow(
-    raw: object,
-    label: str,
-    palette: Mapping[str, Any],
-) -> OverlayShadow | None:
-    """Parse an optional text shadow offset, opacity and colour."""
-    if raw is None:
-        return None
-    if not isinstance(raw, Mapping):
-        raise StyleError(f"{label} должен быть словарём")
-    _reject_keys(raw, _SHADOW_KEYS, label)
-    dx = _number(raw.get("dx", 0), f"{label}.dx")
-    dy = _number(raw.get("dy", 0), f"{label}.dy")
-    alpha = raw.get("alpha", 255)
-    if isinstance(alpha, bool) or not isinstance(alpha, int) or not 0 <= alpha <= 255:
-        raise StyleError(f"{label}.alpha должен быть целым числом 0..255")
-    color = raw.get("color", "#000000")
-    resolve_color(color, palette, f"{label}.color")
-    return OverlayShadow(dx=dx, dy=dy, alpha=alpha, color=color)
-
-
-def _parse_padding(raw: object, label: str) -> tuple[float, float] | None:
-    """Parse optional plate padding as one number, a pair or an ``x``/``y`` mapping."""
-    if raw is None:
-        return None
-    if isinstance(raw, Mapping):
-        _reject_keys(raw, _PADDING_KEYS, label)
-        pad_x = _non_negative(raw.get("x"), f"{label}.x")
-        pad_y = _non_negative(raw.get("y"), f"{label}.y")
-        return (pad_x, pad_y)
-    if isinstance(raw, list | tuple) and len(raw) == 2:
-        return (
-            _non_negative(raw[0], f"{label}[0]"),
-            _non_negative(raw[1], f"{label}[1]"),
-        )
-    if isinstance(raw, int | float) and not isinstance(raw, bool):
-        value = _non_negative(raw, label)
-        return (value, value)
-    raise StyleError(f"{label} должен быть числом, парой или словарём x/y")
-
-
-def _parse_background(
-    raw: object,
-    label: str,
-    palette: Mapping[str, Any],
-) -> OverlayBackground | None:
-    """Parse a block plate: a literal colour or a colour/radius/outline mapping."""
-    if raw is None:
-        return None
-    if not isinstance(raw, Mapping):
-        resolve_color(raw, palette, label)
-        return OverlayBackground(color=raw)
-    _reject_keys(raw, _BACKGROUND_KEYS, label)
-    color = raw.get("color", raw.get("fill"))
-    if color is None:
-        raise StyleError(f"{label}: не задан цвет")
-    resolve_color(color, palette, f"{label}.color")
-    radius = _non_negative(raw.get("radius", 0), f"{label}.radius")
-    outline = raw.get("outline")
-    if outline is not None:
-        resolve_color(outline, palette, f"{label}.outline")
-    stroke = _non_negative(raw.get("stroke", 1 if outline is not None else 0), f"{label}.stroke")
-    padding = _parse_padding(raw.get("padding"), f"{label}.padding")
-    return OverlayBackground(
-        color=color,
-        radius=radius,
-        outline=outline,
-        stroke=stroke,
-        padding=padding,
-    )
-
-
-def parse_style(raw: object) -> OverlayStyle:
-    """Parse data-driven overlay style into validated DTOs."""
-    if not isinstance(raw, Mapping):
-        raise StyleError("style должен быть словарём")
-    _reject_keys(raw, _STYLE_KEYS | LEGACY_CARD_KEYS, "style")
-    legacy = _is_legacy_style(raw)
-    font = raw.get("font")
-    if (not isinstance(font, str) or not font.strip()) and not legacy:
-        raise StyleError("style.font должен быть непустой строкой")
-    if not isinstance(font, str) or not font.strip():
-        font = ""
-    palette = _palette(raw.get("colors"))
-    line_height = _number(
-        raw.get("line_height", DEFAULT_LINE_HEIGHT), "style.line_height", positive=True
-    )
-    emoji_font = raw.get("emoji_font")
-    if emoji_font is not None and (not isinstance(emoji_font, str) or not emoji_font.strip()):
-        raise StyleError("style.emoji_font должен быть непустой строкой")
-    size_raw = raw.get("font_size", raw.get("size"))
-    style_size = None if size_raw is None else _number(size_raw, "style.font_size", positive=True)
-    style_color = raw.get("color", raw.get("text_color"))
-    raw_blocks = raw.get("blocks")
-    if raw_blocks is None and legacy:
-        raw_blocks = []
-    if not isinstance(raw_blocks, list) or (not raw_blocks and not legacy):
-        raise StyleError("style.blocks должен быть непустым списком")
-    blocks = tuple(
-        _parse_block(entry, index, font, palette, style_size, style_color, line_height)
-        for index, entry in enumerate(raw_blocks)
-    )
-    raw_decorations = raw.get("decorations", [])
-    if not isinstance(raw_decorations, list):
-        raise StyleError("style.decorations должен быть списком")
-    decorations = tuple(
-        _parse_decoration(entry, index, font, palette, style_size, style_color, line_height)
-        for index, entry in enumerate(raw_decorations)
-    )
-    return OverlayStyle(
-        font=font,
-        palette=palette,
-        blocks=blocks,
-        decorations=decorations,
-        color=style_color,
-        font_size=style_size,
-        line_height=line_height,
-        emoji_font=emoji_font.strip() if isinstance(emoji_font, str) else None,
-    )
-
-
-def _parse_block(
-    raw: object,
-    index: int,
-    default_font: str,
-    palette: Mapping[str, Any],
-    style_size: float | None,
-    style_color: object,
-    default_line_height: float,
-) -> OverlayBlock:
-    """Parse one text block."""
-    if not isinstance(raw, Mapping):
-        raise StyleError(f"style.blocks[{index}] должен быть словарём")
-    _reject_keys(raw, _BLOCK_KEYS, f"style.blocks[{index}]")
-    label = f"style.blocks[{index}]"
-    x = _number(raw.get("x"), f"{label}.x")
-    y = _number(raw.get("y"), f"{label}.y")
-    width = _number(raw.get("width"), f"{label}.width", positive=True)
-    height = _number(raw.get("height"), f"{label}.height", positive=True)
-    if x < 0 or y < 0:
-        raise StyleError(f"{label}: координаты не могут быть отрицательными")
-    size_raw = raw.get("font_size", raw.get("size", style_size))
-    if size_raw is None:
-        raise StyleError(f"{label}: не задан размер шрифта")
-    size = _number(size_raw, f"{label}.size", positive=True)
-    min_size_raw = raw.get("min_size")
-    min_size = (
-        None if min_size_raw is None else _number(min_size_raw, f"{label}.min_size", positive=True)
-    )
-    if min_size is not None and min_size > size:
-        raise StyleError(f"{label}.min_size не может быть больше size")
-    template = raw.get("template", raw.get("text"))
-    if not isinstance(template, str) or not template.strip():
-        raise StyleError(f"{label}.template должен быть непустой строкой")
-    color = raw.get("color", style_color)
-    if color is None:
-        raise StyleError(f"{label}: не задан цвет текста")
-    resolve_color(color, palette, f"{label}.color")
-    background = _parse_background(raw.get("background"), f"{label}.background", palette)
-    align = _alignment(raw.get("align", "left"), f"{label}.align")
-    vertical_align = _vertical_alignment(
-        raw.get("vertical_align", raw.get("valign", "center")), f"{label}.vertical_align"
-    )
-    font = raw.get("font", default_font)
-    if not isinstance(font, str) or not font.strip():
-        raise StyleError(f"{label}.font должен быть непустой строкой")
-    line_height = _number(
-        raw.get("line_height", default_line_height),
-        f"{label}.line_height",
-        positive=True,
-    )
-    stroke = _parse_stroke(raw.get("stroke"), f"{label}.stroke", palette)
-    shadow = _parse_shadow(raw.get("shadow"), f"{label}.shadow", palette)
-    return OverlayBlock(
-        x=x,
-        y=y,
-        width=width,
-        height=height,
-        size=size,
-        template=template,
-        font=font,
-        color=color,
-        background=background,
-        align=align,
-        line_height=line_height,
-        vertical_align=vertical_align,
-        stroke=stroke,
-        shadow=shadow,
-        min_size=min_size,
-    )
-
-
-def _decoration_kind(raw: Mapping[str, Any], index: int) -> str:
-    """Resolve and validate the primitive kind of one decoration."""
-    explicit = raw.get("type", raw.get("kind"))
-    if explicit is None:
-        if "x1" in raw:
-            return "line"
-        if "template" in raw or "text" in raw:
-            return "text"
-        return "rect"
-    aliases = {"rectangle": "rect", "circle": "ellipse", "footer": "text"}
-    if not isinstance(explicit, str):
-        raise StyleError(f"style.decorations[{index}].type должен быть строкой")
-    kind = aliases.get(explicit, explicit)
-    if kind not in {"rect", "line", "ellipse", "text"}:
-        raise StyleError(f"style.decorations[{index}]: неизвестный тип {explicit!r}")
-    return kind
-
-
-def _decoration_geometry(
-    raw: Mapping[str, Any],
-    kind: str,
-    label: str,
-) -> tuple[float, float, float, float, float | None, float | None, float | None, float | None]:
-    """Validate the box and optional line endpoints of a decoration."""
-    x = _number(raw.get("x", 0), f"{label}.x")
-    y = _number(raw.get("y", 0), f"{label}.y")
-    width = _number(raw.get("width", 0), f"{label}.width")
-    height = _number(raw.get("height", 0), f"{label}.height")
-    x1 = y1 = x2 = y2 = None
-    if kind == "line":
-        if "x1" in raw or "y1" in raw or "x2" in raw or "y2" in raw:
-            x1 = _number(raw.get("x1"), f"{label}.x1")
-            y1 = _number(raw.get("y1"), f"{label}.y1")
-            x2 = _number(raw.get("x2"), f"{label}.x2")
-            y2 = _number(raw.get("y2"), f"{label}.y2")
-        else:
-            x1, y1, x2, y2 = x, y, x + width, y + height
-    elif width <= 0 or height <= 0:
-        raise StyleError(f"{label}: width и height должны быть > 0")
-    return x, y, width, height, x1, y1, x2, y2
-
-
-def _parse_text_decoration(
-    raw: Mapping[str, Any],
-    label: str,
-    kind: str,
-    box: tuple[float, float, float, float],
-    *,
-    default_font: str,
-    palette: Mapping[str, Any],
-    style_size: float | None,
-    style_color: object,
-    default_line_height: float,
-) -> OverlayDecoration:
-    """Parse a decorative text primitive or footer."""
-    x, y, width, height = box
-    template = raw.get("template", raw.get("text"))
-    if not isinstance(template, str) or not template.strip():
-        raise StyleError(f"{label}.template должен быть непустой строкой")
-    size_raw = raw.get("font_size", raw.get("size", style_size))
-    if size_raw is None:
-        raise StyleError(f"{label}: не задан размер шрифта")
-    size = _number(size_raw, f"{label}.size", positive=True)
-    font = raw.get("font", default_font)
-    if not isinstance(font, str) or not font.strip():
-        raise StyleError(f"{label}.font должен быть непустой строкой")
-    color = raw.get("color", raw.get("fill", style_color))
-    if color is None:
-        raise StyleError(f"{label}: не задан цвет")
-    resolve_color(color, palette, f"{label}.color")
-    return OverlayDecoration(
-        kind=kind,
-        x=x,
-        y=y,
-        width=width,
-        height=height,
-        color=color,
-        template=template,
-        size=size,
-        font=font,
-        align=_alignment(raw.get("align", "left"), f"{label}.align"),
-        line_height=_number(
-            raw.get("line_height", default_line_height),
-            f"{label}.line_height",
-            positive=True,
-        ),
-        text_stroke=_parse_stroke(raw.get("stroke"), f"{label}.stroke", palette),
-        shadow=_parse_shadow(raw.get("shadow"), f"{label}.shadow", palette),
-        vertical_align=_vertical_alignment(
-            raw.get("vertical_align", raw.get("valign", "center")),
-            f"{label}.vertical_align",
-        ),
-    )
-
-
-def _parse_shape_decoration(
-    raw: Mapping[str, Any],
-    label: str,
-    kind: str,
-    geometry: tuple[
-        float, float, float, float, float | None, float | None, float | None, float | None
-    ],
-    *,
-    palette: Mapping[str, Any],
-    style_color: object,
-) -> OverlayDecoration:
-    """Parse a rect, ellipse or line decoration."""
-    x, y, width, height, x1, y1, x2, y2 = geometry
-    color = raw.get("color", raw.get("fill", style_color))
-    if color is None:
-        raise StyleError(f"{label}: не задан цвет")
-    resolve_color(color, palette, f"{label}.color")
-    outline = raw.get("outline")
-    if outline is not None:
-        resolve_color(outline, palette, f"{label}.outline")
-    stroke = _number(
-        raw.get("stroke", raw.get("thickness", 1)),
-        f"{label}.stroke",
-        positive=True,
-    )
-    radius = _number(raw.get("radius", 0), f"{label}.radius")
-    if radius < 0:
-        raise StyleError(f"{label}.radius не может быть отрицательным")
-    return OverlayDecoration(
-        kind=kind,
-        x=x,
-        y=y,
-        width=width,
-        height=height,
-        color=color,
-        x1=x1,
-        y1=y1,
-        x2=x2,
-        y2=y2,
-        outline=outline,
-        stroke=stroke,
-        radius=radius,
-    )
-
-
-def _parse_decoration(
-    raw: object,
-    index: int,
-    default_font: str,
-    palette: Mapping[str, Any],
-    style_size: float | None,
-    style_color: object,
-    default_line_height: float,
-) -> OverlayDecoration:
-    """Parse one decorative primitive or footer."""
-    label = f"style.decorations[{index}]"
-    if not isinstance(raw, Mapping):
-        raise StyleError(f"{label} должен быть словарём")
-    _reject_keys(raw, _DECORATION_KEYS, label)
-    kind = _decoration_kind(raw, index)
-    geometry = _decoration_geometry(raw, kind, label)
-    if kind == "text":
-        return _parse_text_decoration(
-            raw,
-            label,
-            kind,
-            geometry[:4],
-            default_font=default_font,
-            palette=palette,
-            style_size=style_size,
-            style_color=style_color,
-            default_line_height=default_line_height,
-        )
-    return _parse_shape_decoration(
-        raw,
-        label,
-        kind,
-        geometry,
-        palette=palette,
-        style_color=style_color,
-    )
 
 
 def render_template_text(template: str, values: Mapping[str, Any]) -> str:
@@ -718,8 +134,13 @@ def _draw_run(
         try:
             draw.text(xy, text, font=font, fill=fill, embedded_color=True, **kwargs)
             return
-        except (OSError, TypeError, ValueError):
-            pass
+        except (OSError, TypeError, ValueError) as ex:
+            # Цветной шрифт не подошёл: явно сообщаем причину и рисуем без
+            # embedded_color, чтобы эмодзи не пропали из кадра.
+            logger.warning(
+                "overlay: шрифт не поддержал embedded_color, fallback без цвета: {}",
+                ex,
+            )
     draw.text(xy, text, font=font, fill=fill, **kwargs)
 
 
@@ -864,6 +285,33 @@ def _fit_size(
         size = max(block.min_size, size - 1.0)
 
 
+def _plate_geometry(
+    block: OverlayBlock,
+    lines: list[str],
+    font: _Font,
+    emoji_font: _Font | None,
+    draw: ImageDraw.ImageDraw,
+    line_height: float,
+) -> tuple[tuple[float, float, float, float] | None, tuple[float, float, float, float]]:
+    """Resolve plate and text boxes, hugging the text when padding is set."""
+    padding = block.background.padding if block.background is not None else None
+    if padding is None:
+        return None, (block.x, block.y, block.width, block.height)
+    text_width = max(
+        (_text_width(draw, line, font, emoji_font) for line in lines),
+        default=0.0,
+    )
+    text_height = len(lines) * line_height
+    pad_x, pad_y = padding
+    plate_width = text_width + 2 * pad_x
+    plate_height = text_height + 2 * pad_y
+    plate_left = block.x + (block.width - plate_width) / 2
+    plate_top = block.y + block.height - plate_height
+    plate_box = (plate_left, plate_top, plate_left + plate_width, plate_top + plate_height)
+    text_box = (plate_left + pad_x, plate_top + pad_y, text_width, text_height)
+    return plate_box, text_box
+
+
 def _draw_block(
     layer: Image.Image,
     draw: ImageDraw.ImageDraw,
@@ -887,29 +335,11 @@ def _draw_block(
         hard_break=block.min_size is not None,
     )
     line_height = size * block.line_height
-    padding = block.background.padding if block.background is not None else None
-    plate_box: tuple[float, float, float, float] | None = None
-    if padding is not None:
-        text_width = max(
-            (_text_width(draw, line, font, emoji_font) for line in lines),
-            default=0.0,
-        )
-        text_height = len(lines) * line_height
-        pad_x, pad_y = padding
-        plate_width = text_width + 2 * pad_x
-        plate_height = text_height + 2 * pad_y
-        plate_left = block.x + (block.width - plate_width) / 2
-        plate_top = block.y + block.height - plate_height
-        plate_box = (plate_left, plate_top, plate_left + plate_width, plate_top + plate_height)
-        text_box = (plate_left + pad_x, plate_top + pad_y, text_width, text_height)
-    else:
-        text_box = (block.x, block.y, block.width, block.height)
+    plate_box, text_box = _plate_geometry(block, lines, font, emoji_font, draw, line_height)
     block_layer = Image.new("RGBA", layer.size, (0, 0, 0, 0))
     block_draw = ImageDraw.Draw(block_layer)
     if block.background is not None:
-        background_box = (
-            plate_box if plate_box is not None else (block.x, block.y, block.width, block.height)
-        )
+        background_box = plate_box or (block.x, block.y, block.width, block.height)
         _draw_background(block_draw, block.background, palette, background_box)
     _draw_lines(
         block_draw,
@@ -929,6 +359,89 @@ def _draw_block(
     layer.alpha_composite(block_layer)
 
 
+def _draw_rect_shape(
+    draw: ImageDraw.ImageDraw,
+    decoration: OverlayDecoration,
+    palette: Mapping[str, Any],
+    color: tuple[int, int, int, int],
+    box: list[float],
+) -> None:
+    """Draw a rectangular decoration with optional outline and radius."""
+    kwargs: dict[str, Any] = {"fill": color}
+    if decoration.outline is not None:
+        kwargs["outline"] = resolve_color(decoration.outline, palette, "decoration.outline")
+        kwargs["width"] = max(1, int(round(decoration.stroke)))
+    if decoration.radius > 0:
+        draw.rounded_rectangle(box, radius=decoration.radius, **kwargs)
+    else:
+        draw.rectangle(box, **kwargs)
+
+
+def _draw_ellipse_shape(
+    draw: ImageDraw.ImageDraw,
+    decoration: OverlayDecoration,
+    palette: Mapping[str, Any],
+    color: tuple[int, int, int, int],
+    box: list[float],
+) -> None:
+    """Draw an ellipse decoration with optional outline."""
+    kwargs: dict[str, Any] = {"fill": color}
+    if decoration.outline is not None:
+        kwargs["outline"] = resolve_color(decoration.outline, palette, "decoration.outline")
+        kwargs["width"] = max(1, int(round(decoration.stroke)))
+    draw.ellipse(box, **kwargs)
+
+
+def _draw_line_shape(
+    draw: ImageDraw.ImageDraw,
+    decoration: OverlayDecoration,
+    color: tuple[int, int, int, int],
+) -> None:
+    """Draw a line decoration from its endpoints."""
+    assert decoration.x1 is not None and decoration.y1 is not None
+    assert decoration.x2 is not None and decoration.y2 is not None
+    draw.line(
+        [decoration.x1, decoration.y1, decoration.x2, decoration.y2],
+        fill=color,
+        width=max(1, int(round(decoration.stroke))),
+    )
+
+
+def _draw_text_decoration(
+    draw: ImageDraw.ImageDraw,
+    decoration: OverlayDecoration,
+    palette: Mapping[str, Any],
+    values: Mapping[str, Any],
+    font_for: _FontFor,
+    emoji_font_for: _EmojiFontFor,
+    color: tuple[int, int, int, int],
+) -> None:
+    """Draw a decorative text primitive or footer."""
+    assert decoration.template is not None and decoration.size is not None
+    font = font_for(decoration.font or "", decoration.size)
+    text = render_template_text(decoration.template, values)
+    emoji_font = _emoji_font(emoji_font_for, decoration.size) if _has_emoji(text) else None
+    lines = _wrap_text(text, font, decoration.width, draw, emoji_font=emoji_font)
+    _draw_lines(
+        draw,
+        lines,
+        font,
+        color,
+        decoration.x,
+        decoration.y,
+        decoration.width,
+        decoration.height,
+        decoration.size,
+        decoration.size * decoration.line_height,
+        decoration.align,
+        vertical_align=decoration.vertical_align,
+        stroke=decoration.text_stroke,
+        shadow=decoration.shadow,
+        palette=palette,
+        emoji_font=emoji_font,
+    )
+
+
 def _draw_decoration(
     draw: ImageDraw.ImageDraw,
     decoration: OverlayDecoration,
@@ -946,57 +459,20 @@ def _draw_decoration(
         decoration.y + decoration.height,
     ]
     if decoration.kind == "rect":
-        kwargs: dict[str, Any] = {"fill": color}
-        if decoration.outline is not None:
-            kwargs["outline"] = resolve_color(decoration.outline, palette, "decoration.outline")
-            kwargs["width"] = max(1, int(round(decoration.stroke)))
-        if decoration.radius > 0:
-            draw.rounded_rectangle(box, radius=decoration.radius, **kwargs)
-        else:
-            draw.rectangle(box, **kwargs)
+        _draw_rect_shape(draw, decoration, palette, color, box)
     elif decoration.kind == "ellipse":
-        kwargs = {"fill": color}
-        if decoration.outline is not None:
-            kwargs["outline"] = resolve_color(decoration.outline, palette, "decoration.outline")
-            kwargs["width"] = max(1, int(round(decoration.stroke)))
-        draw.ellipse(box, **kwargs)
+        _draw_ellipse_shape(draw, decoration, palette, color, box)
     elif decoration.kind == "line":
-        assert decoration.x1 is not None and decoration.y1 is not None
-        assert decoration.x2 is not None and decoration.y2 is not None
-        draw.line(
-            [decoration.x1, decoration.y1, decoration.x2, decoration.y2],
-            fill=color,
-            width=max(1, int(round(decoration.stroke))),
-        )
+        _draw_line_shape(draw, decoration, color)
     else:
-        assert decoration.template is not None and decoration.size is not None
-        font = font_for(decoration.font or "", decoration.size)
-        text = render_template_text(decoration.template, values)
-        emoji_font = _emoji_font(emoji_font_for, decoration.size) if _has_emoji(text) else None
-        lines = _wrap_text(
-            text,
-            font,
-            decoration.width,
+        _draw_text_decoration(
             draw,
-            emoji_font=emoji_font,
-        )
-        _draw_lines(
-            draw,
-            lines,
-            font,
+            decoration,
+            palette,
+            values,
+            font_for,
+            emoji_font_for,
             color,
-            decoration.x,
-            decoration.y,
-            decoration.width,
-            decoration.height,
-            decoration.size,
-            decoration.size * decoration.line_height,
-            decoration.align,
-            vertical_align=decoration.vertical_align,
-            stroke=decoration.text_stroke,
-            shadow=decoration.shadow,
-            palette=palette,
-            emoji_font=emoji_font,
         )
 
 
