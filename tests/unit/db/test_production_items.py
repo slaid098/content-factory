@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from content_factory.db import production_items as queue
+from content_factory.db import production_state
 from content_factory.db.connection import connect
 from content_factory.db.migrations.runner import applied_versions
 
@@ -72,7 +73,7 @@ def test_migration_creates_tables_columns_and_indexes_idempotently(tmp_path: Pat
     """Migration 0034 creates both tables, their columns and indexes twice."""
     connection = _connect(tmp_path)
     try:
-        assert applied_versions(connection)[-1] == "0037"
+        assert applied_versions(connection)[-1] == "0038"
         assert connection.has_table("production_items")
         assert connection.has_table("production_item_journal")
         assert connection.columns("production_items") == {
@@ -563,5 +564,129 @@ def test_list_items_and_journal_sort_newest_first_with_limit(tmp_path: Path) -> 
         assert queue.list_journal(connection, _PROFILE, limit=0) == []
         assert queue.list_journal(connection, "missing/profile").__len__() == 0
         assert journal[0].created_at == (_NOW + timedelta(seconds=5)).isoformat()
+    finally:
+        connection.close()
+
+
+def test_rewind_contract_returns_completed_steps_that_reference_it(tmp_path: Path) -> None:
+    """A lost server rewinds its done producer rows to queued with empty outputs."""
+    connection = _connect(tmp_path)
+    try:
+        _enqueue(connection, step_id="server")
+        claimed = _claim(connection, owner="w1", limit=1, now=_NOW, step_id="server")
+        connection.commit()
+        assert len(claimed) == 1
+        assert queue.mark_ok(
+            connection,
+            profile_id=_PROFILE,
+            variant_id=_VARIANT,
+            item_key=_ITEM,
+            step_id="server",
+            owner="w1",
+            now=_NOW,
+            outputs={"server": {"contract_id": "c1"}},
+        )
+        connection.commit()
+        _enqueue(connection, step_id="comfy", state={"server": {"contract_id": "c1"}})
+
+        rewound = queue.rewind_contract(
+            connection,
+            profile_id=_PROFILE,
+            variant_id=_VARIANT,
+            item_key=_ITEM,
+            contract_id="c1",
+            now=_NOW,
+            reason="сервер потерян",
+        )
+        connection.commit()
+
+        assert rewound == 1
+        server_row = queue.get_item(
+            connection,
+            profile_id=_PROFILE,
+            variant_id=_VARIANT,
+            item_key=_ITEM,
+            step_id="server",
+        )
+        assert server_row is not None
+        assert server_row.status == queue.STATUS_QUEUED
+        assert server_row.outputs == {}
+        assert server_row.reason == "сервер потерян"
+        assert server_row.lease_owner is None
+        comfy_row = queue.get_item(
+            connection,
+            profile_id=_PROFILE,
+            variant_id=_VARIANT,
+            item_key=_ITEM,
+            step_id="comfy",
+        )
+        assert comfy_row is not None
+        assert comfy_row.status == queue.STATUS_QUEUED
+        retries = [
+            entry
+            for entry in queue.list_journal(connection, _PROFILE)
+            if entry.step_id == "server" and entry.event == queue.EVENT_RETRY
+        ]
+        assert len(retries) == 1
+        assert retries[0].data == {"contract_id": "c1"}
+        assert (
+            queue.rewind_contract(
+                connection,
+                profile_id=_PROFILE,
+                variant_id=_VARIANT,
+                item_key=_ITEM,
+                contract_id="c1",
+                now=_NOW,
+                reason="сервер потерян",
+            )
+            == 0
+        )
+    finally:
+        connection.close()
+
+
+def test_contract_in_use_reads_unfinished_state_and_done_outputs(tmp_path: Path) -> None:
+    """A contract referenced by another unfinished item keeps its server lease."""
+    connection = _connect(tmp_path)
+    try:
+        _enqueue(
+            connection,
+            item_key="other",
+            step_id="comfy",
+            state={"server": {"contract_id": "c1"}},
+        )
+        assert production_state.contract_in_use(connection, "c1") is True
+        assert (
+            production_state.contract_in_use(
+                connection, "c1", exclude={(_PROFILE, _VARIANT, "other")}
+            )
+            is False
+        )
+
+        _enqueue(connection, item_key="done", step_id="server")
+        claimed = _claim(connection, owner="w1", limit=1, now=_NOW, step_id="server")
+        connection.commit()
+        assert [row.item_key for row in claimed] == ["done"]
+        assert queue.mark_ok(
+            connection,
+            profile_id=_PROFILE,
+            variant_id=_VARIANT,
+            item_key="done",
+            step_id="server",
+            owner="w1",
+            now=_NOW,
+            outputs={"server": {"contract_id": "c2"}},
+        )
+        connection.commit()
+        _enqueue(connection, item_key="done", step_id="comfy", inputs={})
+
+        assert production_state.contract_in_use(connection, "c2") is True
+        assert (
+            production_state.contract_in_use(
+                connection, "c2", exclude={(_PROFILE, _VARIANT, "done")}
+            )
+            is False
+        )
+        assert production_state.contract_in_use(connection, "missing") is False
     finally:
         connection.close()

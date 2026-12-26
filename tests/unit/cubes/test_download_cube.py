@@ -350,7 +350,53 @@ def test_download_releases_the_server_lease_after_saving_output(tmp_path: Path) 
 
     assert result.outcomes[0].status is CubeOutcomeStatus.OK
     assert destroyed == ["c1"]
-    assert tracker.retained() == ()
+    assert tracker.lease.retained() == ()
+
+
+def test_download_keeps_the_shared_server_lease_while_another_item_needs_it(
+    tmp_path: Path,
+) -> None:
+    destroyed: list[str] = []
+    context, tracker = _leased_context(tmp_path, destroyed)
+    busy = CubeContext(
+        data_dir=context.data_dir,
+        work_dir=context.work_dir,
+        servers=tracker,
+        state=SimpleNamespace(
+            checkpoint=lambda *args, **kwargs: True,
+            contract_busy=lambda _contract_id: True,
+        ),
+    )
+
+    result = DownloadCube(transport=_Client(b"video-bytes")).run(
+        [_item()], {"outputs": {"video": "out.mp4"}}, context=busy
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.OK
+    assert destroyed == []
+    assert tracker.lease.retained() == ("c1",)
+
+
+def test_download_keeps_the_lease_when_the_busy_check_fails(tmp_path: Path) -> None:
+    destroyed: list[str] = []
+    context, tracker = _leased_context(tmp_path, destroyed)
+    broken = CubeContext(
+        data_dir=context.data_dir,
+        work_dir=context.work_dir,
+        servers=tracker,
+        state=SimpleNamespace(
+            checkpoint=lambda *args, **kwargs: True,
+            contract_busy=lambda _contract_id: (_ for _ in ()).throw(RuntimeError("db")),
+        ),
+    )
+
+    result = DownloadCube(transport=_Client(b"video-bytes")).run(
+        [_item()], {"outputs": {"video": "out.mp4"}}, context=broken
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.OK
+    assert destroyed == []
+    assert tracker.lease.retained() == ("c1",)
 
 
 def test_download_keeps_the_lease_when_an_output_is_not_saved(tmp_path: Path) -> None:
@@ -363,4 +409,4 @@ def test_download_keeps_the_lease_when_an_output_is_not_saved(tmp_path: Path) ->
 
     assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
     assert destroyed == []
-    assert tracker.retained() == ("c1",)
+    assert tracker.lease.retained() == ("c1",)

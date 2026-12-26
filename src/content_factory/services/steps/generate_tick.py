@@ -78,11 +78,11 @@ def run_generate_tick(
     moment = now or datetime.now(UTC)
     servers = tracker if tracker is not None else PassServerTracker()
     port = state_port if state_port is not None else ItemStatePort()
-    protected: set[str] = set()
+    protected: set[str] | None = set()
     try:
         _configure_defaults(data_dir, servers)
         protected = _active_contracts(connection, moment)
-        _seed_candidate(connection, servers, profile, supplier, moment)
+        _seed_candidate(connection, servers, profile, supplier, moment, protected)
         return _run_reports(
             connection,
             data_dir=data_dir,
@@ -97,8 +97,9 @@ def run_generate_tick(
             servers=servers,
         )
     finally:
-        _sweep_idle(servers, protected)
         servers.destroy_all()
+        if protected is not None:
+            _sweep_idle(servers, protected)
 
 
 def _run_reports(
@@ -149,9 +150,9 @@ def _run_reports(
 
 def _sweep_idle(servers: PassServerTracker, protected: set[str]) -> None:
     """Release retained leases that expired during the pass."""
-    sweep = getattr(servers, "release_idle", None)
-    if callable(sweep):
-        sweep(protected=protected)
+    method = getattr(getattr(servers, "lease", None), "release_idle", None)
+    if callable(method):
+        method(protected=protected)
 
 
 def _configure_defaults(data_dir: Path, tracker: PassServerTracker) -> None:
@@ -210,8 +211,16 @@ def _seed_candidate(
     profile_filter: str | None,
     supplier_filter: str | None = None,
     now: datetime | None = None,
+    protected: set[str] | None = None,
 ) -> None:
     """Offer unfinished journal rows of this worker for adoption or cleanup."""
+    if protected is None:
+        protected = _active_contracts(connection, now)
+    if protected is None:
+        logger.bind(profile=profile_filter, supplier=supplier_filter).warning(
+            "Тик генерации: активные аренды неизвестны, подхват и простой пропущены"
+        )
+        return
     try:
         rows = generator_servers.list_unfinished(connection)
         reserved = {run.run_id for run in generator_runs.list_unfinished_runs(connection)}
@@ -222,7 +231,7 @@ def _seed_candidate(
         return
     own = _own_rows(rows, tracker, profile_filter, supplier_filter, reserved)
     _resume_teardown(tracker, own)
-    _offer_adoption(tracker, own, now, _active_contracts(connection, now))
+    _offer_adoption(tracker, own, now, protected)
 
 
 def _own_rows(
@@ -303,17 +312,17 @@ def _offer_adoption(
         )
 
 
-def _active_contracts(connection: Connection, now: datetime | None) -> set[str]:
-    """Return contracts of running production items whose lease is live."""
+def _active_contracts(connection: Connection, now: datetime | None) -> set[str] | None:
+    """Return contracts of running production items, or ``None`` on a read error."""
     if now is None:
         return set()
     try:
         return production_state.active_server_contracts(connection, now)
-    except Exception as ex:  # noqa: BLE001 — an unreadable lease protects servers
+    except Exception as ex:  # noqa: BLE001 — fail closed: unknown leases protect servers
         logger.bind(error=ex, error_type=type(ex).__name__).warning(
             "Не удалось прочитать активные аренды производства: {}", ex
         )
-        return set()
+        return None
 
 
 def _idle_expired(row: generator_servers.GeneratorServerRow, now: datetime | None) -> bool:

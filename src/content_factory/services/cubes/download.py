@@ -49,6 +49,7 @@ from content_factory.services.cubes.state import (
     clear_server_state,
     load_state,
     release_server,
+    server_busy,
 )
 from content_factory.services.cubes.validation import validate_unique_items
 
@@ -336,10 +337,14 @@ class DownloadCube:
         context: CubeContext,
         chosen: _ServerRef,
     ) -> CubeResult:
-        """Execute the plans and release the lease once every output is saved."""
+        """Execute the plans and release the lease once no other item needs it."""
         result = self._execute(plans, connection, context)
         complete = all(outcome.status is CubeOutcomeStatus.OK for outcome in result.outcomes)
-        if complete and context.servers is not None:
+        if (
+            complete
+            and context.servers is not None
+            and not server_busy(context, chosen.contract_id)
+        ):
             release_server(context, chosen.contract_id, reason="выходы скачаны")
         return result
 

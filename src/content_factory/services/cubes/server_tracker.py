@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from loguru import logger
@@ -19,8 +19,7 @@ from content_factory.schemas.cubes.durable import TrackedServer
 from content_factory.schemas.generator.journal import WORKER_RUN_ID
 from content_factory.services.cubes import generator_ports
 from content_factory.services.cubes._shared import nonblank_text
-
-DEFAULT_LEASE_SECONDS = 1800.0
+from content_factory.services.cubes.server_lease import DEFAULT_LEASE_SECONDS, ServerLease
 
 _GONE_MARKERS = (
     "not found",
@@ -62,6 +61,13 @@ class PassServerTracker:
         self._rent_blocked = False
         self._rented_once = False
         self._lost: set[str] = set()
+        self.lease = ServerLease(
+            servers=self._servers,
+            order=self._order,
+            clock=self._wall_clock,
+            destroy=self._destroy_entry,
+            released=self._drop_current,
+        )
 
     def run_id(self) -> str:
         """Return the journal run id marker used by this worker."""
@@ -253,7 +259,7 @@ class PassServerTracker:
                 server_id=server_id or nonblank_text(link.get("server_id")),
                 validated=validated,
                 retain=keep,
-                lease_until=self._lease_deadline() if keep else None,
+                lease_until=self.lease.deadline() if keep else None,
             )
             self._servers[contract_id] = entry
             self._order.append(contract_id)
@@ -270,83 +276,22 @@ class PassServerTracker:
             else:
                 existing.retain = _retain_of(link) or existing.retain
             if existing.retain and existing.lease_until is None:
-                existing.lease_until = self._lease_deadline()
+                existing.lease_until = self.lease.deadline()
         self._rented_once = True
         if validated and primary and (self._current is None or self._current in self._lost):
             self._current = contract_id
 
-    def allow_renewal(
-        self,
-        contract_id: str,
-        *,
-        now: float | None = None,
-        ttl: float | None = None,
-    ) -> bool:
-        """Extend the lease of a tracked server and return whether it is held."""
-        entry = self._servers.get(contract_id)
-        if entry is None:
-            return False
-        moment = self._wall_clock() if now is None else now
-        entry.lease_until = moment + (DEFAULT_LEASE_SECONDS if ttl is None else ttl)
-        return True
-
-    def retained(self) -> tuple[str, ...]:
-        """Return the tracked contracts whose lease survives this pass."""
-        return tuple(
-            contract_id
-            for contract_id in self._order
-            if (entry := self._servers.get(contract_id)) is not None and entry.retain
-        )
-
-    def release(self, contract_id: str, *, reason: str = "") -> bool:
-        """Release the lease of one tracked server with verified teardown."""
-        entry = self._servers.pop(contract_id, None)
-        if entry is None:
-            return False
-        with contextlib.suppress(ValueError):
-            self._order.remove(contract_id)
-        if self._current == contract_id:
-            self._current = None
-        entry.retain = False
-        entry.lease_until = None
-        self._destroy_entry(contract_id, entry)
-        logger.bind(contract_id=contract_id, reason=reason).info(
-            "Аренда сервера {} освобождена", contract_id
-        )
-        return True
-
-    def release_idle(
-        self,
-        *,
-        now: float | None = None,
-        protected: Iterable[str] = (),
-    ) -> tuple[str, ...]:
-        """Release retained servers whose lease deadline has passed."""
-        moment = self._wall_clock() if now is None else now
-        guarded = set(protected)
-        expired = [
-            contract_id
-            for contract_id, entry in self._servers.items()
-            if entry.retain
-            and entry.lease_until is not None
-            and entry.lease_until <= moment
-            and contract_id not in guarded
-        ]
-        for contract_id in expired:
-            self.release(contract_id, reason="простой аренды")
-        return tuple(expired)
-
-    def _lease_deadline(self) -> float:
-        """Return the wall-clock moment of a fresh lease deadline."""
-        return self._wall_clock() + DEFAULT_LEASE_SECONDS
-
     def forget(self, contract_id: str) -> None:
         """Drop a server that must not be reused or torn down any more."""
         self._servers.pop(contract_id, None)
-        if self._current == contract_id:
-            self._current = None
+        self._drop_current(contract_id)
         with contextlib.suppress(ValueError):
             self._order.remove(contract_id)
+
+    def _drop_current(self, contract_id: str) -> None:
+        """Forget the primary link once its server is released or dropped."""
+        if self._current == contract_id:
+            self._current = None
 
     def mark_lost(
         self,
@@ -389,7 +334,7 @@ class PassServerTracker:
             if entry is None:
                 continue
             if entry.retain:
-                entry.lease_until = self._lease_deadline()
+                entry.lease_until = self.lease.deadline()
                 kept[contract_id] = entry
                 retained_journal = entry.journal or self._journal
                 server_id = entry.server_id or _journal_row_id(retained_journal, contract_id)

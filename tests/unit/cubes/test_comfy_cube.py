@@ -58,6 +58,29 @@ def _context(tmp_path: Path) -> CubeContext:
     return CubeContext(data_dir=tmp_path / "data", work_dir=tmp_path / "work")
 
 
+class _RewindPort:
+    """State port recording the rewind of the completed server step."""
+
+    def __init__(self) -> None:
+        self.rewound: list[tuple[str, str]] = []
+
+    def checkpoint(
+        self,
+        item_key: str,
+        state: dict[str, Any],
+        *,
+        reason: str,
+        event: str = "state",
+        data: dict[str, Any] | None = None,
+    ) -> bool:
+        del item_key, state, reason, event, data
+        return True
+
+    def rewind_contract(self, contract_id: str, *, reason: str) -> int:
+        self.rewound.append((contract_id, reason))
+        return 1
+
+
 class _Client:
     def __init__(
         self,
@@ -372,10 +395,12 @@ def test_hanging_job_destroys_the_retained_server_and_retries(tmp_path: Path) ->
         adopted=True,
         validated=True,
     )
+    port = _RewindPort()
     context = CubeContext(
         data_dir=tmp_path / "data",
         work_dir=tmp_path / "work",
         servers=tracker,
+        state=port,
     )
     now = 0.0
 
@@ -397,7 +422,9 @@ def test_hanging_job_destroys_the_retained_server_and_retries(tmp_path: Path) ->
 
     assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
     assert destroyed == ["c1"]
-    assert tracker.retained() == ()
+    assert port.rewound and port.rewound[0][0] == "c1"
+    assert port.rewound[0][1]
+    assert tracker.lease.retained() == ()
 
 
 def test_health_failures_stop_stage_with_retry(tmp_path: Path) -> None:

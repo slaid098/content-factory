@@ -231,6 +231,33 @@ def test_queued_item_attached_server_is_reaped_only_after_grace(tmp_path: Path) 
         connection.close()
 
 
+def test_retained_server_lease_protects_row_from_recovery_until_deadline(
+    tmp_path: Path,
+) -> None:
+    connection = _db(tmp_path)
+    try:
+        _seed_row(connection, minutes_old=30)
+        generator_servers.mark_retained(connection, "s1", _iso(_NOW + 3600), _iso(_NOW))
+        connection.commit()
+        provider = _Provider([_instance(age_minutes=30)])
+
+        kept = recover(connection, provider, now=_NOW)
+
+        assert kept.destroyed == 0
+        assert provider.destroyed == []
+        assert _status(connection) == generator_servers.READY
+
+        generator_servers.mark_retained(connection, "s1", _iso(_NOW - 1), _iso(_NOW))
+        connection.commit()
+        expired = recover(connection, provider, now=_NOW)
+
+        assert expired.destroyed == 1
+        assert provider.destroyed == ["c1"]
+        assert _status(connection) == generator_servers.DESTROYED
+    finally:
+        connection.close()
+
+
 def test_ttl_reaps_attached_server_even_with_young_instance(tmp_path: Path) -> None:
     connection = _db(tmp_path)
     try:

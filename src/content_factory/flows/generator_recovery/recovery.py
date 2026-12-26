@@ -77,6 +77,12 @@ def recover(
             if row is not None:
                 handled.add(row.id)
             continue
+        if (
+            row is not None
+            and row.status != generator_servers.DESTROYING
+            and _lease_alive(row, now)
+        ):
+            continue
         if row is None:
             if not _old_enough(started, now, "инстанс без строки журнала"):
                 continue
@@ -238,6 +244,12 @@ def _mark_lost(
 
 def _age(value: str | None, now: float) -> float | None:
     """Return the age in seconds of an ISO 8601 timestamp, or ``None``."""
+    moment = _timestamp(value)
+    return None if moment is None else now - moment
+
+
+def _timestamp(value: str | None) -> float | None:
+    """Parse an ISO 8601 timestamp into epoch seconds, or ``None``."""
     if not value:
         return None
     try:
@@ -246,7 +258,13 @@ def _age(value: str | None, now: float) -> float | None:
         return None
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=UTC)
-    return now - moment.timestamp()
+    return moment.timestamp()
+
+
+def _lease_alive(row: generator_servers.GeneratorServerRow, now: float) -> bool:
+    """Return whether a retained journal row still holds a live lease."""
+    deadline = _timestamp(row.lease_until)
+    return deadline is not None and deadline > now
 
 
 def _moment(now: float) -> datetime:

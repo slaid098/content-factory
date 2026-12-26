@@ -1140,7 +1140,7 @@ def test_retained_lease_survives_steps_and_retry_until_download(tmp_path: Path) 
     assert link["retain"] is True
     tracker.destroy_all()
     assert provider.destroyed == []
-    assert tracker.retained() == ("c1",)
+    assert tracker.lease.retained() == ("c1",)
 
     retry = _cube(tmp_path, provider, journal).run(
         [CubeItem(key="a", inputs={"server": link})],
@@ -1152,6 +1152,6 @@ def test_retained_lease_survives_steps_and_retry_until_download(tmp_path: Path) 
     assert len(provider.created) == 1
     tracker.destroy_all()
     assert provider.destroyed == []
-    assert tracker.release("c1", reason="выходы скачаны") is True
+    assert tracker.lease.release("c1", reason="выходы скачаны") is True
     assert provider.destroyed == ["c1"]
-    assert tracker.retained() == ()
+    assert tracker.lease.retained() == ()
