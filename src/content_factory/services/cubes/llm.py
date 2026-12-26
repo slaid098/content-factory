@@ -255,6 +255,27 @@ def _parse_batch(raw: object) -> _BatchSpec:
     return _BatchSpec(size=raw_size)
 
 
+def _parse_batch_config(
+    config: Mapping[str, Any],
+    *,
+    verdict: _VerdictRules | None,
+    image_input: str | None,
+    prompt: str | None,
+) -> _BatchSpec | None:
+    """Validate the batch block and reject incompatible neighbour keys."""
+    raw_batch = config.get("batch")
+    if raw_batch is None:
+        return None
+    batch = _parse_batch(raw_batch)
+    if verdict is not None:
+        raise CubePermanentError("batch кубика llm несовместим с verdict")
+    if image_input is not None:
+        raise CubePermanentError("batch кубика llm несовместим с image_input")
+    if prompt is None:
+        raise CubePermanentError("batch кубика llm требует prompt в конфиге")
+    return batch
+
+
 def _parse_config(config: Mapping[str, Any]) -> LlmCubeConfig:
     """Validate cube config before any request."""
     if not isinstance(config, Mapping):
@@ -298,15 +319,7 @@ def _parse_config(config: Mapping[str, Any]) -> LlmCubeConfig:
     schema_spec = _parse_schema(raw_schema) if raw_schema is not None else None
     raw_verdict = config.get("verdict")
     verdict = _parse_verdict(raw_verdict) if raw_verdict is not None else None
-    raw_batch = config.get("batch")
-    batch = _parse_batch(raw_batch) if raw_batch is not None else None
-    if batch is not None:
-        if verdict is not None:
-            raise CubePermanentError("batch кубика llm несовместим с verdict")
-        if image_input is not None:
-            raise CubePermanentError("batch кубика llm несовместим с image_input")
-        if prompt is None:
-            raise CubePermanentError("batch кубика llm требует prompt в конфиге")
+    batch = _parse_batch_config(config, verdict=verdict, image_input=image_input, prompt=prompt)
     return LlmCubeConfig(
         role=role,
         model=model,
@@ -598,6 +611,15 @@ def _call_complete(transport: _LlmTransport, payload: Mapping[str, Any]) -> obje
     raise _LlmRequestError("адаптер llm не поддерживает complete")
 
 
+def _chunk_outcomes(
+    items: Sequence[CubeItem],
+    status: CubeOutcomeStatus,
+    reason: str,
+) -> list[CubeOutcome]:
+    """Build one identical outcome per pending element of a chunk."""
+    return [_outcome(item, status, reason=reason) for item in items]
+
+
 _PASSPORT = CubePassport(
     name="llm",
     work_type=WorkType.LLM,
@@ -693,8 +715,8 @@ class LlmCube:
             try:
                 messages = _prepare_batch_messages(pending, config)
             except _InputError as ex:
-                for item in pending:
-                    results[item.key] = _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
+                input_failures = _chunk_outcomes(pending, CubeOutcomeStatus.FAILED, str(ex))
+                results.update({outcome.key: outcome for outcome in input_failures})
                 break
             payload = _payload(
                 messages,
@@ -702,50 +724,57 @@ class LlmCube:
                 temperature=config.temperature,
                 require_json=False,
             )
-            try:
-                raw = _call_complete(transport, payload)
-            except _LlmRequestError as ex:
-                for item in pending:
-                    results[item.key] = _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
+            raw, terminal = self._request_chunk(transport, payload, pending)
+            if terminal is not None:
+                results.update({outcome.key: outcome for outcome in terminal})
                 break
-            except httpx.InvalidURL:
-                for item in pending:
-                    results[item.key] = _outcome(
-                        item,
-                        CubeOutcomeStatus.FAILED,
-                        reason="неверный адрес текстовой модели",
-                    )
-                break
-            except (
-                _LlmRetryable,
-                httpx.RequestError,
-                TimeoutError,
-                ConnectionError,
-            ) as ex:
-                reason = str(ex) or "текстовая модель недоступна"
-                for item in pending:
-                    results[item.key] = _outcome(item, CubeOutcomeStatus.RETRY, reason=reason)
-                break
-            if not isinstance(raw, str) or not raw.strip():
-                for item in pending:
-                    results[item.key] = _outcome(
-                        item,
-                        CubeOutcomeStatus.RETRY,
-                        reason="текстовая модель вернула пустой ответ",
-                    )
-                break
+            assert raw is not None
             answered, failed = self._parse_batch_answer(raw, pending, config, model)
             results.update(answered)
             if not failed:
-                pending = []
                 break
             if attempt + 1 >= _BATCH_ATTEMPTS:
                 for item, reason in failed:
                     results[item.key] = _outcome(item, CubeOutcomeStatus.RETRY, reason=reason)
-                pending = []
                 break
             pending = [item for item, _ in failed]
         return [results[item.key] for item in items]
+
+    def _request_chunk(
+        self,
+        transport: _LlmTransport,
+        payload: Mapping[str, Any],
+        pending: Sequence[CubeItem],
+    ) -> tuple[str | None, list[CubeOutcome] | None]:
+        """Call the model for one chunk and map transport failures to outcomes."""
+        try:
+            raw = _call_complete(transport, payload)
+        except _LlmRequestError as ex:
+            return None, _chunk_outcomes(pending, CubeOutcomeStatus.FAILED, str(ex))
+        except httpx.InvalidURL:
+            return None, _chunk_outcomes(
+                pending,
+                CubeOutcomeStatus.FAILED,
+                "неверный адрес текстовой модели",
+            )
+        except (
+            _LlmRetryable,
+            httpx.RequestError,
+            TimeoutError,
+            ConnectionError,
+        ) as ex:
+            return None, _chunk_outcomes(
+                pending,
+                CubeOutcomeStatus.RETRY,
+                str(ex) or "текстовая модель недоступна",
+            )
+        if not isinstance(raw, str) or not raw.strip():
+            return None, _chunk_outcomes(
+                pending,
+                CubeOutcomeStatus.RETRY,
+                "текстовая модель вернула пустой ответ",
+            )
+        return raw, None
 
     def _parse_batch_answer(
         self,
