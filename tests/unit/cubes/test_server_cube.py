@@ -1020,6 +1020,21 @@ def test_server_shell_permission_denied_is_permanent(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "Host key verification failed.",
+        "@@@@@@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@@@@@@",
+    ],
+)
+def test_server_shell_host_key_failure_is_permanent(tmp_path: Path, detail: str) -> None:
+    runner = _Runner(returncode=255, stderr=detail)
+    shell = SshServerShell(run=runner)
+
+    with pytest.raises(ShellPermanentError):
+        shell.run(_ssh_connection(tmp_path), "true")
+
+
 @pytest.mark.parametrize("code", [401, 403, 404])
 def test_server_shell_http_client_error_is_permanent(tmp_path: Path, code: int) -> None:
     runner = _Runner(returncode=1, stderr=f"loader: HTTP {code}")

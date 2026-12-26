@@ -40,6 +40,8 @@ _PERMANENT_MARKERS = (
     "forbidden",
     "access denied",
     "read-only file system",
+    "host key verification failed",
+    "remote host identification has changed",
 )
 _CLIENT_ERROR = re.compile(r"\b4\d{2}\b")
 _HOST_KEY_RE = re.compile(
