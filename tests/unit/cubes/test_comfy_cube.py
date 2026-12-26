@@ -155,6 +155,49 @@ def test_multistage_runs_sequentially_and_returns_declared_outputs(tmp_path: Pat
     }
 
 
+def test_completion_only_stage_runs_before_output_stage_and_returns_no_artifact(
+    tmp_path: Path,
+) -> None:
+    client = _Client(
+        histories=[
+            {"outputs": {"3": {"conditioning": [{"filename": "h3venc_01.safetensors"}]}}},
+            _history("10", {"filename": "h3v_00001_.mp4", "subfolder": "", "type": "output"}),
+        ]
+    )
+    config = _config(
+        {"graph": _graph("3"), "outputs": {}},
+        _stage("10", "video"),
+    )
+
+    result = ComfyCube(transport=client).run([_item()], config, context=_context(tmp_path))
+
+    outcome = result.outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.OK
+    assert [list(graph) for graph in client.submitted] == [["3"], ["10"]]
+    assert outcome.outputs == {
+        "outputs": {
+            "video": {
+                "filename": "h3v_00001_.mp4",
+                "subfolder": "",
+                "type": "output",
+                "server": _SERVER_LINK,
+            }
+        }
+    }
+
+
+def test_completion_only_stage_retries_when_history_outputs_are_empty(tmp_path: Path) -> None:
+    client = _Client(histories=[{"outputs": {}}])
+    result = ComfyCube(transport=client, attempts=1).run(
+        [_item()],
+        _config({"graph": _graph("3"), "outputs": {}}),
+        context=_context(tmp_path),
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
+    assert "пустой outputs" in (result.outcomes[0].reason or "")
+
+
 def test_multiple_items_run_all_stages_in_order(tmp_path: Path) -> None:
     histories = [_history("1"), _history("2"), _history("1"), _history("2")]
     client = _Client(histories=histories)
@@ -414,7 +457,7 @@ def test_failure_on_second_stage_does_not_return_partial_outputs(tmp_path: Path)
         {"stages": [{}]},
         {"stages": [{"graph": _graph("1")}]},
         {"stages": [{"outputs": {"out": "1"}}]},
-        {"stages": [{"graph": _graph("1"), "outputs": {}}]},
+        {"stages": [{"graph": _graph("1"), "outputs": []}]},
         {"stages": [{"graph": _graph("1"), "outputs": {"out": "missing"}}]},
         {"stages": [{"graph": {}, "outputs": {"out": "1"}}]},
         {"stages": [{"graph": [], "outputs": {"out": "1"}}]},

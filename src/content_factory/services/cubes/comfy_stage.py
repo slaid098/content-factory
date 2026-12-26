@@ -257,6 +257,10 @@ def extract_outputs(
         if wrapped is None:
             raise _StageTransient("в истории ComfyUI нет outputs")
         raw_outputs = wrapped
+    if not raw_outputs:
+        raise _StageTransient("в истории ComfyUI пустой outputs")
+    if not stage.outputs:
+        return {}
     normalized = {str(key): value for key, value in raw_outputs.items()}
     extracted: dict[str, dict[str, Any]] = {}
     for name, node_id in stage.outputs:

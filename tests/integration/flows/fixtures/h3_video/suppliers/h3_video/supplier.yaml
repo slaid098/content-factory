@@ -1,0 +1,261 @@
+target: 1
+refill_at: 0
+description: "Hermetic H3 video supplier: encode then sample on one 5090 server."
+recipe:
+  variants:
+    shy:
+      type: video
+      steps:
+        - id: server
+          cube: server
+          config:
+            profile:
+              name: dating/h3_video
+              gpu: RTX 5090
+              image: img
+              max_cost: 1.5
+        - id: patch
+          cube: patch
+          inputs:
+            document: {"$file": "h3_video_encode_graph.json"}
+          config:
+            unpack: graph
+            rules:
+              - path: ["@conditioning", "inputs", "prompt"]
+                op: fixed
+                value: "A 30-year-old Slavic woman with an hourglass figure, natural posture and a shy demeanor, set against a clearly visible realistic everyday background in Russia or the CIS."
+              - path: ["@conditioning", "inputs", "width"]
+                op: fixed
+                value: 544
+              - path: ["@conditioning", "inputs", "height"]
+                op: fixed
+                value: 960
+              - path: ["@conditioning", "inputs", "length"]
+                op: fixed
+                value: 124
+              - path: ["@conditioning_output", "inputs", "filename_prefix"]
+                op: fixed
+                value: h3venc_01
+              - path: ["@latent_output", "inputs", "filename_prefix"]
+                op: fixed
+                value: h3vlatent_544x960
+        - id: comfy
+          cube: comfy
+          inputs:
+            server: {"$step": "server", "output": "server"}
+            document: {"$step": "patch", "output": "document"}
+          config:
+            stages:
+              - graph_input: document
+                outputs: {}
+              - graph: {"$file": "h3_video_sample_graph.json"}
+                outputs:
+                  video: "15"
+        - id: download
+          cube: download
+          inputs:
+            outputs: {"$step": "comfy", "output": "outputs"}
+          config:
+            outputs:
+              video: h3_video_shy.mp4
+        - id: stash
+          cube: stash
+          inputs:
+            media: h3_video_shy.mp4
+          config:
+            supplier_id: h3_video
+            type: video
+            meta:
+              prompt_key: shy
+    attractive:
+      type: video
+      steps:
+        - id: server
+          cube: server
+          config:
+            profile:
+              name: dating/h3_video
+              gpu: RTX 5090
+              image: img
+              max_cost: 1.5
+        - id: patch
+          cube: patch
+          inputs:
+            document: {"$file": "h3_video_encode_graph.json"}
+          config:
+            unpack: graph
+            rules:
+              - path: ["@conditioning", "inputs", "prompt"]
+                op: fixed
+                value: "A 30-year-old Slavic woman with an attractive figure, natural posture and a shy demeanor, set against a clearly visible realistic everyday background in Russia or the CIS."
+              - path: ["@conditioning", "inputs", "width"]
+                op: fixed
+                value: 544
+              - path: ["@conditioning", "inputs", "height"]
+                op: fixed
+                value: 960
+              - path: ["@conditioning", "inputs", "length"]
+                op: fixed
+                value: 124
+              - path: ["@conditioning_output", "inputs", "filename_prefix"]
+                op: fixed
+                value: h3venc_01
+              - path: ["@latent_output", "inputs", "filename_prefix"]
+                op: fixed
+                value: h3vlatent_544x960
+        - id: comfy
+          cube: comfy
+          inputs:
+            server: {"$step": "server", "output": "server"}
+            document: {"$step": "patch", "output": "document"}
+          config:
+            stages:
+              - graph_input: document
+                outputs: {}
+              - graph: {"$file": "h3_video_sample_graph.json"}
+                outputs:
+                  video: "15"
+        - id: download
+          cube: download
+          inputs:
+            outputs: {"$step": "comfy", "output": "outputs"}
+          config:
+            outputs:
+              video: h3_video_attractive.mp4
+        - id: stash
+          cube: stash
+          inputs:
+            media: h3_video_attractive.mp4
+          config:
+            supplier_id: h3_video
+            type: video
+            meta:
+              prompt_key: attractive
+    coquette:
+      type: video
+      steps:
+        - id: server
+          cube: server
+          config:
+            profile:
+              name: dating/h3_video
+              gpu: RTX 5090
+              image: img
+              max_cost: 1.5
+        - id: patch
+          cube: patch
+          inputs:
+            document: {"$file": "h3_video_encode_graph.json"}
+          config:
+            unpack: graph
+            rules:
+              - path: ["@conditioning", "inputs", "prompt"]
+                op: fixed
+                value: "A 30-year-old Russian woman with Slavic facial features and an hourglass figure, set against a realistic everyday background in Russia or the CIS. She behaves coquettishly, looks into the camera, gets shy and smiles."
+              - path: ["@conditioning", "inputs", "width"]
+                op: fixed
+                value: 544
+              - path: ["@conditioning", "inputs", "height"]
+                op: fixed
+                value: 960
+              - path: ["@conditioning", "inputs", "length"]
+                op: fixed
+                value: 124
+              - path: ["@conditioning_output", "inputs", "filename_prefix"]
+                op: fixed
+                value: h3venc_01
+              - path: ["@latent_output", "inputs", "filename_prefix"]
+                op: fixed
+                value: h3vlatent_544x960
+        - id: comfy
+          cube: comfy
+          inputs:
+            server: {"$step": "server", "output": "server"}
+            document: {"$step": "patch", "output": "document"}
+          config:
+            stages:
+              - graph_input: document
+                outputs: {}
+              - graph: {"$file": "h3_video_sample_graph.json"}
+                outputs:
+                  video: "15"
+        - id: download
+          cube: download
+          inputs:
+            outputs: {"$step": "comfy", "output": "outputs"}
+          config:
+            outputs:
+              video: h3_video_coquette.mp4
+        - id: stash
+          cube: stash
+          inputs:
+            media: h3_video_coquette.mp4
+          config:
+            supplier_id: h3_video
+            type: video
+            meta:
+              prompt_key: coquette
+    home:
+      type: video
+      steps:
+        - id: server
+          cube: server
+          config:
+            profile:
+              name: dating/h3_video
+              gpu: RTX 5090
+              image: img
+              max_cost: 1.5
+        - id: patch
+          cube: patch
+          inputs:
+            document: {"$file": "h3_video_encode_graph.json"}
+          config:
+            unpack: graph
+            rules:
+              - path: ["@conditioning", "inputs", "prompt"]
+                op: fixed
+                value: "A 30-year-old Slavic woman with an attractive figure, natural posture and a shy demeanor, at home in a clearly visible realistic everyday home interior in Russia or the CIS."
+              - path: ["@conditioning", "inputs", "width"]
+                op: fixed
+                value: 544
+              - path: ["@conditioning", "inputs", "height"]
+                op: fixed
+                value: 960
+              - path: ["@conditioning", "inputs", "length"]
+                op: fixed
+                value: 124
+              - path: ["@conditioning_output", "inputs", "filename_prefix"]
+                op: fixed
+                value: h3venc_01
+              - path: ["@latent_output", "inputs", "filename_prefix"]
+                op: fixed
+                value: h3vlatent_544x960
+        - id: comfy
+          cube: comfy
+          inputs:
+            server: {"$step": "server", "output": "server"}
+            document: {"$step": "patch", "output": "document"}
+          config:
+            stages:
+              - graph_input: document
+                outputs: {}
+              - graph: {"$file": "h3_video_sample_graph.json"}
+                outputs:
+                  video: "15"
+        - id: download
+          cube: download
+          inputs:
+            outputs: {"$step": "comfy", "output": "outputs"}
+          config:
+            outputs:
+              video: h3_video_home.mp4
+        - id: stash
+          cube: stash
+          inputs:
+            media: h3_video_home.mp4
+          config:
+            supplier_id: h3_video
+            type: video
+            meta:
+              prompt_key: home
