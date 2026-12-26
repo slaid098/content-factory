@@ -646,6 +646,302 @@ def test_audio_music_mode_command_defaults_and_custom_options(tmp_path: Path) ->
     assert command[command.index("-b:a") + 1] == "192k"
 
 
+class _RotationStore:
+    """Fake rotation store that hands out positions of one circular cycle."""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        self.claims: list[tuple[str, str, str]] = []
+        self.cursor = 0
+        self._fail = fail
+
+    def claim(
+        self,
+        *,
+        profile_id: str,
+        rotation_key: str,
+        track_count: int,
+        item_key: str,
+        now: Any,
+    ) -> int:
+        if self._fail:
+            raise RuntimeError("database is locked")
+        self.claims.append((profile_id, rotation_key, item_key))
+        index = self.cursor % track_count
+        self.cursor += 1
+        return index
+
+
+class _RotationPort:
+    """Durable state port carrying only the rotation adapter."""
+
+    def __init__(self, store: _RotationStore) -> None:
+        self._store = store
+
+    @property
+    def audio_rotation(self) -> _RotationStore:
+        return self._store
+
+
+def _rotation_context(tmp_path: Path, store: _RotationStore) -> CubeContext:
+    context = _context(tmp_path)
+    return context.model_copy(
+        update={"owner_id": "dating/profile_1", "state": _RotationPort(store)}
+    )
+
+
+def _tracks(context: CubeContext, count: int = 9) -> list[Path]:
+    tracks: list[Path] = []
+    for index in range(count):
+        track = context.work_dir / f"track_{index}.mp3"
+        track.write_bytes(b"music")
+        tracks.append(track)
+    return tracks
+
+
+def test_audio_tracks_rotate_in_order_and_repeat_only_after_the_cycle(tmp_path: Path) -> None:
+    store = _RotationStore()
+    context = _rotation_context(tmp_path, store)
+    tracks = _tracks(context)
+    source = _video(tmp_path)
+    ffmpeg = _FakeFfmpeg()
+    cube = OverlayCube(
+        probe=lambda _path, timeout=None: _facts(has_audio=True),
+        ffmpeg=ffmpeg,
+        font_loader=_font_loader,
+    )
+    items = [
+        CubeItem(key=f"item-{index}", inputs={"media": source, "title": "Текст", "n": 3})
+        for index in range(10)
+    ]
+    config = {
+        "output": "out.mp4",
+        "style": _style(),
+        "audio": {"mode": "music"},
+        "audio_tracks": [str(track) for track in tracks],
+    }
+
+    result = cube.run(items, config, context=context)
+
+    assert all(outcome.status is CubeOutcomeStatus.OK for outcome in result.outcomes)
+    for index, command in enumerate(ffmpeg.commands[:9]):
+        assert str(tracks[index].resolve()) in command
+    assert str(tracks[0].resolve()) in ffmpeg.commands[9]
+    assert [claim[0] for claim in store.claims] == ["dating/profile_1"] * 10
+    assert [claim[1] for claim in store.claims] == ["music"] * 10
+    assert [claim[2] for claim in store.claims] == [f"item-{index}" for index in range(10)]
+
+
+def test_audio_tracks_cut_the_selected_track_to_the_clip_length(tmp_path: Path) -> None:
+    context = _rotation_context(tmp_path, _RotationStore())
+    tracks = _tracks(context, count=2)
+    source = _video(tmp_path)
+    ffmpeg = _FakeFfmpeg()
+    config = {
+        "output": "out.mp4",
+        "style": _style(),
+        "audio": {"mode": "music"},
+        "audio_tracks": [str(track) for track in tracks],
+    }
+
+    short = (
+        OverlayCube(
+            probe=lambda _path, timeout=None: _facts(duration=4.7, has_audio=True),
+            ffmpeg=ffmpeg,
+            font_loader=_font_loader,
+        )
+        .run(_item(source), config, context=context)
+        .outcomes[0]
+    )
+
+    assert short.status is CubeOutcomeStatus.OK
+    command = ffmpeg.commands[0]
+    assert command[command.index("-stream_loop") + 1] == "-1"
+    assert command[command.index("-t") + 1] == "4.7"
+    assert "-shortest" in command
+
+    ffmpeg.commands.clear()
+    long = (
+        OverlayCube(
+            probe=lambda _path, timeout=None: _facts(duration=12.0, has_audio=True),
+            ffmpeg=ffmpeg,
+            font_loader=_font_loader,
+        )
+        .run(_item(source), config, context=context)
+        .outcomes[0]
+    )
+
+    assert long.status is CubeOutcomeStatus.OK
+    assert ffmpeg.commands[0][ffmpeg.commands[0].index("-t") + 1] == "6"
+
+
+def test_audio_rotation_uses_the_format_duration_and_single_track_list(
+    tmp_path: Path,
+) -> None:
+    context = _rotation_context(tmp_path, _RotationStore())
+    track = _tracks(context, count=1)[0]
+    source = _video(tmp_path)
+    ffmpeg = _FakeFfmpeg()
+    cube = OverlayCube(
+        probe=lambda _path, timeout=None: _facts(duration=9.0, has_audio=True),
+        ffmpeg=ffmpeg,
+        font_loader=_font_loader,
+    )
+    outcome = cube.run(
+        _item(source),
+        {
+            "output": "out.mp4",
+            "style": _style(),
+            "audio": {"mode": "music"},
+            "audio_tracks": [str(track)],
+            "format": {"duration": 5.5},
+        },
+        context=context,
+    ).outcomes[0]
+
+    assert outcome.status is CubeOutcomeStatus.OK
+    assert str(track.resolve()) in ffmpeg.commands[0]
+    assert ffmpeg.commands[0][ffmpeg.commands[0].index("-t") + 1] == "5.5"
+
+
+def test_single_audio_track_works_without_rotation_state(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    track = _tracks(context, count=1)[0]
+    source = _video(tmp_path)
+    ffmpeg = _FakeFfmpeg()
+    cube = OverlayCube(
+        probe=lambda _path, timeout=None: _facts(has_audio=True),
+        ffmpeg=ffmpeg,
+        font_loader=_font_loader,
+    )
+
+    outcome = cube.run(
+        _item(source),
+        {
+            "output": "out.mp4",
+            "style": _style(),
+            "audio": {"mode": "music"},
+            "audio_tracks": [str(track)],
+        },
+        context=context,
+    ).outcomes[0]
+
+    assert outcome.status is CubeOutcomeStatus.OK
+    assert str(track.resolve()) in ffmpeg.commands[0]
+
+
+def test_audio_rotation_without_durable_state_is_permanent(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    tracks = _tracks(context, count=2)
+    cube = OverlayCube(font_loader=_font_loader)
+
+    with pytest.raises(CubePermanentError, match="ротации"):
+        cube.run(
+            _item(_video(tmp_path)),
+            {
+                "output": "out.mp4",
+                "style": _style(),
+                "audio": {"mode": "music"},
+                "audio_tracks": [str(track) for track in tracks],
+            },
+            context=context,
+        )
+
+
+def test_missing_rotation_track_retries_only_its_item(tmp_path: Path) -> None:
+    store = _RotationStore()
+    context = _rotation_context(tmp_path, store)
+    tracks = _tracks(context, count=2)
+    tracks[1].unlink()
+    source = _video(tmp_path)
+    ffmpeg = _FakeFfmpeg()
+    cube = OverlayCube(
+        probe=lambda _path, timeout=None: _facts(has_audio=True),
+        ffmpeg=ffmpeg,
+        font_loader=_font_loader,
+    )
+    items = [
+        CubeItem(key="first", inputs={"media": source, "title": "Текст", "n": 3}),
+        CubeItem(key="second", inputs={"media": source, "title": "Текст", "n": 3}),
+    ]
+
+    result = cube.run(
+        items,
+        {
+            "output": "out.mp4",
+            "style": _style(),
+            "audio": {"mode": "music"},
+            "audio_tracks": [str(track) for track in tracks],
+        },
+        context=context,
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.OK
+    assert result.outcomes[1].status is CubeOutcomeStatus.RETRY
+    assert "не найдена" in (result.outcomes[1].reason or "")
+    assert len(ffmpeg.commands) == 1
+
+
+def test_audio_rotation_database_error_retries_the_item(tmp_path: Path) -> None:
+    context = _rotation_context(tmp_path, _RotationStore(fail=True))
+    tracks = _tracks(context, count=2)
+    cube = OverlayCube(
+        probe=lambda _path, timeout=None: _facts(has_audio=True),
+        ffmpeg=_FakeFfmpeg(),
+        font_loader=_font_loader,
+    )
+
+    outcome = cube.run(
+        _item(_video(tmp_path)),
+        {
+            "output": "out.mp4",
+            "style": _style(),
+            "audio": {"mode": "music"},
+            "audio_tracks": [str(track) for track in tracks],
+        },
+        context=context,
+    ).outcomes[0]
+
+    assert outcome.status is CubeOutcomeStatus.RETRY
+    assert "ротации" in (outcome.reason or "")
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {
+            "output": "out.mp4",
+            "style": _style(),
+            "audio": {"mode": "music"},
+            "audio_tracks": [],
+        },
+        {
+            "output": "out.mp4",
+            "style": _style(),
+            "audio": {"mode": "music"},
+            "audio_input": "audio",
+            "audio_tracks": ["track.mp3"],
+        },
+        {
+            "output": "out.mp4",
+            "style": _style(),
+            "audio": {"mode": "silent"},
+            "audio_tracks": ["track.mp3"],
+        },
+        {
+            "output": "out.mp4",
+            "style": _style(),
+            "audio_tracks": [3],
+        },
+    ],
+)
+def test_audio_tracks_config_is_validated(tmp_path: Path, config: dict[str, Any]) -> None:
+    cube = OverlayCube(font_loader=_font_loader)
+    context = _context(tmp_path)
+    source = _video(tmp_path)
+    with pytest.raises(CubePermanentError, match="audio_tracks|audio_input"):
+        cube.run(_item(source), config, context=context)
+
+
 def test_audio_keep_and_silent_modes_including_video_without_audio(tmp_path: Path) -> None:
     context = _context(tmp_path)
     source = _video(tmp_path)

@@ -35,6 +35,7 @@ _X264_PRESETS = frozenset(
 _FORMAT_KEYS = frozenset({"width", "height", "crop", "fps", "start", "duration", "crf", "preset"})
 _AUDIO_KEYS = frozenset({"mode", "volume", "fade_in", "loop", "codec", "bitrate"})
 _AUDIO_MODES = frozenset({"music", "keep", "silent"})
+_AUDIO_MAX_SECONDS = 6.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,7 +258,21 @@ def _source_inputs(
     return audio_index
 
 
-def _music_output_args(audio_index: int, audio_spec: _AudioSpec | None) -> list[str]:
+def _audio_cut_duration(format_spec: _FormatSpec, facts: VideoFacts | None) -> float:
+    """Return the exact music length: the clip length capped at six seconds."""
+    duration = format_spec.duration
+    if duration is None and facts is not None:
+        duration = facts.duration
+    if duration is None:
+        return _AUDIO_MAX_SECONDS
+    return min(float(duration), _AUDIO_MAX_SECONDS)
+
+
+def _music_output_args(
+    audio_index: int,
+    audio_spec: _AudioSpec | None,
+    duration: float,
+) -> list[str]:
     """Return the audio mapping/filter arguments for the music mode."""
     mix = audio_spec or _AudioSpec(mode="music")
     return [
@@ -269,6 +284,8 @@ def _music_output_args(audio_index: int, audio_spec: _AudioSpec | None) -> list[
         mix.codec,
         "-b:a",
         mix.bitrate,
+        "-t",
+        f"{duration:g}",
         "-shortest",
     ]
 
@@ -321,7 +338,11 @@ def _ffmpeg_command(
     audio_index = _source_inputs(command, layer, audio, mode, audio_spec)
     command += ["-filter_complex", _video_filters(layer, spec, facts), "-map", "[v]"]
     if mode == "music" and audio_index is not None:
-        command += _music_output_args(audio_index, audio_spec)
+        command += _music_output_args(
+            audio_index,
+            audio_spec,
+            _audio_cut_duration(spec, facts),
+        )
     elif mode == "keep":
         command += _keep_output_args(spec, audio_spec)
     else:

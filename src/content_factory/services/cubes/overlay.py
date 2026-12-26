@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import warnings
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -72,9 +73,44 @@ _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg"})
 _VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".mkv"})
 _OUTPUT_VIDEO_SUFFIXES = frozenset({".mp4"})
 _OUTPUT_SUFFIXES = _IMAGE_SUFFIXES | _OUTPUT_VIDEO_SUFFIXES
-_CONFIG_KEYS = frozenset({"output", "style", "audio_input", "format", "audio"})
+_CONFIG_KEYS = frozenset(
+    {"output", "style", "audio_input", "audio_tracks", "audio_rotation", "format", "audio"}
+)
 _FILE_MODE = 0o644
 _MAX_STDERR = 400
+
+
+class _AudioRotationError(Exception):
+    """Raised when the rotation state cannot name the next track of an item."""
+
+
+def _rotation_now(context: CubeContext) -> datetime:
+    """Return the pass timestamp bound to the durable state, if any."""
+    now = getattr(context.state, "now", None)
+    return now if isinstance(now, datetime) else datetime.now(UTC)
+
+
+def _audio_tracks(raw: object) -> tuple[str, ...]:
+    """Validate the optional ``audio_tracks`` list of profile tracks."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list | tuple) or not raw:
+        raise CubePermanentError("config.audio_tracks должен быть непустым списком")
+    tracks: list[str] = []
+    for entry in raw:
+        if not isinstance(entry, str) or not entry.strip() or "\x00" in entry:
+            raise CubePermanentError("config.audio_tracks должен содержать пути треков")
+        tracks.append(entry.strip())
+    return tuple(tracks)
+
+
+def _rotation_key(raw: object) -> str:
+    """Validate the optional rotation state key of the overlay config."""
+    if raw is None:
+        return "music"
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise CubePermanentError("config.audio_rotation должен быть непустой строкой")
+    return raw.strip()
 
 
 def _parse_config(
@@ -113,6 +149,8 @@ def _parse_config(
             output=relative,
             style=dict(style) if isinstance(style, Mapping) else None,
             audio_input=audio_input.strip() if isinstance(audio_input, str) else None,
+            audio_tracks=_audio_tracks(config.get("audio_tracks")),
+            audio_rotation=_rotation_key(config.get("audio_rotation")),
             format=dict(format_spec) if isinstance(format_spec, Mapping) else None,
             audio=dict(audio_spec) if isinstance(audio_spec, Mapping) else None,
         ),
@@ -398,10 +436,23 @@ class OverlayCube:
         parsed, output_path = _parse_config(config, context)
         format_spec = _parse_format(parsed.format)
         audio_spec = _parse_audio(parsed.audio)
-        if audio_spec is not None and audio_spec.mode == "music" and parsed.audio_input is None:
-            raise CubePermanentError("config.audio.mode=music требует audio_input")
+        if parsed.audio_tracks and parsed.audio_input is not None:
+            raise CubePermanentError(
+                "config.audio_tracks и config.audio_input взаимоисключающи: выберите один режим"
+            )
+        if parsed.audio_tracks and audio_spec is not None and audio_spec.mode != "music":
+            raise CubePermanentError("config.audio_tracks требует audio.mode=music")
+        if (
+            audio_spec is not None
+            and audio_spec.mode == "music"
+            and parsed.audio_input is None
+            and not parsed.audio_tracks
+        ):
+            raise CubePermanentError("config.audio.mode=music требует audio_input или audio_tracks")
         if audio_spec is not None and output_path.suffix.lower() in _IMAGE_SUFFIXES:
             raise CubePermanentError("config.audio допустим только для видео")
+        if parsed.audio_tracks and output_path.suffix.lower() in _IMAGE_SUFFIXES:
+            raise CubePermanentError("config.audio_tracks допустим только для видео")
         raw_style = parsed.style if parsed.style else None
         try:
             style = parse_style(raw_style) if raw_style is not None else None
@@ -702,7 +753,7 @@ class OverlayCube:
             audio = self._resolve_video_audio(item, config, audio_spec, context)
         except InputPathError as ex:
             return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
-        except FileNotFoundError as ex:
+        except (FileNotFoundError, _AudioRotationError) as ex:
             return _outcome(item, CubeOutcomeStatus.RETRY, reason=str(ex))
         facts, failure = self._probe_item(item, media)
         if failure is not None or facts is None:
@@ -741,6 +792,8 @@ class OverlayCube:
         need_music = audio_spec is not None and audio_spec.mode == "music"
         if audio_spec is not None and audio_spec.mode in {"keep", "silent"}:
             return None
+        if config.audio_tracks:
+            return self._rotation_track(item, config, context)
         if config.audio_input is None:
             if need_music:
                 raise InputPathError("config.audio.mode=music требует audio_input")
@@ -750,6 +803,45 @@ class OverlayCube:
             if need_music:
                 raise InputPathError("config.audio.mode=music требует путь аудио в inputs")
             return None
+        path = resolve_input_path(raw, context, label="аудио")
+        if not path.is_file():
+            raise FileNotFoundError(f"аудиодорожка не найдена: {raw}")
+        return path
+
+    def _rotation_track(
+        self,
+        item: CubeItem,
+        config: OverlayCubeConfig,
+        context: CubeContext,
+    ) -> Path:
+        """Pick the next track of the circular rotation through the DB state."""
+        tracks = config.audio_tracks
+        if len(tracks) == 1:
+            return self._track_path(tracks[0], context)
+        store = getattr(context.state, "audio_rotation", None)
+        if store is None:
+            raise CubePermanentError("состояние ротации аудио не привязано к базе")
+        owner = context.owner_id
+        if not isinstance(owner, str) or not owner:
+            raise CubePermanentError("кубик overlay требует context.owner_id для ротации аудио")
+        try:
+            index = store.claim(
+                profile_id=owner,
+                rotation_key=config.audio_rotation,
+                track_count=len(tracks),
+                item_key=item.key,
+                now=_rotation_now(context),
+            )
+        except CubePermanentError:
+            raise
+        except Exception as ex:  # noqa: BLE001 — DB errors are retryable for the item
+            raise _AudioRotationError(f"не удалось выбрать трек ротации: {ex}") from ex
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(tracks):
+            raise _AudioRotationError("ротация аудио вернула недопустимый индекс трека")
+        return self._track_path(tracks[index], context)
+
+    def _track_path(self, raw: str, context: CubeContext) -> Path:
+        """Resolve one rotation track and prove the file is readable."""
         path = resolve_input_path(raw, context, label="аудио")
         if not path.is_file():
             raise FileNotFoundError(f"аудиодорожка не найдена: {raw}")

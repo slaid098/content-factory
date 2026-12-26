@@ -124,10 +124,12 @@ def _collect_audio_inputs(
             if isinstance(video, Mapping) and video.get("audio") == "required":
                 needs_audio = True
         if cube == "overlay":
+            if config.get("audio_tracks") is not None:
+                needs_audio = True
             audio = config.get("audio")
             music_mode = isinstance(audio, Mapping) and audio.get("mode") == "music"
             name = config.get("audio_input")
-            if music_mode and not name:
+            if music_mode and not name and config.get("audio_tracks") is None:
                 needs_audio = True
                 continue
             if name:
@@ -140,6 +142,59 @@ def _collect_audio_inputs(
                 explicit_inputs.append((step, name, raw))
                 needs_audio = True
     return needs_audio, external_audio, explicit_inputs
+
+
+def _collect_audio_track_steps(variant: Any) -> list[tuple[Any, object]]:
+    """Collect overlay steps that declare a profile track list."""
+    steps: list[tuple[Any, object]] = []
+    for step in variant.steps:
+        if getattr(step, "cube", None) != "overlay":
+            continue
+        config = getattr(step, "config", {})
+        if isinstance(config, Mapping) and "audio_tracks" in config:
+            steps.append((step, config["audio_tracks"]))
+    return steps
+
+
+def _resolve_audio_track(raw: str, profile_dir: Path, audio_dir: str) -> Path:
+    """Resolve one track name against the profile root and its audio directory."""
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return candidate.resolve()
+    direct = (profile_dir / candidate).resolve()
+    if direct.is_file():
+        return direct
+    return (profile_dir / audio_dir / candidate).resolve()
+
+
+def _canonicalize_audio_tracks(
+    variant: Any,
+    track_steps: list[tuple[Any, object]],
+    profile_dir: Path,
+    base: Path,
+    data: Mapping[str, Any],
+) -> None:
+    """Validate declared track lists and replace them with absolute paths."""
+    audio_dir = str(data.get("audio_dir") or "audio")
+    changed: dict[int, Any] = {}
+    for step, raw in track_steps:
+        if not isinstance(raw, list | tuple) or not raw:
+            raise ProfileError(f"вариант {variant.id}: audio_tracks должен быть непустым списком")
+        resolved: list[str] = []
+        for entry in raw:
+            if not isinstance(entry, str) or not entry.strip() or "\x00" in entry:
+                raise ProfileError(f"вариант {variant.id}: audio_tracks содержит не путь трека")
+            path = _resolve_audio_track(entry.strip(), profile_dir, audio_dir)
+            try:
+                path.relative_to(base)
+            except ValueError as exc:
+                raise ProfileError(f"вариант {variant.id}: аудио вне каталога профиля") from exc
+            if path.suffix.lower() not in {".mp3", ".wav"} or not path.is_file():
+                raise ProfileError(f"вариант {variant.id}: нет аудиодорожки {entry.strip()}")
+            resolved.append(str(path))
+        changed[id(step)] = replace(step, config={**step.config, "audio_tracks": resolved})
+    steps = tuple(changed.get(id(step), step) for step in variant.steps)
+    object.__setattr__(variant, "steps", steps)
 
 
 def _canonicalize_audio_inputs(
@@ -195,12 +250,19 @@ def _validate_variant_audio_inputs(
     base = profile_dir.resolve()
     for variant in variants:
         needs_audio, external_audio, explicit_inputs = _collect_audio_inputs(variant)
+        track_steps = _collect_audio_track_steps(variant)
+        if track_steps:
+            if explicit_inputs or external_audio:
+                raise ProfileError(
+                    f"вариант {variant.id}: audio_tracks нельзя сочетать с audio_input"
+                )
+            _canonicalize_audio_tracks(variant, track_steps, profile_dir, base, data)
         if not needs_audio:
             continue
         if explicit_inputs:
             _canonicalize_audio_inputs(variant, explicit_inputs, profile_dir, base)
             continue
-        if external_audio:
+        if track_steps or external_audio:
             continue
         _require_audio_dir(variant, data, profile_dir)
 

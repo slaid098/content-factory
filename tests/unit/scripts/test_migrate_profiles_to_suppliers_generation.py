@@ -598,8 +598,8 @@ def test_custom_audio_dir_is_used(cli: ModuleType, tmp_path: Path) -> None:
     assert overlay["inputs"]["music"] == "music/track.mp3"
 
 
-def test_multiple_audio_tracks_fail(cli: ModuleType, tmp_path: Path) -> None:
-    """Rotating several legacy tracks is not expressible by one overlay."""
+def test_multiple_audio_tracks_become_circular_rotation(cli: ModuleType, tmp_path: Path) -> None:
+    """Rotating several legacy tracks becomes the overlay audio rotation."""
     _write_profile(
         tmp_path,
         looks=_looks("default"),
@@ -607,9 +607,12 @@ def test_multiple_audio_tracks_fail(cli: ModuleType, tmp_path: Path) -> None:
         audio=("a.mp3", "b.wav"),
     )
     report = _run(cli, tmp_path, apply=True)
-    assert report.exit_code == 1
-    assert "несколько аудиотреков" in report.results[0].errors[0]
-    assert not _supplier_directory(tmp_path).exists()
+    assert report.errors == ()
+    overlay = _step(_variants(_profile_path(tmp_path))["main"]["steps"], "overlay")
+    assert overlay["config"]["audio_tracks"] == ["audio/a.mp3", "audio/b.wav"]
+    assert overlay["config"]["audio"] == {"mode": "music"}
+    assert "audio_input" not in overlay["config"]
+    assert "music" not in overlay["inputs"]
 
 
 def test_posts_generation_fails(cli: ModuleType, tmp_path: Path) -> None:

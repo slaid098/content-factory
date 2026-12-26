@@ -515,3 +515,150 @@ def test_overlay_audio_music_mode_resolves_audio_dir_and_input_path(tmp_path: Pa
     )
     variant = read_variants(data_input, profile_dir)[0]
     assert variant.steps[0].inputs["audio"] == str(track.resolve())
+
+
+def _audio_track_profile(steps: list[dict[str, Any]]) -> dict[str, Any]:
+    """Return a profile with one recipe variant carrying the given steps."""
+    return _data(steps=steps)
+
+
+def test_overlay_audio_tracks_resolve_from_the_audio_directory(tmp_path: Path) -> None:
+    profile_dir = tmp_path / "profile"
+    audio_dir = profile_dir / "audio"
+    audio_dir.mkdir(parents=True)
+    names = [f"track_{index:02d}.mp3" for index in range(1, 10)]
+    for name in names:
+        (audio_dir / name).write_bytes(b"mp3")
+    data = _audio_track_profile(
+        [
+            {
+                "id": "mix",
+                "cube": "overlay",
+                "inputs": {"media": "video.mp4"},
+                "config": {
+                    "output": "out.mp4",
+                    "style": {},
+                    "audio": {"mode": "music"},
+                    "audio_tracks": names,
+                },
+            }
+        ]
+    )
+
+    variant = read_variants(data, profile_dir)[0]
+
+    assert variant.steps[0].config["audio_tracks"] == [
+        str((audio_dir / name).resolve()) for name in names
+    ]
+
+
+def test_overlay_audio_tracks_accept_profile_relative_wav_paths(tmp_path: Path) -> None:
+    profile_dir = tmp_path / "profile"
+    audio_dir = profile_dir / "audio"
+    audio_dir.mkdir(parents=True)
+    track = audio_dir / "track.wav"
+    track.write_bytes(b"wav")
+    data = _audio_track_profile(
+        [
+            {
+                "id": "mix",
+                "cube": "overlay",
+                "inputs": {"media": "video.mp4"},
+                "config": {
+                    "output": "out.mp4",
+                    "style": {},
+                    "audio": {"mode": "music"},
+                    "audio_tracks": ["audio/track.wav"],
+                },
+            }
+        ]
+    )
+
+    variant = read_variants(data, profile_dir)[0]
+
+    assert variant.steps[0].config["audio_tracks"] == [str(track.resolve())]
+
+
+@pytest.mark.parametrize(
+    ("name", "message"),
+    [
+        ("missing.mp3", "нет аудиодорожки"),
+        ("track.m4a", "нет аудиодорожки"),
+    ],
+)
+def test_overlay_audio_tracks_reject_a_missing_or_foreign_track(
+    tmp_path: Path,
+    name: str,
+    message: str,
+) -> None:
+    profile_dir = tmp_path / "profile"
+    audio_dir = profile_dir / "audio"
+    audio_dir.mkdir(parents=True)
+    (audio_dir / "track.m4a").write_bytes(b"m4a")
+    data = _audio_track_profile(
+        [
+            {
+                "id": "mix",
+                "cube": "overlay",
+                "inputs": {"media": "video.mp4"},
+                "config": {
+                    "output": "out.mp4",
+                    "style": {},
+                    "audio": {"mode": "music"},
+                    "audio_tracks": [name],
+                },
+            }
+        ]
+    )
+
+    with pytest.raises(ProfileError, match=message):
+        read_variants(data, profile_dir)
+
+
+def test_overlay_audio_tracks_reject_an_empty_list(tmp_path: Path) -> None:
+    profile_dir = tmp_path / "profile"
+    (profile_dir / "audio").mkdir(parents=True)
+    data = _audio_track_profile(
+        [
+            {
+                "id": "mix",
+                "cube": "overlay",
+                "inputs": {"media": "video.mp4"},
+                "config": {
+                    "output": "out.mp4",
+                    "style": {},
+                    "audio": {"mode": "music"},
+                    "audio_tracks": [],
+                },
+            }
+        ]
+    )
+
+    with pytest.raises(ProfileError, match="audio_tracks"):
+        read_variants(data, profile_dir)
+
+
+def test_overlay_audio_tracks_and_audio_input_are_mutually_exclusive(tmp_path: Path) -> None:
+    profile_dir = tmp_path / "profile"
+    audio_dir = profile_dir / "audio"
+    audio_dir.mkdir(parents=True)
+    (audio_dir / "track.mp3").write_bytes(b"mp3")
+    data = _audio_track_profile(
+        [
+            {
+                "id": "mix",
+                "cube": "overlay",
+                "inputs": {"media": "video.mp4", "audio": "audio/track.mp3"},
+                "config": {
+                    "output": "out.mp4",
+                    "style": {},
+                    "audio": {"mode": "music"},
+                    "audio_input": "audio",
+                    "audio_tracks": ["track.mp3"],
+                },
+            }
+        ]
+    )
+
+    with pytest.raises(ProfileError, match="audio_tracks"):
+        read_variants(data, profile_dir)
