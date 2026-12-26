@@ -105,7 +105,13 @@ class _FakeComfy:
         self.downloads: list[Any] = []
         self.next_prompt = 0
 
-    def submit(self, graph: dict[str, Any]) -> str:
+    def submit(
+        self,
+        graph: dict[str, Any],
+        *,
+        extra_data: Mapping[str, Any] | None = None,
+    ) -> str:
+        del extra_data
         if self.submit_errors:
             raise self.submit_errors.pop(0)
         self.next_prompt += 1
@@ -752,7 +758,7 @@ def test_generate_tick_resumes_comfy_intent_by_adopting_queue_prompt(
         histories={"p1": _history()},
         auto_history=False,
         queue_payload={
-            "queue_running": [["1", "p1", _GRAPH, {}, ["1"]]],
+            "queue_running": [["1", "p1", _GRAPH, {"content_factory_item": "item-1"}, ["1"]]],
             "queue_pending": [],
         },
     )

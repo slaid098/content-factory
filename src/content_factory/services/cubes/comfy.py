@@ -50,6 +50,7 @@ from content_factory.services.cubes.comfy_stage import (
     _StageTransient,
     discover_prompt,
     extract_outputs,
+    item_extra_data,
     prompt_trace,
     stage_record,
     wait_history,
@@ -96,6 +97,13 @@ class _StageRun:
     taken: set[str]
     options: _Options
     lease: StageLease
+
+
+def _discover_own_prompt(run: _StageRun) -> tuple[str, str | None, bool | None]:
+    """Look for an in-flight or completed prompt owned by this item."""
+    return discover_prompt(
+        run.client, run.stage, run.stage_fp, run.ref.contract_id, run.taken, item_key=run.item.key
+    )
 
 
 class ComfyCube:
@@ -192,6 +200,7 @@ class ComfyCube:
             if not adopted.ok:
                 if adopted.status == "lost":
                     self._drop_lost_state(context, plans, adopted.reason)
+                    retire_server(context, chosen.contract_id, reason=adopted.reason)
                 status = (
                     CubeOutcomeStatus.FAILED
                     if adopted.status == "failed"
@@ -568,13 +577,7 @@ class ComfyCube:
         """Run a transition once unless a prompt or completion already exists."""
         if run.stage.transition is None or _transition_recorded(run.record):
             return None
-        found = discover_prompt(
-            run.client,
-            run.stage,
-            run.stage_fp,
-            run.ref.contract_id,
-            run.taken,
-        )
+        found = _discover_own_prompt(run)
         status, value = found[0], found[1]
         if status in ("permanent", "transient"):
             reason = f"стадия {run.index}: проверка сервера ComfyUI: {value}"
@@ -670,7 +673,7 @@ class ComfyCube:
         prompt_raw = run.record.get("prompt_id")
         if isinstance(prompt_raw, str) and prompt_raw.strip():
             return prompt_raw.strip(), last_reason, None
-        found = discover_prompt(run.client, run.stage, run.stage_fp, run.ref.contract_id, run.taken)
+        found = _discover_own_prompt(run)
         status, value = found[0], found[1]
         if status == "permanent":
             reason = f"стадия {run.index}: проверка сервера ComfyUI: {value}"
@@ -709,7 +712,9 @@ class ComfyCube:
     ) -> tuple[str | None, str, _StageOutcome | None]:
         """Submit the stage graph and persist its accepted prompt id."""
         try:
-            submitted = run.client.submit(copy.deepcopy(dict(run.stage.graph)))
+            submitted = run.client.submit(
+                copy.deepcopy(dict(run.stage.graph)), extra_data=item_extra_data(run.item.key)
+            )
         except Exception as ex:  # noqa: BLE001 — classify transport failures
             reason = f"стадия {run.index}: постановка workflow: {type(ex).__name__}: {ex}"
             if is_permanent_comfy_error(ex):
@@ -971,15 +976,16 @@ def _transition_recorded(record: Mapping[str, Any]) -> bool:
 
 def _cached_stage_outcome(record: Mapping[str, Any]) -> _StageOutcome | None:
     """Return the saved stage outputs when a stage is already completed."""
-    if record.get("status") != "completed" or not isinstance(record.get("outputs"), Mapping):
+    if record.get("status") != "completed":
+        return None
+    raw_outputs = record.get("outputs")
+    if not isinstance(raw_outputs, Mapping):
         return None
     saved = {
         str(name): {str(k): v for k, v in artifact.items()}
-        for name, artifact in record["outputs"].items()
+        for name, artifact in raw_outputs.items()
         if isinstance(artifact, Mapping)
     }
-    if not saved:
-        return None
     return _StageOutcome(CubeOutcomeStatus.OK, outputs=saved)
 
 

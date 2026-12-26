@@ -72,8 +72,8 @@ def _parse_stage(raw: object, index: int) -> _Stage:
         raise CubePermanentError(f"стадия {index}: нет ключа outputs")
     graph = _parse_graph(raw.get("graph"), index) if "graph" in raw else {}
     raw_outputs = raw.get("outputs")
-    if not isinstance(raw_outputs, Mapping) or not raw_outputs:
-        raise CubePermanentError(f"стадия {index}: outputs должен быть непустым словарём")
+    if not isinstance(raw_outputs, Mapping):
+        raise CubePermanentError(f"стадия {index}: outputs должен быть словарём")
     declared: list[tuple[str, str]] = []
     for raw_name, raw_node_id in raw_outputs.items():
         if not isinstance(raw_name, str) or not raw_name.strip():
@@ -84,11 +84,16 @@ def _parse_stage(raw: object, index: int) -> _Stage:
                 f"стадия {index}: выход {raw_name!r} ссылается на отсутствующий узел {node_id!r}"
             )
         declared.append((raw_name, node_id))
+    transition = _parse_transition(raw.get("transition"), index)
+    if not declared and transition is not None:
+        raise CubePermanentError(
+            f"стадия {index}: outputs должен быть непустым словарём у стадии с transition"
+        )
     return _Stage(
         graph=graph,
         outputs=tuple(declared),
         graph_input=raw_graph_input,
-        transition=_parse_transition(raw.get("transition"), index),
+        transition=transition,
     )
 
 
