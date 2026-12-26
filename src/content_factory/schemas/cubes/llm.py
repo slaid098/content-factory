@@ -46,8 +46,16 @@ class _VerdictRules(BaseModel):
     pass_score: float
 
 
+class _BatchSpec(BaseModel):
+    """Size of one batched model request."""
+
+    model_config = ConfigDict(frozen=True)
+
+    size: int = 10
+
+
 class LlmCubeConfig(BaseModel):
-    """Role, templates, image input, schema and verdict rules of one batch."""
+    """Role, templates, image input, schema, batch and verdict rules."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -59,3 +67,4 @@ class LlmCubeConfig(BaseModel):
     image_input: str | None
     schema_spec: _SchemaSpec | None = None
     verdict: _VerdictRules | None = None
+    batch: _BatchSpec | None = None

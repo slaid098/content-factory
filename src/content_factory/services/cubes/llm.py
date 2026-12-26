@@ -27,6 +27,7 @@ from content_factory.schemas.cubes.contract import (
 )
 from content_factory.schemas.cubes.llm import (
     LlmCubeConfig,
+    _BatchSpec,
     _SchemaFieldSpec,
     _SchemaSpec,
     _VerdictRules,
@@ -44,6 +45,9 @@ _REQUEST_TIMEOUT = 120.0
 _RETRY_STATUSES = frozenset({408, 425, 429})
 _SCHEMA_TYPES = frozenset({"string", "number", "integer", "boolean", "array", "object"})
 _PLACEHOLDER_RE = re.compile(r"\{([\w.-]+)\}")
+_BATCH_SIZE_MAX = 100
+_ITEMS_PLACEHOLDER = "items"
+_BATCH_ATTEMPTS = 2
 
 
 class _LlmRetryable(Exception):
@@ -237,6 +241,20 @@ def _parse_verdict(raw: object) -> _VerdictRules:
     return _VerdictRules(scores=scores, pass_score=pass_number)
 
 
+def _parse_batch(raw: object) -> _BatchSpec:
+    """Validate the optional batch block and its chunk size."""
+    if not isinstance(raw, Mapping):
+        raise CubePermanentError("config.batch кубика llm должен быть словарём")
+    raw_size = raw.get("size", _BatchSpec().size)
+    if isinstance(raw_size, bool) or not isinstance(raw_size, int):
+        raise CubePermanentError("config.batch.size кубика llm должен быть целым числом")
+    if not 1 <= raw_size <= _BATCH_SIZE_MAX:
+        raise CubePermanentError(
+            f"config.batch.size кубика llm должен быть в диапазоне 1..{_BATCH_SIZE_MAX}"
+        )
+    return _BatchSpec(size=raw_size)
+
+
 def _parse_config(config: Mapping[str, Any]) -> LlmCubeConfig:
     """Validate cube config before any request."""
     if not isinstance(config, Mapping):
@@ -280,6 +298,15 @@ def _parse_config(config: Mapping[str, Any]) -> LlmCubeConfig:
     schema_spec = _parse_schema(raw_schema) if raw_schema is not None else None
     raw_verdict = config.get("verdict")
     verdict = _parse_verdict(raw_verdict) if raw_verdict is not None else None
+    raw_batch = config.get("batch")
+    batch = _parse_batch(raw_batch) if raw_batch is not None else None
+    if batch is not None:
+        if verdict is not None:
+            raise CubePermanentError("batch кубика llm несовместим с verdict")
+        if image_input is not None:
+            raise CubePermanentError("batch кубика llm несовместим с image_input")
+        if prompt is None:
+            raise CubePermanentError("batch кубика llm требует prompt в конфиге")
     return LlmCubeConfig(
         role=role,
         model=model,
@@ -289,6 +316,7 @@ def _parse_config(config: Mapping[str, Any]) -> LlmCubeConfig:
         image_input=image_input,
         schema_spec=schema_spec,
         verdict=verdict,
+        batch=batch,
     )
 
 
@@ -340,6 +368,61 @@ def _image_data_url(raw_path: object) -> str:
         raise _InputError("поддерживаются только PNG и JPEG")
     encoded = base64.b64encode(data).decode("ascii")
     return f"data:{mime};base64,{encoded}"
+
+
+def _shared_inputs(items: Sequence[CubeItem]) -> dict[str, Any]:
+    """Return input values every item of the batch agrees on."""
+    if not items:
+        return {}
+    shared: dict[str, Any] = {}
+    common = set(items[0].inputs)
+    for item in items[1:]:
+        common &= set(item.inputs)
+    for name in common:
+        first = items[0].inputs[name]
+        if all(_json_equal(first, item.inputs[name]) for item in items[1:]):
+            shared[name] = first
+    return shared
+
+
+def _batch_elements(items: Sequence[CubeItem]) -> list[dict[str, Any]]:
+    """Build the JSON-ready element list of one batched prompt."""
+    elements: list[dict[str, Any]] = []
+    for item in items:
+        element: dict[str, Any] = {"id": item.key}
+        element.update(item.inputs)
+        elements.append(element)
+    return elements
+
+
+def _json_text(value: Any, what: str) -> str:
+    """Serialize a batch value or fail the chunk with an input error."""
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError) as ex:
+        raise _InputError(f"{what} нельзя передать в JSON") from ex
+
+
+def _prepare_batch_messages(
+    items: Sequence[CubeItem],
+    config: LlmCubeConfig,
+) -> list[dict[str, Any]]:
+    """Render one prompt for the whole chunk with its element list attached."""
+    if config.prompt is None:
+        raise _InputError("prompt не задан в конфиге пачки")
+    values = _shared_inputs(items)
+    values[_ITEMS_PLACEHOLDER] = _json_text(_batch_elements(items), "список элементов пачки")
+    prompt = _render_template(config.prompt, values)
+    system = _render_template(config.system, values) if config.system is not None else None
+    if not prompt.strip():
+        raise _InputError("prompt пуст")
+    if system is not None and not system.strip():
+        raise _InputError("system пуст")
+    messages: list[dict[str, Any]] = []
+    if system is not None:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": prompt})
+    return messages
 
 
 def _prepare_messages(
@@ -565,14 +648,147 @@ class LlmCube:
         *,
         context: CubeContext,
     ) -> CubeResult:
-        """Validate config and process every item with one model call."""
+        """Validate config and process items one request each or in batches."""
         validate_unique_items(items)
         parsed = _parse_config(config)
         settings = _load_settings(self._settings)
         model = self._resolve_model(parsed, settings)
         transport = self._resolve_transport(settings)
-        outcomes = [self._check_item(item, parsed, model, transport) for item in items]
+        if parsed.batch is None:
+            outcomes = [self._check_item(item, parsed, model, transport) for item in items]
+        else:
+            outcomes = self._run_batched(items, parsed, model, transport)
         return CubeResult(outcomes=tuple(outcomes))
+
+    def _run_batched(
+        self,
+        items: Sequence[CubeItem],
+        config: LlmCubeConfig,
+        model: str,
+        transport: _LlmTransport,
+    ) -> list[CubeOutcome]:
+        """Split items into chunks and send one request per chunk."""
+        batch = config.batch
+        if batch is None:
+            raise CubePermanentError("batch кубика llm не настроен")
+        outcomes: list[CubeOutcome] = []
+        for start in range(0, len(items), batch.size):
+            chunk = list(items[start : start + batch.size])
+            outcomes.extend(self._check_chunk(chunk, config, model, transport))
+        return outcomes
+
+    def _check_chunk(
+        self,
+        items: Sequence[CubeItem],
+        config: LlmCubeConfig,
+        model: str,
+        transport: _LlmTransport,
+    ) -> list[CubeOutcome]:
+        """Send one chunk and retry only the elements whose answers failed."""
+        results: dict[str, CubeOutcome] = {}
+        pending = list(items)
+        for attempt in range(_BATCH_ATTEMPTS):
+            if not pending:
+                break
+            try:
+                messages = _prepare_batch_messages(pending, config)
+            except _InputError as ex:
+                for item in pending:
+                    results[item.key] = _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
+                break
+            payload = _payload(
+                messages,
+                model=model,
+                temperature=config.temperature,
+                require_json=False,
+            )
+            try:
+                raw = _call_complete(transport, payload)
+            except _LlmRequestError as ex:
+                for item in pending:
+                    results[item.key] = _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
+                break
+            except httpx.InvalidURL:
+                for item in pending:
+                    results[item.key] = _outcome(
+                        item,
+                        CubeOutcomeStatus.FAILED,
+                        reason="неверный адрес текстовой модели",
+                    )
+                break
+            except (
+                _LlmRetryable,
+                httpx.RequestError,
+                TimeoutError,
+                ConnectionError,
+            ) as ex:
+                reason = str(ex) or "текстовая модель недоступна"
+                for item in pending:
+                    results[item.key] = _outcome(item, CubeOutcomeStatus.RETRY, reason=reason)
+                break
+            if not isinstance(raw, str) or not raw.strip():
+                for item in pending:
+                    results[item.key] = _outcome(
+                        item,
+                        CubeOutcomeStatus.RETRY,
+                        reason="текстовая модель вернула пустой ответ",
+                    )
+                break
+            answered, failed = self._parse_batch_answer(raw, pending, config, model)
+            results.update(answered)
+            if not failed:
+                pending = []
+                break
+            if attempt + 1 >= _BATCH_ATTEMPTS:
+                for item, reason in failed:
+                    results[item.key] = _outcome(item, CubeOutcomeStatus.RETRY, reason=reason)
+                pending = []
+                break
+            pending = [item for item, _ in failed]
+        return [results[item.key] for item in items]
+
+    def _parse_batch_answer(
+        self,
+        raw: str,
+        items: Sequence[CubeItem],
+        config: LlmCubeConfig,
+        model: str,
+    ) -> tuple[dict[str, CubeOutcome], list[tuple[CubeItem, str]]]:
+        """Map one JSON array answer to items and collect per-element failures."""
+        try:
+            parsed = _loads_json(raw)
+        except ValueError:
+            return {}, [(item, "модель вернула невалидный JSON") for item in items]
+        if not isinstance(parsed, list):
+            return {}, [(item, "модель вернула JSON не в виде массива") for item in items]
+        outcomes: dict[str, CubeOutcome] = {}
+        failed: list[tuple[CubeItem, str]] = []
+        for index, item in enumerate(items):
+            if index >= len(parsed):
+                failed.append((item, "в ответе модели меньше элементов, чем в пачке"))
+                continue
+            element = parsed[index]
+            if not isinstance(element, Mapping):
+                failed.append((item, f"элемент {index + 1} ответа модели не объект"))
+                continue
+            data = dict(element)
+            if config.schema_spec is not None:
+                violation = _schema_error(data, config.schema_spec)
+                if violation is not None:
+                    failed.append(
+                        (item, f"элемент {index + 1} не соответствует схеме: {violation}")
+                    )
+                    continue
+            outcomes[item.key] = _outcome(
+                item,
+                CubeOutcomeStatus.OK,
+                outputs={
+                    "text": json.dumps(data, ensure_ascii=False),
+                    "data": data,
+                    "model": model,
+                },
+            )
+        return outcomes, failed
 
     def _resolve_model(self, config: LlmCubeConfig, settings: GeneratorSettings) -> str:
         """Pick the configured model or the role-specific generator model."""
