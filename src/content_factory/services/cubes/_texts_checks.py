@@ -16,6 +16,10 @@ from content_factory.schemas.cubes.texts import TextChecks
 
 _DEFAULT_FORBIDDEN = (
     "встреч",
+    "встрет",
+    "увидим",
+    "увиде",
+    "свидан",
     "замуж",
     "ребен",
     "ребён",
@@ -29,10 +33,36 @@ _DEFAULT_FORBIDDEN = (
     "ссылк",
     "юзернейм",
     "город",
+    "москв",
+    "петербург",
+    "питер",
+    "спб",
+    "ленинград",
     "https",
     "http",
     "www.",
     "t.me",
+    "telegram",
+    "телеграм",
+    "whatsapp",
+    "ватсап",
+    "вотсап",
+    "viber",
+    "вайбер",
+    "instagram",
+    "инстаграм",
+    "вконтакте",
+    "vk",
+    "одноклассник",
+    "tiktok",
+    "тикток",
+    "skype",
+    "скайп",
+    "discord",
+    "дискорд",
+    "signal",
+    "tg",
+    "тг",
     "@",
 )
 _DEFAULT_CALLS = ("напиши", "давай общаться")
@@ -55,6 +85,11 @@ _FIRST_PERSON_RE = re.compile(
 )
 _EMOJI_RE = re.compile(
     "[\U0001f000-\U0001faff\u2190-\u21ff\u2300-\u23ff\u2600-\u27bf\u2b00-\u2bff]"
+)
+_LOCATION_RE = re.compile(
+    r"(?i:(?<!\w)(?:из|родом\s+из|живу\s+в|жил\s+в|жила\s+в|родился\s+в|"
+    r"родилась\s+в|приехал[а]?\s+из|бываю\s+в|я\s+в)\s+)"
+    r"[А-ЯЁ][а-яё-]+"
 )
 _NON_WORD_RE = re.compile(r"[^\w\s]+")
 _CHECK_KEYS = frozenset(
@@ -167,6 +202,8 @@ def check_text(text: str, checks: TextChecks) -> str | None:
     stem = _forbidden_hit(lowered, checks.forbidden)
     if stem is not None:
         return f"запрещённая тема {stem!r}"
+    if _LOCATION_RE.search(text) is not None:
+        return "упоминание города или географии"
     calls = _count_calls(lowered, checks.calls)
     if calls != 1:
         return f"призывов {calls}, нужен ровно один"
