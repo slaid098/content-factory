@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import wave
 from pathlib import Path
 from typing import Any
 
@@ -139,6 +140,11 @@ def _video(tmp_path: Path) -> Path:
     path = tmp_path / "work" / "clip.mp4"
     path.write_bytes(b"video")
     return path
+
+
+def _audio_filter(command: list[str]) -> str:
+    """Return the audio filter expression of one ffmpeg command."""
+    return command[command.index("-af") + 1]
 
 
 def test_image_png_and_jpeg_overlay_with_data_style(tmp_path: Path) -> None:
@@ -342,7 +348,7 @@ def test_video_silent_and_external_audio_replace_policy(tmp_path: Path) -> None:
     assert outcome.outputs["has_audio"] is True
     command = external_ffmpeg.commands[0]
     assert str(audio.resolve()) in command
-    assert "-stream_loop" in command and "-shortest" in command
+    assert "atrim=end=5,asetpts=PTS-STARTPTS" in _audio_filter(command)
     assert "2:a" in command
 
 
@@ -614,8 +620,9 @@ def test_audio_music_mode_command_defaults_and_custom_options(tmp_path: Path) ->
     assert "-stream_loop" in command
     assert command[command.index("-stream_loop") + 1] == "-1"
     assert str(audio.resolve()) in command
-    assert "volume=0.35,afade=t=in:st=0:d=0.5" in command
-    assert "-shortest" in command
+    assert "volume=0.35,afade=t=in:st=0:d=0.5,atrim=end=5,asetpts=PTS-STARTPTS" in command
+    assert "-t" not in command
+    assert "-shortest" not in command
     assert command[command.index("-c:a") + 1] == "aac"
     assert command[command.index("-b:a") + 1] == "128k"
     assert command[command.index("-preset") + 1] == "fast"
@@ -642,8 +649,26 @@ def test_audio_music_mode_command_defaults_and_custom_options(tmp_path: Path) ->
     assert custom.status is CubeOutcomeStatus.OK
     command = ffmpeg.commands[0]
     assert "-stream_loop" not in command
-    assert "volume=0.25,afade=t=in:st=0:d=0.8" in command
+    assert "volume=0.25,afade=t=in:st=0:d=0.8,atrim=end=5,asetpts=PTS-STARTPTS" in command
     assert command[command.index("-b:a") + 1] == "192k"
+
+
+class _RotationConnection:
+    """Transaction port of the fake rotation store."""
+
+    def __init__(self) -> None:
+        self.begun = 0
+        self.commits = 0
+        self.rollbacks = 0
+
+    def begin(self) -> None:
+        self.begun += 1
+
+    def commit(self) -> None:
+        self.commits += 1
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
 
 
 class _RotationStore:
@@ -653,6 +678,7 @@ class _RotationStore:
         self.claims: list[tuple[str, str, str]] = []
         self.cursor = 0
         self._fail = fail
+        self.connection = _RotationConnection()
 
     def claim(
         self,
@@ -729,6 +755,8 @@ def test_audio_tracks_rotate_in_order_and_repeat_only_after_the_cycle(tmp_path: 
     assert [claim[0] for claim in store.claims] == ["dating/profile_1"] * 10
     assert [claim[1] for claim in store.claims] == ["music"] * 10
     assert [claim[2] for claim in store.claims] == [f"item-{index}" for index in range(10)]
+    assert store.connection.commits == 10
+    assert store.connection.rollbacks == 0
 
 
 def test_audio_tracks_cut_the_selected_track_to_the_clip_length(tmp_path: Path) -> None:
@@ -756,8 +784,9 @@ def test_audio_tracks_cut_the_selected_track_to_the_clip_length(tmp_path: Path) 
     assert short.status is CubeOutcomeStatus.OK
     command = ffmpeg.commands[0]
     assert command[command.index("-stream_loop") + 1] == "-1"
-    assert command[command.index("-t") + 1] == "4.7"
-    assert "-shortest" in command
+    assert "atrim=end=4.7,asetpts=PTS-STARTPTS" in _audio_filter(command)
+    assert "-t" not in command
+    assert "-shortest" not in command
 
     ffmpeg.commands.clear()
     long = (
@@ -771,7 +800,46 @@ def test_audio_tracks_cut_the_selected_track_to_the_clip_length(tmp_path: Path) 
     )
 
     assert long.status is CubeOutcomeStatus.OK
-    assert ffmpeg.commands[0][ffmpeg.commands[0].index("-t") + 1] == "6"
+    assert "atrim=end=6,asetpts=PTS-STARTPTS" in _audio_filter(ffmpeg.commands[0])
+
+
+@pytest.mark.parametrize(
+    ("format_spec", "filter_fragment"),
+    [
+        ({"start": 1.0}, "atrim=end=4,asetpts=PTS-STARTPTS"),
+        ({"start": 1.0, "duration": 10.0}, "atrim=end=4,asetpts=PTS-STARTPTS"),
+        ({"duration": 3.0}, "atrim=end=3,asetpts=PTS-STARTPTS"),
+    ],
+)
+def test_music_length_follows_start_duration_and_remaining_source(
+    tmp_path: Path,
+    format_spec: dict[str, Any],
+    filter_fragment: str,
+) -> None:
+    context = _rotation_context(tmp_path, _RotationStore())
+    track = _tracks(context, count=1)[0]
+    source = _video(tmp_path)
+    ffmpeg = _FakeFfmpeg()
+    cube = OverlayCube(
+        probe=lambda _path, timeout=None: _facts(duration=5.0, has_audio=True),
+        ffmpeg=ffmpeg,
+        font_loader=_font_loader,
+    )
+
+    outcome = cube.run(
+        _item(source),
+        {
+            "output": "out.mp4",
+            "style": _style(),
+            "audio": {"mode": "music"},
+            "audio_tracks": [str(track)],
+            "format": format_spec,
+        },
+        context=context,
+    ).outcomes[0]
+
+    assert outcome.status is CubeOutcomeStatus.OK
+    assert filter_fragment in _audio_filter(ffmpeg.commands[0])
 
 
 def test_audio_rotation_uses_the_format_duration_and_single_track_list(
@@ -800,7 +868,7 @@ def test_audio_rotation_uses_the_format_duration_and_single_track_list(
 
     assert outcome.status is CubeOutcomeStatus.OK
     assert str(track.resolve()) in ffmpeg.commands[0]
-    assert ffmpeg.commands[0][ffmpeg.commands[0].index("-t") + 1] == "5.5"
+    assert "atrim=end=5.5,asetpts=PTS-STARTPTS" in _audio_filter(ffmpeg.commands[0])
 
 
 def test_single_audio_track_works_without_rotation_state(tmp_path: Path) -> None:
@@ -1240,6 +1308,92 @@ def _inspect_media(path: Path) -> tuple[int, int, float, float, bool]:
         duration,
         "Audio:" in stderr,
     )
+
+
+def _make_real_long_video(path: Path, *, seconds: float = 7.5) -> None:
+    subprocess.run(
+        [
+            _real_ffmpeg(),
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc=size=160x120:rate=24:duration={seconds}",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(path),
+        ],
+        check=True,
+        timeout=120,
+    )
+
+
+def _audio_seconds(path: Path, work_dir: Path) -> float:
+    extracted = work_dir / "audio-only.wav"
+    subprocess.run(
+        [
+            _real_ffmpeg(),
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(path),
+            "-vn",
+            "-acodec",
+            "pcm_s16le",
+            str(extracted),
+        ],
+        check=True,
+        timeout=120,
+    )
+    with wave.open(str(extracted), "rb") as wav:
+        return wav.getnframes() / wav.getframerate()
+
+
+def test_real_ffmpeg_keeps_full_video_and_caps_only_music(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    source = context.work_dir / "long.mp4"
+    _make_real_long_video(source)
+    music = context.work_dir / "music.mp3"
+    _make_real_audio(music)
+
+    def runner(command: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [_real_ffmpeg(), *command[1:]],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+
+    cube = OverlayCube(
+        probe=lambda _path, timeout=None: _facts(
+            width=160, height=120, has_audio=False, duration=7.5
+        ),
+        ffmpeg=runner,
+        font_loader=_font_loader,
+    )
+    outcome = cube.run(
+        _item(source, audio=music),
+        {
+            "output": "long-out.mp4",
+            "style": _style(),
+            "audio_input": "audio",
+            "audio": {"mode": "music"},
+        },
+        context=context,
+    ).outcomes[0]
+
+    assert outcome.status is CubeOutcomeStatus.OK, outcome.reason
+    output = context.work_dir / "long-out.mp4"
+    _width, _height, _fps, duration, has_audio = _inspect_media(output)
+    assert duration == pytest.approx(7.5, abs=0.2)
+    assert has_audio is True
+    assert _audio_seconds(output, context.work_dir) == pytest.approx(6.0, abs=0.2)
 
 
 def test_real_ffmpeg_format_trim_overlay_and_audio_modes(tmp_path: Path) -> None:

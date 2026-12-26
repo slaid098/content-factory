@@ -130,48 +130,42 @@ def claim_track(
 
     Returns the track already claimed by ``(profile_id, rotation_key,
     item_key)`` when the item was served before, otherwise advances the
-    cursor, stores the claim and returns the new index. The caller owns the
-    transaction started here and commits or rolls it back.
+    cursor, stores the claim and returns the new index. The caller starts the
+    transaction, then commits or rolls it back; this function only reads and
+    writes inside that transaction.
 
     Raises:
         ValueError: ``track_count`` is not a positive integer.
     """
     if isinstance(track_count, bool) or not isinstance(track_count, int) or track_count <= 0:
         raise ValueError("track_count должен быть целым числом > 0")
-    connection.begin()
-    try:
-        existing = get_item_claim(
-            connection,
-            profile_id=profile_id,
-            rotation_key=rotation_key,
-            item_key=item_key,
+    existing = get_item_claim(
+        connection,
+        profile_id=profile_id,
+        rotation_key=rotation_key,
+        item_key=item_key,
+    )
+    if existing is not None:
+        return existing.track_index
+    cursor = _lock_cursor(connection, profile_id=profile_id, rotation_key=rotation_key, now=now)
+    index = cursor % track_count
+    set_cursor(
+        connection,
+        profile_id=profile_id,
+        rotation_key=rotation_key,
+        cursor=cursor + 1,
+        now=now,
+    )
+    connection.execute(
+        """
+        INSERT INTO profile_audio_rotation_claims (
+            profile_id, rotation_key, item_key, track_index, created_at
         )
-        if existing is not None:
-            connection.commit()
-            return existing.track_index
-        cursor = _lock_cursor(connection, profile_id=profile_id, rotation_key=rotation_key, now=now)
-        index = cursor % track_count
-        set_cursor(
-            connection,
-            profile_id=profile_id,
-            rotation_key=rotation_key,
-            cursor=cursor + 1,
-            now=now,
-        )
-        connection.execute(
-            """
-            INSERT INTO profile_audio_rotation_claims (
-                profile_id, rotation_key, item_key, track_index, created_at
-            )
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (profile_id, rotation_key, item_key, index, _iso(now)),
-        )
-        connection.commit()
-        return index
-    except BaseException:
-        connection.rollback()
-        raise
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (profile_id, rotation_key, item_key, index, _iso(now)),
+    )
+    return index
 
 
 class AudioRotationStore:
@@ -233,7 +227,7 @@ class AudioRotationStore:
         item_key: str,
         now: datetime,
     ) -> int:
-        """Atomically take the next track index of the circular rotation."""
+        """Take the next track index inside the caller's transaction."""
         return claim_track(
             self._connection,
             profile_id=profile_id,

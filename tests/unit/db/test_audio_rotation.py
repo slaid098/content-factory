@@ -25,15 +25,28 @@ def _connection(tmp_path: Path) -> tuple[Any, Path]:
     return connect(path), path
 
 
-def _claim(connection: Any, item: str, count: int = 9, key: str = _KEY) -> int:
-    return rotation_db.claim_track(
-        connection,
-        profile_id=_PROFILE,
-        rotation_key=key,
-        track_count=count,
-        item_key=item,
-        now=_NOW,
-    )
+def _claim(
+    connection: Any,
+    item: str,
+    count: int = 9,
+    key: str = _KEY,
+    profile: str = _PROFILE,
+) -> int:
+    connection.begin()
+    try:
+        index = rotation_db.claim_track(
+            connection,
+            profile_id=profile,
+            rotation_key=key,
+            track_count=count,
+            item_key=item,
+            now=_NOW,
+        )
+    except BaseException:
+        connection.rollback()
+        raise
+    connection.commit()
+    return index
 
 
 def test_migration_0037_creates_the_tables_and_is_idempotent(tmp_path: Path) -> None:
@@ -94,6 +107,36 @@ def test_claim_of_the_same_item_is_idempotent_and_does_not_advance(tmp_path: Pat
         connection.close()
 
 
+def test_claim_rolls_back_with_the_caller_transaction(tmp_path: Path) -> None:
+    connection, _path = _connection(tmp_path)
+    try:
+        connection.begin()
+        assert (
+            rotation_db.claim_track(
+                connection,
+                profile_id=_PROFILE,
+                rotation_key=_KEY,
+                track_count=9,
+                item_key="rolled-back",
+                now=_NOW,
+            )
+            == 0
+        )
+        connection.rollback()
+        assert rotation_db.get_cursor(connection, profile_id=_PROFILE, rotation_key=_KEY) == 0
+        assert (
+            rotation_db.get_item_claim(
+                connection,
+                profile_id=_PROFILE,
+                rotation_key=_KEY,
+                item_key="rolled-back",
+            )
+            is None
+        )
+    finally:
+        connection.close()
+
+
 def test_rotation_survives_a_restart_and_keeps_its_order(tmp_path: Path) -> None:
     connection, path = _connection(tmp_path)
     try:
@@ -117,15 +160,7 @@ def test_profiles_and_rotation_keys_have_independent_cursors(tmp_path: Path) -> 
         assert _claim(connection, "a-2") == 1
         assert _claim(connection, "b-1", key="teaser") == 0
         assert _claim(connection, "b-2", key="teaser") == 1
-        other = rotation_db.claim_track(
-            connection,
-            profile_id="dating/profile_2",
-            rotation_key=_KEY,
-            track_count=9,
-            item_key="c-1",
-            now=_NOW,
-        )
-        assert other == 0
+        assert _claim(connection, "c-1", profile="dating/profile_2") == 0
     finally:
         connection.close()
 
@@ -160,6 +195,7 @@ def test_state_port_exposes_the_rotation_store_only_when_bound(tmp_path: Path) -
         port.bind(connection, [], owner="owner", now=_NOW)
         store = port.audio_rotation
         assert store is not None
+        connection.begin()
         assert (
             store.claim(
                 profile_id=_PROFILE,
@@ -170,6 +206,7 @@ def test_state_port_exposes_the_rotation_store_only_when_bound(tmp_path: Path) -
             )
             == 0
         )
+        connection.commit()
         port.release()
         assert port.audio_rotation is None
     finally:

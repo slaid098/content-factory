@@ -259,13 +259,21 @@ def _source_inputs(
 
 
 def _audio_cut_duration(format_spec: _FormatSpec, facts: VideoFacts | None) -> float:
-    """Return the exact music length: the clip length capped at six seconds."""
-    duration = format_spec.duration
-    if duration is None and facts is not None:
-        duration = facts.duration
-    if duration is None:
+    """Return the music length: the trimmed clip length capped at six seconds.
+
+    The video chain trims ``start`` seconds first, so the clip is shorter than
+    the source by that amount; an explicit ``duration`` is itself limited by
+    the remaining source length. The music must end with the clip, but it must
+    never stretch the final video beyond the clip length.
+    """
+    length = format_spec.duration
+    source_duration = None if facts is None else facts.duration
+    if source_duration is not None:
+        remaining = max(0.0, float(source_duration) - format_spec.start)
+        length = remaining if length is None else min(float(length), remaining)
+    if length is None:
         return _AUDIO_MAX_SECONDS
-    return min(float(duration), _AUDIO_MAX_SECONDS)
+    return min(float(length), _AUDIO_MAX_SECONDS)
 
 
 def _music_output_args(
@@ -273,20 +281,23 @@ def _music_output_args(
     audio_spec: _AudioSpec | None,
     duration: float,
 ) -> list[str]:
-    """Return the audio mapping/filter arguments for the music mode."""
+    """Return the audio mapping/filter arguments for the music mode.
+
+    Only the audio stream is trimmed: output-level ``-t``/``-shortest`` would
+    cut the video as well, and a long clip must keep its full length. The
+    filter ends the music exactly with the clip and caps it at six seconds.
+    """
     mix = audio_spec or _AudioSpec(mode="music")
     return [
         "-map",
         f"{audio_index}:a",
         "-af",
-        f"volume={mix.volume:g},afade=t=in:st=0:d={mix.fade_in:g}",
+        f"volume={mix.volume:g},afade=t=in:st=0:d={mix.fade_in:g},"
+        f"atrim=end={duration:g},asetpts=PTS-STARTPTS",
         "-c:a",
         mix.codec,
         "-b:a",
         mix.bitrate,
-        "-t",
-        f"{duration:g}",
-        "-shortest",
     ]
 
 

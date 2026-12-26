@@ -93,7 +93,9 @@ def _rotation_track(
     owner = context.owner_id
     if not isinstance(owner, str) or not owner:
         raise CubePermanentError("кубик overlay требует context.owner_id для ротации аудио")
+    connection = store.connection
     try:
+        connection.begin()
         index = store.claim(
             profile_id=owner,
             rotation_key=config.audio_rotation,
@@ -101,9 +103,12 @@ def _rotation_track(
             item_key=item.key,
             now=_rotation_now(context),
         )
+        connection.commit()
     except CubePermanentError:
+        connection.rollback()
         raise
     except Exception as ex:  # noqa: BLE001 — DB errors are retryable for the item
+        connection.rollback()
         raise _AudioRotationError(f"не удалось выбрать трек ротации: {ex}") from ex
     if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(tracks):
         raise _AudioRotationError("ротация аудио вернула недопустимый индекс трека")
