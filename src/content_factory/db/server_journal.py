@@ -10,6 +10,8 @@ capsule catches one domain error and never imports the database layer.
 
 from __future__ import annotations
 
+import time
+from datetime import UTC, datetime
 from uuid import uuid4
 
 from content_factory.db import generator_servers
@@ -79,6 +81,15 @@ class ServerJournal(JournalWriter):
         """Mark the rental as being destroyed now."""
         with self._write() as connection:
             generator_servers.mark_destroying(connection, server_id, self._now(), error)
+
+    def retained(self, server_id: str, lease_until: float | None = None) -> None:
+        """Refresh the idle lease of a ready server kept between passes."""
+        deadline = datetime.fromtimestamp(
+            time.time() if lease_until is None else lease_until,
+            UTC,
+        ).isoformat()
+        with self._write() as connection:
+            generator_servers.mark_retained(connection, server_id, deadline, self._now())
 
     def destroyed(self, server_id: str) -> None:
         """Mark the rental destroyed after a verified teardown."""

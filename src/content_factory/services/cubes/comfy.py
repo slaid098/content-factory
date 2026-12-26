@@ -62,6 +62,7 @@ from content_factory.services.cubes.state import (
     clear_server_state,
     load_state,
     mark_server_lost,
+    release_server,
     server_gone,
 )
 from content_factory.services.cubes.validation import validate_unique_items
@@ -388,6 +389,8 @@ class ComfyCube:
             else:
                 outcome = self._run_stage(client, runtime_stage, index, options)
             if outcome.status is not CubeOutcomeStatus.OK:
+                if outcome.dead:
+                    release_server(context, ref.contract_id, reason=outcome.reason)
                 return _outcome(item, outcome.status, reason=outcome.reason)
             for name, artifact in outcome.outputs.items():
                 outputs[name] = {**artifact, "server": dict(server_link)}
@@ -421,9 +424,13 @@ class ComfyCube:
             try:
                 history = self._wait_history(client, prompt_id, options)
             except _StageTimeout as ex:
-                return _StageOutcome(CubeOutcomeStatus.RETRY, reason=f"стадия {index}: {ex}")
+                dead = prompt_trace(client, prompt_id) == "present"
+                reason = f"стадия {index}: {ex}"
+                return _StageOutcome(CubeOutcomeStatus.RETRY, reason=reason, dead=dead)
             except _StageHealth as ex:
-                return _StageOutcome(CubeOutcomeStatus.RETRY, reason=f"стадия {index}: {ex}")
+                return _StageOutcome(
+                    CubeOutcomeStatus.RETRY, reason=f"стадия {index}: {ex}", dead=True
+                )
             except _StagePermanent as ex:
                 return _StageOutcome(CubeOutcomeStatus.FAILED, reason=f"стадия {index}: {ex}")
             except _StageTransient as ex:
@@ -649,7 +656,7 @@ class ComfyCube:
         return (
             None,
             last_reason,
-            _StageOutcome(CubeOutcomeStatus.RETRY, reason=reason),
+            _StageOutcome(CubeOutcomeStatus.RETRY, reason=reason, dead=trace == "present"),
             False,
         )
 
@@ -792,7 +799,7 @@ class ComfyCube:
                     "contract_id": contract,
                 },
             )
-        return _StageOutcome(CubeOutcomeStatus.RETRY, reason=reason)
+        return _StageOutcome(CubeOutcomeStatus.RETRY, reason=reason, dead=True)
 
     def _wait_history(
         self,

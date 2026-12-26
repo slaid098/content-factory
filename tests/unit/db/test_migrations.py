@@ -150,6 +150,7 @@ def test_generator_servers_migration_is_idempotent_and_keeps_contract_unique(
             "updated_at",
             "destroyed_at",
             "last_error",
+            "lease_until",
         }
 
         migration = importlib.import_module("content_factory.db.migrations.0005_generator_servers")
@@ -1055,6 +1056,7 @@ def test_profile_registry_migration_upgrades_a_populated_database(
                 "0035_raw_pool",
                 "0036_profile_text_bank",
                 "0037_audio_rotation",
+                "0038_server_lease",
             )
         )
     )
@@ -1092,8 +1094,9 @@ def test_profile_registry_migration_upgrades_a_populated_database(
             "0035",
             "0036",
             "0037",
+            "0038",
         )
-        assert applied_versions(connection)[-1] == "0037"
+        assert applied_versions(connection)[-1] == "0038"
         assert connection.has_table("profile_prompts")
         assert connection.has_table("themes")
         assert connection.has_table("languages")

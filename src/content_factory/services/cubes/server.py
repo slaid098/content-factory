@@ -69,6 +69,7 @@ from content_factory.services.cubes.server_profile import (
     _parse_rent as _parse_rent,
 )
 from content_factory.services.cubes.state import (
+    allow_renewal,
     block_rent,
     checkpoint,
     clear_server_state,
@@ -439,7 +440,9 @@ class ServerCube:
                 CubeOutcomeStatus.RETRY,
                 f"{type(ex).__name__}: {ex}",
             )
-        return self._finish_rent(items, info, provider, journal, session, key, context)
+        return self._finish_rent(
+            items, info, provider, journal, session, key, context, profile.retain
+        )
 
     def _key_store_for(self, context: CubeContext) -> SshKeyStore:
         """Return the per-rental key store of the context data directory."""
@@ -500,6 +503,7 @@ class ServerCube:
         session: Any,
         key: SshKey | None,
         context: CubeContext,
+        retain: bool = False,
     ) -> CubeResult:
         """Register and persist the server returned by a successful rental."""
         try:
@@ -527,6 +531,7 @@ class ServerCube:
             ssh_user=connection.ssh_user,
             ssh_key=ssh_key or connection.ssh_key,
             ssh_host_key=connection.ssh_host_key,
+            retain=retain,
         )
         server_id = self._server_id(session, journal, ref.contract_id)
         link = self._link_payload(ref, server_id)
@@ -540,6 +545,7 @@ class ServerCube:
             server_id=server_id,
             link=link,
         )
+        allow_renewal(context, ref.contract_id)
         error = self._persist_links(context, items, link, "сервер арендован")
         if error is not None:
             return _outcomes(items, CubeOutcomeStatus.RETRY, error)
@@ -752,6 +758,7 @@ class ServerCube:
                 server_id=server_id,
                 link=link,
             )
+            allow_renewal(context, filled.contract_id)
             if server_id:
                 ready = getattr(journal, "ready", None)
                 if callable(ready):
@@ -810,6 +817,7 @@ class ServerCube:
             link=link,
             primary=False,
             validated=False,
+            retain=False,
         )
 
     def _tracker_provider(self, context: CubeContext | None) -> Any:
@@ -875,13 +883,13 @@ class ServerCube:
         profile: _CubeRentProfile,
         context: CubeContext | None,
     ) -> _ServerRef:
-        """Restore the per-rental SSH key an adoption link does not carry."""
+        """Restore the per-rental SSH key and retention of an adopted link."""
         ssh_key = ref.ssh_key
         if profile.ssh and not ssh_key and context is not None:
             candidate = self._key_store_for(context).path_for(ref.contract_id)
             if candidate.is_file():
                 ssh_key = str(candidate)
-        return replace(ref, ssh_key=ssh_key)
+        return replace(ref, ssh_key=ssh_key, retain=ref.retain or profile.retain)
 
     def _mark_lost(self, journal: ServerJournal, ref: _ServerRef, reason: str) -> None:
         """Mark the row bound to the verified contract_id lost."""

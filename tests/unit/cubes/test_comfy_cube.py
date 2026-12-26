@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -16,6 +17,7 @@ from content_factory.schemas.cubes.contract import (
 )
 from content_factory.schemas.generator.server import ServerConnection
 from content_factory.services.cubes.comfy import ComfyCube
+from content_factory.services.cubes.server_tracker import PassServerTracker
 
 _SERVER = {
     "contract_id": "c1",
@@ -100,6 +102,11 @@ class _Client:
 
     def close(self) -> None:
         self.closed = True
+
+
+class _HangingClient(_Client):
+    def queue(self) -> dict[str, Any]:
+        return {"queue_running": [[0, "p1"]]}
 
 
 def _history(node: str, file: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -354,6 +361,43 @@ def test_timeout_stops_stage_with_retry_and_one_submit(tmp_path: Path) -> None:
     assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
     assert "5" in (result.outcomes[0].reason or "")
     assert len(client.submitted) == 1
+
+
+def test_hanging_job_destroys_the_retained_server_and_retries(tmp_path: Path) -> None:
+    destroyed: list[str] = []
+    tracker = PassServerTracker()
+    tracker.record_link(
+        {**_SERVER, "retain": True},
+        session=SimpleNamespace(destroy=lambda: destroyed.append("c1")),
+        adopted=True,
+        validated=True,
+    )
+    context = CubeContext(
+        data_dir=tmp_path / "data",
+        work_dir=tmp_path / "work",
+        servers=tracker,
+    )
+    now = 0.0
+
+    def clock() -> float:
+        return now
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    result = ComfyCube(
+        transport=_HangingClient(),
+        clock=clock,
+        sleep=sleep,
+        job_timeout=5,
+        poll_interval=10,
+        health_interval=60,
+    ).run([_item()], _config(_stage("1", "out")), context=context)
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
+    assert destroyed == ["c1"]
+    assert tracker.retained() == ()
 
 
 def test_health_failures_stop_stage_with_retry(tmp_path: Path) -> None:

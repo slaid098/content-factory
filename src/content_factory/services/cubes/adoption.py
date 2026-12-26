@@ -197,6 +197,7 @@ def _unhealthy(
         link=link,
         primary=False,
         validated=False,
+        retain=False,
     )
     return AdoptResult(
         "retry",

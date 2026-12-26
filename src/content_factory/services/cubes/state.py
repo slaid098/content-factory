@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -221,6 +221,7 @@ def record_server(
     link: Mapping[str, Any] | None = None,
     primary: bool = True,
     validated: bool = True,
+    retain: bool | None = None,
 ) -> None:
     """Register a rented or adopted server in the per-pass tracker."""
     tracker = context.servers
@@ -250,6 +251,7 @@ def record_server(
         server_id=server_id,
         primary=primary,
         validated=validated,
+        retain=retain,
     )
 
 
@@ -281,6 +283,57 @@ def forget_server(context: CubeContext, contract_id: str) -> None:
     method = getattr(tracker, "forget", None)
     if callable(method):
         method(contract_id)
+
+
+def allow_renewal(
+    context: CubeContext,
+    contract_id: str,
+    *,
+    ttl: float | None = None,
+) -> bool:
+    """Extend the lease of a tracked server and return whether it is held."""
+    tracker = context.servers
+    if tracker is None:
+        return False
+    method = getattr(tracker, "allow_renewal", None)
+    if not callable(method):
+        return False
+    try:
+        return bool(method(contract_id) if ttl is None else method(contract_id, ttl=ttl))
+    except Exception:  # noqa: BLE001 — a broken tracker never holds a lease
+        return False
+
+
+def release_server(context: CubeContext, contract_id: str, *, reason: str = "") -> bool:
+    """Release the lease of one server after its work is saved."""
+    tracker = context.servers
+    if tracker is None:
+        return False
+    method = getattr(tracker, "release", None)
+    if not callable(method):
+        return False
+    try:
+        return bool(method(contract_id, reason=reason))
+    except Exception:  # noqa: BLE001 — a failed release stays for the idle sweep
+        return False
+
+
+def release_idle(
+    context: CubeContext,
+    *,
+    protected: Iterable[str] = (),
+) -> tuple[str, ...]:
+    """Release retained servers whose lease expired, sparing active recipes."""
+    tracker = context.servers
+    if tracker is None:
+        return ()
+    method = getattr(tracker, "release_idle", None)
+    if not callable(method):
+        return ()
+    try:
+        return tuple(method(protected=protected))
+    except Exception:  # noqa: BLE001 — an unswept lease is retried next tick
+        return ()
 
 
 def server_gone(context: CubeContext, contract_id: str) -> bool:
@@ -330,6 +383,7 @@ def clear_server_state(state: dict[str, Any]) -> dict[str, Any]:
             "ssh_port",
             "ssh_user",
             "ssh_key",
+            "retain",
         ):
             state.pop(key, None)
     return state
@@ -339,6 +393,7 @@ __all__ = [
     "DEFAULT_REASON",
     "STATE_SAVE_EVENT",
     "ItemStatePort",
+    "allow_renewal",
     "checkpoint",
     "block_rent",
     "clear_server_state",
@@ -349,5 +404,7 @@ __all__ = [
     "mark_server_lost",
     "record_server",
     "record_session",
+    "release_idle",
+    "release_server",
     "server_gone",
 ]

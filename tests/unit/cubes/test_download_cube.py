@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import stat
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -17,6 +18,7 @@ from content_factory.schemas.cubes.contract import (
 )
 from content_factory.services.cubes import download as download_module
 from content_factory.services.cubes.download import DownloadCube
+from content_factory.services.cubes.server_tracker import PassServerTracker
 
 _SERVER = {"contract_id": "c1", "ip": "1.2.3.4", "port": 40000}
 
@@ -324,3 +326,41 @@ def test_empty_items_return_empty_without_requests(tmp_path: Path) -> None:
     )
     assert result.outcomes == ()
     assert client.downloads == []
+
+
+def _leased_context(tmp_path: Path, destroyed: list[str]) -> tuple[CubeContext, Any]:
+    """Build a context whose pass tracker holds one retained rented server."""
+    tracker = PassServerTracker()
+    tracker.record_link(
+        {"contract_id": "c1", "ip": "1.2.3.4", "port": 40000, "retain": True},
+        session=SimpleNamespace(destroy=lambda: destroyed.append("c1")),
+        adopted=False,
+    )
+    context = CubeContext(data_dir=tmp_path / "data", work_dir=tmp_path / "work", servers=tracker)
+    return context, tracker
+
+
+def test_download_releases_the_server_lease_after_saving_output(tmp_path: Path) -> None:
+    destroyed: list[str] = []
+    context, tracker = _leased_context(tmp_path, destroyed)
+
+    result = DownloadCube(transport=_Client(b"video-bytes")).run(
+        [_item()], {"outputs": {"video": "out.mp4"}}, context=context
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.OK
+    assert destroyed == ["c1"]
+    assert tracker.retained() == ()
+
+
+def test_download_keeps_the_lease_when_an_output_is_not_saved(tmp_path: Path) -> None:
+    destroyed: list[str] = []
+    context, tracker = _leased_context(tmp_path, destroyed)
+
+    result = DownloadCube(transport=_Client(TimeoutError("slow"))).run(
+        [_item()], {"outputs": {"video": "out.mp4"}}, context=context
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
+    assert destroyed == []
+    assert tracker.retained() == ("c1",)

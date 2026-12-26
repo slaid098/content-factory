@@ -24,7 +24,7 @@ UNFINISHED_STATUSES = (RENTING, READY, DESTROYING)
 
 _COLUMNS = (
     "id, run_id, profile, status, contract_id, ip, port, gpu, image, "
-    "cost_per_hour, created_at, updated_at, destroyed_at, last_error"
+    "cost_per_hour, created_at, updated_at, destroyed_at, last_error, lease_until"
 )
 
 _INSERT = """
@@ -44,6 +44,12 @@ _READY = """
 UPDATE generator_servers
 SET status = ?, ip = ?, port = ?, gpu = ?, image = ?,
     cost_per_hour = ?, updated_at = ?
+WHERE id = ? AND status = ?
+"""
+
+_TOUCH_READY = """
+UPDATE generator_servers
+SET updated_at = ?, lease_until = ?
 WHERE id = ? AND status = ?
 """
 
@@ -84,6 +90,7 @@ class GeneratorServerRow:
     updated_at: str
     destroyed_at: str | None
     last_error: str | None
+    lease_until: str | None = None
 
 
 def insert_renting(
@@ -154,6 +161,27 @@ def mark_ready(
         _READY,
         (READY, ip, port, gpu, image, cost_per_hour, now, server_id, RENTING),
     )
+
+
+def mark_retained(
+    connection: Connection,
+    server_id: str,
+    lease_until: str,
+    now: str,
+) -> None:
+    """Refresh the retention deadline of a ready server kept between passes.
+
+    The lease of a retained row measures how long the server may idle: the next
+    tick adopts the server while the lease is fresh and the idle sweep destroys
+    it once the deadline has passed.
+
+    Args:
+        connection: Open connection to the operational database.
+        server_id: Journal identifier of the rental.
+        lease_until: ISO 8601 deadline of the retained lease.
+        now: ISO 8601 moment of the lease renewal.
+    """
+    connection.execute(_TOUCH_READY, (now, lease_until, server_id, READY))
 
 
 def mark_destroying(
@@ -268,6 +296,7 @@ def _row(row: Row) -> GeneratorServerRow:
         updated_at=str(row["updated_at"]),
         destroyed_at=None if row["destroyed_at"] is None else str(row["destroyed_at"]),
         last_error=None if row["last_error"] is None else str(row["last_error"]),
+        lease_until=None if row["lease_until"] is None else str(row["lease_until"]),
     )
 
 
@@ -289,4 +318,5 @@ __all__ = [
     "mark_destroying",
     "mark_lost",
     "mark_ready",
+    "mark_retained",
 ]

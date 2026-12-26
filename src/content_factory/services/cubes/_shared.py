@@ -33,6 +33,7 @@ _SERVER_REF_KEYS = (
     "ssh_user",
     "ssh_key",
     "ssh_host_key",
+    "retain",
 )
 _MAX_SEGMENT_BYTES = 255
 
@@ -62,6 +63,7 @@ class _ServerRef:
     ssh_user: str = "root"
     ssh_key: str = ""
     ssh_host_key: str = ""
+    retain: bool = False
 
     def connection(self) -> ServerConnection:
         """Return the complete server connection or raise a reference error."""
@@ -100,6 +102,8 @@ class _ServerRef:
             result["ssh_key"] = self.ssh_key
         if self.ssh_host_key:
             result["ssh_host_key"] = self.ssh_host_key
+        if self.retain:
+            result["retain"] = True
         return result
 
 
@@ -153,6 +157,15 @@ def _parse_text_field(raw: object, label: str) -> str:
     return raw.strip()
 
 
+def _parse_retain(raw: object) -> bool:
+    """Parse the opt-in lease retention flag of a server reference."""
+    if raw is None:
+        return False
+    if not isinstance(raw, bool):
+        raise _ArtifactError("retain сервера должен быть булевым")
+    return raw
+
+
 def _parse_server_mapping(raw: Mapping[str, Any]) -> _ServerRef | None:
     """Parse a mapping with an optional server reference."""
     if "contract_id" not in raw:
@@ -192,6 +205,7 @@ def _parse_server_mapping(raw: Mapping[str, Any]) -> _ServerRef | None:
         ssh_user=_parse_text_field(raw.get("ssh_user"), "ssh_user сервера") or "root",
         ssh_key=_parse_text_field(raw.get("ssh_key"), "ssh_key сервера"),
         ssh_host_key=_parse_text_field(raw.get("ssh_host_key"), "ssh_host_key сервера"),
+        retain=_parse_retain(raw.get("retain")),
     )
 
 
@@ -243,6 +257,7 @@ def parse_server_ref(raw: object) -> _ServerRef | None:
         "ssh_user",
         "ssh_key",
         "ssh_host_key",
+        "retain",
     ):
         value = getattr(raw, key, None)
         if value is not None:
