@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from vastai import vast as vastai
 
 from content_factory.exceptions.generator import RentError
 from content_factory.services.generator import vast_cli
@@ -82,6 +83,14 @@ def test_env_line_joins_container_and_port_options() -> None:
     assert default == "-e A=1 -p 8188:8188 --dns=8.8.8.8 --dns=8.8.4.4 --network=bridge"
     assert custom == "--gpus all"
     assert empty == ""
+
+
+def test_env_line_keeps_a_spaced_ssh_key_whole_for_parse_env() -> None:
+    key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample content-factory"
+
+    line = _env_line({"SSH_PUBLIC_KEY": key}, None)
+
+    assert vastai.parse_env(line)["SSH_PUBLIC_KEY"] == key
 
 
 def test_new_contract_requires_a_value() -> None:
@@ -261,6 +270,29 @@ def test_create_instance_builds_full_cli_arguments(monkeypatch) -> None:
         "--login",
         "user",
     ]
+
+
+def test_create_instance_passes_the_full_ssh_public_key(monkeypatch) -> None:
+    provider = VastProvider(api_token="token", command=["vast"])
+    key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample content-factory"
+    captured: list[str] = []
+
+    def fake_run(args: list[str]) -> dict[str, Any]:
+        captured.extend(args)
+        return {"new_contract": 78}
+
+    monkeypatch.setattr(provider, "_run", fake_run)
+
+    provider.create_instance(
+        {
+            "offer_id": 9,
+            "image": "image:tag",
+            "env": {"SSH_PUBLIC_KEY": key},
+        }
+    )
+
+    env_line = captured[captured.index("--env") + 1]
+    assert vastai.parse_env(env_line)["SSH_PUBLIC_KEY"] == key
 
 
 def test_create_instance_rejects_missing_offer_or_image(monkeypatch) -> None:

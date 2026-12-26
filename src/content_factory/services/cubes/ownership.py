@@ -124,6 +124,9 @@ def fill_from_instance(
         ssh_user = getattr(connection, "ssh_user", "")
         if isinstance(ssh_user, str) and ssh_user:
             values["ssh_user"] = ssh_user
+        ssh_host_key = getattr(connection, "ssh_host_key", "")
+        if isinstance(ssh_host_key, str) and ssh_host_key:
+            values["ssh_host_key"] = ssh_host_key
     else:
         raw_ip = source.get("ip") or source.get("public_ipaddr")
         if isinstance(raw_ip, str) and raw_ip.strip():

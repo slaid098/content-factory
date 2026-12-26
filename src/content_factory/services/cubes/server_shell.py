@@ -42,6 +42,11 @@ _PERMANENT_MARKERS = (
     "read-only file system",
 )
 _CLIENT_ERROR = re.compile(r"\b4\d{2}\b")
+_HOST_KEY_RE = re.compile(
+    r"^(?:ssh-(?:rsa|ed25519|dss)|ecdsa-sha2-nistp(?:256|384|521))"
+    r"\s+[A-Za-z0-9+/]+={0,2}(?:\s+\S.*)?$"
+)
+_SAFE_PATTERN_PART = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class SshServerShell:
@@ -71,7 +76,7 @@ class SshServerShell:
         """Return the newest matching artifact path, or ``None``."""
         root = _require_root(directory)
         pattern = f"{root}/{_pattern_part(prefix, 'prefix')}_*{_pattern_part(suffix, 'suffix')}"
-        command = f"ls -1t -- {shlex.quote(pattern)} 2>/dev/null | head -n 1"
+        command = f"ls -1t -- {pattern} 2>/dev/null | head -n 1"
         output = self._execute(connection, command).strip()
         if not output:
             return None
@@ -104,6 +109,7 @@ class SshServerShell:
             raise ShellConfigError("у сервера нет ssh_host/ssh_port/ssh_key")
         if not Path(key).is_file():
             raise ShellConfigError(f"файл SSH-ключа {key!r} не найден")
+        known_hosts, strict = _known_hosts(connection, key)
         argv = [
             "ssh",
             "-i",
@@ -113,9 +119,13 @@ class SshServerShell:
             "-o",
             "BatchMode=yes",
             "-o",
-            "StrictHostKeyChecking=no",
+            f"StrictHostKeyChecking={'yes' if strict else 'accept-new'}",
             "-o",
-            "UserKnownHostsFile=/dev/null",
+            f"UserKnownHostsFile={known_hosts}",
+            "-o",
+            "GlobalKnownHostsFile=/dev/null",
+            "-o",
+            "HashKnownHosts=no",
             "-o",
             "IdentitiesOnly=yes",
             "-o",
@@ -163,10 +173,82 @@ def _require_root(directory: str) -> str:
 
 
 def _pattern_part(value: str, label: str) -> str:
-    """Reject a glob fragment that could leave the listed directory."""
-    if not value or "/" in value or "\x00" in value:
+    """Reject a glob fragment that could leave the listed directory.
+
+    The fragment must stay a safe literal so the only unquoted ``*`` in the
+    remote command is the glob itself.
+    """
+    if not value or not _SAFE_PATTERN_PART.fullmatch(value):
         raise ShellPermanentError(f"{label} артефакта недопустим: {value!r}")
     return value
+
+
+def _known_hosts(connection: ServerConnection, key: str) -> tuple[Path, bool]:
+    """Pin the expected host key and return the file and strict mode.
+
+    The file lives next to the per-rental private key, that is under
+    ``<data_dir>/ssh/known_hosts``. Without a provider-supplied key the first
+    connection uses ``accept-new``: OpenSSH records the key, and any later
+    connection that meets a different key is rejected.
+    """
+    path = Path(key).with_name("known_hosts")
+    pattern = _host_pattern(connection)
+    expected = connection.ssh_host_key.strip()
+    if expected and not _HOST_KEY_RE.fullmatch(expected):
+        raise ShellPermanentError("ожидаемый host key сервера имеет неверный формат")
+    pinned = _pinned_keys(path, pattern)
+    if expected:
+        expected_id = _key_id(expected)
+        if pinned and expected_id not in pinned:
+            raise ShellPermanentError(
+                f"host key {pattern} не совпадает с ожидаемым — соединение отклонено"
+            )
+        if expected_id not in pinned:
+            _append_known_host(path, pattern, expected)
+        return path, True
+    return path, bool(pinned)
+
+
+def _host_pattern(connection: ServerConnection) -> str:
+    """Return the known_hosts host pattern of the SSH endpoint."""
+    if connection.ssh_port is None or connection.ssh_port == 22:
+        return connection.ssh_host
+    return f"[{connection.ssh_host}]:{connection.ssh_port}"
+
+
+def _pinned_keys(path: Path, pattern: str) -> set[str]:
+    """Return the key identifiers already pinned for *pattern*."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return set()
+    except OSError as ex:
+        raise ShellConfigError(f"не удалось прочитать known_hosts {path}: {ex}") from ex
+    keys: set[str] = set()
+    for line in lines:
+        fields = line.split()
+        if len(fields) >= 3 and not line.lstrip().startswith("#") and fields[0] == pattern:
+            keys.add(f"{fields[1]} {fields[2]}")
+    return keys
+
+
+def _key_id(key: str) -> str:
+    """Return ``type base64`` of a host key without its optional comment."""
+    fields = key.split()
+    return f"{fields[0]} {fields[1]}"
+
+
+def _append_known_host(path: Path, pattern: str, key: str) -> None:
+    """Append one host key to the persistent known_hosts file."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        existing = path.read_text(encoding="utf-8") if path.exists() else ""
+        prefix = "" if not existing or existing.endswith("\n") else "\n"
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{prefix}{pattern} {key}\n")
+        path.chmod(0o600)
+    except OSError as ex:
+        raise ShellConfigError(f"не удалось записать known_hosts {path}: {ex}") from ex
 
 
 def _run_process(

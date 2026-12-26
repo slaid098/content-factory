@@ -62,6 +62,7 @@ def connection_from_instance(
         ssh_port=ssh_port,
         ssh_user=_text(instance.get("ssh_user")) or _DEFAULT_SSH_USER,
         ssh_key=ssh_key,
+        ssh_host_key=_text(instance.get("ssh_host_key")),
     )
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -726,6 +727,7 @@ class _SshSession:
             ssh_host="ssh4.vast.ai",
             ssh_port=12345,
             ssh_key="/keys/c1.key",
+            ssh_host_key="ssh-ed25519 AAAAC3Nza host",
         )
 
     def open(self) -> Any:
@@ -771,6 +773,7 @@ def test_rent_creates_and_finalizes_the_per_rental_ssh_key(tmp_path: Path) -> No
     assert link["ssh_port"] == 12345
     assert link["ssh_user"] == "root"
     assert link["ssh_key"] == str(store.path_for("c1"))
+    assert link["ssh_host_key"] == "ssh-ed25519 AAAAC3Nza host"
     assert Path(link["ssh_key"]).is_file()
     assert not list(store.directory.glob("pending-*"))
 
@@ -797,6 +800,49 @@ def test_rent_drops_the_pending_key_when_the_rental_fails(tmp_path: Path) -> Non
     assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
     assert not list(store.directory.glob("pending-*.key"))
     assert not list(store.directory.glob("pending-*.pub"))
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (ShellTransientError("ssh-keygen не завершился вовремя"), CubeOutcomeStatus.RETRY),
+        (ShellPermanentError("ssh-keygen недоступен"), CubeOutcomeStatus.FAILED),
+    ],
+)
+def test_rent_without_a_generated_key_never_calls_the_rental(
+    tmp_path: Path,
+    error: Exception,
+    status: CubeOutcomeStatus,
+) -> None:
+    def failing_keygen(path: Path) -> SshKey:
+        del path
+        raise error
+
+    store = SshKeyStore(tmp_path / "data" / "ssh", keygen=failing_keygen)
+    sessions: list[Any] = []
+
+    def session_factory(profile: Any, settings: GeneratorSettings) -> Any:
+        del settings
+        sessions.append(profile)
+        return _SshSession()
+
+    cube = ServerCube(
+        _settings(tmp_path),
+        provider=_Provider(),
+        journal=_Journal(),
+        session_factory=session_factory,
+        key_store=store,
+        healthy=lambda connection: True,
+        sleep=lambda seconds: None,
+    )
+
+    result = cube.run([CubeItem(key="a")], {**_CONFIG, "ssh": True}, context=_context(tmp_path))
+
+    assert result.outcomes[0].status is status
+    assert "SSH-ключ" in (result.outcomes[0].reason or "")
+    assert sessions == []
+    assert cube.last_session is None
+    assert not list(store.directory.glob("pending-*"))
 
 
 def _ssh_connection(tmp_path: Path) -> ServerConnection:
@@ -870,7 +916,70 @@ def test_server_shell_newest_lists_the_output_root(tmp_path: Path) -> None:
     found = shell.newest(_ssh_connection(tmp_path), COMFY_OUTPUT_DIR, "h3enc", ".safetensors")
 
     assert found == "/workspace/ComfyUI/output/h3enc_02.safetensors"
-    assert "h3enc_*.safetensors" in runner.calls[0][0][-1]
+    command = runner.calls[0][0][-1]
+    assert "ls -1t -- /workspace/ComfyUI/output/h3enc_*.safetensors" in command
+    assert "'" not in command
+
+
+def test_server_shell_pins_the_expected_host_key(tmp_path: Path) -> None:
+    connection = replace(
+        _ssh_connection(tmp_path),
+        ssh_host_key="ssh-ed25519 AAAAC3Nza content-factory",
+    )
+    runner = _Runner()
+    shell = SshServerShell(run=runner)
+
+    shell.run(connection, "true")
+    shell.run(connection, "true")
+
+    argv = runner.calls[0][0]
+    known_hosts = Path(connection.ssh_key).with_name("known_hosts")
+    assert "StrictHostKeyChecking=yes" in argv
+    assert f"UserKnownHostsFile={known_hosts}" in argv
+    assert "UserKnownHostsFile=/dev/null" not in argv
+    assert "GlobalKnownHostsFile=/dev/null" in argv
+    assert known_hosts.read_text(encoding="utf-8") == (
+        "[1.2.3.4]:2222 ssh-ed25519 AAAAC3Nza content-factory\n"
+    )
+
+
+def test_server_shell_rejects_a_substituted_host_key(tmp_path: Path) -> None:
+    connection = replace(
+        _ssh_connection(tmp_path),
+        ssh_host_key="ssh-ed25519 AAAAC3NzaExpected expected",
+    )
+    known_hosts = Path(connection.ssh_key).with_name("known_hosts")
+    known_hosts.write_text(
+        "[1.2.3.4]:2222 ssh-ed25519 AAAAC3NzaSubstituted substituted\n",
+        encoding="utf-8",
+    )
+    runner = _Runner()
+    shell = SshServerShell(run=runner)
+
+    with pytest.raises(ShellPermanentError, match="host key"):
+        shell.run(connection, "true")
+
+    assert runner.calls == []
+    assert "substituted" in known_hosts.read_text(encoding="utf-8")
+
+
+def test_server_shell_tofu_keeps_known_hosts_for_the_next_connection(tmp_path: Path) -> None:
+    connection = _ssh_connection(tmp_path)
+    runner = _Runner()
+    shell = SshServerShell(run=runner)
+    known_hosts = Path(connection.ssh_key).with_name("known_hosts")
+
+    shell.run(connection, "true")
+
+    argv = runner.calls[0][0]
+    assert "StrictHostKeyChecking=accept-new" in argv
+    assert f"UserKnownHostsFile={known_hosts}" in argv
+    assert "UserKnownHostsFile=/dev/null" not in argv
+
+    known_hosts.write_text("[1.2.3.4]:2222 ssh-ed25519 AAAAC3Nza pinned\n", encoding="utf-8")
+    shell.run(connection, "true")
+
+    assert "StrictHostKeyChecking=yes" in runner.calls[1][0]
 
 
 def test_server_shell_exists_is_false_on_a_transient_failure(tmp_path: Path) -> None:

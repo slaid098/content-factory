@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import Any
 
 from loguru import logger
@@ -393,14 +394,14 @@ def _check_owner(
 
 
 def _fill_link(ref: _ServerRef, instance: Mapping[str, Any]) -> _ServerRef:
-    """Merge the provider-confirmed connection fields into *ref*."""
+    """Merge the provider-confirmed connection fields into *ref*.
+
+    ``fill_from_instance`` starts from *ref*, so ``ssh_key`` and
+    ``ssh_host_key`` survive even when the API answer carries no SSH fields.
+    """
     filled = fill_from_instance(ref, instance)
-    return _ServerRef(
-        contract_id=filled.contract_id,
-        ip=filled.ip,
-        port=filled.port,
-        gpu=filled.gpu,
-        image=filled.image,
+    return replace(
+        filled,
         server_id=ref.server_id or filled.server_id,
         label=ref.label,
     )

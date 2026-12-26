@@ -32,6 +32,7 @@ _SERVER_REF_KEYS = (
     "ssh_port",
     "ssh_user",
     "ssh_key",
+    "ssh_host_key",
 )
 _MAX_SEGMENT_BYTES = 255
 
@@ -45,7 +46,8 @@ class _ServerRef:
     """Parsed reference to one rented ComfyUI server.
 
     ``ssh_host``/``ssh_port``/``ssh_user``/``ssh_key`` carry the key-only SSH
-    access used by the encode-to-sample file transition.
+    access used by the encode-to-sample file transition. ``ssh_host_key``
+    pins the public host key supplied by the provider, when it is known.
     """
 
     contract_id: str
@@ -59,6 +61,7 @@ class _ServerRef:
     ssh_port: int | None = None
     ssh_user: str = "root"
     ssh_key: str = ""
+    ssh_host_key: str = ""
 
     def connection(self) -> ServerConnection:
         """Return the complete server connection or raise a reference error."""
@@ -74,6 +77,7 @@ class _ServerRef:
             ssh_port=self.ssh_port,
             ssh_user=self.ssh_user,
             ssh_key=self.ssh_key,
+            ssh_host_key=self.ssh_host_key,
         )
 
     def link(self, *, full: bool = True) -> dict[str, Any]:
@@ -94,6 +98,8 @@ class _ServerRef:
             result["ssh_user"] = self.ssh_user
         if self.ssh_key:
             result["ssh_key"] = self.ssh_key
+        if self.ssh_host_key:
+            result["ssh_host_key"] = self.ssh_host_key
         return result
 
 
@@ -185,6 +191,7 @@ def _parse_server_mapping(raw: Mapping[str, Any]) -> _ServerRef | None:
         ssh_port=_parse_port(raw.get("ssh_port"), "ssh_port сервера"),
         ssh_user=_parse_text_field(raw.get("ssh_user"), "ssh_user сервера") or "root",
         ssh_key=_parse_text_field(raw.get("ssh_key"), "ssh_key сервера"),
+        ssh_host_key=_parse_text_field(raw.get("ssh_host_key"), "ssh_host_key сервера"),
     )
 
 
@@ -235,6 +242,7 @@ def parse_server_ref(raw: object) -> _ServerRef | None:
         "ssh_port",
         "ssh_user",
         "ssh_key",
+        "ssh_host_key",
     ):
         value = getattr(raw, key, None)
         if value is not None:

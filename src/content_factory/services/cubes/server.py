@@ -13,7 +13,11 @@ from loguru import logger
 from content_factory.config.settings import GeneratorSettings, load_generator_settings
 from content_factory.exceptions.cubes import CubePermanentError
 from content_factory.exceptions.errors import ConfigError
-from content_factory.exceptions.generator import JournalError, RentError
+from content_factory.exceptions.generator import (
+    JournalError,
+    RentError,
+    ShellPermanentError,
+)
 from content_factory.schemas.cubes.contract import (
     CubeContext,
     CubeItem,
@@ -138,6 +142,7 @@ def _connection_of(info: Any) -> ServerConnection:
                 ssh_port=_optional_port(connection.get("ssh_port")),
                 ssh_user=str(connection.get("ssh_user") or "root"),
                 ssh_key=str(connection.get("ssh_key") or ""),
+                ssh_host_key=str(connection.get("ssh_host_key") or ""),
             )
     if all(hasattr(connection, name) for name in ("contract_id", "ip", "port")):
         return ServerConnection(
@@ -150,6 +155,7 @@ def _connection_of(info: Any) -> ServerConnection:
             ssh_port=_optional_port(getattr(connection, "ssh_port", None)),
             ssh_user=str(getattr(connection, "ssh_user", "") or "root"),
             ssh_key=str(getattr(connection, "ssh_key", "") or ""),
+            ssh_host_key=str(getattr(connection, "ssh_host_key", "") or ""),
         )
     raise TypeError("сессия аренды вернула неизвестный тип соединения")
 
@@ -395,7 +401,20 @@ class ServerCube:
         context: CubeContext,
     ) -> CubeResult:
         """Rent one server through VastSession and share its link."""
-        key = self._create_key(profile, context)
+        try:
+            key = self._create_key(profile, context)
+        except ShellPermanentError as ex:
+            return _outcomes(
+                items,
+                CubeOutcomeStatus.FAILED,
+                f"не удалось создать SSH-ключ аренды: {ex}",
+            )
+        except Exception as ex:  # noqa: BLE001 — no key means no rental, retry later
+            return _outcomes(
+                items,
+                CubeOutcomeStatus.RETRY,
+                f"не удалось создать SSH-ключ аренды: {type(ex).__name__}: {ex}",
+            )
         try:
             provider = self._rent_provider(settings, context)
             rent_profile = replace(profile, ssh_public_key=key.public) if key else profile
@@ -432,13 +451,7 @@ class ServerCube:
         """Generate a pending per-rental key when the profile asks for SSH."""
         if not profile.ssh:
             return None
-        try:
-            return self._key_store_for(context).create()
-        except Exception as ex:  # noqa: BLE001 — no key means no encode transition
-            logger.bind(error=str(ex), error_type=type(ex).__name__).warning(
-                "Не удалось создать SSH-ключ аренды: {}", ex
-            )
-            return None
+        return self._key_store_for(context).create()
 
     def _drop_key(self, key: SshKey | None, context: CubeContext) -> None:
         """Delete a pending key of a rental that never became usable."""
@@ -513,6 +526,7 @@ class ServerCube:
             ssh_port=connection.ssh_port,
             ssh_user=connection.ssh_user,
             ssh_key=ssh_key or connection.ssh_key,
+            ssh_host_key=connection.ssh_host_key,
         )
         server_id = self._server_id(session, journal, ref.contract_id)
         link = self._link_payload(ref, server_id)

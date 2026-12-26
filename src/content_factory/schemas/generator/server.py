@@ -69,8 +69,9 @@ class ServerConnection:
     """Address and identity of a ready ComfyUI server.
 
     ``ssh_host``/``ssh_port``/``ssh_user``/``ssh_key`` describe the key-only
-    SSH access of the same instance. They stay optional: HTTP stages work
-    without SSH, and only the file-transition stage requires them.
+    SSH access of the same instance. ``ssh_host_key`` optionally pins the
+    public host key from a trusted provider answer. They stay optional: HTTP
+    stages work without SSH, and only the file-transition stage requires them.
     """
 
     contract_id: str
@@ -82,6 +83,7 @@ class ServerConnection:
     ssh_port: int | None = None
     ssh_user: str = "root"
     ssh_key: str = ""
+    ssh_host_key: str = ""
 
     def url(self) -> str:
         """Return the base URL of the ComfyUI HTTP API."""
