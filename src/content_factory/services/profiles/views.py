@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -289,22 +289,52 @@ def _recipe_step_ids(raw: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(step_id for step_id in ids if isinstance(step_id, str) and step_id))
 
 
-def _supplier_bindings(raw: Mapping[str, Any]) -> tuple[ProfileSupplier, ...]:
+def _supplier_bindings(
+    raw: Mapping[str, Any],
+    loaded: Any | None,
+) -> tuple[ProfileSupplier, ...]:
     """Return suppliers named by claim steps of the recipe in declaration order.
 
     The claim config keeps the supplier id and, when declared, the supplier
-    variant; a malformed config is skipped because the recipe itself does not
-    reach production. Duplicate supplier and variant pairs collapse into one
-    entry that keeps its first position.
+    variant. The recipe loader resolves a ``$file`` config before validation,
+    so its loaded variants are the source of truth; the raw YAML is only a
+    fallback for a profile the loader rejects. A malformed config is skipped
+    because the recipe itself does not reach production, and duplicate
+    supplier and variant pairs collapse into one entry that keeps its first
+    position.
     """
+    configs = _loaded_claim_configs(loaded) if loaded is not None else _raw_claim_configs(raw)
+    return _bindings_from_configs(configs)
+
+
+def _loaded_claim_configs(loaded: Any) -> tuple[Mapping[str, Any], ...]:
+    """Return resolved configs of claim steps in a loaded recipe profile."""
+    configs: list[Mapping[str, Any]] = []
+    for variant in getattr(loaded, "variants", ()) or ():
+        for step in getattr(variant, "steps", ()) or ():
+            config = getattr(step, "config", None)
+            if getattr(step, "cube", None) == "claim" and isinstance(config, Mapping):
+                configs.append(config)
+    return tuple(configs)
+
+
+def _raw_claim_configs(raw: Mapping[str, Any]) -> tuple[Mapping[str, Any], ...]:
+    """Return claim configs of the raw YAML without resolving ``$file``."""
+    configs: list[Mapping[str, Any]] = []
+    for step in _recipe_steps(raw):
+        config = step.get("config")
+        if step.get("cube") == "claim" and isinstance(config, Mapping):
+            configs.append(config)
+    return tuple(configs)
+
+
+def _bindings_from_configs(
+    configs: Sequence[Mapping[str, Any]],
+) -> tuple[ProfileSupplier, ...]:
+    """Turn claim configs into unique supplier bindings in declaration order."""
     bindings: list[ProfileSupplier] = []
     seen: set[tuple[str, str | None]] = set()
-    for step in _recipe_steps(raw):
-        if step.get("cube") != "claim":
-            continue
-        config = step.get("config")
-        if not isinstance(config, Mapping):
-            continue
+    for config in configs:
         supplier_id = config.get("supplier")
         if not is_safe_supplier_id(supplier_id):
             continue
@@ -457,21 +487,31 @@ def _recipe_qa(loaded: Any) -> tuple[str, ...]:
     return tuple(dict.fromkeys(names))
 
 
-def _check_context(profile: ProfileInfo) -> tuple[Mapping[str, Any], _CheckContext]:
-    """Read recipe QA steps and Jade settings of a loaded profile."""
+def _check_context(
+    profile: ProfileInfo,
+) -> tuple[Mapping[str, Any], _CheckContext, Any | None]:
+    """Read recipe QA steps, Jade settings and the loaded recipe of a profile."""
     raw = _raw_profile_data(profile)
     loaded = _load_profile_for_view(profile)
     stored = _stored_declared_checks(profile)
     if loaded is None:
-        return raw, _CheckContext(
-            layer_qa=_raw_recipe_checks(raw),
-            checks=stored,
-            jade=_raw_jade(raw),
+        return (
+            raw,
+            _CheckContext(
+                layer_qa=_raw_recipe_checks(raw),
+                checks=stored,
+                jade=_raw_jade(raw),
+            ),
+            None,
         )
-    return raw, _CheckContext(
-        layer_qa=_recipe_qa(loaded),
-        checks=stored,
-        jade=getattr(loaded, "jade", None),
+    return (
+        raw,
+        _CheckContext(
+            layer_qa=_recipe_qa(loaded),
+            checks=stored,
+            jade=getattr(loaded, "jade", None),
+        ),
+        loaded,
     )
 
 
@@ -783,12 +823,12 @@ def _extras(
     cards: int | None,
 ) -> dict[str, Any]:
     """Build additive display fields of one profile list or detail row."""
-    raw, context = _check_context(profile)
+    raw, context, loaded = _check_context(profile)
     counts = _prompt_counts(profile)
     prompt_summary = _prompt_summary(counts)
     check_summary = _check_summary(profile, context)
     audio_label = _audio_label(profile, raw)
-    suppliers = _supplier_bindings(raw)
+    suppliers = _supplier_bindings(raw, loaded)
     return {
         "number": _profile_number(profile),
         "deliverable": profile.deliverable,

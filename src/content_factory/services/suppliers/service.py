@@ -2,16 +2,18 @@
 
 The capsule entry owns the operational database: it joins supplier recipe
 steps with their stored modes, guard state and raw-pool counters and returns
-plain schemas. The view module stays free of database imports.
+plain schemas. The view module stays free of database imports. A missing
+database is not an error: reads answer effective defaults and zero counters
+without creating the file, directory, WAL or migrations.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from content_factory.constants import DB_DIR, DB_FILENAME
-from content_factory.db.connection import connect
+from content_factory.db.connection import connect_readonly, db_exists
 from content_factory.db.errors import DatabaseError
 from content_factory.db.raw_pool import count_raw_items
 from content_factory.db.steps import get_settings, get_state
@@ -20,7 +22,13 @@ from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.cubes.contract import WorkType
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.steps.api import StepView
-from content_factory.schemas.steps.settings import EMPTY_STATE, StepMode, StepSettings, StepState
+from content_factory.schemas.steps.settings import (
+    EMPTY_STATE,
+    StepMode,
+    StepSettings,
+    StepState,
+    default_settings,
+)
 from content_factory.schemas.suppliers.api import SupplierStatus, SupplierVariantStock
 from content_factory.schemas.suppliers.registry import SupplierInfo, supplier_owner_id
 from content_factory.services.cubes import plan_variants
@@ -46,13 +54,17 @@ def read_supplier_status(
 
     Returns:
         The aggregate mode, per-step settings and guard state, raw-pool
-        counters per variant and the latest trip reason.
+        counters per variant and the latest trip reason; defaults when the
+        database is missing.
 
     Raises:
         ProfileStorageError: The operational database cannot be read.
     """
+    db_path = data_dir / DB_DIR / DB_FILENAME
+    if not db_exists(db_path):
+        return _default_status(supplier, config)
     return _with_connection(
-        data_dir,
+        db_path,
         lambda connection: _status(connection, supplier, config),
     )
 
@@ -70,28 +82,34 @@ def read_supplier_statuses(
         config: Global generator goal and threshold for missing step rows.
 
     Returns:
-        One status per supplier in the order of ``suppliers``.
+        One status per supplier in the order of ``suppliers``; defaults when
+        the database is missing. An empty list never opens the database.
 
     Raises:
         ProfileStorageError: The operational database cannot be read.
     """
+    if not suppliers:
+        return ()
+    db_path = data_dir / DB_DIR / DB_FILENAME
+    if not db_exists(db_path):
+        return tuple(_default_status(supplier, config) for supplier in suppliers)
     return _with_connection(
-        data_dir,
+        db_path,
         lambda connection: tuple(_status(connection, supplier, config) for supplier in suppliers),
     )
 
 
 def _with_connection[Result](
-    data_dir: Path,
+    db_path: Path,
     read: Callable[[Connection], Result],
 ) -> Result:
-    """Run one read against the operational database and close the connection.
+    """Run one read against the existing operational database and close it.
 
     Raises:
         ProfileStorageError: The database cannot be opened or read.
     """
     try:
-        connection = connect(data_dir / DB_DIR / DB_FILENAME)
+        connection = connect_readonly(db_path)
     except (OSError, DatabaseError) as ex:
         log_storage_failure(ex, "прочитать", subject="поставщики")
         raise ProfileStorageError("не удалось прочитать поставщиков") from ex
@@ -112,14 +130,57 @@ def _status(
     """Build the refill status of one supplier from its stored state."""
     owner = supplier_owner_id(supplier.id)
     steps, states = _step_views(connection, supplier, owner, config)
-    return SupplierStatus(
-        mode=StepMode.MANUAL if supplier_paused(connection, supplier) else StepMode.AUTO,
-        trip_reason=_trip_reason(states),
+    return _status_from(
         steps=steps,
+        states=states,
         variants=tuple(
             _variant_stock(connection, supplier, variant.id)
             for variant in supplier.variants.values()
         ),
+        paused=supplier_paused(connection, supplier),
+    )
+
+
+def _default_status(supplier: SupplierInfo, config: GeneratorConfig) -> SupplierStatus:
+    """Build the effective status of one supplier without a database."""
+    owner = supplier_owner_id(supplier.id)
+    return _status_from(
+        steps=tuple(
+            _step_view(
+                default_settings(owner, step_id, config, work_type),
+                EMPTY_STATE,
+                owner,
+            )
+            for step_id, work_type in _bindings(supplier)
+        ),
+        states={},
+        variants=tuple(
+            SupplierVariantStock(
+                variant_id=variant.id,
+                type=variant.type,
+                raw=0,
+                claimed=0,
+                pending=0,
+            )
+            for variant in supplier.variants.values()
+        ),
+        paused=False,
+    )
+
+
+def _status_from(
+    *,
+    steps: Sequence[StepView],
+    states: Mapping[str, StepState],
+    variants: Sequence[SupplierVariantStock],
+    paused: bool,
+) -> SupplierStatus:
+    """Assemble one supplier status from effective settings and counters."""
+    return SupplierStatus(
+        mode=StepMode.MANUAL if paused else StepMode.AUTO,
+        trip_reason=_trip_reason(states),
+        steps=tuple(steps),
+        variants=tuple(variants),
     )
 
 
@@ -203,7 +264,7 @@ def _variant_stock(
     )
 
 
-def _trip_reason(states: dict[str, StepState]) -> str | None:
+def _trip_reason(states: Mapping[str, StepState]) -> str | None:
     """Return the latest guard trip reason of the supplier steps, if any."""
     tripped = [state for state in states.values() if state.trip_reason is not None]
     if not tripped:

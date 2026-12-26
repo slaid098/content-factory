@@ -15,7 +15,7 @@ from tests.unit.common.supplier_helpers import add_supplier, make_variant
 
 from content_factory.api.app import create_app
 from content_factory.config.settings import get_settings
-from content_factory.constants import DB_DIR, DB_FILENAME, SUPPLIERS_DIR
+from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR, SUPPLIERS_DIR
 from content_factory.db.connection import connect
 from content_factory.db.raw_pool import insert_raw_item
 from content_factory.db.steps import upsert_settings, upsert_state
@@ -318,6 +318,28 @@ def test_list_suppliers_is_empty_without_a_registry(data_dir: Path) -> None:
     assert response.json() == {"suppliers": []}
 
 
+def test_list_suppliers_does_not_create_the_database(data_dir: Path) -> None:
+    response = _get(_client(), _PREFIX)
+
+    assert response.status_code == 200
+    assert response.json() == {"suppliers": []}
+    assert not data_dir.exists() or list(data_dir.iterdir()) == []
+
+
+def test_supplier_reads_do_not_create_the_database(data_dir: Path) -> None:
+    add_supplier(data_dir, "feed", variants=_variants())
+    db_path = data_dir / DB_DIR / DB_FILENAME
+    client = _client()
+
+    listed = _get(client, _PREFIX)
+    detail = _get(client, f"{_PREFIX}/feed")
+
+    assert listed.status_code == 200
+    assert detail.status_code == 200
+    assert not db_path.exists()
+    assert not db_path.parent.exists()
+
+
 def test_list_skips_a_broken_supplier_directory(data_dir: Path) -> None:
     add_supplier(data_dir, "feed", variants=_variants())
     broken = data_dir / SUPPLIERS_DIR / "broken"
@@ -474,3 +496,34 @@ def test_profile_without_a_claim_step_has_no_supplier(data_dir: Path) -> None:
 
     assert body["supplier"] is None
     assert body["suppliers"] == []
+
+
+def test_profile_claim_config_from_a_file_exposes_the_supplier(data_dir: Path) -> None:
+    directory = data_dir / PROFILES_DIR / "dating" / "profile_1"
+    directory.mkdir(parents=True)
+    (directory / "claim.json").write_text(
+        json.dumps({"supplier": "feed", "variant": "main"}),
+        encoding="utf-8",
+    )
+    add_recipe_profile(
+        data_dir,
+        name="profile_1",
+        variants={
+            "main": {
+                "type": "video",
+                "steps": [
+                    {"id": "claim", "cube": "claim", "config": {"$file": "claim.json"}},
+                    {"id": "llm_step", "cube": "llm"},
+                ],
+            }
+        },
+    )
+    client = _client()
+
+    detail = _get(client, f"{_CONTENT}/dating/profile_1").json()
+    listed = {profile["name"]: profile for profile in _get(client, _CONTENT).json()["profiles"]}
+
+    assert detail["supplier"] == {"id": "feed", "variant": "main"}
+    assert detail["suppliers"] == [{"id": "feed", "variant": "main"}]
+    assert listed["profile_1"]["supplier"] == {"id": "feed", "variant": "main"}
+    assert listed["profile_1"]["suppliers"] == [{"id": "feed", "variant": "main"}]
