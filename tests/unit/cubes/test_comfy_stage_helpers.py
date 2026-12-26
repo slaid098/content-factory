@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from content_factory.exceptions.cubes import CubePermanentError
+from content_factory.exceptions.generator import ComfyError
 from content_factory.schemas.cubes.contract import CubeContext, CubeItem
 from content_factory.services.cubes import comfy_config, comfy_renew, comfy_stage, comfy_transition
 from content_factory.services.cubes._shared import _ServerRef
@@ -700,6 +701,32 @@ def test_apply_transition_returns_retry_when_reload_never_becomes_ready() -> Non
     assert outcome.status.value == "retry"
     assert "не поднялся" in outcome.reason
     assert sleeps == [1.0, 2.0]
+
+
+def test_apply_transition_fails_permanently_when_health_probe_gets_4xx() -> None:
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    client = _InfoClient()
+    client.system_stats = lambda: (_ for _ in ()).throw(  # type: ignore[method-assign]
+        ComfyError("ComfyUI: ошибка HTTP 403 после reload")
+    )
+
+    outcome = apply_transition(
+        _Transition(reload=True, reload_command="restart-comfy"),
+        _transition_ref(),
+        client,
+        _TransitionShell(),
+        sleep=sleep,
+    )
+
+    assert outcome is not None
+    assert outcome.status.value == "failed"
+    assert "проверка здоровья после reload" in outcome.reason
+    assert "403" in outcome.reason
+    assert sleeps == []
 
 
 def test_apply_transition_skips_reload_when_loaders_already_see_files() -> None:

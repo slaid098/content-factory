@@ -159,7 +159,9 @@ def _wait_ready(
         try:
             stats()
             return None
-        except Exception as ex:  # noqa: BLE001 — server is still restarting
+        except Exception as ex:  # noqa: BLE001 — classify a health probe failure
+            if is_permanent_comfy_error(ex):
+                return _comfy_failure(ex, "проверка здоровья после reload")
             elapsed = clock() - started
             if elapsed >= timeout:
                 detail = str(ex)[:_ERROR_LIMIT]
