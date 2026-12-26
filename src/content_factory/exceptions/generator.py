@@ -55,3 +55,19 @@ class OverlayError(GeneratorError):
 
 class QaError(GeneratorError):
     """Raised when a produced video fails the mp4 check."""
+
+
+class ShellError(GeneratorError):
+    """Base failure of a remote shell operation on a rented server."""
+
+
+class ShellTransientError(ShellError):
+    """A network or remote command failure that may pass on retry."""
+
+
+class ShellPermanentError(ShellError):
+    """A local configuration or protocol error that cannot heal by retry."""
+
+
+class ShellConfigError(ShellTransientError):
+    """The server link carries no usable SSH endpoint or key yet."""

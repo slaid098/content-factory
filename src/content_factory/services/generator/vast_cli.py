@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -255,15 +256,37 @@ def _numeric(value: Any) -> str:
 
 
 def _env_line(env: Any, docker_options: Any) -> str:
-    """Build the ``--env`` value: container variables and port forwarding."""
+    """Build the ``--env`` value: container variables and port forwarding.
+
+    ``vastai.vast.parse_env`` splits the line by spaces and strips only outer
+    quotes of a value, so a value with spaces (the SSH public key) must be
+    quoted on its own while the ``KEY=`` prefix stays unquoted.
+    """
     options = (
         ("-p 8188:8188", "--dns=8.8.8.8", "--dns=8.8.4.4", "--network=bridge")
         if docker_options is None
         else tuple(docker_options)
     )
-    parts = [f"-e {key}={value}" for key, value in env.items()] if isinstance(env, Mapping) else []
+    parts = (
+        [f"-e {key}={_env_value(value)}" for key, value in env.items()]
+        if isinstance(env, Mapping)
+        else []
+    )
     parts += [str(item) for item in options if item]
     return " ".join(parts)
+
+
+def _env_value(value: Any) -> str:
+    """Quote one env value for the Vast CLI space-splitting parser.
+
+    ``parse_env`` understands single quotes but has no escape syntax, so a
+    value that contains a single quote cannot be represented without sending
+    a broken value; such a rental is rejected before the CLI call.
+    """
+    text = str(value)
+    if "'" in text:
+        raise _VastFatal(f"значение env {text!r} содержит одинарную кавычку")
+    return shlex.quote(text)
 
 
 def _new_contract(data: Any) -> str:

@@ -18,6 +18,7 @@ from content_factory.db.server_journal import ServerJournal
 from content_factory.exceptions.generator import RentError
 from content_factory.schemas.generator.server import ServerConnection, ServerInfo
 from content_factory.services.generator import vast
+from content_factory.services.generator.connection import instance_env
 from content_factory.services.generator.vast import (
     VastSession,
     _float_or_none,
@@ -1781,3 +1782,100 @@ def test_wait_ready_drops_a_running_instance_without_a_port(tmp_path: Path) -> N
         session._wait_ready(provider, "c1")
 
     assert state[0] <= 320
+
+
+def test_open_reports_ssh_fields_and_http_url(tmp_path: Path, monkeypatch) -> None:
+    instance = _instance()
+    instance["ssh_host"] = "ssh4.vast.ai"
+    instance["ssh_port"] = "12345"
+    instance["ssh_user"] = "root"
+    provider = _Provider(
+        offers=[{"id": "1", "public_ipaddr": "1.2.3.4", "dph_total": 0.4}],
+        instances={"c1": instance},
+    )
+    monkeypatch.setattr(vast, "_healthy", lambda connection: True)
+    session = _session(
+        fixture_profile(tmp_path / "profiles"), _settings(tmp_path), provider=provider
+    )
+
+    info = session.open()
+
+    assert info.connection.url() == "http://1.2.3.4:40000"
+    assert info.connection.ssh_host == "ssh4.vast.ai"
+    assert info.connection.ssh_port == 12345
+    assert info.connection.ssh_user == "root"
+    assert info.connection.ssh_key == ""
+
+
+def test_connection_from_instance_falls_back_to_the_direct_ssh_port() -> None:
+    instance = _instance()
+    instance["ports"] = {"8188/tcp": [{"HostPort": "40000"}], "22/tcp": [{"HostPort": "2222"}]}
+
+    connection = connection_from_instance("c1", instance)
+
+    assert connection is not None
+    assert connection.ssh_host == "1.2.3.4"
+    assert connection.ssh_port == 2222
+    assert connection.ssh_user == "root"
+
+
+def test_connection_from_instance_keeps_http_ready_without_a_broken_ssh_port() -> None:
+    instance = _instance()
+    instance["ssh_host"] = "ssh4.vast.ai"
+    instance["ssh_port"] = "nope"
+
+    connection = connection_from_instance("c1", instance)
+
+    assert connection is not None
+    assert connection.url() == "http://1.2.3.4:40000"
+    assert connection.ssh_host == "ssh4.vast.ai"
+    assert connection.ssh_port is None
+
+
+def test_connection_from_instance_uses_direct_port_when_proxy_port_is_broken() -> None:
+    instance = _instance()
+    instance["ssh_host"] = "ssh4.vast.ai"
+    instance["ssh_port"] = "nope"
+    instance["ports"] = {
+        "8188/tcp": [{"HostPort": "40000"}],
+        "22/tcp": [{"HostPort": "2222"}],
+    }
+
+    connection = connection_from_instance("c1", instance)
+
+    assert connection is not None
+    assert connection.ssh_host == "1.2.3.4"
+    assert connection.ssh_port == 2222
+
+
+def test_session_puts_the_private_key_path_into_the_server_link(
+    tmp_path: Path, monkeypatch
+) -> None:
+    provider = _Provider(
+        offers=[{"id": "1", "public_ipaddr": "1.2.3.4", "dph_total": 0.4}],
+        instances={"c1": _instance()},
+    )
+    monkeypatch.setattr(vast, "_healthy", lambda connection: True)
+    session = _session(
+        fixture_profile(tmp_path / "profiles"),
+        _settings(tmp_path),
+        provider=provider,
+        ssh_key=str(tmp_path / "ssh" / "c1.key"),
+    )
+
+    info = session.open()
+
+    assert info.connection.ssh_key == str(tmp_path / "ssh" / "c1.key")
+
+
+def test_instance_env_adds_the_public_key_only_when_present() -> None:
+    from types import SimpleNamespace
+
+    profile = SimpleNamespace(ssh_public_key="ssh-ed25519 AAAA content-factory")
+    plain = SimpleNamespace()
+
+    assert instance_env(profile) == {
+        "OPEN_BUTTON_TOKEN": "comfy",
+        "SSH_PUBLIC_KEY": "ssh-ed25519 AAAA content-factory",
+    }
+    assert instance_env(plain) == {"OPEN_BUTTON_TOKEN": "comfy"}

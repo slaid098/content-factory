@@ -318,7 +318,19 @@ def clear_server_state(state: dict[str, Any]) -> dict[str, Any]:
     for key in ("server", "server_ref"):
         state.pop(key, None)
     if "contract_id" in state:
-        for key in ("contract_id", "ip", "port", "gpu", "image", "server_id", "label"):
+        for key in (
+            "contract_id",
+            "ip",
+            "port",
+            "gpu",
+            "image",
+            "server_id",
+            "label",
+            "ssh_host",
+            "ssh_port",
+            "ssh_user",
+            "ssh_key",
+        ):
             state.pop(key, None)
     return state
 

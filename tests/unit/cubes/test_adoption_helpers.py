@@ -383,6 +383,51 @@ def test_ownership_owner_error_and_check_owner_variants() -> None:
     assert ownership.check_owner(_List([]), _REF)[0] == "lost"
 
 
+def test_fill_link_preserves_the_ssh_access_of_the_reference() -> None:
+    ref = _ServerRef(
+        contract_id="c1",
+        ip="1.2.3.4",
+        port=40000,
+        ssh_host="ssh4.vast.ai",
+        ssh_port=1111,
+        ssh_user="root",
+        ssh_key="/data/ssh/c1.key",
+        ssh_host_key="ssh-ed25519 AAAAC3Nza pinned",
+    )
+    instance = {
+        "id": "c1",
+        "label": _OWN_LABEL,
+        "public_ipaddr": "5.6.7.8",
+        "ports": {
+            "8188/tcp": [{"HostPort": "40001"}],
+            "22/tcp": [{"HostPort": "2222"}],
+        },
+        "gpu_name": "L40S",
+        "image_uuid": "img",
+        "ssh_host_key": "ssh-ed25519 AAAAC3Nza provider",
+    }
+
+    filled = adoption._fill_link(ref, instance)
+
+    assert filled.ip == "5.6.7.8" and filled.port == 40001
+    assert filled.ssh_host == "5.6.7.8" and filled.ssh_port == 2222
+    assert filled.ssh_user == "root"
+    assert filled.ssh_key == "/data/ssh/c1.key"
+    assert filled.ssh_host_key == "ssh-ed25519 AAAAC3Nza provider"
+
+    kept = adoption._fill_link(
+        ref,
+        {
+            "public_ipaddr": "5.6.7.8",
+            "ports": {"8188/tcp": [{"HostPort": "40001"}]},
+        },
+    )
+    assert kept.ssh_host == "ssh4.vast.ai" and kept.ssh_port == 1111
+    assert kept.ssh_user == "root"
+    assert kept.ssh_key == "/data/ssh/c1.key"
+    assert kept.ssh_host_key == "ssh-ed25519 AAAAC3Nza pinned"
+
+
 def test_ownership_fill_lookup_and_instance_label(monkeypatch: pytest.MonkeyPatch) -> None:
     foreign = _ServerRef(contract_id="c1", label="partner")
     assert ownership.check_instance_label(foreign, {"label": _OWN_LABEL})[0] == "foreign"
