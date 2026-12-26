@@ -118,6 +118,19 @@ def test_passport_and_registry_builtin() -> None:
         {"verdict": {"scores": {"a": {"max": 10}}, "pass_score": "80"}},
         {"verdict": {"scores": {"a": {"max": 10}}, "pass_score": 101}},
         {"verdict": {"scores": {"a": {"max": 10}}, "pass_score": float("inf")}},
+        {"batch": []},
+        {"batch": True},
+        {"batch": {"size": "10"}},
+        {"batch": {"size": True}},
+        {"batch": {"size": 0}},
+        {"batch": {"size": 101}},
+        {"batch": {}},
+        {
+            "prompt": "x",
+            "batch": {},
+            "verdict": {"scores": {"a": {"max": 10}}, "pass_score": 80},
+        },
+        {"prompt": "x", "batch": {}, "image_input": "image"},
     ],
 )
 def test_invalid_config_raises_before_requests(config: Any) -> None:
@@ -801,3 +814,316 @@ def test_secrets_prompts_images_and_bodies_are_not_logged(tmp_path: Path) -> Non
     assert "super-secret-key" not in joined
     assert "Секретный промпт пользователя" not in joined
     assert base64.b64encode(png.read_bytes()).decode("ascii") not in joined
+
+
+def _batch_items(count: int, *, prefix: str = "источник") -> list[CubeItem]:
+    return [
+        CubeItem(key=f"k{index}", inputs={"source": f"{prefix} {index}"}) for index in range(count)
+    ]
+
+
+def _elements(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    content = payload["messages"][-1]["content"]
+    assert isinstance(content, str)
+    return json.loads(content)
+
+
+def test_batch_sends_one_request_for_whole_chunk() -> None:
+    transport = _FakeTransport([json.dumps([{"text": f"текст {i}"} for i in range(10)])])
+    cube = LlmCube(settings=_settings(), transport=transport)
+    outcome = cube.run(
+        _batch_items(10),
+        {
+            "prompt": "{items}",
+            "batch": {"size": 10},
+            "schema": {"text": {"type": "string"}},
+        },
+        context=_CONTEXT,
+    )
+    assert len(transport.payloads) == 1
+    assert len(outcome.outcomes) == 10
+    assert all(item.status is CubeOutcomeStatus.OK for item in outcome.outcomes)
+    assert outcome.outcomes[3].outputs == {
+        "text": '{"text": "текст 3"}',
+        "data": {"text": "текст 3"},
+        "model": "writer-model",
+    }
+    payload = transport.payloads[0]
+    assert payload["model"] == "writer-model"
+    assert payload["temperature"] == pytest.approx(0.9)
+    assert payload["stream"] is False
+    assert "response_format" not in payload
+    assert _elements(payload) == [
+        {"id": f"k{index}", "source": f"источник {index}"} for index in range(10)
+    ]
+
+
+def test_batch_chunks_items_and_uses_default_size() -> None:
+    answers = [
+        json.dumps([{"text": f"a{i}"} for i in range(10)]),
+        json.dumps([{"text": f"b{i}"} for i in range(10)]),
+        json.dumps([{"text": f"c{i}"} for i in range(5)]),
+    ]
+    transport = _FakeTransport(answers)
+    outcome = LlmCube(settings=_settings(), transport=transport).run(
+        _batch_items(25),
+        {"prompt": "{items}", "batch": {}, "schema": {"text": {"type": "string"}}},
+        context=_CONTEXT,
+    )
+    assert len(transport.payloads) == 3
+    assert [len(_elements(payload)) for payload in transport.payloads] == [10, 10, 5]
+    assert all(item.status is CubeOutcomeStatus.OK for item in outcome.outcomes)
+    assert outcome.outcomes[0].outputs["data"] == {"text": "a0"}
+    assert outcome.outcomes[10].outputs["data"] == {"text": "b0"}
+    assert outcome.outcomes[24].outputs["data"] == {"text": "c4"}
+
+
+def test_batch_shared_placeholders_render_from_inputs() -> None:
+    transport = _FakeTransport([json.dumps([{"text": "a"}, {"text": "b"}])])
+    items = [
+        CubeItem(key="a", inputs={"rules": "без фраз", "source": "s1"}),
+        CubeItem(key="b", inputs={"rules": "без фраз", "source": "s2"}),
+    ]
+    outcome = LlmCube(settings=_settings(), transport=transport).run(
+        items,
+        {
+            "prompt": "Правила: {rules}. Элементы: {items}",
+            "batch": {},
+            "schema": {"text": {"type": "string"}},
+        },
+        context=_CONTEXT,
+    )
+    assert all(item.status is CubeOutcomeStatus.OK for item in outcome.outcomes)
+    content = transport.payloads[0]["messages"][-1]["content"]
+    assert content.startswith("Правила: без фраз. Элементы: [")
+    assert '"source": "s1"' in content
+
+
+def test_batch_differing_placeholder_fails_without_request() -> None:
+    transport = _FakeTransport(["ok"])
+    outcome = LlmCube(settings=_settings(), transport=transport).run(
+        _batch_items(2),
+        {"prompt": "Источник: {source}. {items}", "batch": {}},
+        context=_CONTEXT,
+    )
+    assert [item.status for item in outcome.outcomes] == [
+        CubeOutcomeStatus.FAILED,
+        CubeOutcomeStatus.FAILED,
+    ]
+    assert all("source" in (item.reason or "") for item in outcome.outcomes)
+    assert transport.payloads == []
+
+
+def test_batch_targeted_retry_sends_only_failed_elements() -> None:
+    first = json.dumps([{"text": "a"}, {"text": 5}, {"text": "c"}])
+    second = json.dumps([{"text": "b"}])
+    transport = _FakeTransport([first, second])
+    outcome = LlmCube(settings=_settings(), transport=transport).run(
+        _batch_items(3),
+        {
+            "prompt": "{items}",
+            "batch": {"size": 10},
+            "schema": {"text": {"type": "string"}},
+        },
+        context=_CONTEXT,
+    )
+    assert [item.status for item in outcome.outcomes] == [
+        CubeOutcomeStatus.OK,
+        CubeOutcomeStatus.OK,
+        CubeOutcomeStatus.OK,
+    ]
+    assert [item.outputs["data"] for item in outcome.outcomes] == [
+        {"text": "a"},
+        {"text": "b"},
+        {"text": "c"},
+    ]
+    assert len(transport.payloads) == 2
+    retry = _elements(transport.payloads[1])
+    assert retry == [{"id": "k1", "source": "источник 1"}]
+
+
+def test_batch_retry_exhaustion_keeps_successes_and_returns_retry() -> None:
+    first = json.dumps([{"text": "a"}, {"text": 5}, {"text": "c"}])
+    second = json.dumps([{"text": 7}])
+    transport = _FakeTransport([first, second])
+    outcome = LlmCube(settings=_settings(), transport=transport).run(
+        _batch_items(3),
+        {
+            "prompt": "{items}",
+            "batch": {},
+            "schema": {"text": {"type": "string"}},
+        },
+        context=_CONTEXT,
+    )
+    assert [item.status for item in outcome.outcomes] == [
+        CubeOutcomeStatus.OK,
+        CubeOutcomeStatus.RETRY,
+        CubeOutcomeStatus.OK,
+    ]
+    assert outcome.outcomes[0].outputs["data"] == {"text": "a"}
+    assert outcome.outcomes[2].outputs["data"] == {"text": "c"}
+    assert "схеме" in (outcome.outcomes[1].reason or "")
+    assert len(transport.payloads) == 2
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ("not json", [CubeOutcomeStatus.RETRY] * 3),
+        ('{"text": "a"}', [CubeOutcomeStatus.RETRY] * 3),
+        ('["a", "b", "c"]', [CubeOutcomeStatus.RETRY] * 3),
+        (
+            '[{"text": "a"}, 5]',
+            [CubeOutcomeStatus.OK, CubeOutcomeStatus.OK, CubeOutcomeStatus.RETRY],
+        ),
+        (
+            '[{"text": "a"}]',
+            [CubeOutcomeStatus.OK, CubeOutcomeStatus.OK, CubeOutcomeStatus.RETRY],
+        ),
+    ],
+)
+def test_batch_bad_answer_is_retry_after_targeted_round(
+    answer: str,
+    expected: list[CubeOutcomeStatus],
+) -> None:
+    transport = _FakeTransport([answer])
+    outcome = LlmCube(settings=_settings(), transport=transport).run(
+        _batch_items(3),
+        {
+            "prompt": "{items}",
+            "batch": {},
+            "schema": {"text": {"type": "string"}},
+        },
+        context=_CONTEXT,
+    )
+    assert [item.status for item in outcome.outcomes] == expected
+    for item in outcome.outcomes:
+        if item.status is not CubeOutcomeStatus.OK:
+            assert item.reason
+    assert len(transport.payloads) == 2
+
+
+def test_batch_partial_answer_retries_missing_elements() -> None:
+    transport = _FakeTransport(
+        [
+            json.dumps([{"text": "a"}, {"text": "b"}]),
+            json.dumps([{"text": "c"}]),
+        ]
+    )
+    outcome = LlmCube(settings=_settings(), transport=transport).run(
+        _batch_items(3),
+        {
+            "prompt": "{items}",
+            "batch": {},
+            "schema": {"text": {"type": "string"}},
+        },
+        context=_CONTEXT,
+    )
+    assert [item.status for item in outcome.outcomes] == [
+        CubeOutcomeStatus.OK,
+        CubeOutcomeStatus.OK,
+        CubeOutcomeStatus.OK,
+    ]
+    assert outcome.outcomes[2].outputs["data"] == {"text": "c"}
+    assert _elements(transport.payloads[1]) == [{"id": "k2", "source": "источник 2"}]
+
+
+def test_batch_extra_answer_elements_are_ignored() -> None:
+    transport = _FakeTransport(
+        [json.dumps([{"text": "a"}, {"text": "b"}, {"text": "c"}, {"text": "d"}])]
+    )
+    outcome = LlmCube(settings=_settings(), transport=transport).run(
+        _batch_items(3),
+        {
+            "prompt": "{items}",
+            "batch": {},
+            "schema": {"text": {"type": "string"}},
+        },
+        context=_CONTEXT,
+    )
+    assert [item.status for item in outcome.outcomes] == [
+        CubeOutcomeStatus.OK,
+        CubeOutcomeStatus.OK,
+        CubeOutcomeStatus.OK,
+    ]
+    assert len(transport.payloads) == 1
+
+
+def test_batch_missing_schema_still_requires_objects() -> None:
+    transport = _FakeTransport(
+        [
+            json.dumps([{"title": "a"}, "b"]),
+            json.dumps([{"title": "b"}]),
+        ]
+    )
+    outcome = LlmCube(settings=_settings(), transport=transport).run(
+        _batch_items(2),
+        {"prompt": "{items}", "batch": {}},
+        context=_CONTEXT,
+    )
+    assert [item.status for item in outcome.outcomes] == [
+        CubeOutcomeStatus.OK,
+        CubeOutcomeStatus.OK,
+    ]
+    assert outcome.outcomes[1].outputs["data"] == {"title": "b"}
+
+
+@pytest.mark.parametrize("answer", ["", "   "])
+def test_batch_empty_answer_is_retry(answer: str) -> None:
+    transport = _FakeTransport([answer])
+    outcome = LlmCube(settings=_settings(), transport=transport).run(
+        _batch_items(2),
+        {"prompt": "{items}", "batch": {}},
+        context=_CONTEXT,
+    )
+    assert all(item.status is CubeOutcomeStatus.RETRY for item in outcome.outcomes)
+    assert len(transport.payloads) == 1
+
+
+def test_batch_network_error_is_retry() -> None:
+    transport = _FakeTransport([httpx.ConnectError("down")])
+    outcome = LlmCube(settings=_settings(), transport=transport).run(
+        _batch_items(2),
+        {"prompt": "{items}", "batch": {}},
+        context=_CONTEXT,
+    )
+    assert all(item.status is CubeOutcomeStatus.RETRY for item in outcome.outcomes)
+    assert len(transport.payloads) == 1
+
+
+def test_batch_http_4xx_is_failed_and_5xx_is_retry() -> None:
+    def handler(status: int) -> Any:
+        def respond(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(status, text="body", request=request)
+
+        return respond
+
+    for status in (401, 403, 400, 404):
+        with httpx.Client(transport=httpx.MockTransport(handler(status))) as http:
+            outcome = LlmCube(settings=_settings(), client=http).run(
+                _batch_items(2),
+                {"prompt": "{items}", "batch": {}},
+                context=_CONTEXT,
+            )
+        assert all(item.status is CubeOutcomeStatus.FAILED for item in outcome.outcomes)
+        assert all(str(status) in (item.reason or "") for item in outcome.outcomes)
+    for status in (408, 425, 429, 500, 503):
+        with httpx.Client(transport=httpx.MockTransport(handler(status))) as http:
+            outcome = LlmCube(settings=_settings(), client=http).run(
+                _batch_items(2),
+                {"prompt": "{items}", "batch": {}},
+                context=_CONTEXT,
+            )
+        assert all(item.status is CubeOutcomeStatus.RETRY for item in outcome.outcomes)
+
+
+def test_single_mode_still_sends_one_request_per_item() -> None:
+    transport = _FakeTransport(["a", "b", "c"])
+    outcome = LlmCube(settings=_settings(), transport=transport).run(
+        _batch_items(3),
+        {"prompt": "Привет, {source}!"},
+        context=_CONTEXT,
+    )
+    assert all(item.status is CubeOutcomeStatus.OK for item in outcome.outcomes)
+    assert len(transport.payloads) == 3
+    assert transport.payloads[0]["messages"] == [{"role": "user", "content": "Привет, источник 0!"}]
