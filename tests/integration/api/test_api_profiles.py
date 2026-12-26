@@ -44,9 +44,11 @@ from content_factory.constants import (
     PROFILES_DIR,
 )
 from content_factory.exceptions.errors import ProfileStorageError
+from content_factory.schemas.steps.settings import StepName
 from content_factory.services.generator.profiles import _OverlayStyle
-from content_factory.services.profiles import preview
+from content_factory.services.profiles import get_profile, preview
 from content_factory.services.profiles.registry import index_profile
+from content_factory.services.profiles.views import profile_goal_step, profile_steps
 from content_factory.utils import prompts
 
 _TOKEN = "delivery-secret"
@@ -124,6 +126,26 @@ def _failed_item(error: str) -> dict[str, Any]:
         "status": "failed",
         "error": error,
     }
+
+
+def _add_uniq_recipe_profile(data_dir: Path) -> Path:
+    """Create a uniqueization recipe profile with its own recipe step ids."""
+    return add_recipe_profile(
+        data_dir,
+        "uniq",
+        "shorts_ru",
+        method="uniqueization",
+        pipeline=["generation", "assembly"],
+        variants={
+            "main": {
+                "type": "video",
+                "steps": [
+                    {"id": "uniq_step", "cube": "uniq"},
+                    {"id": "qc_step", "cube": "uniq_qc"},
+                ],
+            }
+        },
+    )
 
 
 def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path) -> None:
@@ -652,6 +674,57 @@ def test_get_returns_one_profile(data_dir: Path) -> None:
     assert body["legacy_id"] == "dating/profile_1"
     assert body["stock"] == 1
     assert body["preview_url"] == _PREFIX + "/profile_1/preview"
+
+
+def test_profile_views_expose_the_virtual_generation_goal(data_dir: Path) -> None:
+    add_recipe_profile(data_dir)
+    _add_uniq_recipe_profile(data_dir)
+
+    recipe = get_profile(data_dir, "dating/profile_1")
+    uniq = get_profile(data_dir, "uniq/shorts_ru")
+
+    assert profile_goal_step(recipe) is StepName.GENERATION
+    assert profile_goal_step(uniq) is StepName.GENERATION
+    assert StepName.GENERATION in profile_steps(recipe)
+    assert profile_steps(uniq) == ("uniq_step", "qc_step", StepName.GENERATION)
+
+
+def test_detail_reads_virtual_generation_settings_of_uniqueization(data_dir: Path) -> None:
+    _add_uniq_recipe_profile(data_dir)
+    client = _client()
+    path = f"{_PREFIX}/uniq/shorts_ru"
+
+    initial = _get(client, path)
+
+    assert initial.status_code == 200
+    assert (
+        initial.json()["mode"],
+        initial.json()["target"],
+        initial.json()["refill_at"],
+    ) == ("manual", 20, 2)
+
+    patched = _patch(client, path, {"target": 7, "refill_at": 1})
+
+    assert patched.status_code == 200
+    assert (
+        patched.json()["target"],
+        patched.json()["refill_at"],
+        patched.json()["mode"],
+    ) == (7, 1, "manual")
+
+    resumed = _put(
+        client,
+        "/api/v1/production/profiles/uniq/shorts_ru/mode",
+        {"mode": "auto"},
+    )
+
+    assert resumed.status_code == 200
+    detail = _get(client, path)
+    assert (
+        detail.json()["mode"],
+        detail.json()["target"],
+        detail.json()["refill_at"],
+    ) == ("auto", 7, 1)
 
 
 def test_get_missing_profile_returns_404(data_dir: Path) -> None:

@@ -533,7 +533,7 @@ def test_uniq_profile_mode_aggregates_recipe_steps(tmp_path: Path) -> None:
     view = _views(tmp_path)[0]
     assert view.mode is StepMode.MANUAL
 
-    for step in ("uniq_step", "qc_step"):
+    for step in ("uniq_step", "qc_step", StepName.GENERATION):
         _set_step(tmp_path, "uniq/shorts_ru", step, StepMode.AUTO)
     assert _views(tmp_path)[0].mode is StepMode.AUTO
 

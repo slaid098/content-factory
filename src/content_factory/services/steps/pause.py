@@ -317,7 +317,7 @@ def update_profile_mode(
     now: datetime | None = None,
     cubes: CubeRegistry | None = None,
 ) -> tuple[StepView, ...]:
-    """Switch every pipeline step of one profile in one transaction.
+    """Switch every pipeline step and the virtual generation goal in one transaction.
 
     A profile is started or paused as a whole: either every applicable step
     takes the new mode or none does. Steps outside the declared pipeline are
@@ -378,7 +378,7 @@ def _mode_changes(
     mode: StepMode,
     target: int | None,
 ) -> dict[_StepId, StepSettings]:
-    """Apply the new mode and optional generation goal to every pipeline step."""
+    """Apply the new mode and optional generation goal to every target step."""
     return {
         item.step: replace(
             current_settings[item.step],
@@ -420,9 +420,17 @@ def _pipeline_steps(
     *,
     cubes: CubeRegistry | None = None,
 ) -> tuple[StepTarget, ...]:
-    """Return every production step the profile declares."""
+    """Return every recipe step plus the virtual generation goal.
+
+    The virtual ``generation`` step is the goal ``recipe_refill`` reads, so a
+    profile mode change must write it together with the recipe steps. A recipe
+    that already declares a step with this id keeps its own cube work type and
+    is not duplicated.
+    """
     bindings = profile_step_bindings(profile, cubes=cubes)
-    return tuple(
+    if not bindings:
+        return ()
+    targets = [
         StepTarget(
             profile=profile,
             step=binding.id,
@@ -430,7 +438,17 @@ def _pipeline_steps(
             recipe=True,
         )
         for binding in bindings
-    )
+    ]
+    if find_binding(bindings, StepName.GENERATION.value) is None:
+        targets.append(
+            StepTarget(
+                profile=profile,
+                step=StepName.GENERATION,
+                work_type=None,
+                recipe=True,
+            )
+        )
+    return tuple(targets)
 
 
 def _require_applicable(

@@ -43,7 +43,6 @@ from content_factory.schemas.steps.settings import (
 )
 from content_factory.services.notify.service import send_critical
 from content_factory.services.profiles import get_profile, list_profiles
-from content_factory.services.steps.catalog import profile_step_bindings
 from content_factory.services.steps.guard import evaluate
 from content_factory.services.steps.pause import (
     _pipeline_steps,
@@ -127,25 +126,25 @@ def list_step_views(
         views: list[StepView] = []
         for profile in profiles:
             try:
-                bindings = profile_step_bindings(profile)
+                targets = _pipeline_steps(profile)
             except ProfileError as ex:
                 logger.bind(profile_id=profile.id, error=ex).warning(
                     "Профиль {} пропущен: {}", profile.id, ex
                 )
                 continue
-            if not bindings:
+            if not targets:
                 continue
-            for binding in bindings:
+            for target in targets:
                 views.append(
                     _view(
                         step_store.get_settings(
                             connection,
                             profile.id,
-                            binding.id,
+                            target.step,
                             config,
-                            binding.work_type,
+                            target.work_type,
                         ),
-                        get_state(connection, profile.id, binding.id),
+                        get_state(connection, profile.id, target.step),
                         profile.public_id,
                     )
                 )

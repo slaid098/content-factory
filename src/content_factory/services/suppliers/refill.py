@@ -6,6 +6,10 @@ claim; pending items are the distinct queued or running item keys of the
 at or below ``refill_at`` and available plus pending has not reached
 ``target``. New keys continue the monotonic ``refill-<seq:06d>`` sequence so
 rejected or failed items are replaced rather than reused.
+
+A supplier with any explicitly stored ``manual`` step is paused: the refill
+does not enqueue its recipe, so no server is rented and no raw row is written.
+Reset of the step restores ``auto`` and the sequence continues without a gap.
 """
 
 from __future__ import annotations
@@ -15,8 +19,12 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 
+from loguru import logger
+
 from content_factory.db.item_store import STATUS_QUEUED, STATUS_RUNNING
+from content_factory.db.steps import get_stored_settings
 from content_factory.schemas.database.port import Connection, Row
+from content_factory.schemas.steps.settings import StepMode
 from content_factory.schemas.suppliers.registry import SupplierInfo, supplier_owner_id
 from content_factory.services.cubes import EnqueueItem, enqueue_items
 from content_factory.services.suppliers.registry import list_suppliers
@@ -46,8 +54,30 @@ def run_supplier_refill(
     items = tuple(suppliers) if suppliers is not None else list_suppliers(data_dir)
     created = 0
     for supplier in items:
+        if _supplier_paused(connection, supplier):
+            logger.bind(supplier=supplier.id).debug(
+                "Добор поставщика {} пропущен: шаг на паузе", supplier.id
+            )
+            continue
         created += _refill_supplier(connection, supplier, moment)
     return created
+
+
+def _supplier_paused(connection: Connection, supplier: SupplierInfo) -> bool:
+    """Return whether any supplier step was explicitly paused.
+
+    An unconfigured supplier step is not a pause: the refill keeps its
+    historical behaviour until an operator pauses a step or the guard trips
+    it. A stored ``manual`` mode blocks the whole supplier recipe, because the
+    remaining steps cannot finish the chain automatically.
+    """
+    owner = supplier_owner_id(supplier.id)
+    for variant in supplier.variants.values():
+        for step in variant.steps:
+            settings = get_stored_settings(connection, owner, step.id)
+            if settings is not None and settings.mode is StepMode.MANUAL:
+                return True
+    return False
 
 
 def _refill_supplier(connection: Connection, supplier: SupplierInfo, now: datetime) -> int:

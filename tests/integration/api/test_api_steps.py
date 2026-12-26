@@ -134,6 +134,15 @@ def _queue_view(profile_id: str, step: str) -> dict[str, Any]:
     }
 
 
+def _goal_view(profile_id: str) -> dict[str, Any]:
+    """Return the virtual generation goal view of one profile."""
+    return {
+        **_view(profile_id, "generation"),
+        "target": 20,
+        "refill_at": 2,
+    }
+
+
 def _set_uniq_step(
     data_dir: Path,
     profile_id: str = "dating/profile_1",
@@ -177,6 +186,7 @@ def test_list_returns_every_profile_with_defaults(data_dir: Path) -> None:
             _view("profile_2"),
             _queue_view("profile_2", "clef"),
             _queue_view("profile_2", "mp4"),
+            _goal_view("profile_2"),
             {
                 **_view("profile_1"),
                 "mode": "auto",
@@ -185,6 +195,7 @@ def test_list_returns_every_profile_with_defaults(data_dir: Path) -> None:
             },
             _queue_view("profile_1", "clef"),
             _queue_view("profile_1", "mp4"),
+            _goal_view("profile_1"),
         ]
     }
 
@@ -302,7 +313,7 @@ def test_put_profile_mode_switches_every_pipeline_step(data_dir: Path) -> None:
 
     assert response.status_code == 200
     steps = response.json()["steps"]
-    assert [item["step"] for item in steps] == ["vast", "clef", "mp4"]
+    assert [item["step"] for item in steps] == ["vast", "clef", "mp4", "generation"]
     assert all(item["mode"] == "auto" for item in steps)
     assert steps[0]["target"] == 5
     modes = {
@@ -311,6 +322,7 @@ def test_put_profile_mode_switches_every_pipeline_step(data_dir: Path) -> None:
     assert modes["profile_1", "vast"] == "auto"
     assert modes["profile_1", "clef"] == "auto"
     assert modes["profile_1", "mp4"] == "auto"
+    assert modes["profile_1", "generation"] == "auto"
 
 
 def test_put_profile_mode_auto_switches_uniq_recipe_steps(data_dir: Path) -> None:
@@ -325,7 +337,7 @@ def test_put_profile_mode_auto_switches_uniq_recipe_steps(data_dir: Path) -> Non
 
     assert response.status_code == 200
     steps = response.json()["steps"]
-    assert [item["step"] for item in steps] == ["uniq", "uniq_qc"]
+    assert [item["step"] for item in steps] == ["uniq", "uniq_qc", "generation"]
     assert all(item["mode"] == "auto" for item in steps)
 
 
@@ -390,7 +402,7 @@ def test_profile_reset_clears_every_pipeline_step(data_dir: Path) -> None:
     set_profile_step(data_dir, "dating/profile_1", mode=StepMode.MANUAL)
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
-        for step in ("vast", "clef", "mp4"):
+        for step in ("vast", "clef", "mp4", StepName.GENERATION):
             upsert_state(
                 connection,
                 "dating/profile_1",
@@ -406,12 +418,12 @@ def test_profile_reset_clears_every_pipeline_step(data_dir: Path) -> None:
 
     assert response.status_code == 200
     steps = response.json()["steps"]
-    assert [item["step"] for item in steps] == ["vast", "clef", "mp4"]
+    assert [item["step"] for item in steps] == ["vast", "clef", "mp4", "generation"]
     assert all(item["mode"] == "auto" for item in steps)
     assert all(item["trip_reason"] is None for item in steps)
     connection = connect(data_dir / DB_DIR / DB_FILENAME)
     try:
-        for step in ("vast", "clef", "mp4"):
+        for step in ("vast", "clef", "mp4", StepName.GENERATION):
             assert get_state(connection, "dating/profile_1", step) == EMPTY_STATE
     finally:
         connection.close()
@@ -439,9 +451,10 @@ def test_profile_reset_returns_uniq_recipe_steps_to_auto_and_clears_qc(
 
     assert response.status_code == 200
     steps = {item["step"]: item for item in response.json()["steps"]}
-    assert set(steps) == {"uniq", "uniq_qc"}
+    assert set(steps) == {"uniq", "uniq_qc", "generation"}
     assert steps["uniq"]["mode"] == "auto"
     assert steps["uniq_qc"]["mode"] == "auto"
+    assert steps["generation"]["mode"] == "auto"
     assert steps["uniq_qc"]["trip_reason"] is None
 
 
