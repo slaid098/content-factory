@@ -51,6 +51,7 @@ def test_builtins_are_available_in_sorted_order() -> None:
         "server",
         "sidecar",
         "stash",
+        "texts",
         "uniq",
         "uniq_qc",
     )
@@ -60,6 +61,8 @@ def test_builtins_are_available_in_sorted_order() -> None:
     assert resolve("clef").passport.work_type is WorkType.LLM
     assert resolve("llm").passport.name == "llm"
     assert resolve("llm").passport.work_type is WorkType.LLM
+    assert resolve("texts").passport.name == "texts"
+    assert resolve("texts").passport.work_type is WorkType.LLM
     assert resolve("server").passport.work_type is WorkType.GENERATE
     assert resolve("comfy").passport.work_type is WorkType.GENERATE
     assert resolve("download").passport.work_type is WorkType.GENERATE
@@ -144,6 +147,7 @@ def test_global_register_and_reset_restore_builtins() -> None:
         "server",
         "sidecar",
         "stash",
+        "texts",
         "uniq",
         "uniq_qc",
     )

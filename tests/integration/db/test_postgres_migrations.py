@@ -116,6 +116,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0033",
             "0034",
             "0035",
+            "0036",
         )
     finally:
         first.close()
@@ -159,6 +160,7 @@ def test_migrations_apply_from_scratch_and_again(
             "0033",
             "0034",
             "0035",
+            "0036",
         )
     finally:
         second.close()
@@ -414,7 +416,7 @@ def test_profile_registry_migration_upgrades_a_populated_database(
         applied = apply_migrations(connection, db_path=pg)
 
         assert applied == ("0026", "0027", "0028", "0029", "0030", "0031", "0032", "0033")
-        assert applied_versions(connection)[-1] == "0035"
+        assert applied_versions(connection)[-1] == "0036"
         assert connection.has_table("themes")
         assert connection.has_table("languages")
         assert connection.has_table("profiles")
