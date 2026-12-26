@@ -21,6 +21,7 @@ from content_factory.services.cubes.publish import PublishCube
 from content_factory.services.cubes.raw_pool import StashCube
 from content_factory.services.cubes.server import ServerCube
 from content_factory.services.cubes.sidecar import SidecarCube
+from content_factory.services.cubes.texts import TextsCube
 from content_factory.services.cubes.uniq import UniqCube
 from content_factory.services.cubes.uniq_qc import UniqQcCube
 
@@ -34,6 +35,7 @@ _DOWNLOAD_CUBE = "download"
 _CHECK_CUBE = "check"
 _OVERLAY_CUBE = "overlay"
 _SIDECAR_CUBE = "sidecar"
+_TEXTS_CUBE = "texts"
 _PUBLISH_CUBE = "publish"
 _STASH_CUBE = "stash"
 _CLAIM_CUBE = "claim"
@@ -95,6 +97,11 @@ def _sidecar() -> Cube:
     return SidecarCube()
 
 
+def _texts() -> Cube:
+    """Build the rotating text bank cube."""
+    return TextsCube()
+
+
 def _publish() -> Cube:
     """Build the local stock publish cube."""
     return PublishCube()
@@ -141,6 +148,7 @@ _BUILTINS: Mapping[str, _CubeFactory] = {
     _CHECK_CUBE: _check,
     _OVERLAY_CUBE: _overlay,
     _SIDECAR_CUBE: _sidecar,
+    _TEXTS_CUBE: _texts,
     _PUBLISH_CUBE: _publish,
     _STASH_CUBE: _stash,
     _CLAIM_CUBE: _claim,
