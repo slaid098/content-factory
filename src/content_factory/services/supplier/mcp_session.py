@@ -94,6 +94,36 @@ class McpSession:
         """Нажать клавишу в сессии."""
         self._transport.request("POST", self._path("press_key"), {"key": key})
 
+    def execute_js(self, script: str, timeout_ms: int | None = None) -> object:
+        """Run the fixed read-only search probe in the page.
+
+        The supplier contract allows exactly one JavaScript call: the fixed
+        snapshot from :mod:`content_factory.services.supplier.search_probe`.
+        The caller never builds a script from page data or user input.
+
+        Args:
+            script: Fixed probe source from ``search_probe.py``.
+            timeout_ms: Optional execution timeout in milliseconds.
+
+        Returns:
+            The value the script returned.
+
+        Raises:
+            SupplierError: The call failed or the response carries no value.
+        """
+        payload: dict[str, object] = {"script": script}
+        if timeout_ms is not None:
+            payload["timeout_ms"] = timeout_ms
+        response = self._transport.request(
+            "POST",
+            self._path("execute_js"),
+            payload,
+        )
+        for key in ("result", "value"):
+            if key in response:
+                return response[key]
+        raise SupplierError("MCP execute_js returned no result")
+
     def get_dom(
         self,
         *,

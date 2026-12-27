@@ -3,8 +3,11 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import shutil
+import subprocess
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -17,6 +20,11 @@ from content_factory.schemas.supplier.browser import (
 )
 from content_factory.services.supplier.mcp import McpClient
 from content_factory.services.supplier.mcp_session import McpSession
+from content_factory.services.supplier.search_probe import (
+    SEARCH_PROBE_SCRIPT,
+    extract_search_cards,
+    parse_probe_payload,
+)
 
 
 class FakeResponse:
@@ -581,3 +589,75 @@ def test_list_sessions_rejects_a_malformed_response(
 
     with pytest.raises(SupplierError, match="sessions response"):
         McpClient("http://mcp").list_sessions()
+
+
+def test_execute_js_runs_the_fixed_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests = _patch_urlopen(monkeypatch, {"result": {"url": "https://tiktok.com"}})
+
+    value = _session().execute_js("probe", timeout_ms=1000)
+
+    assert value == {"url": "https://tiktok.com"}
+    _assert_request(requests[0], "POST", "/api/v1/sessions/p/execute_js")
+    assert _body(requests[0]) == {"script": "probe", "timeout_ms": 1000}
+
+
+def test_execute_js_requires_a_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_urlopen(monkeypatch, {"success": True})
+
+    with pytest.raises(SupplierError, match="execute_js returned no result"):
+        _session().execute_js("probe")
+
+
+PROBE_NODE_HARNESS = """
+const source = %s;
+const makeAnchor = (href, visible) => ({
+  href: href,
+  tagName: "A",
+  getBoundingClientRect: () => ({width: visible ? 100 : 0, height: visible ? 20 : 0}),
+  querySelector: () => ({}),
+});
+const anchors = [
+  makeAnchor("https://www.tiktok.com/@alice/video/111?is_from_webapp=1", true),
+  makeAnchor("https://www.tiktok.com/@bob/video/222", true),
+  makeAnchor("https://www.tiktok.com/@carol/photo/333", false),
+];
+global.window = {getComputedStyle: () => ({visibility: "visible", display: "block", opacity: "1"})};
+global.document = {
+  title: "TikTok search",
+  querySelectorAll: (selector) => {
+    if (selector === "a[href]") return anchors;
+    if (selector === '[data-e2e="search_top-item"]') return [anchors[0], anchors[1]];
+    return [];
+  },
+};
+global.location = {href: "https://www.tiktok.com/search?q=test"};
+process.stdout.write(JSON.stringify(eval(source)));
+"""
+
+
+def test_search_probe_script_snapshots_full_hrefs_and_card_markers(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    harness = tmp_path / "probe.js"
+    harness.write_text(PROBE_NODE_HARNESS % json.dumps(SEARCH_PROBE_SCRIPT), encoding="utf-8")
+
+    completed = subprocess.run(
+        [node, str(harness)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    probe = parse_probe_payload(json.loads(completed.stdout))
+    cards = extract_search_cards(probe)
+    assert [card.ref for card in cards] == ["", ""]
+    assert [card.href_prefix for card in cards] == [
+        "https://www.tiktok.com/@alice/video/111",
+        "https://www.tiktok.com/@bob/video/222",
+    ]
+    assert [card.is_video for card in cards] == [True, True]
+    assert probe.card_markers == 2
+    assert probe.truncated is False

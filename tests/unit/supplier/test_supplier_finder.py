@@ -12,24 +12,34 @@ from content_factory.exceptions.errors import SupplierError
 from content_factory.schemas.supplier.captcha import CaptchaKind, CaptchaVerdict
 from content_factory.schemas.supplier.collect import QueryOutcome, QueryStopReason
 from content_factory.schemas.supplier.progress import QueryStats
-from content_factory.schemas.supplier.search import QuerySpec
+from content_factory.schemas.supplier.search import QuerySpec, SearchCard
 from content_factory.schemas.supplier.settings import SupplierConfig
 from content_factory.schemas.supplier.video import Video
 from content_factory.services.supplier.finder import (
     _await_cards,
+    _collect_cards,
     _is_captcha_page,
     _looks_like_captcha_url,
     _normalize_url,
     _sleep_human,
+    _store_card,
     parse_search_dom,
     parse_video_url,
     run_cycle_query,
 )
 from content_factory.services.supplier.policy import classify_failure
+from content_factory.services.supplier.search_probe import (
+    SearchProbeError,
+    extract_search_cards,
+    parse_probe_payload,
+    probe_search_page,
+)
 
 VIDEO_URL = "https://www.tiktok.com/@alice/video/111"
 SECOND_VIDEO_URL = "https://www.tiktok.com/@bob/video/222"
 PHOTO_URL = "https://www.tiktok.com/@carol/photo/333"
+PROFILE_URL = "https://www.tiktok.com/@alice"
+SEARCH_URL = "https://www.tiktok.com/search?q=test"
 
 SEARCH_DOM = """
 <div class="grid" [r1]
@@ -39,6 +49,13 @@ SEARCH_DOM = """
   <strong class="video-count" [r5] "5"
   <a class="AVideoContainer" href="https://www.tiktok.com/@carol/photo/333..." [r6]
   <strong class="video-count" [r7] "1"
+"""
+
+CURRENT_DOM = """
+<div class="grid" [r1]
+  <a class="css-106ol4k e1a72kbj4" href="https://www.tiktok.com/@alice/video/111..." [r2]
+  <a class="css-106ol4k e1a72kbj4" href="https://www.tiktok.com/@bob/video/222..." [r4]
+  <a class="css-106ol4k e1a72kbj4" href="https://www.tiktok.com/@carol/photo/333..." [r6]
 """
 
 CAPTCHA_DOM = """
@@ -86,6 +103,35 @@ def _fake_classification(
     return calls
 
 
+def _probe_candidate(href: str, ref: str | None, *, visible: bool = True) -> dict[str, object]:
+    return {"href": href, "ref": ref, "tag": "a", "visible": visible}
+
+
+def _probe_payload(
+    candidates: list[dict[str, object]] | None = None,
+    *,
+    card_markers: int = 3,
+    truncated: bool = False,
+) -> dict[str, object]:
+    if candidates is None:
+        candidates = [
+            _probe_candidate(VIDEO_URL, "r2"),
+            _probe_candidate(SECOND_VIDEO_URL, "r4"),
+            _probe_candidate(PHOTO_URL, "r6"),
+        ]
+    return {
+        "url": SEARCH_URL,
+        "title": "TikTok search",
+        "candidates": candidates,
+        "card_markers": card_markers,
+        "truncated": truncated,
+    }
+
+
+def _empty_probe() -> dict[str, object]:
+    return _probe_payload([], card_markers=0)
+
+
 class FakeMcp:
     def __init__(
         self,
@@ -107,6 +153,7 @@ class FakeMcp:
         visible_input: bool = True,
         screenshot_result: bytes = b"\x89PNG\r\n\x1a\n",
         screenshot_error: Exception | None = None,
+        probe_payloads: list[object] | None = None,
     ) -> None:
         self.calls: list[tuple[object, ...]] = []
         self._doms = list(doms or [SEARCH_DOM])
@@ -116,6 +163,8 @@ class FakeMcp:
             "r4": SECOND_VIDEO_URL,
             "r6": PHOTO_URL,
         }
+        self._probes = list(probe_payloads or [_probe_payload()])
+        self._probe_index = 0
         self._input_waits = list(input_waits or [])
         self._searchbox_errors = list(searchbox_errors or [])
         self._card_error = card_error
@@ -137,6 +186,18 @@ class FakeMcp:
         index = min(self._dom_index, len(self._doms) - 1)
         self._dom_index += 1
         return self._doms[index]
+
+    def _next_probe(self) -> object:
+        index = min(self._probe_index, len(self._probes) - 1)
+        self._probe_index += 1
+        return self._probes[index]
+
+    def execute_js(self, script: str, timeout_ms: int | None = None) -> object:
+        self.calls.append(("execute_js", len(script), timeout_ms))
+        payload = self._next_probe()
+        if isinstance(payload, Exception):
+            raise payload
+        return payload
 
     def open_profile(self, profile_id: str, headless: bool = False) -> None:
         self.calls.append(("open_profile", profile_id, headless))
@@ -356,23 +417,33 @@ def test_captcha_url_check_ignores_malformed_url() -> None:
     assert _looks_like_captcha_url("http://[::1") is False
 
 
+def test_await_cards_returns_the_probe_the_collector_reads() -> None:
+    mcp = FakeMcp()
+
+    probe = _await_cards(mcp, _query(), QueryStats(), _classifier_settings())
+
+    assert probe is not None
+    assert [card.is_video for card in extract_search_cards(probe)] == [True, True, False]
+    assert mcp.count("execute_js") == 1
+
+
 def test_await_cards_counts_an_empty_page(monkeypatch: pytest.MonkeyPatch) -> None:
-    mcp = FakeMcp(card_error=SupplierError("timeout"))
+    mcp = FakeMcp(probe_payloads=[_empty_probe()], doms=["<div>empty</div>"])
     _fake_classification(monkeypatch, CaptchaVerdict(CaptchaKind.EMPTY, 0.9))
     stats = QueryStats()
 
-    assert _await_cards(mcp, _query(), stats, _classifier_settings()) is False
+    assert _await_cards(mcp, _query(), stats, _classifier_settings()) is None
     assert stats.empty == 1
     assert stats.unavailable == 0
     assert stats.errors == 0
 
 
 def test_await_cards_counts_an_unavailable_page(monkeypatch: pytest.MonkeyPatch) -> None:
-    mcp = FakeMcp(card_error=SupplierError("timeout"))
+    mcp = FakeMcp(probe_payloads=[_empty_probe()], doms=["<div>empty</div>"])
     _fake_classification(monkeypatch, CaptchaVerdict(CaptchaKind.UNAVAILABLE, 0.4))
     stats = QueryStats()
 
-    assert _await_cards(mcp, _query(), stats, _classifier_settings()) is False
+    assert _await_cards(mcp, _query(), stats, _classifier_settings()) is None
     assert stats.empty == 0
     assert stats.unavailable == 1
     assert stats.errors == 0
@@ -380,12 +451,13 @@ def test_await_cards_counts_an_unavailable_page(monkeypatch: pytest.MonkeyPatch)
 
 def test_await_cards_counts_a_failed_screenshot() -> None:
     mcp = FakeMcp(
-        card_error=SupplierError("timeout"),
+        probe_payloads=[_empty_probe()],
+        doms=["<div>empty</div>"],
         screenshot_error=SupplierError("screenshot"),
     )
     stats = QueryStats()
 
-    assert _await_cards(mcp, _query(), stats, _classifier_settings()) is False
+    assert _await_cards(mcp, _query(), stats, _classifier_settings()) is None
     assert stats.unavailable == 1
     assert stats.empty == 0
     assert stats.errors == 0
@@ -453,7 +525,7 @@ def test_run_cycle_query_counts_known_cards_as_duplicates() -> None:
 
 
 def test_run_cycle_query_reports_captcha() -> None:
-    mcp = FakeMcp(doms=[CAPTCHA_DOM], card_error=SupplierError("timeout"))
+    mcp = FakeMcp(probe_payloads=[_empty_probe()], doms=[CAPTCHA_DOM])
 
     result = _run_cycle(mcp, FakeCycleSink())
 
@@ -464,7 +536,7 @@ def test_run_cycle_query_skips_classification_at_the_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("content_factory.services.supplier.finder.time.monotonic", lambda: 100.0)
-    mcp = FakeMcp(card_error=SupplierError("timeout"), doms=["<div>empty</div>"])
+    mcp = FakeMcp(probe_payloads=[_empty_probe()], doms=["<div>empty</div>"])
 
     result = _run_cycle(mcp, FakeCycleSink(), deadline=110.0, mcp_seconds=30.0)
 
@@ -480,19 +552,38 @@ def test_run_cycle_query_reports_an_mcp_error() -> None:
     assert result.stop_reason is QueryStopReason.ERROR
 
 
-def test_run_cycle_query_keeps_a_card_network_error_for_the_policy() -> None:
+def test_store_card_keeps_a_network_error_for_the_policy() -> None:
     error = SupplierError(
         "MCP call failed: GET /api/v1/sessions/profile/attribute -> connection error"
     )
     mcp = FakeMcp(attr_error=error)
+    stats = QueryStats()
 
-    result = _run_cycle(mcp, FakeCycleSink())
+    outcome = _store_card(
+        SearchCard(href_prefix=f"{VIDEO_URL}...", ref="r2", is_video=True),
+        _query(),
+        _cfg(),
+        mcp,
+        set(),
+        lambda video: True,
+        stats,
+    )
 
-    assert result.stop_reason is QueryStopReason.ERROR
-    assert result.error is error
+    assert outcome == "error"
+    assert stats.error is error
     action = classify_failure(error)
     assert action.pause_seconds == 0.0
     assert action.alert is None
+
+
+def test_run_cycle_query_uses_the_full_probe_href_without_an_attribute_call() -> None:
+    mcp = FakeMcp(attr_error=SupplierError("attribute must not be called"))
+
+    result = _run_cycle(mcp, FakeCycleSink())
+
+    assert result.stop_reason is QueryStopReason.DONE
+    assert result.stored == 2
+    assert mcp.count("get_attribute") == 0
 
 
 def test_run_cycle_query_retries_a_failed_search_click() -> None:
@@ -590,3 +681,126 @@ def test_run_cycle_query_reports_a_scroll_error_with_the_cards_it_stored() -> No
     assert result.stop_reason is QueryStopReason.ERROR
     assert result.links == 2
     assert result.stored == 2
+
+
+def test_parse_search_dom_reads_current_markup_by_url_pattern() -> None:
+    cards = parse_search_dom(CURRENT_DOM)
+
+    assert [card.ref for card in cards] == ["r2", "r4", "r6"]
+    assert cards[0].is_video is True
+    assert cards[2].is_video is False
+
+
+def test_extract_search_cards_deduplicates_and_skips_foreign_links() -> None:
+    probe = parse_probe_payload(
+        _probe_payload(
+            [
+                _probe_candidate(VIDEO_URL, "r2"),
+                _probe_candidate(PROFILE_URL, None),
+                _probe_candidate(f"{VIDEO_URL}?is_from_webapp=1", "r9"),
+                _probe_candidate(PHOTO_URL, None),
+            ]
+        )
+    )
+
+    cards = extract_search_cards(probe)
+
+    assert [(card.href_prefix, card.ref, card.is_video) for card in cards] == [
+        (VIDEO_URL, "r2", True),
+        (PHOTO_URL, "", False),
+    ]
+
+
+def test_probe_rejects_a_truncated_href() -> None:
+    payload = _probe_payload([_probe_candidate(f"{VIDEO_URL}...", None)])
+
+    with pytest.raises(SearchProbeError, match="обрезанный href"):
+        parse_probe_payload(payload)
+
+
+def test_probe_rejects_a_broken_payload() -> None:
+    with pytest.raises(SearchProbeError):
+        parse_probe_payload({})
+    with pytest.raises(SearchProbeError):
+        parse_probe_payload({"url": SEARCH_URL, "candidates": [], "truncated": False})
+    with pytest.raises(SearchProbeError):
+        parse_probe_payload(
+            _probe_payload([_probe_candidate(VIDEO_URL, None), {"href": VIDEO_URL}])
+        )
+
+
+def test_probe_rejects_more_than_the_candidate_limit() -> None:
+    candidates = [
+        _probe_candidate(f"https://www.tiktok.com/@author{index}/video/{index}", None)
+        for index in range(501)
+    ]
+
+    with pytest.raises(SearchProbeError, match="лимит"):
+        parse_probe_payload(_probe_payload(candidates))
+
+
+def test_probe_binds_refs_from_a_truncated_and_reordered_dom() -> None:
+    middle_truncated = """
+    <div class="grid" [r1]
+      <a class="css-106ol4k e1a72kbj4" href="https://www.tiktok.com/@ali..e/video/11..." [r2]
+    """
+    payload = _probe_payload([_probe_candidate(VIDEO_URL, None), _probe_candidate(PHOTO_URL, None)])
+    mcp = FakeMcp(probe_payloads=[payload], doms=[middle_truncated + CURRENT_DOM])
+
+    probe = probe_search_page(mcp)
+
+    assert [card.ref for card in extract_search_cards(probe)] == ["r2", "r6"]
+    assert mcp.count("get_dom") == 1
+
+
+def test_collect_cards_skips_a_candidate_without_ref() -> None:
+    probe = parse_probe_payload(
+        _probe_payload(
+            [
+                _probe_candidate(VIDEO_URL, None),
+                _probe_candidate(SECOND_VIDEO_URL, "r4"),
+            ]
+        )
+    )
+    stats = QueryStats()
+
+    _collect_cards(
+        probe,
+        _cfg(),
+        _query(),
+        FakeMcp(),
+        set(),
+        lambda video: True,
+        None,
+        stats,
+    )
+
+    assert stats.links_seen == 1
+    assert stats.found == 1
+
+
+def test_run_cycle_query_reports_a_broken_probe_payload_as_an_error() -> None:
+    mcp = FakeMcp(probe_payloads=[{}])
+
+    result = _run_cycle(mcp, FakeCycleSink())
+
+    assert result.stop_reason is QueryStopReason.ERROR
+    assert isinstance(result.error, SearchProbeError)
+
+
+def test_run_cycle_query_collects_current_markup_through_the_probe() -> None:
+    payload = _probe_payload(
+        [
+            _probe_candidate(VIDEO_URL, None),
+            _probe_candidate(SECOND_VIDEO_URL, None),
+            _probe_candidate(PHOTO_URL, None),
+        ]
+    )
+    mcp = FakeMcp(probe_payloads=[payload], doms=[CURRENT_DOM])
+
+    result = _run_cycle(mcp, FakeCycleSink())
+
+    assert result.stop_reason is QueryStopReason.DONE
+    assert result.links == 2
+    assert result.stored == 2
+    assert mcp.count("get_attribute") == 0
