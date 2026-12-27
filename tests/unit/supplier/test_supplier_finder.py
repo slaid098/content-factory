@@ -38,6 +38,8 @@ from content_factory.services.supplier.search_probe import (
 VIDEO_URL = "https://www.tiktok.com/@alice/video/111"
 SECOND_VIDEO_URL = "https://www.tiktok.com/@bob/video/222"
 PHOTO_URL = "https://www.tiktok.com/@carol/photo/333"
+TRUNCATED_VIDEO_URL = "https://www.tiktok.com/@_natalia_volobueva_/video/..."
+FULL_TRUNCATED_VIDEO_URL = "https://www.tiktok.com/@_natalia_volobueva_/video/7709481000627178773"
 PROFILE_URL = "https://www.tiktok.com/@alice"
 SEARCH_URL = "https://www.tiktok.com/search?q=test"
 
@@ -683,12 +685,54 @@ def test_run_cycle_query_reports_a_scroll_error_with_the_cards_it_stored() -> No
     assert result.stored == 2
 
 
+def test_run_cycle_query_keeps_cards_when_the_probe_after_scroll_fails() -> None:
+    mcp = FakeMcp(probe_payloads=[_probe_payload(), SupplierError("probe")])
+
+    result = _run_cycle(mcp, FakeCycleSink(), cfg=_cfg(scrolls=1))
+
+    assert result.stop_reason is QueryStopReason.ERROR
+    assert result.links == 2
+    assert result.stored == 2
+
+
 def test_parse_search_dom_reads_current_markup_by_url_pattern() -> None:
     cards = parse_search_dom(CURRENT_DOM)
 
     assert [card.ref for card in cards] == ["r2", "r4", "r6"]
     assert cards[0].is_video is True
     assert cards[2].is_video is False
+
+
+def test_parse_search_dom_keeps_a_truncated_video_href() -> None:
+    cards = parse_search_dom(f'<a class="css-106ol4k e1a72kbj4" href="{TRUNCATED_VIDEO_URL}" [r2]')
+
+    assert [(card.href_prefix, card.ref, card.is_video) for card in cards] == [
+        (TRUNCATED_VIDEO_URL, "r2", True)
+    ]
+
+
+def test_collect_cards_saves_a_card_with_a_ref_from_a_truncated_dom() -> None:
+    dom = f'<a class="css-106ol4k e1a72kbj4" href="{TRUNCATED_VIDEO_URL}" [r2]'
+    payload = _probe_payload([_probe_candidate(FULL_TRUNCATED_VIDEO_URL, None)])
+    mcp = FakeMcp(probe_payloads=[payload], doms=[dom])
+    probe = probe_search_page(mcp)
+    saved: list[Video] = []
+    stats = QueryStats()
+
+    _collect_cards(
+        probe,
+        _cfg(),
+        _query(),
+        mcp,
+        set(),
+        lambda video: saved.append(video) or True,
+        None,
+        stats,
+    )
+
+    assert stats.links_seen == 1
+    assert stats.found == 1
+    assert [video.video_id for video in saved] == ["7709481000627178773"]
 
 
 def test_extract_search_cards_deduplicates_and_skips_foreign_links() -> None:

@@ -29,7 +29,11 @@ from content_factory.services.supplier.mcp_session import McpSession
 _MAX_CANDIDATES = 500
 _TRUNCATION_MARKERS = ("...", "…")
 
-_CONTENT_URL_RE = re.compile(
+_CONTENT_LINK_RE = re.compile(
+    r"https?://(?:www\.)?tiktok\.com/@([^/?#]+)/(video|photo)(?:/|$)",
+    re.IGNORECASE,
+)
+_CONTENT_CARD_RE = re.compile(
     r"https?://(?:www\.)?tiktok\.com/@([^/?#]+)/(video|photo)/(\d+)",
     re.IGNORECASE,
 )
@@ -96,8 +100,12 @@ def normalize_url(url: str) -> str:
 
 
 def _classify_link(href: str) -> LinkType:
-    """Return the TikTok content type of a link, or ``other``."""
-    match = _CONTENT_URL_RE.search(normalize_url(href))
+    """Return the TikTok content type of a link, or ``other``.
+
+    The type is read from the path segment, so a DOM href truncated to
+    ``/video/...`` still binds its ref to the full probe card.
+    """
+    match = _CONTENT_LINK_RE.search(normalize_url(href))
     if match is None:
         return "other"
     return "video" if match.group(2).lower() == "video" else "photo"
@@ -217,9 +225,9 @@ def parse_dom_cards(dom: str) -> list[SearchCard]:
 
     Older markup marks a card with ``AVideoContainer`` and closes it with
     ``video-count``; current markup has neither. Both are read the same way:
-    an anchor line is a card only when its href follows the TikTok content URL
-    contract. A truncated href is kept as a prefix: the caller resolves the
-    full URL through the MCP ``ref``.
+    an anchor line is a card only when its href follows the TikTok content
+    path. A truncated href such as ``/video/...`` keeps its type and ref: the
+    caller takes the full URL from the probe candidate.
 
     Args:
         dom: Simplified DOM returned by the MCP ``dom`` action.
@@ -369,7 +377,7 @@ def _needs_refs(probe: SearchProbe) -> bool:
 
 
 def _content_key(href: str) -> tuple[str, str, str] | None:
-    match = _CONTENT_URL_RE.search(normalize_url(href))
+    match = _CONTENT_CARD_RE.search(normalize_url(href))
     if match is None:
         return None
     return match.group(1).lower(), match.group(2).lower(), match.group(3)

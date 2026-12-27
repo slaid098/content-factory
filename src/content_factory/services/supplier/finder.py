@@ -523,7 +523,15 @@ def _crawl_query(
         if not _scroll_down(session, cfg, spec, stats):
             break
         scrolls += 1
-        probe = probe_search_page(session)
+        try:
+            probe = probe_search_page(session)
+        except SupplierError as ex:
+            stats.errors += 1
+            _remember_error(stats, ex)
+            logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).warning(
+                "Не удалось прочитать пробу после прокрутки по запросу «{}»", spec.query
+            )
+            break
 
     return stats
 
