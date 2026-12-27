@@ -18,7 +18,9 @@ class McpClient:
     """Тонкий синхронный клиент REST API BitBrowser MCP.
 
     Клиент открывает и закрывает профиль, а действия страницы отдаёт
-    ``McpSession``. Выполнение JavaScript не входит в контракт поставщика.
+    ``McpSession``. Произвольный JavaScript не входит в контракт поставщика:
+    разрешена только фиксированная read-only проба страницы поиска из
+    ``search_probe.py``.
     """
 
     def __init__(self, base_url: str, timeout: int = 30) -> None:

@@ -16,6 +16,7 @@ from content_factory.schemas.supplier.collect import QueryOutcome, QueryStopReas
 from content_factory.schemas.supplier.ports import CollectedSink
 from content_factory.schemas.supplier.progress import QueryStats
 from content_factory.schemas.supplier.search import QuerySpec, SearchCard
+from content_factory.schemas.supplier.search_probe import SearchProbe
 from content_factory.schemas.supplier.settings import SupplierConfig
 from content_factory.schemas.supplier.video import Video
 from content_factory.services.supplier.captcha import (
@@ -28,6 +29,12 @@ from content_factory.services.supplier.captcha import (
     looks_like_captcha_url as _looks_like_captcha_url,
 )
 from content_factory.services.supplier.mcp_session import McpSession
+from content_factory.services.supplier.search_probe import (
+    extract_search_cards,
+    normalize_url,
+    parse_dom_cards,
+    probe_search_page,
+)
 
 _HOME_URL = "https://www.tiktok.com/"
 _SEARCH_BOX_SELECTOR = '[role="searchbox"]'
@@ -37,16 +44,14 @@ _SEARCH_INPUT_SELECTOR = 'input[name="q"]:visible'
 _SEARCH_FIELD_ATTEMPTS = 3
 _SEARCH_BOX_WAIT_MS = 10_000
 _SEARCH_INPUT_WAIT_MS = 10_000
-# Выдача «Лучшее» смешивает видео и фото: ждём любую видимую карточку, иначе
-# страница из одних фото считается пустой и запрос падает по таймауту.
-_CARD_SELECTOR = 'a[href*="/video/"]:visible, a[href*="/photo/"]:visible'
+# Проба читает страницу сама: CSS-селектор карточки больше не источник истины.
+# Опрос идёт фиксированное число раз, чтобы зависший MCP не держал запрос.
+_CARD_WAIT_ATTEMPTS = 20
+_CARD_POLL_SECONDS = 1.0
 _NO_MORE_MARKERS = ("результатов больше нет", "no more results")
 _HUMAN_IDLE_CHUNK_MIN = 8.0
 _HUMAN_IDLE_CHUNK_MAX = 14.0
 
-_HREF_RE = re.compile(r'href="([^"]*)"')
-# MCP отдаёт ref либо коротким ``rN``, либо 32-символьным hex-id элемента.
-_REF_RE = re.compile(r"\[(r\d+|[0-9a-f]{32})\]", re.IGNORECASE)
 _VIDEO_URL_RE = re.compile(r"https?://(?:www\.)?tiktok\.com/@([^/?#]+)/video/(\d+)")
 
 
@@ -70,10 +75,11 @@ _StoreFound = Callable[[Video], bool]
 
 
 def parse_search_dom(dom: str) -> list[SearchCard]:
-    """Разобрать карточки видео из упрощённого DOM поиска TikTok.
+    """Разобрать карточки выдачи TikTok из упрощённого DOM.
 
-    Каждая ссылка ``AVideoContainer`` — карточка. Строка ``video-count``
-    закрывает карточку, но её число относится к лайкам и игнорируется.
+    Карточка определяется по продуктовому URL ``/@author/video/<id>`` или
+    ``/@author/photo/<id>``. Старая разметка ``AVideoContainer`` и
+    ``video-count`` остаётся совместимой, но не обязательна.
 
     Args:
         dom: Упрощённый DOM, который вернуло действие MCP ``dom``.
@@ -81,45 +87,11 @@ def parse_search_dom(dom: str) -> list[SearchCard]:
     Returns:
         Карточки в порядке DOM.
     """
-    cards: list[SearchCard] = []
-    pending: tuple[str, str] | None = None
-
-    def flush() -> None:
-        nonlocal pending
-        if pending is None:
-            return
-        href, ref = pending
-        cards.append(
-            SearchCard(
-                href_prefix=href,
-                ref=ref,
-                is_video="/video/" in href,
-            )
-        )
-        pending = None
-
-    for line in dom.splitlines():
-        if "AVideoContainer" in line and "href=" in line:
-            flush()
-            href_match = _HREF_RE.search(line)
-            ref_match = _REF_RE.search(line)
-            if href_match is not None and ref_match is not None:
-                pending = (href_match.group(1), ref_match.group(1))
-            continue
-        if pending is not None and "video-count" in line:
-            flush()
-
-    flush()
-    return cards
+    return parse_dom_cards(dom)
 
 
 def _normalize_url(url: str) -> str:
-    value = url.strip()
-    if value.startswith("//"):
-        return f"https:{value}"
-    if value.startswith("/"):
-        return f"https://www.tiktok.com{value}"
-    return value
+    return normalize_url(url)
 
 
 def _remember_error(stats: QueryStats, error: SupplierError) -> None:
@@ -233,14 +205,16 @@ def _store_card(
     store: _StoreFound,
     stats: QueryStats,
 ) -> str:
-    try:
-        full_url = _resolve_ref(session, card.ref)
-    except SupplierError as ex:
-        _remember_error(stats, ex)
-        logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).warning(
-            "Не удалось прочитать ссылку карточки по запросу «{}»", spec.query
-        )
-        return "error"
+    full_url = card.href_prefix
+    if "..." in full_url or "…" in full_url:
+        try:
+            full_url = _resolve_ref(session, card.ref) or ""
+        except SupplierError as ex:
+            _remember_error(stats, ex)
+            logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).warning(
+                "Не удалось прочитать ссылку карточки по запросу «{}»", spec.query
+            )
+            return "error"
     parsed = parse_video_url(full_url or "")
     if parsed is None:
         return "error"
@@ -345,7 +319,7 @@ def _open_search(
     *,
     deadline: float | None = None,
     mcp_seconds: float = 0.0,
-) -> bool:
+) -> SearchProbe | None:
     """Ввести запрос в строку поиска и дождаться первой выдачи."""
     try:
         _open_search_field(session, spec)
@@ -381,8 +355,11 @@ def _await_cards(
     *,
     deadline: float | None = None,
     mcp_seconds: float = 0.0,
-) -> bool:
-    """Wait for the result cards and classify the page when they never come.
+) -> SearchProbe | None:
+    """Wait for result cards through the same probe the collector uses.
+
+    The probe is the only source of which cards the page shows: waiting and
+    extraction read the same candidate list.
 
     An explicit captcha in the URL or the text stops the query as before. A
     card timeout takes exactly one screenshot and asks Clef; an empty page is
@@ -393,35 +370,45 @@ def _await_cards(
     the rest of the window still fits one MCP call: a nearly expired window
     stops the query instead of starting work it cannot finish.
     """
-    try:
-        session.wait_for_selector(_CARD_SELECTOR, timeout_ms=20_000)
-    except SupplierError:
+    for attempt in range(_CARD_WAIT_ATTEMPTS):
+        probe = probe_search_page(session)
+        cards = extract_search_cards(probe)
+        if cards:
+            return probe
         if _is_captcha_page(session):
             raise _CaptchaDetected(stats) from None
+        if attempt + 1 >= _CARD_WAIT_ATTEMPTS:
+            break
         if deadline is not None and deadline - time.monotonic() < mcp_seconds:
             logger.bind(query=spec.query).warning(
                 "Дедлайн окна не оставляет времени на классификацию запроса «{}»", spec.query
             )
             raise _DeadlineReached(stats) from None
-        settings = classifier if classifier is not None else _load_classifier_settings()
-        verdict = _classify_page_after_timeout(session, settings)
-        if verdict.kind is CaptchaKind.CAPTCHA:
-            logger.bind(query=spec.query, score=verdict.score).warning(
-                "Скриншот страницы по запросу «{}» показывает капчу", spec.query
-            )
-            raise _CaptchaDetected(stats) from None
-        if verdict.kind is CaptchaKind.EMPTY:
-            stats.empty += 1
-            logger.bind(query=spec.query, kind=verdict.kind.value, score=verdict.score).info(
-                "По запросу «{}» страница пуста, а не заблокирована", spec.query
-            )
-        else:
-            stats.unavailable += 1
-            logger.bind(query=spec.query, kind=verdict.kind.value, score=verdict.score).warning(
-                "По запросу «{}» не удалось классифицировать страницу", spec.query
-            )
-        return False
-    return True
+        _sleep_human(session, _CARD_POLL_SECONDS)
+
+    if deadline is not None and deadline - time.monotonic() < mcp_seconds:
+        logger.bind(query=spec.query).warning(
+            "Дедлайн окна не оставляет времени на классификацию запроса «{}»", spec.query
+        )
+        raise _DeadlineReached(stats) from None
+    settings = classifier if classifier is not None else _load_classifier_settings()
+    verdict = _classify_page_after_timeout(session, settings)
+    if verdict.kind is CaptchaKind.CAPTCHA:
+        logger.bind(query=spec.query, score=verdict.score).warning(
+            "Скриншот страницы по запросу «{}» показывает капчу", spec.query
+        )
+        raise _CaptchaDetected(stats) from None
+    if verdict.kind is CaptchaKind.EMPTY:
+        stats.empty += 1
+        logger.bind(query=spec.query, kind=verdict.kind.value, score=verdict.score).info(
+            "По запросу «{}» страница пуста, а не заблокирована", spec.query
+        )
+    else:
+        stats.unavailable += 1
+        logger.bind(query=spec.query, kind=verdict.kind.value, score=verdict.score).warning(
+            "По запросу «{}» не удалось классифицировать страницу", spec.query
+        )
+    return None
 
 
 def _has_no_more(dom: str) -> bool:
@@ -443,7 +430,7 @@ def _read_dom(session: McpSession, spec: QuerySpec, stats: QueryStats) -> str | 
 
 
 def _collect_cards(
-    dom: str,
+    probe: SearchProbe,
     cfg: SupplierConfig,
     spec: QuerySpec,
     session: McpSession,
@@ -452,9 +439,13 @@ def _collect_cards(
     limit: int | None,
     stats: QueryStats,
 ) -> None:
-    for card in parse_search_dom(dom):
-        if not card.is_video or not card.ref:
-            continue
+    """Store video cards of one probe snapshot.
+
+    A card without a ``ref`` is skipped without a failure, as before.
+    """
+    cards = extract_search_cards(probe)
+    usable = [card for card in cards if card.is_video and card.ref]
+    for card in usable:
         stats.links_seen += 1
         outcome = _store_card(card, spec, cfg, session, seen, store, stats)
         if outcome == "found":
@@ -499,14 +490,15 @@ def _crawl_query(
     budget_seconds: float | None = None,
 ) -> QueryStats:
     stats = QueryStats()
-    if not _open_search(
+    probe = _open_search(
         session,
         spec,
         stats,
         classifier,
         deadline=deadline if budget_seconds is not None else None,
         mcp_seconds=budget_seconds or 0.0,
-    ):
+    )
+    if probe is None:
         return stats
 
     scrolls = 0
@@ -519,7 +511,7 @@ def _crawl_query(
         if _looks_like_captcha_url(_current_url(session)) or _looks_like_captcha_text(dom):
             raise _CaptchaDetected(stats)
 
-        _collect_cards(dom, cfg, spec, session, seen, store, limit, stats)
+        _collect_cards(probe, cfg, spec, session, seen, store, limit, stats)
         if _has_no_more(dom) or (limit is not None and stats.found >= limit):
             break
         unchanged = unchanged + 1 if len(seen) == previous else 0
@@ -531,6 +523,15 @@ def _crawl_query(
         if not _scroll_down(session, cfg, spec, stats):
             break
         scrolls += 1
+        try:
+            probe = probe_search_page(session)
+        except SupplierError as ex:
+            stats.errors += 1
+            _remember_error(stats, ex)
+            logger.bind(error=ex, error_type=type(ex).__name__, query=spec.query).warning(
+                "Не удалось прочитать пробу после прокрутки по запросу «{}»", spec.query
+            )
+            break
 
     return stats
 
