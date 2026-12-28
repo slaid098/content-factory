@@ -756,26 +756,41 @@ def _apply_policy(
 
 
 def _policy_keep(connection: Connection, language: str) -> int:
-    """Return the survivor limit from the two newest finished cycles.
+    """Return the survivor limit from the two newest production cycles.
 
     Two cycles in a row without a downloaded video mean the current themes do
     not work: only the two best queries stay, the model fills the other eight
     slots. Otherwise the experiment keeps its regular six. Only cycles of the
     same language count, because every language has its own journal.
+
+    A cycle whose every executed query stopped by ``extraction_drift`` is not
+    an empty production cycle: it is skipped before the two newest cycles are
+    taken, so it neither lowers the limit nor displaces a real empty cycle.
     """
     rows = connection.execute(
         """
-        SELECT c.id,
-               (SELECT COUNT(*) FROM videos AS v
-                WHERE v.cycle_id = c.id AND v.status = ?) AS downloaded
-        FROM supplier_cycles AS c
-        WHERE c.language = ?
-          AND c.status IN ('closed', 'analysed')
-          AND EXISTS (
-              SELECT 1 FROM supplier_cycle_queries AS q
-              WHERE q.cycle_id = c.id AND q.finished_at IS NOT NULL
-          )
-        ORDER BY COALESCE(c.closed_at, c.opened_at) DESC, c.id DESC
+        SELECT id, downloaded
+        FROM (
+            SELECT c.id,
+                   COALESCE(c.closed_at, c.opened_at) AS finished_order,
+                   (SELECT COUNT(*) FROM videos AS v
+                    WHERE v.cycle_id = c.id AND v.status = ?) AS downloaded,
+                   (SELECT COUNT(*) FROM supplier_cycle_queries AS q
+                    WHERE q.cycle_id = c.id
+                      AND q.finished_at IS NOT NULL) AS executed,
+                   (SELECT COUNT(*) FROM supplier_cycle_queries AS q
+                    WHERE q.cycle_id = c.id
+                      AND q.stop_reason = 'extraction_drift') AS drifts
+            FROM supplier_cycles AS c
+            WHERE c.language = ?
+              AND c.status IN ('closed', 'analysed')
+              AND EXISTS (
+                  SELECT 1 FROM supplier_cycle_queries AS q
+                  WHERE q.cycle_id = c.id AND q.finished_at IS NOT NULL
+              )
+        ) AS cycles
+        WHERE NOT (drifts > 0 AND drifts >= executed)
+        ORDER BY finished_order DESC, id DESC
         LIMIT 2
         """,
         (STATUS_DOWNLOADED, language),

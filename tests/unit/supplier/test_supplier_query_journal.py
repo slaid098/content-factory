@@ -13,7 +13,7 @@ from content_factory.exceptions.errors import SupplierError
 from content_factory.schemas.supplier.query import QueryPerformance
 from content_factory.schemas.supplier.runtime import CycleQuery
 from content_factory.schemas.supplier.video import DownloadedVideo
-from content_factory.services.supplier.cycles import open_cycle
+from content_factory.services.supplier.cycles import close_cycle, open_cycle
 from content_factory.services.supplier.query_journal import (
     _policy_keep,
     analyse_next_cycle,
@@ -389,6 +389,30 @@ def _record(
         browser_seconds=browser_seconds,
         stop_reason=stop_reason,
     )
+
+
+def _closed_cycle(
+    db_path: Path,
+    queries: list[str],
+    *,
+    opened_at: datetime,
+    stop_reason: str = "done",
+) -> int:
+    """Open and close one cycle whose queries share the given stop reason."""
+    cycle_id = open_cycle(db_path, "ru", queries, now=opened_at)
+    drift = stop_reason == "extraction_drift"
+    for index, query in enumerate(queries):
+        _record(
+            db_path,
+            cycle_id,
+            query,
+            finished_at=opened_at + timedelta(seconds=index),
+            links=0 if drift else 10,
+            stored=0 if drift else 1,
+            stop_reason=stop_reason,
+        )
+    assert close_cycle(db_path, cycle_id, now=opened_at + timedelta(hours=1))
+    return cycle_id
 
 
 def _cycle_video(
@@ -880,6 +904,48 @@ def test_one_zero_cycle_does_not_lower_the_regular_keep(tmp_path: Path) -> None:
             connection.commit()
         finally:
             connection.close()
+
+    connection = connect(db_path)
+    try:
+        keep = _policy_keep(connection, "ru")
+    finally:
+        connection.close()
+
+    assert keep == CYCLE_KEEP
+    assert keep != ZERO_CYCLE_KEEP
+
+
+def test_two_drift_only_cycles_keep_the_regular_limit(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    _closed_cycle(db_path, ["drift-1"], opened_at=_NOW, stop_reason="extraction_drift")
+    _closed_cycle(
+        db_path,
+        ["drift-2"],
+        opened_at=_NOW + _DAY,
+        stop_reason="extraction_drift",
+    )
+
+    connection = connect(db_path)
+    try:
+        keep = _policy_keep(connection, "ru")
+    finally:
+        connection.close()
+
+    assert keep == CYCLE_KEEP
+    assert keep != ZERO_CYCLE_KEEP
+
+
+def test_drift_cycle_does_not_lower_the_limit_next_to_a_real_empty_cycle(
+    tmp_path: Path,
+) -> None:
+    db_path = _db(tmp_path)
+    _closed_cycle(db_path, ["пустой"], opened_at=_NOW)
+    _closed_cycle(
+        db_path,
+        ["drift"],
+        opened_at=_NOW + _DAY,
+        stop_reason="extraction_drift",
+    )
 
     connection = connect(db_path)
     try:
