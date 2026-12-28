@@ -208,6 +208,37 @@ def test_collect_flow_does_not_invent_an_mcp_pause_without_an_exception(
     assert alerts == []
 
 
+def test_collect_flow_alerts_extraction_drift_without_a_pause(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    incident_id = "20260102T030405000000Z-abcdef12"
+    _patch(
+        monkeypatch,
+        tmp_path,
+        CollectResult(
+            CollectOutcome.EXTRACTION_DRIFT,
+            queries_run=1,
+            incident_id=incident_id,
+        ),
+    )
+    alerts: list[tuple[AlertKind, str]] = []
+
+    def send(kind: AlertKind, text: str, **kwargs: object) -> datetime:
+        alerts.append((kind, text))
+        return datetime.now(UTC)
+
+    monkeypatch.setattr(alerting, "send_critical", send)
+
+    assert module.collect.fn() == "extraction_drift"
+
+    assert _flow_state(tmp_path, "collect") is None
+    assert len(alerts) == 1
+    assert alerts[0][0] is AlertKind.EXTRACTION_DRIFT
+    assert incident_id in alerts[0][1]
+    assert "пауза не ставится" in alerts[0][1]
+
+
 def _alert_texts(
     monkeypatch: pytest.MonkeyPatch,
     data_dir: Path,

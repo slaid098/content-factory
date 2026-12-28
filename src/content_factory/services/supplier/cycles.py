@@ -340,6 +340,12 @@ def cycle_history(db_path: Path, limit: int = 20) -> list[CycleFunnel]:
 def zero_streak(funnels: Sequence[CycleFunnel], limit: int = 3) -> int:
     """Count consecutive newest cycles without a downloaded video.
 
+    A cycle whose every executed query stopped by ``extraction_drift`` is not
+    a production result: it neither increases the streak nor breaks it, and
+    it does not take a slot from the real empty cycles behind it. Mixed
+    cycles still count as empty, so a drift query cannot hide real zero
+    production.
+
     Args:
         funnels: Funnels from :func:`cycle_history`, newest first.
         limit: Longest streak the caller cares about.
@@ -348,10 +354,14 @@ def zero_streak(funnels: Sequence[CycleFunnel], limit: int = 3) -> int:
         Number of leading cycles with zero downloads, at most ``limit``.
     """
     streak = 0
-    for funnel in funnels[:limit]:
+    for funnel in funnels:
         if funnel.downloaded > 0:
             break
+        if funnel.drifts > 0 and funnel.drifts >= funnel.executed:
+            continue
         streak += 1
+        if streak >= limit:
+            break
     return streak
 
 
@@ -364,6 +374,9 @@ def _cycle_funnel(connection: Connection, cycle_id: int) -> CycleFunnel:
                 WHERE q.cycle_id = c.id) AS queries,
                (SELECT COUNT(*) FROM supplier_cycle_queries AS q
                 WHERE q.cycle_id = c.id AND q.finished_at IS NOT NULL) AS executed,
+               (SELECT COUNT(*) FROM supplier_cycle_queries AS q
+                WHERE q.cycle_id = c.id
+                  AND q.stop_reason = 'extraction_drift') AS drifts,
                (SELECT COALESCE(SUM(q.links), 0) FROM supplier_cycle_queries AS q
                 WHERE q.cycle_id = c.id) AS links,
                (SELECT COALESCE(SUM(q.dups), 0) FROM supplier_cycle_queries AS q
@@ -392,6 +405,7 @@ def _cycle_funnel(connection: Connection, cycle_id: int) -> CycleFunnel:
         closed_at=_parse_time(row["closed_at"]),
         queries=int(row["queries"]),
         executed=int(row["executed"]),
+        drifts=int(row["drifts"]),
         links=int(row["links"]),
         dups=int(row["dups"]),
         stored=int(row["stored"]),

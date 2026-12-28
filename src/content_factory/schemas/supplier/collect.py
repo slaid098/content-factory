@@ -15,6 +15,24 @@ class QueryStopReason(StrEnum):
     CAPTCHA = "captcha"
     DEADLINE = "deadline"
     ERROR = "error"
+    EXTRACTION_DRIFT = "extraction_drift"
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractionDrift:
+    """Evidence of visible search cards that the query failed to extract.
+
+    ``probe`` is the JSON-ready payload of the fixed read-only page probe:
+    URL, title, visible anchors and the card markers. It is kept as a
+    first-class incident field so the page can be diagnosed after the DOM
+    changes again.
+    """
+
+    url: str
+    title: str
+    probe: dict[str, object]
+    visible_cards: int
+    extracted_cards: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +42,8 @@ class QueryOutcome:
     ``error`` keeps the original failure of an ERROR stop so the flow can
     classify it as a network retry, an unavailable search or a real MCP
     failure instead of treating every error as an unavailable browser.
+    ``evidence`` carries the page probe of an EXTRACTION_DRIFT stop, and
+    ``incident_id`` names the stored incident of that same drift.
     """
 
     stop_reason: QueryStopReason = QueryStopReason.DONE
@@ -31,6 +51,8 @@ class QueryOutcome:
     dups: int = 0
     stored: int = 0
     error: SupplierError | None = None
+    evidence: ExtractionDrift | None = None
+    incident_id: str | None = None
 
 
 class CollectOutcome(StrEnum):
@@ -43,6 +65,7 @@ class CollectOutcome(StrEnum):
     MCP_UNAVAILABLE = "mcp_unavailable"
     CAPTCHA = "captcha"
     DEADLINE = "deadline"
+    EXTRACTION_DRIFT = "extraction_drift"
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +93,7 @@ class CollectResult:
 __all__ = [
     "CollectOutcome",
     "CollectResult",
+    "ExtractionDrift",
     "QueryOutcome",
     "QueryStopReason",
 ]

@@ -16,3 +16,22 @@ class SearchProbe:
     candidates: tuple[ProbeCandidate, ...]
     card_markers: int
     truncated: bool
+
+    def to_payload(self) -> dict[str, object]:
+        """Return the snapshot as a JSON-ready probe payload."""
+        return {
+            "url": self.url,
+            "title": self.title,
+            "card_markers": self.card_markers,
+            "truncated": self.truncated,
+            "candidates": [
+                {
+                    "href": candidate.href,
+                    "ref": candidate.ref,
+                    "tag": candidate.tag,
+                    "visible": candidate.visible,
+                    "type": candidate.link_type,
+                }
+                for candidate in self.candidates
+            ],
+        }

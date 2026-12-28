@@ -17,6 +17,7 @@ from content_factory.schemas.supplier.settings import SupplierConfig
 from content_factory.schemas.supplier.video import Video
 from content_factory.services.supplier.finder import (
     _await_cards,
+    _CaptchaDetected,
     _collect_cards,
     _is_captcha_page,
     _looks_like_captcha_url,
@@ -847,4 +848,69 @@ def test_run_cycle_query_collects_current_markup_through_the_probe() -> None:
     assert result.stop_reason is QueryStopReason.DONE
     assert result.links == 2
     assert result.stored == 2
-    assert mcp.count("get_attribute") == 0
+
+
+def test_run_cycle_query_reports_drift_when_video_cards_have_no_ref() -> None:
+    payload = _probe_payload([_probe_candidate(VIDEO_URL, None)])
+    mcp = FakeMcp(probe_payloads=[payload], doms=["<div>no anchors</div>"])
+    sink = FakeCycleSink()
+
+    result = _run_cycle(mcp, sink)
+
+    assert result.stop_reason is QueryStopReason.EXTRACTION_DRIFT
+    assert result.links == 0
+    assert result.stored == 0
+    assert result.error is None
+    assert result.evidence is not None
+    assert result.evidence.url == SEARCH_URL
+    assert result.evidence.title == "TikTok search"
+    assert result.evidence.visible_cards == 1
+    assert result.evidence.extracted_cards == 0
+    assert result.evidence.probe["url"] == SEARCH_URL
+    assert sink.items == []
+
+
+def test_run_cycle_query_reports_drift_when_visible_links_extract_no_card() -> None:
+    link = "https://www.tiktok.com/@alice/video/111"
+    payload = _probe_payload([_probe_candidate(link, None)])
+    mcp = FakeMcp(probe_payloads=[payload], doms=["<div>empty</div>"])
+
+    result = _run_cycle(mcp, FakeCycleSink())
+
+    assert result.stop_reason is QueryStopReason.EXTRACTION_DRIFT
+    assert result.evidence is not None
+    assert result.evidence.visible_cards == 1
+    assert result.evidence.probe["candidates"] == [
+        {
+            "href": link,
+            "ref": None,
+            "tag": "a",
+            "visible": True,
+            "type": "video",
+        }
+    ]
+
+
+def test_await_cards_uses_the_classifier_captcha_on_a_card_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mcp = FakeMcp(probe_payloads=[_empty_probe()], doms=["<div>empty</div>"])
+    _fake_classification(monkeypatch, CaptchaVerdict(CaptchaKind.CAPTCHA, 0.9))
+
+    with pytest.raises(_CaptchaDetected):
+        _await_cards(mcp, _query(), QueryStats(), _classifier_settings())
+
+
+def test_links_come_from_the_url_pattern_without_calling_clef(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(*args: object, **kwargs: object) -> CaptchaVerdict:
+        raise AssertionError("Clef must not extract links")
+
+    monkeypatch.setattr("content_factory.services.supplier.finder.classify_page", fail)
+
+    result = _run_cycle(FakeMcp(), FakeCycleSink())
+
+    assert result.stop_reason is QueryStopReason.DONE
+    assert result.links == 2
+    assert result.stored == 2

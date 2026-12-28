@@ -617,7 +617,12 @@ def analyse_next_cycle(
 
 
 def _cycle_runs(connection: Connection, language: str) -> dict[str, list[QueryRun]]:
-    """Read finished, non-network cycle runs grouped by query."""
+    """Read finished cycle runs grouped by query.
+
+    Network errors and extraction drift say nothing about the topic: the
+    page did not answer, so they are excluded from the query performance
+    instead of lowering its reward as an ordinary empty run.
+    """
     rows = connection.execute(
         """
         SELECT r.cycle_id, r.query, r.finished_at, r.links, r.dups, r.stored,
@@ -630,7 +635,7 @@ def _cycle_runs(connection: Connection, language: str) -> dict[str, list[QueryRu
         FROM supplier_cycle_queries AS r
         WHERE r.language = ?
           AND r.finished_at IS NOT NULL
-          AND COALESCE(r.stop_reason, '') <> 'error'
+          AND COALESCE(r.stop_reason, '') NOT IN ('error', 'extraction_drift')
         ORDER BY r.finished_at ASC, r.cycle_id ASC
         """,
         (STATUS_DOWNLOADED, language),
@@ -751,26 +756,41 @@ def _apply_policy(
 
 
 def _policy_keep(connection: Connection, language: str) -> int:
-    """Return the survivor limit from the two newest finished cycles.
+    """Return the survivor limit from the two newest production cycles.
 
     Two cycles in a row without a downloaded video mean the current themes do
     not work: only the two best queries stay, the model fills the other eight
     slots. Otherwise the experiment keeps its regular six. Only cycles of the
     same language count, because every language has its own journal.
+
+    A cycle whose every executed query stopped by ``extraction_drift`` is not
+    an empty production cycle: it is skipped before the two newest cycles are
+    taken, so it neither lowers the limit nor displaces a real empty cycle.
     """
     rows = connection.execute(
         """
-        SELECT c.id,
-               (SELECT COUNT(*) FROM videos AS v
-                WHERE v.cycle_id = c.id AND v.status = ?) AS downloaded
-        FROM supplier_cycles AS c
-        WHERE c.language = ?
-          AND c.status IN ('closed', 'analysed')
-          AND EXISTS (
-              SELECT 1 FROM supplier_cycle_queries AS q
-              WHERE q.cycle_id = c.id AND q.finished_at IS NOT NULL
-          )
-        ORDER BY COALESCE(c.closed_at, c.opened_at) DESC, c.id DESC
+        SELECT id, downloaded
+        FROM (
+            SELECT c.id,
+                   COALESCE(c.closed_at, c.opened_at) AS finished_order,
+                   (SELECT COUNT(*) FROM videos AS v
+                    WHERE v.cycle_id = c.id AND v.status = ?) AS downloaded,
+                   (SELECT COUNT(*) FROM supplier_cycle_queries AS q
+                    WHERE q.cycle_id = c.id
+                      AND q.finished_at IS NOT NULL) AS executed,
+                   (SELECT COUNT(*) FROM supplier_cycle_queries AS q
+                    WHERE q.cycle_id = c.id
+                      AND q.stop_reason = 'extraction_drift') AS drifts
+            FROM supplier_cycles AS c
+            WHERE c.language = ?
+              AND c.status IN ('closed', 'analysed')
+              AND EXISTS (
+                  SELECT 1 FROM supplier_cycle_queries AS q
+                  WHERE q.cycle_id = c.id AND q.finished_at IS NOT NULL
+              )
+        ) AS cycles
+        WHERE NOT (drifts > 0 AND drifts >= executed)
+        ORDER BY finished_order DESC, id DESC
         LIMIT 2
         """,
         (STATUS_DOWNLOADED, language),

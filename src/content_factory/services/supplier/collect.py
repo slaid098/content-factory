@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -249,6 +250,19 @@ def _mcp_client(supplier_settings: SupplierSettings) -> McpClient:
     )
 
 
+@dataclass(slots=True)
+class _WindowProgress:
+    """Counters and the stop state accumulated while one window runs."""
+
+    queries_run: int = 0
+    links: int = 0
+    dups: int = 0
+    stored: int = 0
+    outcome: CollectOutcome = CollectOutcome.DONE
+    failure: SupplierError | None = None
+    incident_id: str | None = None
+
+
 def _run_window(
     session: McpSession,
     *,
@@ -264,21 +278,14 @@ def _run_window(
     """Run the planned queries and journal each one in its cycle row."""
     repo = Repository(db_path)
     configs: dict[str, SupplierConfig] = {}
-    queries_run = 0
-    links = 0
-    dups = 0
-    stored = 0
-    outcome = CollectOutcome.DONE
-    failure: SupplierError | None = None
-
+    progress = _WindowProgress()
     for query in queries:
         if time.monotonic() >= deadline:
-            outcome = CollectOutcome.DEADLINE
+            progress.outcome = CollectOutcome.DEADLINE
             break
-        cfg = configs.get(query.language)
-        if cfg is None:
-            cfg = _query_config(query.language, runtime, settings, supplier_settings, db_path)
-            configs[query.language] = cfg
+        cfg = _query_config_cached(
+            configs, query.language, runtime, settings, supplier_settings, db_path
+        )
         query_outcome = _run_query(
             cfg,
             session,
@@ -287,31 +294,58 @@ def _run_window(
             deadline=deadline,
             supplier_settings=supplier_settings,
             db_path=db_path,
+            settings=settings,
+            profile_id=profile_id,
         )
-        queries_run += 1
-        links += query_outcome.links
-        dups += query_outcome.dups
-        stored += query_outcome.stored
+        _account_query(progress, query_outcome)
         if query_outcome.stop_reason is not QueryStopReason.DONE:
-            outcome = _window_outcome(query_outcome.stop_reason)
-            failure = query_outcome.error
             break
-        if queries_run < len(queries) and time.monotonic() >= deadline:
-            outcome = CollectOutcome.DEADLINE
+        if progress.queries_run < len(queries) and time.monotonic() >= deadline:
+            progress.outcome = CollectOutcome.DEADLINE
             break
 
     return _window_result(
         session,
-        outcome=outcome,
-        failure=failure,
-        queries_run=queries_run,
+        outcome=progress.outcome,
+        failure=progress.failure,
+        queries_run=progress.queries_run,
         planned=planned,
-        links=links,
-        dups=dups,
-        stored=stored,
+        links=progress.links,
+        dups=progress.dups,
+        stored=progress.stored,
         profile_id=profile_id,
         settings=settings,
+        incident_id=progress.incident_id,
     )
+
+
+def _query_config_cached(
+    configs: dict[str, SupplierConfig],
+    language: str,
+    runtime: RuntimeConfig,
+    settings: Settings,
+    supplier_settings: SupplierSettings,
+    db_path: Path,
+) -> SupplierConfig:
+    """Return the query config of a language, building it once per window."""
+    cfg = configs.get(language)
+    if cfg is None:
+        cfg = _query_config(language, runtime, settings, supplier_settings, db_path)
+        configs[language] = cfg
+    return cfg
+
+
+def _account_query(progress: _WindowProgress, query_outcome: QueryOutcome) -> None:
+    """Add one finished query to the window counters and stop state."""
+    progress.queries_run += 1
+    progress.links += query_outcome.links
+    progress.dups += query_outcome.dups
+    progress.stored += query_outcome.stored
+    if query_outcome.stop_reason is QueryStopReason.DONE:
+        return
+    progress.outcome = _window_outcome(query_outcome.stop_reason)
+    progress.failure = query_outcome.error
+    progress.incident_id = query_outcome.incident_id
 
 
 def _window_result(
@@ -326,8 +360,20 @@ def _window_result(
     stored: int,
     profile_id: str,
     settings: Settings,
+    incident_id: str | None = None,
 ) -> CollectResult:
     """Store the evidence of a stopped window and build its result."""
+    stored_incident = (
+        incident_id
+        if incident_id is not None
+        else _window_incident(
+            session,
+            outcome=outcome,
+            failure=failure,
+            profile_id=profile_id,
+            settings=settings,
+        )
+    )
     return CollectResult(
         outcome=outcome,
         queries_run=queries_run,
@@ -336,13 +382,7 @@ def _window_result(
         dups=dups,
         stored=stored,
         error=failure,
-        incident_id=_window_incident(
-            session,
-            outcome=outcome,
-            failure=failure,
-            profile_id=profile_id,
-            settings=settings,
-        ),
+        incident_id=stored_incident,
     )
 
 
@@ -355,6 +395,8 @@ def _run_query(
     deadline: float,
     supplier_settings: SupplierSettings,
     db_path: Path,
+    settings: Settings,
+    profile_id: str,
 ) -> QueryOutcome:
     """Run one cycle query, time it and write its journal row."""
     started_at = datetime.now(UTC)
@@ -373,6 +415,16 @@ def _run_query(
         mcp_seconds=float(supplier_settings.mcp_timeout),
     )
     browser_seconds = max(0.0, time.monotonic() - started_clock)
+    if outcome.stop_reason is QueryStopReason.EXTRACTION_DRIFT:
+        incident_id = _record_extraction_drift(
+            session,
+            query,
+            outcome,
+            profile_id=profile_id,
+            settings=settings,
+        )
+        if incident_id is not None:
+            outcome = replace(outcome, incident_id=incident_id)
     record_cycle_query(
         db_path,
         query,
@@ -384,6 +436,12 @@ def _run_query(
         browser_seconds=browser_seconds,
         stop_reason=outcome.stop_reason.value,
     )
+    _log_query_run(query, outcome, browser_seconds)
+    return outcome
+
+
+def _log_query_run(query: CycleQuery, outcome: QueryOutcome, browser_seconds: float) -> None:
+    """Log the counters and the stop reason of one finished query."""
     logger.bind(
         cycle_id=query.cycle_id,
         query=query.query,
@@ -401,7 +459,47 @@ def _run_query(
         outcome.dups,
         outcome.stop_reason.value,
     )
-    return outcome
+
+
+def _record_extraction_drift(
+    session: McpSession,
+    query: CycleQuery,
+    outcome: QueryOutcome,
+    *,
+    profile_id: str,
+    settings: Settings,
+) -> str | None:
+    """Store the page probe, screenshot and journal keys of one drift.
+
+    The incident is written while the browser session is still open, so the
+    saved evidence describes the exact page that produced the empty
+    extraction. Failure to store it must not replace the drift outcome.
+    """
+    evidence = outcome.evidence
+    try:
+        return record_incident(
+            error="видимые карточки страницы не извлечены",
+            error_class=QueryStopReason.EXTRACTION_DRIFT.value,
+            profile_id=profile_id,
+            screenshot=_page_screenshot(session),
+            url=evidence.url if evidence is not None else _page_url(session),
+            title=evidence.title if evidence is not None else _page_title(session),
+            metadata={
+                "query": query.query,
+                "language": query.language,
+                "visible_cards": 0 if evidence is None else evidence.visible_cards,
+                "extracted_cards": 0 if evidence is None else evidence.extracted_cards,
+            },
+            probe=None if evidence is None else evidence.probe,
+            query_id=query.query_id,
+            cycle_id=query.cycle_id,
+            settings=settings,
+        )
+    except Exception as ex:
+        logger.bind(error_type=type(ex).__name__).warning(
+            "Не удалось записать инцидент расхождения извлечения: {}", ex
+        )
+        return None
 
 
 def _query_config(
@@ -427,6 +525,8 @@ def _window_outcome(reason: QueryStopReason) -> CollectOutcome:
         return CollectOutcome.CAPTCHA
     if reason is QueryStopReason.DEADLINE:
         return CollectOutcome.DEADLINE
+    if reason is QueryStopReason.EXTRACTION_DRIFT:
+        return CollectOutcome.EXTRACTION_DRIFT
     return CollectOutcome.MCP_UNAVAILABLE
 
 

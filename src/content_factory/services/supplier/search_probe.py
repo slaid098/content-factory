@@ -220,6 +220,22 @@ def extract_search_cards(probe: SearchProbe) -> list[SearchCard]:
     return cards
 
 
+def visible_content_count(probe: SearchProbe) -> int:
+    """Count visible links that follow the full TikTok content URL contract.
+
+    This is the page-side signal of drift: it is compared with the cards the
+    collector actually extracted. It is deliberately independent of CSS
+    classes and ``data-e2e`` markers. A content-shaped link without an id is
+    not a card the collector could store, so it cannot turn an empty page
+    into drift.
+    """
+    return sum(
+        1
+        for candidate in probe.candidates
+        if candidate.visible and _content_key(candidate.href) is not None
+    )
+
+
 def parse_dom_cards(dom: str) -> list[SearchCard]:
     """Parse content cards from the simplified DOM of TikTok search.
 

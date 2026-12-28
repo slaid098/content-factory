@@ -12,6 +12,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from urllib.parse import urlsplit
 
+from loguru import logger
+
 from content_factory.config.settings import ClassifierSettings
 from content_factory.exceptions.supplier import LlmError
 from content_factory.schemas.supplier.captcha import CaptchaKind, CaptchaVerdict
@@ -85,11 +87,23 @@ def classify_page(
         a Clef failure or an unusable answer scores ``0.0``.
     """
     if looks_like_captcha_url(url) or looks_like_captcha_text(dom):
+        logger.bind(
+            kind=CaptchaKind.CAPTCHA.value,
+            score=1.0,
+            reason="captcha_marker",
+        ).warning("Страница определена как капча по URL или тексту: kind=captcha, score=1.0")
         return CaptchaVerdict(CaptchaKind.CAPTCHA, 1.0)
     if not settings.enabled:
-        return CaptchaVerdict(CaptchaKind.UNAVAILABLE, 0.0)
+        return _unavailable_verdict(
+            "classifier_disabled",
+            "Классификатор страницы отключён: kind=unavailable, score=0.0, "
+            "reason=classifier_disabled",
+        )
     if not png:
-        return CaptchaVerdict(CaptchaKind.UNAVAILABLE, 0.0)
+        return _unavailable_verdict(
+            "empty_screenshot",
+            "Пустой скриншот страницы: kind=unavailable, score=0.0, reason=empty_screenshot",
+        )
     client = _ClefClient(
         settings,
         questions=QUESTIONS,
@@ -98,9 +112,40 @@ def classify_page(
     )
     try:
         scores = client.scores(png)
-    except LlmError:
+    except LlmError as ex:
+        logger.bind(
+            kind=CaptchaKind.UNAVAILABLE.value,
+            score=0.0,
+            reason="clef_error",
+            error=ex,
+            error_type=type(ex).__name__,
+        ).warning(
+            "Clef не смог классифицировать страницу: kind=unavailable, score=0.0, "
+            "reason=clef_error: {}",
+            ex,
+        )
         return CaptchaVerdict(CaptchaKind.UNAVAILABLE, 0.0)
-    return _verdict(scores)
+    verdict = _verdict(scores)
+    logger.bind(
+        kind=verdict.kind.value,
+        score=verdict.score,
+        reason="clef_verdict",
+    ).info(
+        "Clef классифицировал страницу: kind={}, score={}, reason=clef_verdict",
+        verdict.kind.value,
+        verdict.score,
+    )
+    return verdict
+
+
+def _unavailable_verdict(reason: str, message: str) -> CaptchaVerdict:
+    """Log a degraded classification and return an ``unavailable`` verdict."""
+    logger.bind(
+        kind=CaptchaKind.UNAVAILABLE.value,
+        score=0.0,
+        reason=reason,
+    ).warning(message)
+    return CaptchaVerdict(CaptchaKind.UNAVAILABLE, 0.0)
 
 
 def _verdict(scores: Mapping[str, float]) -> CaptchaVerdict:

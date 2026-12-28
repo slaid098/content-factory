@@ -29,7 +29,10 @@ class IncidentMeta(BaseModel):
     profile_id: str | None = None
     url: str | None = None
     title: str | None = None
+    query_id: str | None = None
+    cycle_id: int | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    probe: dict[str, Any] | None = None
     screenshot: str | None = None
 
 

@@ -112,6 +112,13 @@ def run_queries_tick(
 
     history = cycle_history(db_path, _HISTORY_LIMIT)
     fresh = _since_pause(history, state)
+    drift_cycles = [item for item in fresh if item.drifts > 0]
+    if drift_cycles:
+        logger.bind(
+            cycles=[item.cycle_id for item in drift_cycles],
+            drifts=sum(item.drifts for item in drift_cycles),
+            outcome=QueriesOutcome.CYCLE_OPEN.value,
+        ).warning("Циклы с extraction_drift не считаются пустой выдачей и не запускают паузу")
     if zero_streak(fresh, _STREAK_LIMIT) >= _STREAK_LIMIT:
         return _zero_pause(db_path, settings, runtime, history, moment)
     open_languages = {
@@ -381,6 +388,7 @@ def _log_funnel(funnel: CycleFunnel) -> None:
         language=funnel.language,
         queries=funnel.queries,
         executed=funnel.executed,
+        drifts=funnel.drifts,
         links=funnel.links,
         dups=funnel.dups,
         stored=funnel.stored,

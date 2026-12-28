@@ -67,6 +67,7 @@ def _closed_cycle(
     closed_at: datetime,
     *,
     downloaded: int = 0,
+    stop_reason: str = "done",
 ) -> None:
     """Seed one closed cycle whose only query already ran."""
     seed_cycle(
@@ -82,10 +83,10 @@ def _closed_cycle(
             """
             UPDATE supplier_cycle_queries
             SET finished_at = ?, links = 10, stored = 1, browser_seconds = 60,
-                stop_reason = 'done'
+                stop_reason = ?
             WHERE cycle_id = ?
             """,
-            (closed_at.isoformat(), cycle_id),
+            (closed_at.isoformat(), stop_reason, cycle_id),
         )
         connection.execute(
             "UPDATE supplier_cycles SET closed_at = ? WHERE id = ?",
@@ -499,6 +500,45 @@ def test_three_zero_cycles_pause_both_steps_and_alert(
     assert "следующий запуск:" in text
 
     assert module.queries.fn() == "paused"
+
+
+def test_three_drift_cycles_do_not_pause_both_steps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_flow(monkeypatch, tmp_path)
+    now = datetime.now(UTC)
+    for index in range(3):
+        _closed_cycle(
+            _db(tmp_path),
+            index + 1,
+            now - timedelta(hours=3 - index),
+            stop_reason="extraction_drift",
+        )
+    alerts: list[AlertKind] = []
+
+    def send(kind: AlertKind, text: str, **kwargs: object) -> datetime:
+        alerts.append(kind)
+        return now
+
+    monkeypatch.setattr(alerting, "send_critical", send)
+    monkeypatch.setattr(
+        tick,
+        "generate_cycle_queries",
+        lambda *args, **kwargs: QueryBatch(("новый", "старт", "тема"), ""),
+    )
+    monkeypatch.setattr(
+        tick,
+        "validate_queries",
+        lambda language, queries, recent, settings: list(queries),
+    )
+
+    result = module.queries.fn()
+
+    assert result == "started"
+    assert _flow_state(tmp_path, "queries") is None
+    assert _flow_state(tmp_path, "collect") is None
+    assert alerts == []
 
 
 def test_zero_pause_is_not_repeated_after_it_expires(

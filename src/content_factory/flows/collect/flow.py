@@ -32,8 +32,10 @@ from content_factory.schemas.config.runtime import RuntimeConfig
 from content_factory.schemas.supplier.collect import CollectOutcome, CollectResult
 from content_factory.schemas.supplier.results import BatchReport
 from content_factory.services.supplier import (
+    alert,
     captcha_action,
     clear_captcha,
+    extraction_drift_action,
     record_captcha,
 )
 from content_factory.services.supplier.service import collect_window
@@ -52,7 +54,8 @@ def collect() -> str:
     Returns:
         Outcome code: ``paused``, ``captcha_pause``, ``done``,
         ``enough_stock``, ``no_queries``, ``profile_busy``,
-        ``mcp_unavailable``, ``captcha`` or ``deadline``.
+        ``mcp_unavailable``, ``captcha``, ``deadline`` or
+        ``extraction_drift``.
     """
     settings = get_settings()
     prepare_data_dirs(settings)
@@ -172,6 +175,14 @@ def _apply_outcome(
             now=now,
             incident_id=result.incident_id,
         )
+    elif result.outcome is CollectOutcome.EXTRACTION_DRIFT:
+        _alert_extraction_drift(
+            db_path,
+            settings=settings,
+            runtime=runtime,
+            now=now,
+            incident_id=result.incident_id,
+        )
     elif result.outcome is CollectOutcome.DONE:
         _record_recovery(db_path, now)
     elif result.outcome is CollectOutcome.MCP_UNAVAILABLE and result.error is not None:
@@ -184,6 +195,45 @@ def _apply_outcome(
             now=now,
             incident_id=result.incident_id,
         )
+
+
+def _alert_extraction_drift(
+    db_path: Path,
+    *,
+    settings: Settings,
+    runtime: RuntimeConfig,
+    now: datetime,
+    incident_id: str | None = None,
+) -> None:
+    """Report extraction drift without pausing the collector or the queries."""
+    logger.bind(incident_id=incident_id).warning(
+        "Видимые карточки страницы не извлечены: уведомление без паузы"
+    )
+    connection = connect(db_path)
+    try:
+        state = load_state(connection)
+        action = extraction_drift_action()
+        if action.alert is None:
+            return
+        header = "Content Factory"
+        if incident_id is not None:
+            header = f"{header} · инцидент {incident_id}"
+        state = alert(
+            connection,
+            action.alert,
+            (
+                f"{header}\n"
+                f"причина: {action.reason}\n"
+                "пауза не ставится, следующий тик повторит запрос"
+            ),
+            state,
+            settings,
+            runtime,
+            now,
+        )
+        save_state(connection, state)
+    finally:
+        connection.close()
 
 
 def _record_captcha(

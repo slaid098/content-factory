@@ -112,7 +112,10 @@ def save_incident(
     url: str | None,
     title: str | None,
     metadata: dict[str, Any] | None,
+    probe: dict[str, Any] | None,
     screenshot: bytes | None,
+    query_id: str | None = None,
+    cycle_id: int | None = None,
 ) -> str:
     """Create one incident directory and return the generated id.
 
@@ -140,7 +143,10 @@ def save_incident(
             profile_id=profile_id,
             url=url,
             title=title,
+            query_id=query_id,
+            cycle_id=cycle_id,
             metadata=truncate_metadata(metadata),
+            probe=None if probe is None else truncate_metadata(probe),
             screenshot=screenshot_name,
         )
         _write_meta(target, meta)

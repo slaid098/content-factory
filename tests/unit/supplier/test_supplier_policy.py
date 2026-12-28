@@ -22,6 +22,7 @@ from content_factory.services.supplier.policy import (
     broken_link_action,
     captcha_action,
     classify_failure,
+    extraction_drift_action,
 )
 
 
@@ -170,3 +171,11 @@ def test_unknown_supplier_error_alerts_without_pause() -> None:
 
     assert action.pause_seconds == 0.0
     assert action.alert is AlertKind.SUPPLIER_CRASH
+
+
+def test_extraction_drift_alerts_without_pause() -> None:
+    action = extraction_drift_action()
+
+    assert action.pause_seconds == 0.0
+    assert action.alert is AlertKind.EXTRACTION_DRIFT
+    assert "не извлечены" in action.reason
