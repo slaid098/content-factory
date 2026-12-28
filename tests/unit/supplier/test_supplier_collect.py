@@ -27,6 +27,7 @@ from content_factory.schemas.supplier.browser import (
 from content_factory.schemas.supplier.collect import (
     CollectOutcome,
     CollectResult,
+    ExtractionDrift,
     QueryOutcome,
     QueryStopReason,
 )
@@ -811,6 +812,60 @@ def test_other_query_error_writes_a_browser_incident(
     assert result.incident_id == "incident-1"
     assert calls[0]["error_class"] == "browser_error"
     assert calls[0]["error"] is error
+
+
+def test_extraction_drift_writes_an_incident_with_probe_and_journal_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_cycle(tmp_path / _DB, ["первый"], opened_at=_NOW, cycle_id=5)
+    evidence = ExtractionDrift(
+        url="https://www.tiktok.com/search?q=test",
+        title="TikTok search",
+        probe={
+            "url": "https://www.tiktok.com/search?q=test",
+            "title": "TikTok search",
+            "candidates": [{"href": "https://www.tiktok.com/@alice/video/111"}],
+            "card_markers": 1,
+            "truncated": False,
+        },
+        visible_cards=1,
+    )
+    monkeypatch.setattr(
+        module,
+        "run_cycle_query",
+        lambda *args, **kwargs: QueryOutcome(
+            stop_reason=QueryStopReason.EXTRACTION_DRIFT,
+            evidence=evidence,
+        ),
+    )
+    mcp = FakeMcp()
+    calls = _capture_incidents(monkeypatch, mcp)
+
+    result = _collect(tmp_path, monkeypatch, mcp)
+
+    assert result.outcome is CollectOutcome.EXTRACTION_DRIFT
+    assert result.error is None
+    assert result.incident_id == "incident-1"
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["error_class"] == "extraction_drift"
+    assert call["error"] == "видимые карточки страницы не извлечены"
+    assert call["url"] == evidence.url
+    assert call["title"] == evidence.title
+    assert call["probe"] == evidence.probe
+    assert call["query_id"] == "5:ru:первый"
+    assert call["cycle_id"] == 5
+    assert call["screenshot"] == mcp.page.screenshot_bytes
+    assert call["metadata"] == {
+        "query": "первый",
+        "language": "ru",
+        "visible_cards": 1,
+        "extracted_cards": 0,
+    }
+    rows = _rows(tmp_path)
+    assert rows[0]["stop_reason"] == "extraction_drift"
+    assert rows[0]["started_at"] is not None
 
 
 def test_quiet_outcomes_do_not_write_an_incident(

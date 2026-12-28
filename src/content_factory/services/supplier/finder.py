@@ -12,7 +12,7 @@ from loguru import logger
 from content_factory.config.settings import ClassifierSettings, load_classifier_settings
 from content_factory.exceptions.errors import ConfigError, SupplierError
 from content_factory.schemas.supplier.captcha import CaptchaKind, CaptchaVerdict
-from content_factory.schemas.supplier.collect import QueryOutcome, QueryStopReason
+from content_factory.schemas.supplier.collect import ExtractionDrift, QueryOutcome, QueryStopReason
 from content_factory.schemas.supplier.ports import CollectedSink
 from content_factory.schemas.supplier.progress import QueryStats
 from content_factory.schemas.supplier.search import QuerySpec, SearchCard
@@ -34,6 +34,7 @@ from content_factory.services.supplier.search_probe import (
     normalize_url,
     parse_dom_cards,
     probe_search_page,
+    visible_content_count,
 )
 
 _HOME_URL = "https://www.tiktok.com/"
@@ -69,6 +70,15 @@ class _DeadlineReached(Exception):
     def __init__(self, stats: QueryStats) -> None:
         super().__init__("deadline")
         self.stats = stats
+
+
+class _ExtractionDrift(Exception):
+    """Internal signal: the page shows content cards the query cannot extract."""
+
+    def __init__(self, stats: QueryStats, probe: SearchProbe) -> None:
+        super().__init__("extraction_drift")
+        self.stats = stats
+        self.probe = probe
 
 
 _StoreFound = Callable[[Video], bool]
@@ -149,6 +159,14 @@ def _classify_page_after_timeout(
 ) -> CaptchaVerdict:
     """Classify the page after the card wait failed; never raises."""
     if settings is None:
+        logger.bind(
+            kind=CaptchaKind.UNAVAILABLE.value,
+            score=0.0,
+            reason="classifier_settings_unavailable",
+        ).warning(
+            "Классификатор страницы недоступен: kind=unavailable, score=0.0, "
+            "reason=classifier_settings_unavailable"
+        )
         return CaptchaVerdict(CaptchaKind.UNAVAILABLE, 0.0)
     url = _current_url(session)
     try:
@@ -158,16 +176,37 @@ def _classify_page_after_timeout(
             max_output_chars=30_000,
             text_max_length=200,
         )
-    except SupplierError:
+    except SupplierError as ex:
+        logger.bind(error=ex, error_type=type(ex).__name__).warning(
+            "Не удалось прочитать DOM для классификации страницы"
+        )
         dom = ""
     try:
         png = session.screenshot()
     except SupplierError as ex:
-        logger.bind(error=ex, error_type=type(ex).__name__).warning(
-            "Не удалось снять скриншот страницы для классификации"
+        logger.bind(
+            error=ex,
+            error_type=type(ex).__name__,
+            kind=CaptchaKind.UNAVAILABLE.value,
+            score=0.0,
+            reason="screenshot_error",
+        ).warning(
+            "Не удалось снять скриншот страницы для классификации: "
+            "kind=unavailable, score=0.0, reason=screenshot_error"
         )
         return CaptchaVerdict(CaptchaKind.UNAVAILABLE, 0.0)
-    return classify_page(url, dom, png, settings)
+    verdict = classify_page(url, dom, png, settings)
+    logger.bind(
+        kind=verdict.kind.value,
+        score=verdict.score,
+        reason="card_timeout",
+        url=url,
+    ).info(
+        "Классификация страницы после ожидания карточек: kind={}, score={}, reason=card_timeout",
+        verdict.kind.value,
+        verdict.score,
+    )
+    return verdict
 
 
 def _sleep_human(session: McpSession, seconds: float) -> None:
@@ -368,13 +407,18 @@ def _await_cards(
 
     With a window deadline the screenshot and the Clef call start only when
     the rest of the window still fits one MCP call: a nearly expired window
-    stops the query instead of starting work it cannot finish.
+    stops the query instead of starting work it cannot finish. A page that
+    keeps showing content links while extraction stays at zero is an
+    extraction drift, not an empty page: the last probe is kept as evidence.
     """
+    drift_probe: SearchProbe | None = None
     for attempt in range(_CARD_WAIT_ATTEMPTS):
         probe = probe_search_page(session)
         cards = extract_search_cards(probe)
         if cards:
             return probe
+        if visible_content_count(probe) > 0:
+            drift_probe = probe
         if _is_captcha_page(session):
             raise _CaptchaDetected(stats) from None
         if attempt + 1 >= _CARD_WAIT_ATTEMPTS:
@@ -385,6 +429,18 @@ def _await_cards(
             )
             raise _DeadlineReached(stats) from None
         _sleep_human(session, _CARD_POLL_SECONDS)
+
+    if drift_probe is not None:
+        logger.bind(
+            query=spec.query,
+            visible_cards=visible_content_count(drift_probe),
+            cards=0,
+            url=drift_probe.url,
+        ).warning(
+            "По запросу «{}» видны карточки, но извлечено 0: проба сохранена как drift",
+            spec.query,
+        )
+        raise _ExtractionDrift(stats, drift_probe)
 
     if deadline is not None and deadline - time.monotonic() < mcp_seconds:
         logger.bind(query=spec.query).warning(
@@ -512,6 +568,17 @@ def _crawl_query(
             raise _CaptchaDetected(stats)
 
         _collect_cards(probe, cfg, spec, session, seen, store, limit, stats)
+        if visible_content_count(probe) > 0 and stats.links_seen == 0:
+            logger.bind(
+                query=spec.query,
+                visible_cards=visible_content_count(probe),
+                cards=0,
+                url=probe.url,
+            ).warning(
+                "По запросу «{}» видны карточки, но извлечено 0: проба сохранена как drift",
+                spec.query,
+            )
+            raise _ExtractionDrift(stats, probe)
         if _has_no_more(dom) or (limit is not None and stats.found >= limit):
             break
         unchanged = unchanged + 1 if len(seen) == previous else 0
@@ -597,6 +664,28 @@ def run_cycle_query(
         )
     except _CaptchaDetected as exc:
         return _query_outcome(exc.stats, QueryStopReason.CAPTCHA)
+    except _ExtractionDrift as exc:
+        logger.bind(
+            query=spec.query,
+            visible_cards=visible_content_count(exc.probe),
+            url=exc.probe.url,
+            title=exc.probe.title,
+        ).warning(
+            "Запрос «{}» остановлен расхождением извлечения: links={}, stored={}",
+            spec.query,
+            exc.stats.links_seen,
+            exc.stats.found,
+        )
+        return _query_outcome(
+            exc.stats,
+            QueryStopReason.EXTRACTION_DRIFT,
+            evidence=ExtractionDrift(
+                url=exc.probe.url,
+                title=exc.probe.title,
+                probe=exc.probe.to_payload(),
+                visible_cards=visible_content_count(exc.probe),
+            ),
+        )
     except _DeadlineReached as exc:
         return _query_outcome(exc.stats, QueryStopReason.DEADLINE)
     except SupplierError as ex:
@@ -621,7 +710,12 @@ def run_cycle_query(
     return _query_outcome(stats, QueryStopReason.DONE)
 
 
-def _query_outcome(stats: QueryStats, reason: QueryStopReason) -> QueryOutcome:
+def _query_outcome(
+    stats: QueryStats,
+    reason: QueryStopReason,
+    *,
+    evidence: ExtractionDrift | None = None,
+) -> QueryOutcome:
     """Map query counters to the collector outcome."""
     return QueryOutcome(
         stop_reason=reason,
@@ -629,4 +723,5 @@ def _query_outcome(stats: QueryStats, reason: QueryStopReason) -> QueryOutcome:
         dups=stats.duplicates,
         stored=stats.found,
         error=stats.error,
+        evidence=evidence,
     )

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -270,6 +271,7 @@ def _run_window(
     stored = 0
     outcome = CollectOutcome.DONE
     failure: SupplierError | None = None
+    incident_id: str | None = None
 
     for query in queries:
         if time.monotonic() >= deadline:
@@ -287,6 +289,8 @@ def _run_window(
             deadline=deadline,
             supplier_settings=supplier_settings,
             db_path=db_path,
+            settings=settings,
+            profile_id=profile_id,
         )
         queries_run += 1
         links += query_outcome.links
@@ -295,6 +299,7 @@ def _run_window(
         if query_outcome.stop_reason is not QueryStopReason.DONE:
             outcome = _window_outcome(query_outcome.stop_reason)
             failure = query_outcome.error
+            incident_id = query_outcome.incident_id
             break
         if queries_run < len(queries) and time.monotonic() >= deadline:
             outcome = CollectOutcome.DEADLINE
@@ -311,6 +316,7 @@ def _run_window(
         stored=stored,
         profile_id=profile_id,
         settings=settings,
+        incident_id=incident_id,
     )
 
 
@@ -326,8 +332,20 @@ def _window_result(
     stored: int,
     profile_id: str,
     settings: Settings,
+    incident_id: str | None = None,
 ) -> CollectResult:
     """Store the evidence of a stopped window and build its result."""
+    stored_incident = (
+        incident_id
+        if incident_id is not None
+        else _window_incident(
+            session,
+            outcome=outcome,
+            failure=failure,
+            profile_id=profile_id,
+            settings=settings,
+        )
+    )
     return CollectResult(
         outcome=outcome,
         queries_run=queries_run,
@@ -336,13 +354,7 @@ def _window_result(
         dups=dups,
         stored=stored,
         error=failure,
-        incident_id=_window_incident(
-            session,
-            outcome=outcome,
-            failure=failure,
-            profile_id=profile_id,
-            settings=settings,
-        ),
+        incident_id=stored_incident,
     )
 
 
@@ -355,6 +367,8 @@ def _run_query(
     deadline: float,
     supplier_settings: SupplierSettings,
     db_path: Path,
+    settings: Settings,
+    profile_id: str,
 ) -> QueryOutcome:
     """Run one cycle query, time it and write its journal row."""
     started_at = datetime.now(UTC)
@@ -373,6 +387,16 @@ def _run_query(
         mcp_seconds=float(supplier_settings.mcp_timeout),
     )
     browser_seconds = max(0.0, time.monotonic() - started_clock)
+    if outcome.stop_reason is QueryStopReason.EXTRACTION_DRIFT:
+        incident_id = _record_extraction_drift(
+            session,
+            query,
+            outcome,
+            profile_id=profile_id,
+            settings=settings,
+        )
+        if incident_id is not None:
+            outcome = replace(outcome, incident_id=incident_id)
     record_cycle_query(
         db_path,
         query,
@@ -404,6 +428,47 @@ def _run_query(
     return outcome
 
 
+def _record_extraction_drift(
+    session: McpSession,
+    query: CycleQuery,
+    outcome: QueryOutcome,
+    *,
+    profile_id: str,
+    settings: Settings,
+) -> str | None:
+    """Store the page probe, screenshot and journal keys of one drift.
+
+    The incident is written while the browser session is still open, so the
+    saved evidence describes the exact page that produced the empty
+    extraction. Failure to store it must not replace the drift outcome.
+    """
+    evidence = outcome.evidence
+    try:
+        return record_incident(
+            error="видимые карточки страницы не извлечены",
+            error_class=QueryStopReason.EXTRACTION_DRIFT.value,
+            profile_id=profile_id,
+            screenshot=_page_screenshot(session),
+            url=evidence.url if evidence is not None else _page_url(session),
+            title=evidence.title if evidence is not None else _page_title(session),
+            metadata={
+                "query": query.query,
+                "language": query.language,
+                "visible_cards": 0 if evidence is None else evidence.visible_cards,
+                "extracted_cards": 0 if evidence is None else evidence.extracted_cards,
+            },
+            probe=None if evidence is None else evidence.probe,
+            query_id=query.query_id,
+            cycle_id=query.cycle_id,
+            settings=settings,
+        )
+    except Exception as ex:
+        logger.bind(error_type=type(ex).__name__).warning(
+            "Не удалось записать инцидент расхождения извлечения: {}", ex
+        )
+        return None
+
+
 def _query_config(
     language: str,
     runtime: RuntimeConfig,
@@ -427,6 +492,8 @@ def _window_outcome(reason: QueryStopReason) -> CollectOutcome:
         return CollectOutcome.CAPTCHA
     if reason is QueryStopReason.DEADLINE:
         return CollectOutcome.DEADLINE
+    if reason is QueryStopReason.EXTRACTION_DRIFT:
+        return CollectOutcome.EXTRACTION_DRIFT
     return CollectOutcome.MCP_UNAVAILABLE
 
 

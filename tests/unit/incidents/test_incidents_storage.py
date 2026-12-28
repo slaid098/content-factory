@@ -69,6 +69,40 @@ def test_record_writes_meta_screenshot_and_permissions(
     assert stat.S_IMODE((target / "screenshot.png").stat().st_mode) == 0o600
 
 
+def test_record_keeps_the_probe_and_journal_keys_at_the_top_level(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = make_settings(tmp_path)
+    probe = {
+        "url": "https://www.tiktok.com/search?q=test",
+        "title": "TikTok search",
+        "candidates": [{"href": "https://www.tiktok.com/@alice/video/111"}],
+        "card_markers": 1,
+        "truncated": False,
+    }
+
+    incident_id = record_at(
+        monkeypatch,
+        settings,
+        _NOW,
+        error_class="extraction_drift",
+        url=probe["url"],
+        title=probe["title"],
+        metadata={"query": "тест"},
+        probe=probe,
+        query_id="7:ru:тест",
+        cycle_id=7,
+    )
+
+    assert incident_id is not None
+    meta = json.loads(meta_path(settings, incident_id).read_text(encoding="utf-8"))
+    assert meta["probe"] == probe
+    assert meta["query_id"] == "7:ru:тест"
+    assert meta["cycle_id"] == 7
+    assert meta["metadata"] == {"query": "тест"}
+
+
 @pytest.mark.parametrize(
     ("payload", "name"),
     [(PNG, "screenshot.png"), (JPEG, "screenshot.jpg"), (WEBP, "screenshot.webp")],

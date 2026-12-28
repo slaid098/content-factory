@@ -617,7 +617,12 @@ def analyse_next_cycle(
 
 
 def _cycle_runs(connection: Connection, language: str) -> dict[str, list[QueryRun]]:
-    """Read finished, non-network cycle runs grouped by query."""
+    """Read finished cycle runs grouped by query.
+
+    Network errors and extraction drift say nothing about the topic: the
+    page did not answer, so they are excluded from the query performance
+    instead of lowering its reward as an ordinary empty run.
+    """
     rows = connection.execute(
         """
         SELECT r.cycle_id, r.query, r.finished_at, r.links, r.dups, r.stored,
@@ -630,7 +635,7 @@ def _cycle_runs(connection: Connection, language: str) -> dict[str, list[QueryRu
         FROM supplier_cycle_queries AS r
         WHERE r.language = ?
           AND r.finished_at IS NOT NULL
-          AND COALESCE(r.stop_reason, '') <> 'error'
+          AND COALESCE(r.stop_reason, '') NOT IN ('error', 'extraction_drift')
         ORDER BY r.finished_at ASC, r.cycle_id ASC
         """,
         (STATUS_DOWNLOADED, language),

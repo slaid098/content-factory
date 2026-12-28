@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
+from loguru import logger
 from pydantic import SecretStr
 
 from content_factory.config.settings import ClassifierSettings
@@ -22,6 +25,17 @@ def _settings(*, enabled: bool = True) -> ClassifierSettings:
         OPENAI_BASE_URL="https://llm.test/v1",
         enabled=enabled,
     )
+
+
+def _logs(action: Callable[[], object]) -> list[str]:
+    """Run a classifier call and return the log messages it wrote."""
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(str(message)), level="DEBUG")
+    try:
+        action()
+    finally:
+        logger.remove(sink)
+    return messages
 
 
 def _forbid_clef(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -206,3 +220,48 @@ def test_classify_page_uses_the_page_questions(monkeypatch: pytest.MonkeyPatch) 
     assert set(questions) == {"captcha", "feed", "error"}
     assert state == captcha.STATE
     assert error_cls is LlmError
+
+
+def test_disabled_classifier_logs_the_degradation(monkeypatch: pytest.MonkeyPatch) -> None:
+    _forbid_clef(monkeypatch)
+
+    messages = _logs(lambda: classify_page(_URL, _DOM, _PNG, _settings(enabled=False)))
+
+    assert any(
+        "reason=classifier_disabled" in message and "kind=unavailable" in message
+        for message in messages
+    )
+
+
+def test_an_empty_screenshot_logs_the_degradation(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_scores(monkeypatch, {"captcha": 0.1, "feed": 0.9, "error": 0.0})
+
+    messages = _logs(lambda: classify_page(_URL, _DOM, b"", _settings()))
+
+    assert any(
+        "reason=empty_screenshot" in message and "kind=unavailable" in message
+        for message in messages
+    )
+
+
+def test_a_clef_error_logs_the_degradation(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_scores(monkeypatch, LlmError("Clef недоступен"))
+
+    messages = _logs(lambda: classify_page(_URL, _DOM, _PNG, _settings()))
+
+    assert any(
+        "reason=clef_error" in message and "kind=unavailable" in message for message in messages
+    )
+
+
+def test_a_clef_verdict_logs_its_kind_score_and_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_scores(monkeypatch, {"captcha": 0.9, "feed": 0.1, "error": 0.2})
+
+    messages = _logs(lambda: classify_page(_URL, _DOM, _PNG, _settings()))
+
+    assert any(
+        "reason=clef_verdict" in message and "kind=captcha" in message and "score=0.9" in message
+        for message in messages
+    )

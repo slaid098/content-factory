@@ -17,3 +17,4 @@ class AlertKind(StrEnum):
     ALL_DOWNLOADS_FAILED = "all_downloads_failed"
     STEP_TRIPPED = "step_tripped"
     TITLES_STUCK = "titles_stuck"
+    EXTRACTION_DRIFT = "extraction_drift"

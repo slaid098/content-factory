@@ -31,6 +31,9 @@ def record_incident(
     url: str | None = None,
     title: str | None = None,
     metadata: dict[str, Any] | None = None,
+    probe: dict[str, Any] | None = None,
+    query_id: str | None = None,
+    cycle_id: int | None = None,
     settings: Settings | None = None,
 ) -> str | None:
     """Store one browser incident and return its id, or ``None`` on failure.
@@ -44,6 +47,10 @@ def record_incident(
         url: Current page URL, when the session could provide it.
         title: Current page title, when the session could provide it.
         metadata: Extra JSON-serializable facts, limited to 64 KiB.
+        probe: Fixed read-only page probe of the same incident, stored in its
+            own top-level field.
+        query_id: Journal key of the query that produced the incident.
+        cycle_id: Cycle of the same query.
         settings: Service settings; the process settings without it.
 
     Returns:
@@ -74,7 +81,10 @@ def record_incident(
             url=storage.truncate_text(url),
             title=storage.truncate_text(title),
             metadata=metadata,
+            probe=probe,
             screenshot=screenshot,
+            query_id=storage.truncate_text(query_id),
+            cycle_id=cycle_id,
         )
     except Exception as ex:
         logger.bind(error_type=type(ex).__name__).warning(

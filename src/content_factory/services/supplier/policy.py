@@ -76,6 +76,21 @@ def captcha_action(*, streak: int) -> FailureAction:
     )
 
 
+def extraction_drift_action() -> FailureAction:
+    """Return the alert of a page whose visible cards were not extracted.
+
+    Drift is a page-shape failure, not an empty result: the step must report
+    it and retry on the next tick without pausing the collector or the query
+    step. The pause stays zero so three drift cycles cannot trigger the
+    24-hour zero-production fuse.
+    """
+    return FailureAction(
+        pause_seconds=0.0,
+        alert=AlertKind.EXTRACTION_DRIFT,
+        reason="видимые карточки страницы не извлечены",
+    )
+
+
 def broken_link_action(*, broken: int, wave: int) -> FailureAction | None:
     """Return the download pause of a wave of broken links.
 
@@ -167,4 +182,5 @@ __all__ = [
     "broken_link_action",
     "captcha_action",
     "classify_failure",
+    "extraction_drift_action",
 ]

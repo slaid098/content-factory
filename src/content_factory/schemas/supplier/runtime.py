@@ -34,8 +34,9 @@ class CycleFunnel:
     """Counters of one supplier cycle, from its queries and its videos.
 
     ``queries`` is how many queries the cycle planned, ``executed`` how many
-    of them the collector already ran; ``found`` counts every card the cycle
-    stored, while ``approved`` and ``downloaded`` follow the video statuses.
+    of them the collector already ran; ``drifts`` counts executed queries
+    stopped by ``extraction_drift``, while ``found`` counts every card the
+    cycle stored; ``approved`` and ``downloaded`` follow the video statuses.
     """
 
     cycle_id: int
@@ -45,6 +46,7 @@ class CycleFunnel:
     closed_at: datetime | None
     queries: int
     executed: int
+    drifts: int
     links: int
     dups: int
     stored: int
@@ -69,6 +71,11 @@ class CycleQuery:
     stored: int
     browser_seconds: float
     stop_reason: str | None
+
+    @property
+    def query_id(self) -> str:
+        """Return the stable journal key of this planned query."""
+        return f"{self.cycle_id}:{self.language}:{self.query}"
 
 
 @dataclass(frozen=True, slots=True)

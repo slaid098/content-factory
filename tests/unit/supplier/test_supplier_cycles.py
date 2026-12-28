@@ -354,3 +354,61 @@ def test_open_cycles_are_ordered_oldest_first(tmp_path: Path) -> None:
     older = open_cycle(db_path, "ru", ["старый"], now=_NOW - _DAY)
 
     assert [item.id for item in open_cycles(db_path)] == [older, newer]
+
+
+def test_cycle_funnel_counts_drift_queries(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    cycle_id = open_cycle(db_path, "ru", ["запрос"], now=_NOW)
+    _finish(db_path, cycle_id, links=0, stored=0, stop_reason="extraction_drift")
+    close_cycle(db_path, cycle_id, now=_NOW + _HOUR)
+
+    funnel = cycle_funnel(db_path, cycle_id)
+
+    assert funnel.executed == 1
+    assert funnel.drifts == 1
+    assert zero_streak([funnel]) == 0
+
+
+def test_three_drift_cycles_do_not_start_a_zero_streak(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    for index in range(3):
+        moment = _NOW - timedelta(days=3 - index)
+        cycle_id = open_cycle(db_path, "ru", [f"запрос-{index}"], now=moment)
+        _finish(
+            db_path,
+            cycle_id,
+            now=moment,
+            links=0,
+            stored=0,
+            stop_reason="extraction_drift",
+        )
+        close_cycle(db_path, cycle_id, now=moment + _HOUR)
+
+    history = cycle_history(db_path, 10)
+
+    assert [item.drifts for item in history] == [1, 1, 1]
+    assert zero_streak(history) == 0
+
+
+def test_drift_cycle_does_not_displace_three_real_empty_cycles(tmp_path: Path) -> None:
+    db_path = _db(tmp_path)
+    for index in range(3):
+        moment = _NOW - timedelta(days=3 - index)
+        cycle_id = open_cycle(db_path, "ru", [f"пустой-{index}"], now=moment)
+        _finish(db_path, cycle_id, now=moment, links=10, stored=1)
+        close_cycle(db_path, cycle_id, now=moment + _HOUR)
+    drift_id = open_cycle(db_path, "ru", ["drift"], now=_NOW)
+    _finish(
+        db_path,
+        drift_id,
+        now=_NOW,
+        links=0,
+        stored=0,
+        stop_reason="extraction_drift",
+    )
+    close_cycle(db_path, drift_id, now=_NOW + _HOUR)
+
+    history = cycle_history(db_path, 10)
+
+    assert [item.drifts for item in history] == [1, 0, 0, 0]
+    assert zero_streak(history) == 3
