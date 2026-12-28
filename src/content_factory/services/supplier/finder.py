@@ -6,6 +6,7 @@ import random
 import re
 import time
 from collections.abc import Callable
+from typing import NoReturn
 
 from loguru import logger
 
@@ -431,16 +432,7 @@ def _await_cards(
         _sleep_human(session, _CARD_POLL_SECONDS)
 
     if drift_probe is not None:
-        logger.bind(
-            query=spec.query,
-            visible_cards=visible_content_count(drift_probe),
-            cards=0,
-            url=drift_probe.url,
-        ).warning(
-            "По запросу «{}» видны карточки, но извлечено 0: проба сохранена как drift",
-            spec.query,
-        )
-        raise _ExtractionDrift(stats, drift_probe)
+        _raise_extraction_drift(stats, drift_probe, spec)
 
     if deadline is not None and deadline - time.monotonic() < mcp_seconds:
         logger.bind(query=spec.query).warning(
@@ -465,6 +457,24 @@ def _await_cards(
             "По запросу «{}» не удалось классифицировать страницу", spec.query
         )
     return None
+
+
+def _raise_extraction_drift(
+    stats: QueryStats,
+    probe: SearchProbe,
+    spec: QuerySpec,
+) -> NoReturn:
+    """Log a page that shows cards but extracts none and raise drift."""
+    logger.bind(
+        query=spec.query,
+        visible_cards=visible_content_count(probe),
+        cards=0,
+        url=probe.url,
+    ).warning(
+        "По запросу «{}» видны карточки, но извлечено 0: проба сохранена как drift",
+        spec.query,
+    )
+    raise _ExtractionDrift(stats, probe)
 
 
 def _has_no_more(dom: str) -> bool:
@@ -569,16 +579,7 @@ def _crawl_query(
 
         _collect_cards(probe, cfg, spec, session, seen, store, limit, stats)
         if visible_content_count(probe) > 0 and stats.links_seen == 0:
-            logger.bind(
-                query=spec.query,
-                visible_cards=visible_content_count(probe),
-                cards=0,
-                url=probe.url,
-            ).warning(
-                "По запросу «{}» видны карточки, но извлечено 0: проба сохранена как drift",
-                spec.query,
-            )
-            raise _ExtractionDrift(stats, probe)
+            _raise_extraction_drift(stats, probe, spec)
         if _has_no_more(dom) or (limit is not None and stats.found >= limit):
             break
         unchanged = unchanged + 1 if len(seen) == previous else 0
@@ -665,27 +666,7 @@ def run_cycle_query(
     except _CaptchaDetected as exc:
         return _query_outcome(exc.stats, QueryStopReason.CAPTCHA)
     except _ExtractionDrift as exc:
-        logger.bind(
-            query=spec.query,
-            visible_cards=visible_content_count(exc.probe),
-            url=exc.probe.url,
-            title=exc.probe.title,
-        ).warning(
-            "Запрос «{}» остановлен расхождением извлечения: links={}, stored={}",
-            spec.query,
-            exc.stats.links_seen,
-            exc.stats.found,
-        )
-        return _query_outcome(
-            exc.stats,
-            QueryStopReason.EXTRACTION_DRIFT,
-            evidence=ExtractionDrift(
-                url=exc.probe.url,
-                title=exc.probe.title,
-                probe=exc.probe.to_payload(),
-                visible_cards=visible_content_count(exc.probe),
-            ),
-        )
+        return _drift_outcome(exc, spec)
     except _DeadlineReached as exc:
         return _query_outcome(exc.stats, QueryStopReason.DEADLINE)
     except SupplierError as ex:
@@ -708,6 +689,31 @@ def run_cycle_query(
         )
         return _query_outcome(stats, QueryStopReason.ERROR)
     return _query_outcome(stats, QueryStopReason.DONE)
+
+
+def _drift_outcome(exc: _ExtractionDrift, spec: QuerySpec) -> QueryOutcome:
+    """Log the drift page and build its outcome with probe evidence."""
+    logger.bind(
+        query=spec.query,
+        visible_cards=visible_content_count(exc.probe),
+        url=exc.probe.url,
+        title=exc.probe.title,
+    ).warning(
+        "Запрос «{}» остановлен расхождением извлечения: links={}, stored={}",
+        spec.query,
+        exc.stats.links_seen,
+        exc.stats.found,
+    )
+    return _query_outcome(
+        exc.stats,
+        QueryStopReason.EXTRACTION_DRIFT,
+        evidence=ExtractionDrift(
+            url=exc.probe.url,
+            title=exc.probe.title,
+            probe=exc.probe.to_payload(),
+            visible_cards=visible_content_count(exc.probe),
+        ),
+    )
 
 
 def _query_outcome(

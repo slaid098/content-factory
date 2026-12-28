@@ -32,12 +32,12 @@ from content_factory.schemas.config.runtime import RuntimeConfig
 from content_factory.schemas.supplier.collect import CollectOutcome, CollectResult
 from content_factory.schemas.supplier.results import BatchReport
 from content_factory.services.supplier import (
+    alert,
     captcha_action,
     clear_captcha,
+    extraction_drift_action,
     record_captcha,
 )
-from content_factory.services.supplier.alerting import alert
-from content_factory.services.supplier.policy import extraction_drift_action
 from content_factory.services.supplier.service import collect_window
 
 _FLOW = "collect"

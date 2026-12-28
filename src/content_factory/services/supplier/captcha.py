@@ -94,22 +94,16 @@ def classify_page(
         ).warning("Страница определена как капча по URL или тексту: kind=captcha, score=1.0")
         return CaptchaVerdict(CaptchaKind.CAPTCHA, 1.0)
     if not settings.enabled:
-        logger.bind(
-            kind=CaptchaKind.UNAVAILABLE.value,
-            score=0.0,
-            reason="classifier_disabled",
-        ).warning(
+        return _unavailable_verdict(
+            "classifier_disabled",
             "Классификатор страницы отключён: kind=unavailable, score=0.0, "
-            "reason=classifier_disabled"
+            "reason=classifier_disabled",
         )
-        return CaptchaVerdict(CaptchaKind.UNAVAILABLE, 0.0)
     if not png:
-        logger.bind(
-            kind=CaptchaKind.UNAVAILABLE.value,
-            score=0.0,
-            reason="empty_screenshot",
-        ).warning("Пустой скриншот страницы: kind=unavailable, score=0.0, reason=empty_screenshot")
-        return CaptchaVerdict(CaptchaKind.UNAVAILABLE, 0.0)
+        return _unavailable_verdict(
+            "empty_screenshot",
+            "Пустой скриншот страницы: kind=unavailable, score=0.0, reason=empty_screenshot",
+        )
     client = _ClefClient(
         settings,
         questions=QUESTIONS,
@@ -142,6 +136,16 @@ def classify_page(
         verdict.score,
     )
     return verdict
+
+
+def _unavailable_verdict(reason: str, message: str) -> CaptchaVerdict:
+    """Log a degraded classification and return an ``unavailable`` verdict."""
+    logger.bind(
+        kind=CaptchaKind.UNAVAILABLE.value,
+        score=0.0,
+        reason=reason,
+    ).warning(message)
+    return CaptchaVerdict(CaptchaKind.UNAVAILABLE, 0.0)
 
 
 def _verdict(scores: Mapping[str, float]) -> CaptchaVerdict:
