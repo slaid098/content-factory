@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import importlib
 import tomllib
 from pathlib import Path
@@ -8,11 +9,28 @@ from typing import Any
 import pytest
 import yaml
 
+from content_factory.constants import (
+    ARCHIVE_DIR,
+    BUFFER_DIR,
+    CONFIG_DIR,
+    CONTENT_DIR,
+    DB_DIR,
+    GENERATED_DIR,
+    INCIDENTS_DIR,
+    PREVIEW_DIR,
+    PROFILES_DIR,
+    QUERIES_DIR,
+    SOURCES_DIR,
+    SUPPLIERS_DIR,
+    UNIQUE_DIR,
+)
+
 _ROOT = Path(__file__).resolve().parents[3]
 _WORKFLOW = Path(".github/workflows/ci.yml")
 _DEPLOY_SCRIPT = Path("scripts/deploy.sh")
 _DEPLOY_README = Path("deploy/README.md")
 _PROD_DOCKERFILE = Path("docker/prod/Dockerfile")
+_PATHS_CONSTANTS = Path("src/content_factory/constants/paths.py")
 _SECRETS = (
     "DEPLOY_HOST",
     "DEPLOY_PORT",
@@ -20,6 +38,26 @@ _SECRETS = (
     "DEPLOY_SSH_KEY",
     "DEPLOY_KNOWN_HOSTS",
 )
+
+# Каталоги app_data, которые обязан готовить init: список и порядок повторяют
+# _ensure_directories из config/settings.py. content лежит в пути chroot и
+# остаётся root:root 0755, остальные каталоги отдаются app (10001:10001 0750).
+_APP_DATA_DIRS = (
+    CONFIG_DIR,
+    DB_DIR,
+    CONTENT_DIR,
+    ARCHIVE_DIR,
+    QUERIES_DIR,
+    GENERATED_DIR,
+    PREVIEW_DIR,
+    INCIDENTS_DIR,
+    SUPPLIERS_DIR,
+)
+_WRITABLE_APP_DATA_DIRS = tuple(name for name in _APP_DATA_DIRS if name != CONTENT_DIR)
+# Рабочие каталоги движка уникализации: не из constants, но init их готовит.
+_EXTRA_WRITABLE_DIRS = ("uniq", "uniq-shadow")
+# *_DIR из constants/paths.py вне app_data: init их не создаёт.
+_NON_APP_DATA_DIRS = frozenset({PROFILES_DIR, SOURCES_DIR, UNIQUE_DIR, BUFFER_DIR})
 
 
 def _load(name: str) -> dict[str, Any]:
@@ -113,11 +151,14 @@ def test_compose_delivery_contract() -> None:
 
 def test_compose_incidents_directory_contract() -> None:
     init = _load("compose.yaml")["services"]["init"]
-    command = init["command"][0]
+    lines = [line.strip() for line in init["command"][0].splitlines()]
+    mkdir = next(line for line in lines if line.startswith("mkdir -p /app/app_data/config"))
+    chown = next(line for line in lines if line.startswith("chown -R 10001:10001"))
+    chmod = next(line for line in lines if line.startswith("chmod -R 0750"))
 
-    assert "mkdir -p /app/app_data/incidents" in command
-    assert "chown 10001:10001 /app/app_data/incidents" in command
-    assert "chmod 0750 /app/app_data/incidents" in command
+    assert "/app/app_data/incidents" in mkdir
+    assert "/app/app_data/incidents" in chown
+    assert "/app/app_data/incidents" in chmod
 
 
 def test_compose_uniq_directories_contract() -> None:
@@ -125,12 +166,106 @@ def test_compose_uniq_directories_contract() -> None:
     lines = [line.strip() for line in init["command"][0].splitlines()]
     mkdir = next(line for line in lines if line.startswith("mkdir -p /app/app_data/config"))
     chown = next(line for line in lines if line.startswith("chown -R 10001:10001"))
-    chmod = next(line for line in lines if line.startswith("chmod 0750"))
+    chmod = next(line for line in lines if line.startswith("chmod -R 0750"))
 
     for directory in ("/app/app_data/uniq", "/app/app_data/uniq-shadow"):
         assert directory in mkdir
         assert directory in chown
         assert directory in chmod
+
+
+def _init_command_lines() -> list[str]:
+    init = _load("compose.yaml")["services"]["init"]
+    return [line.strip() for line in init["command"][0].splitlines() if line.strip()]
+
+
+def _init_paths(prefix: str, skip: int) -> list[str]:
+    line = next((line for line in _init_command_lines() if line.startswith(prefix)), None)
+    assert line is not None, f"init не выполняет шаг {prefix!r}"
+    return line.split()[skip:]
+
+
+def _declared_dir_constants() -> dict[str, str]:
+    tree = ast.parse((_ROOT / _PATHS_CONSTANTS).read_text(encoding="utf-8"))
+    declared: dict[str, str] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        if not isinstance(target, ast.Name) or not target.id.endswith("_DIR"):
+            continue
+        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            declared[target.id] = node.value.value
+    return declared
+
+
+def test_init_creates_every_app_data_directory() -> None:
+    writable = [*_WRITABLE_APP_DATA_DIRS, *_EXTRA_WRITABLE_DIRS]
+    mkdir = _init_paths("mkdir -p ", 2)
+    chown = _init_paths("chown -R 10001:10001 ", 3)
+    chmod = _init_paths("chmod -R 0750 ", 3)
+
+    for directory in writable:
+        path = f"/app/app_data/{directory}"
+        assert path in mkdir, f"init не создаёт {path}"
+        assert path in chown, f"init не выставляет 10001:10001 на {path}"
+        assert path in chmod, f"init не выставляет 0750 на {path}"
+
+    suppliers = f"/app/app_data/{SUPPLIERS_DIR}"
+    assert suppliers in mkdir
+    assert suppliers in chown
+    assert suppliers in chmod
+
+
+def test_init_keeps_app_data_and_content_root_owned() -> None:
+    lines = _init_command_lines()
+    content = f"/app/app_data/{CONTENT_DIR}"
+
+    assert f"mkdir -p {content}" in lines
+    assert f"chown root:root /app/app_data {content}" in lines
+    assert f"chmod 0755 /app/app_data {content}" in lines
+
+
+def test_init_recursive_changes_stay_in_writable_directories() -> None:
+    allowed = {
+        f"/app/app_data/{name}" for name in (*_WRITABLE_APP_DATA_DIRS, *_EXTRA_WRITABLE_DIRS)
+    }
+    content = f"/app/app_data/{CONTENT_DIR}"
+    recursive = [
+        line for line in _init_command_lines() if line.startswith(("chown -R", "chmod -R"))
+    ]
+
+    assert recursive
+    for line in recursive:
+        paths = line.split()[3:]
+        assert paths
+        assert set(paths) <= allowed, f"{line} затрагивает каталоги вне allowlist"
+        assert "/app/app_data" not in paths
+        assert content not in paths
+
+
+def test_init_directories_match_paths_constants() -> None:
+    declared = _declared_dir_constants()
+    known = {*_APP_DATA_DIRS, *_NON_APP_DATA_DIRS}
+    unknown = set(declared.values()) - known
+
+    assert not unknown, (
+        f"каталоги {sorted(unknown)} объявлены в constants/paths.py, но не "
+        "классифицированы: добавьте их в init compose.yaml и _APP_DATA_DIRS "
+        "или в _NON_APP_DATA_DIRS"
+    )
+
+
+def test_compose_services_start_after_init() -> None:
+    services = _load("compose.yaml")["services"]
+
+    assert services["init"]["user"] == "0:0"
+    assert services["init"]["restart"] == "no"
+    assert _init_command_lines()[0] == "set -eu"
+    for name in ("api", "worker"):
+        assert services[name]["depends_on"] == {
+            "init": {"condition": "service_completed_successfully"}
+        }
 
 
 def test_worker_mounts_the_external_uniq_engine_read_only() -> None:

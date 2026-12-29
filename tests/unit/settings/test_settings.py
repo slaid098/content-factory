@@ -21,8 +21,11 @@ from content_factory.constants import (
     CONFIG_DIR,
     CONTENT_DIR,
     DB_DIR,
+    GENERATED_DIR,
     INCIDENTS_DIR,
+    PREVIEW_DIR,
     QUERIES_DIR,
+    SUPPLIERS_DIR,
 )
 from content_factory.exceptions import ConfigError
 from content_factory.schemas.config.runtime import (
@@ -48,6 +51,18 @@ _ENV_NAMES = (
     "CONTENT_FACTORY_INCIDENTS_RETENTION_DAYS",
     "TELEGRAM_BOT_TOKEN",
     "TELEGRAM_CHAT_ID",
+)
+
+_DATA_DIRS = (
+    CONFIG_DIR,
+    DB_DIR,
+    CONTENT_DIR,
+    ARCHIVE_DIR,
+    QUERIES_DIR,
+    GENERATED_DIR,
+    PREVIEW_DIR,
+    INCIDENTS_DIR,
+    SUPPLIERS_DIR,
 )
 
 _SUPPLIER_ENV_NAMES = (
@@ -205,7 +220,20 @@ def test_load_settings_creates_data_directories(
     settings = load_settings()
 
     assert settings.data_dir == data_dir
-    for name in (CONFIG_DIR, DB_DIR, CONTENT_DIR, ARCHIVE_DIR, QUERIES_DIR, INCIDENTS_DIR):
+    for name in _DATA_DIRS:
+        assert (data_dir / name).is_dir()
+
+
+def test_prepare_data_dirs_creates_all_data_directories(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _clear_env(monkeypatch)
+    data_dir = tmp_path / "data"
+    settings = Settings(data_dir=data_dir)
+
+    prepare_data_dirs(settings)
+
+    for name in _DATA_DIRS:
         assert (data_dir / name).is_dir()
 
 

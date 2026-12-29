@@ -213,12 +213,14 @@ namei -l /root/dockers/content-factory/app_data/content
 `drwx------`.
 
 `app_data/config`, `app_data/db`, `app_data/queries`, `app_data/archive`,
-`app_data/generated`, `app_data/preview`, `app_data/uniq` и
-`app_data/uniq-shadow` принадлежат `10001` (пользователь `app` в контейнере)
-и закрыты от остальных (`0750`); это делает одноразовый сервис `init` при
-каждом `docker compose up`. `archive` лежит вне SFTP-chroot `content/` и
-партнёру не виден. `uniq` — выход canary-шага, `uniq-shadow` — ручных
-теневых прогонов; оба вне выдачи.
+`app_data/generated`, `app_data/preview`, `app_data/incidents`,
+`app_data/suppliers`, `app_data/uniq` и `app_data/uniq-shadow` принадлежат
+`10001` (пользователь `app` в контейнере) и закрыты от остальных (`0750`);
+это делает одноразовый сервис `init` при каждом `docker compose up`.
+`archive` лежит вне SFTP-chroot `content/` и партнёру не виден. `suppliers` —
+рабочие файлы поставщика TikTok, `incidents` — журнал дрейфа и сбоев.
+`uniq` — выход canary-шага, `uniq-shadow` — ручных теневых прогонов; оба вне
+выдачи.
 
 ### 4.2 Каталоги языков
 
@@ -718,9 +720,11 @@ sudo docker image ls ghcr.io/slaid098/content-factory
 
 - API слушает `0.0.0.0:8000` внутри контейнера, наружу порт опубликован
   только как `127.0.0.1:8000:8000`; новых публичных портов нет.
-- Одноразовый сервис `init` создаёт `app_data/{config,db,queries,archive,preview}`,
-  выставляет им владельца `10001` и фиксирует `root:root 0755` на `app_data`
-  и `content`. Каталог `ru` он не трогает.
+- Одноразовый сервис `init` создаёт
+  `app_data/{config,db,content,archive,queries,generated,preview,incidents,suppliers}`,
+  записываемым каталогам выставляет `10001:10001 0750` и фиксирует
+  `root:root 0755` на `app_data` и `content`. Языковые каталоги внутри
+  `content` он не трогает.
 - `./app_data` — bind mount с хоста, в образ не попадает. `git reset --hard`
   его не удаляет: каталог в `.gitignore`.
 - Healthcheck API: `curl -f http://127.0.0.1:8000/api/v1/stock`.
