@@ -21,7 +21,7 @@ _REVALIDATE = "no-cache"
 ui_router = APIRouter()
 
 
-def cache_control_for_asset(path: str) -> str:
+def _cache_control_for_asset(path: str) -> str:
     """Return the cache policy for one ``/ui`` asset path.
 
     A content-hashed file never changes its content, so it may be cached
@@ -37,7 +37,7 @@ class UIStaticFiles(StaticFiles):
         """Return the static response with its ``Cache-Control`` header set."""
         response = await super().get_response(path, scope)
         if response.status_code == 200:
-            response.headers["Cache-Control"] = cache_control_for_asset(path)
+            response.headers["Cache-Control"] = _cache_control_for_asset(path)
         return response
 
 
