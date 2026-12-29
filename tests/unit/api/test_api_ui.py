@@ -15,7 +15,13 @@ from fastapi.testclient import TestClient
 from content_factory.api.app import create_app
 
 _UI_DIR = Path(__file__).resolve().parents[3] / "src" / "content_factory" / "api" / "ui"
-_ASSETS = ("app.css", "app.js")
+_ASSET_URL = re.compile(r'(?:href|src)="(/ui/[^"]+\.(?:css|js))"')
+_HASHED_NAME = re.compile(r"-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$")
+_STATIC_CACHE_POLICIES = {
+    "public, max-age=31536000, immutable",
+    "no-cache",
+    "no-store",
+}
 
 
 @pytest.fixture
@@ -150,38 +156,57 @@ def test_root_page_does_not_require_token(
     assert "secret-delivery-token" not in response.text
 
 
-@pytest.mark.parametrize("name", _ASSETS)
-def test_static_assets_are_served_with_correct_content_type(
-    client: TestClient,
-    name: str,
-) -> None:
-    response = client.get(f"/ui/{name}")
+@pytest.mark.parametrize("path", ["/", "/ui/index.html"])
+def test_index_page_requires_revalidation(client: TestClient, path: str) -> None:
+    response = client.get(path)
 
     assert response.status_code == 200
-    content_type = response.headers["content-type"].split(";")[0]
-    if name.endswith(".css"):
-        assert content_type == "text/css"
-    else:
-        assert content_type in {"text/javascript", "application/javascript"}
+    assert response.headers["cache-control"] in {"no-cache", "no-store"}
 
 
-def test_page_references_only_served_assets(client: TestClient) -> None:
+def test_page_references_only_hashed_existing_assets(client: TestClient) -> None:
     html = client.get("/").text
+    urls = _ASSET_URL.findall(html)
 
-    assert 'href="/ui/app.css"' in html
-    assert 'src="/ui/app.js"' in html
-    for name in _ASSETS:
-        assert client.get(f"/ui/{name}").status_code == 200
+    assert urls
+    assert any(url.endswith(".js") for url in urls)
+    assert any(url.endswith(".css") for url in urls)
+    for url in urls:
+        name = url.rsplit("/", 1)[-1]
+        assert _HASHED_NAME.search(name), url
+        assert name not in {"app.js", "app.css"}
+        response = client.get(url)
+        assert response.status_code == 200
+        content_type = response.headers["content-type"].split(";")[0]
+        if name.endswith(".css"):
+            assert content_type == "text/css"
+        else:
+            assert content_type in {"text/javascript", "application/javascript"}
+
+
+def test_hashed_assets_are_served_with_an_allowed_cache_policy(
+    client: TestClient,
+) -> None:
+    for url in _ASSET_URL.findall(client.get("/").text):
+        cache_control = client.get(url).headers["cache-control"]
+
+        assert cache_control in _STATIC_CACHE_POLICIES
 
 
 def test_unknown_ui_asset_returns_404(client: TestClient) -> None:
-    assert client.get("/ui/missing.css").status_code == 404
+    response = client.get("/ui/missing.css")
+
+    assert response.status_code == 404
+    assert "immutable" not in response.headers.get("cache-control", "")
 
 
-def test_ui_dir_contains_the_page_and_assets() -> None:
-    names = {path.name for path in _UI_DIR.iterdir() if path.is_file()}
+def test_ui_dir_contains_the_page_and_referenced_assets(client: TestClient) -> None:
+    names = {path.relative_to(_UI_DIR).as_posix() for path in _UI_DIR.rglob("*") if path.is_file()}
+    referenced = {url.removeprefix("/ui/") for url in _ASSET_URL.findall(client.get("/").text)}
 
-    assert {"index.html", *_ASSETS} <= names
+    assert "index.html" in names
+    assert referenced
+    assert referenced <= names
 
 
 def test_page_does_not_break_api_and_docs(client: TestClient) -> None:

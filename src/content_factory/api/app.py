@@ -7,12 +7,11 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
-from fastapi.staticfiles import StaticFiles
 
 from content_factory.api.device_gate import DeviceGateMiddleware
 from content_factory.api.device_join import join_router
 from content_factory.api.path_compat import ProfilePathCompatMiddleware
-from content_factory.api.ui_page import UI_DIR, ui_router
+from content_factory.api.ui_page import UI_DIR, UIStaticFiles, ui_router
 from content_factory.api.v1.routes.content import content_router
 from content_factory.api.v1.routes.profiles import profiles_router
 from content_factory.api.v1.routes.queries import queries_router
@@ -61,5 +60,5 @@ def create_app() -> FastAPI:
     app.include_router(steps_router, prefix="/api/v1", tags=["production"])
     app.include_router(join_router)
     app.include_router(ui_router)
-    app.mount("/ui", StaticFiles(directory=UI_DIR, check_dir=False), name="ui")
+    app.mount("/ui", UIStaticFiles(directory=UI_DIR, check_dir=False), name="ui")
     return app

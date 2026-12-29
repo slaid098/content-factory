@@ -11,12 +11,9 @@ export default defineConfig({
     cssCodeSplit: false,
     rollupOptions: {
       output: {
-        entryFileNames: "app.js",
-        chunkFileNames: "app.js",
-        assetFileNames: (assetInfo) =>
-          assetInfo.names.some((name) => name.endsWith(".css"))
-            ? "app.css"
-            : "assets/[name][extname]",
+        entryFileNames: "assets/[name]-[hash].js",
+        chunkFileNames: "assets/[name]-[hash].js",
+        assetFileNames: "assets/[name]-[hash][extname]",
       },
     },
   },
