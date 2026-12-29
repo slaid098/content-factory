@@ -224,10 +224,24 @@ def test_init_keeps_app_data_and_content_root_owned() -> None:
     assert f"mkdir -p {content}" in lines
     assert f"chown root:root /app/app_data {content}" in lines
     assert f"chmod 0755 /app/app_data {content}" in lines
-    for line in lines:
-        if line.startswith("chown -R"):
-            assert "/app/app_data" not in line.split()[3:]
-            assert content not in line.split()[3:]
+
+
+def test_init_recursive_changes_stay_in_writable_directories() -> None:
+    allowed = {
+        f"/app/app_data/{name}" for name in (*_WRITABLE_APP_DATA_DIRS, *_EXTRA_WRITABLE_DIRS)
+    }
+    content = f"/app/app_data/{CONTENT_DIR}"
+    recursive = [
+        line for line in _init_command_lines() if line.startswith(("chown -R", "chmod -R"))
+    ]
+
+    assert recursive
+    for line in recursive:
+        paths = line.split()[3:]
+        assert paths
+        assert set(paths) <= allowed, f"{line} затрагивает каталоги вне allowlist"
+        assert "/app/app_data" not in paths
+        assert content not in paths
 
 
 def test_init_directories_match_paths_constants() -> None:
