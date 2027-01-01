@@ -24,6 +24,12 @@ def positive_int(value: object) -> int | None:
     return number if number is not None and number > 0 else None
 
 
+def non_negative_int(value: object) -> int | None:
+    """Return *value* when it is a non-negative integer, or ``None``."""
+    number = optional_int(value)
+    return number if number is not None and number >= 0 else None
+
+
 def require_text(value: object, label: str) -> str:
     """Return *value* when it is a non-blank string, else raise ``ValueError``."""
     if not isinstance(value, str) or not value.strip():
@@ -31,4 +37,10 @@ def require_text(value: object, label: str) -> str:
     return value
 
 
-__all__ = ["optional_int", "optional_text", "positive_int", "require_text"]
+__all__ = [
+    "non_negative_int",
+    "optional_int",
+    "optional_text",
+    "positive_int",
+    "require_text",
+]

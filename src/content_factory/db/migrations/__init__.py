@@ -41,6 +41,7 @@ MIGRATION_MODULES = (
     "content_factory.db.migrations.0036_profile_text_bank",
     "content_factory.db.migrations.0037_audio_rotation",
     "content_factory.db.migrations.0038_server_lease",
+    "content_factory.db.migrations.0039_generation_rework",
 )
 
 __all__ = ["MIGRATION_MODULES"]

@@ -337,6 +337,11 @@ reason = "миграция подключается по строке из MIGRA
 
 [[tool.audit.ignore]]
 check_id = "dead_module"
+path = "src/content_factory/db/migrations/0039_generation_rework.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
+[[tool.audit.ignore]]
+check_id = "dead_module"
 path = "src/content_factory/db/migrations/0007_generator_seed_bigint.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
 
@@ -1043,3 +1048,10 @@ reason = "GENERATOR_LABEL берётся из сохраняемого vast.py, 
 check_id = "similar_names"
 path = "src/content_factory/services/generation/__init__.py"
 reason = "путь services/generation/ закреплён планом issue #476, services/generator — легаси на вырезание"
+
+# Схемы нового генератора называются по домену generation, как и капсула
+# services/generation/; schemas/generator/ — легаси того же плана #476.
+[[tool.audit.ignore]]
+check_id = "similar_names"
+path = "src/content_factory/schemas/generation/__init__.py"
+reason = "домен generation закреплён планом issue #476, schemas/generator — легаси на вырезание"
