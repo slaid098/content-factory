@@ -1717,17 +1717,23 @@ def test_destroy_verified_fails_when_list_stays_broken() -> None:
         destroy_verified(provider, "7", attempts=2, pause=0, sleep=lambda _: None)
 
 
-def test_offers_respect_profile_and_global_cost_ceiling(tmp_path: Path) -> None:
+def test_offers_respect_profile_cost_ceiling(tmp_path: Path) -> None:
     profile = fixture_profile(tmp_path / "profiles")
     provider = _Provider()
 
     _offers(provider, profile, _settings(tmp_path), None)
-    _offers(provider, profile, _settings(tmp_path, max_cost_per_hour=0.5), True)
 
     assert provider.queries[0]["dph_total"] == {"lte": profile.max_cost}
     assert "verified" not in provider.queries[0]
-    assert provider.queries[1]["dph_total"] == {"lte": 0.5}
-    assert provider.queries[1]["verified"] == {"eq": True}
+
+
+def test_offers_apply_the_verified_filter(tmp_path: Path) -> None:
+    profile = fixture_profile(tmp_path / "profiles")
+    provider = _Provider()
+
+    _offers(provider, profile, _settings(tmp_path), True)
+
+    assert provider.queries[0]["verified"] == {"eq": True}
 
 
 def test_offers_treat_transient_search_as_empty(tmp_path: Path) -> None:

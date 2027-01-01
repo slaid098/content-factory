@@ -6,8 +6,8 @@ brings the row to a result changes ``status``. A claim is one ``UPDATE ...
 RETURNING`` statement, so two processes cannot take the same row; on
 PostgreSQL the inner select skips rows locked by a concurrent claim.
 
-Times are aware UTC and stored as ISO 8601, the same shape as
-:mod:`content_factory.db.supplier_gate`.
+Times are aware UTC and stored as ISO 8601, the same shape as the other
+supplier queue tables.
 """
 
 from __future__ import annotations

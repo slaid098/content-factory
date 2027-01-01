@@ -69,7 +69,7 @@ def _default_variants(profile_type: str, method: str) -> dict[str, Any]:
         "main": {
             "type": "video",
             "steps": [
-                {"id": "vast", "cube": "comfy"},
+                {"id": "vast", "cube": "claim", "config": {"supplier": "feed"}},
                 {"id": "clef", "cube": "clef"},
                 {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
             ],

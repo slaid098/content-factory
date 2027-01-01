@@ -49,9 +49,12 @@ def _assert_complete_check_metadata(check_id: str, check: PipelineCheckContract)
     assert check.description
     assert check.flow
     assert check.mode is not None
-    assert check.schedule
-    assert check.tick
-    assert check.schedule_status == "known"
+    if check.schedule_status == "known":
+        assert check.schedule
+        assert check.tick
+    else:
+        assert check.schedule is None
+        assert check.tick is None
     assert check.engine
     assert check.rules
     assert check.thresholds
@@ -321,7 +324,7 @@ def test_dynamic_check_and_producer_appear_in_profile_metadata(tmp_path: Path) -
                     "main": {
                         "type": "video",
                         "steps": [
-                            {"id": "dynamic_producer", "cube": "comfy"},
+                            {"id": "dynamic_producer", "cube": "claim"},
                             {"id": "clef", "cube": "clef"},
                             {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
                             {"id": "dynamic_check", "cube": "clef"},
@@ -435,9 +438,11 @@ def test_static_stage_metadata_covers_every_block() -> None:
         "sidecar",
         "titles",
     ]
-    assert by_block["generation"].flow == "generate_tick"
-    assert by_block["text"].flow == "llm_tick"
-    assert by_block["assembly"].flow == "local_tick"
+    assert by_block["generation"].flow == "generation"
+    assert by_block["text"].flow == "text"
+    assert by_block["assembly"].flow == "assembly"
+    assert all(stage.schedule is None for stage in stages)
+    assert all(stage.schedule_status == "unknown" for stage in stages)
 
 
 def test_every_registered_check_has_complete_static_metadata() -> None:
@@ -462,7 +467,7 @@ def test_profile_detail_fails_explicitly_when_check_metadata_is_missing(
                     "main": {
                         "type": "video",
                         "steps": [
-                            {"id": "vast", "cube": "comfy"},
+                            {"id": "vast", "cube": "claim"},
                             {"id": "clef", "cube": "clef"},
                             {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
                             {"id": "orphan_check", "cube": "clef"},
@@ -741,7 +746,7 @@ def test_recipe_sidecar_step_does_not_break_profile_detail(tmp_path: Path) -> No
                 "main": {
                     "type": "video",
                     "steps": [
-                        {"id": "vast", "cube": "comfy"},
+                        {"id": "vast", "cube": "claim"},
                         {"id": "clef", "cube": "clef"},
                         {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
                         {"id": "sidecar", "cube": "sidecar"},

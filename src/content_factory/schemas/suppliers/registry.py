@@ -1,15 +1,12 @@
-"""Registry DTO and identifiers of suppliers and their recipe variants."""
+"""Registry DTO and identifiers of suppliers."""
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from content_factory.exceptions.errors import SupplierError
-from content_factory.schemas.cubes.recipe import RecipeVariant
-from content_factory.schemas.steps.catalog import RecipeStepBinding
 
 SUPPLIER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 """Safe supplier id: lowercase slug without path separators."""
@@ -19,30 +16,13 @@ SUPPLIER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 class SupplierInfo:
     """One supplier from ``data_dir/suppliers/<id>/supplier.yaml``.
 
-    ``variants`` maps the declared variant ids to their validated recipes in
-    YAML declaration order. ``target`` and ``refill_at`` describe the raw pool
-    refill goal of every variant.
+    Only the identity and the optional description belong to the read-only
+    registry; generation fields are not part of this DTO.
     """
 
     id: str
     directory: Path
-    variants: Mapping[str, RecipeVariant]
-    target: int
-    refill_at: int
     description: str | None = field(default=None)
-
-
-@dataclass(frozen=True, slots=True)
-class SupplierStepTarget:
-    """Validated supplier and recipe step binding."""
-
-    supplier: SupplierInfo
-    binding: RecipeStepBinding
-
-    @property
-    def owner_id(self) -> str:
-        """Return the queue/settings owner ``supplier/<id>``."""
-        return supplier_owner_id(self.supplier.id)
 
 
 def is_safe_supplier_id(value: object) -> bool:
@@ -90,7 +70,6 @@ def parse_supplier_owner(owner_id: object) -> str:
 __all__ = [
     "SUPPLIER_ID_RE",
     "SupplierInfo",
-    "SupplierStepTarget",
     "is_safe_supplier_id",
     "parse_supplier_owner",
     "require_supplier_id",

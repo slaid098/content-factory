@@ -1,10 +1,10 @@
-"""Return completed production steps of a lost server to the queue.
+"""Return completed production steps whose external contract was lost.
 
-A server of a profile recipe is shared by several steps (``server``,
-``patch``, ``comfy``, ``download``). When the server dies, the steps that
-already saved outputs referencing its contract cannot run again on another
-instance: their rows are reset to ``queued`` so the next tick rents a server
-at the rental step and the recipe continues from there.
+Production steps may share an external resource (for example a rented server)
+through the contract recorded in their outputs. When that resource dies, the
+steps that already saved outputs referencing its contract cannot run again on
+another instance: their rows are reset to ``queued`` so the next pass can use
+a new resource and the recipe continues from there.
 """
 
 from __future__ import annotations

@@ -15,6 +15,22 @@ from content_factory.services.cubes import (
     resolve,
 )
 
+_BUILTINS = (
+    "background",
+    "check",
+    "claim",
+    "clef",
+    "llm",
+    "overlay",
+    "procedural_video",
+    "prompts",
+    "publish",
+    "sidecar",
+    "texts",
+    "uniq",
+    "uniq_qc",
+)
+
 
 class _FakeCube:
     """Minimal cube exposed by registry tests."""
@@ -35,37 +51,15 @@ class _FakeCube:
 
 def test_builtins_are_available_in_sorted_order() -> None:
     """Process registry starts with all built-in cubes."""
-    assert available() == (
-        "background",
-        "check",
-        "claim",
-        "clef",
-        "comfy",
-        "download",
-        "llm",
-        "overlay",
-        "patch",
-        "procedural_video",
-        "prompts",
-        "publish",
-        "server",
-        "sidecar",
-        "stash",
-        "texts",
-        "uniq",
-        "uniq_qc",
-    )
+    assert available() == _BUILTINS
     assert resolve("prompts").passport.work_type is WorkType.LOCAL
-    assert resolve("patch").passport.name == "patch"
+    assert resolve("claim").passport.name == "claim"
     assert resolve("clef").passport.name == "clef"
     assert resolve("clef").passport.work_type is WorkType.LLM
     assert resolve("llm").passport.name == "llm"
     assert resolve("llm").passport.work_type is WorkType.LLM
     assert resolve("texts").passport.name == "texts"
     assert resolve("texts").passport.work_type is WorkType.LLM
-    assert resolve("server").passport.work_type is WorkType.GENERATE
-    assert resolve("comfy").passport.work_type is WorkType.GENERATE
-    assert resolve("download").passport.work_type is WorkType.GENERATE
     for name in (
         "background",
         "check",
@@ -73,8 +67,6 @@ def test_builtins_are_available_in_sorted_order() -> None:
         "procedural_video",
         "sidecar",
         "publish",
-        "stash",
-        "claim",
         "uniq",
         "uniq_qc",
     ):
@@ -131,25 +123,6 @@ def test_global_register_and_reset_restore_builtins() -> None:
     assert "extra" in available()
     assert default_registry().resolve("extra").passport.name == "extra"
     reset()
-    assert available() == (
-        "background",
-        "check",
-        "claim",
-        "clef",
-        "comfy",
-        "download",
-        "llm",
-        "overlay",
-        "patch",
-        "procedural_video",
-        "prompts",
-        "publish",
-        "server",
-        "sidecar",
-        "stash",
-        "texts",
-        "uniq",
-        "uniq_qc",
-    )
+    assert available() == _BUILTINS
     with pytest.raises(CubeError):
         resolve("extra")

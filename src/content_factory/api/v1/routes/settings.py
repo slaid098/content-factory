@@ -115,18 +115,13 @@ def get_generator_settings(
         ) from ex
     return GeneratorSettingsResponse(
         rent_pool_size=generator.rent_pool_size,
-        videos_per_server=generator.videos_per_server,
         max_servers=generator.max_servers,
         items_per_server=generator.items_per_server,
-        session_max_minutes=generator.session_max_minutes,
-        session_max_rejects=generator.session_max_rejects,
-        session_max_cost_cents=generator.session_max_cost_cents,
         offer_refresh_seconds=generator.offer_refresh_seconds,
         server_ready_timeout=generator.server_ready_timeout,
         comfy_health_timeout=generator.comfy_health_timeout,
         comfy_job_timeout=generator.comfy_job_timeout,
         comfy_health_interval=generator.comfy_health_interval,
-        max_cost_per_hour=generator.max_cost_per_hour,
         stale_instance_hours=generator.stale_instance_hours,
         safety_enabled=generator.safety_enabled,
         safety_frames=generator.safety_frames,

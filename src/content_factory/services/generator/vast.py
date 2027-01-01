@@ -939,8 +939,6 @@ def _offers(
 ) -> list[dict[str, Any]]:
     """Search offers of one verified pass within the price ceiling."""
     ceiling = profile.max_cost
-    if settings.max_cost_per_hour is not None:
-        ceiling = min(ceiling, settings.max_cost_per_hour)
     query: dict[str, Any] = {
         "limit": 20,
         "order": [["dph_total", "asc"]],

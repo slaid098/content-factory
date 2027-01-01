@@ -1,9 +1,10 @@
-"""Registry of suppliers backed by ``data_dir/suppliers/<id>/supplier.yaml``.
+"""Read-only registry of ``data_dir/suppliers/<id>/supplier.yaml``.
 
-A supplier is a directory with a strict YAML contract: refill goal, threshold
-and a non-empty recipe whose every variant ends with the ``stash`` cube.
-Broken suppliers are skipped by :func:`list_suppliers` so one bad directory
-never hides the rest, while :func:`get_supplier` reports the error.
+A supplier is a directory with a YAML mapping. The generation fields belong to
+the generator; the registry only needs the identity and the description used
+by the read-only card. Broken suppliers are skipped by :func:`list_suppliers`
+so one bad directory never hides the rest, while :func:`get_supplier` reports
+the error.
 """
 
 from __future__ import annotations
@@ -16,8 +17,6 @@ from loguru import logger
 
 from content_factory.constants import SUPPLIERS_DIR
 from content_factory.exceptions.errors import SupplierError
-from content_factory.exceptions.generator import ProfileError
-from content_factory.schemas.cubes.recipe import RecipeVariant
 from content_factory.schemas.suppliers.registry import (
     SUPPLIER_ID_RE,
     SupplierInfo,
@@ -27,35 +26,24 @@ from content_factory.schemas.suppliers.registry import (
     supplier_id_from_owner,
     supplier_owner_id,
 )
-from content_factory.services.cubes import CubeRegistry, read_variants
-from content_factory.utils.fields import non_negative_int, positive_int
 from content_factory.utils.filesystem import read_yaml_mapping
 
 SUPPLIER_FILENAME = "supplier.yaml"
-_ALLOWED_KEYS = frozenset({"target", "refill_at", "recipe", "description"})
-_RECIPE_KEYS = frozenset({"variants"})
 
 
-def get_supplier(
-    data_dir: Path,
-    supplier_id: str,
-    *,
-    cubes: CubeRegistry | None = None,
-) -> SupplierInfo:
-    """Read and validate one supplier by id.
+def get_supplier(data_dir: Path, supplier_id: str) -> SupplierInfo:
+    """Read one supplier by id.
 
     Args:
         data_dir: Root of the runtime data directory, usually ``app_data``.
         supplier_id: Safe supplier id ``[a-z0-9][a-z0-9_-]*``.
-        cubes: Optional cube registry for recipe validation.
 
     Returns:
-        Validated supplier fields and recipe variants.
+        Validated supplier identity and description.
 
     Raises:
         SupplierError: The id is unsafe, the supplier is missing, its directory
-            or YAML escapes the suppliers root, or the YAML violates the
-            strict supplier contract.
+            or YAML escapes the suppliers root, or the YAML is not a mapping.
     """
     sid = require_supplier_id(supplier_id)
     root_path = data_dir / SUPPLIERS_DIR
@@ -75,23 +63,14 @@ def get_supplier(
         raise SupplierError(f"у поставщика {sid} нет файла {SUPPLIER_FILENAME}")
     if yaml_path.resolve().parent != resolved_dir:
         raise SupplierError(f"файл {SUPPLIER_FILENAME} выходит за каталог поставщика {sid}")
-    data = _read_yaml(yaml_path)
-    target, refill_at, description, variants = _parse_supplier(data, sid, directory, cubes=cubes)
     return SupplierInfo(
         id=sid,
         directory=directory,
-        variants=variants,
-        target=target,
-        refill_at=refill_at,
-        description=description,
+        description=_description(_read_yaml(yaml_path), sid),
     )
 
 
-def list_suppliers(
-    data_dir: Path,
-    *,
-    cubes: CubeRegistry | None = None,
-) -> tuple[SupplierInfo, ...]:
+def list_suppliers(data_dir: Path) -> tuple[SupplierInfo, ...]:
     """List valid suppliers in id order, skipping broken directories.
 
     A missing suppliers root yields an empty tuple. A broken or unsafe
@@ -119,7 +98,7 @@ def list_suppliers(
             logger.bind(path=str(entry)).warning("Поставщик {} пропущен: не каталог", entry.name)
             continue
         try:
-            suppliers.append(get_supplier(data_dir, entry.name, cubes=cubes))
+            suppliers.append(get_supplier(data_dir, entry.name))
         except SupplierError as ex:
             logger.bind(supplier=entry.name, error=ex, error_type=type(ex).__name__).warning(
                 "Поставщик {} пропущен: {}", entry.name, ex
@@ -135,83 +114,12 @@ def _read_yaml(path: Path) -> Mapping[str, Any]:
         raise SupplierError(str(ex)) from ex
 
 
-def _parse_supplier(
-    data: Mapping[str, Any],
-    supplier_id: str,
-    directory: Path,
-    *,
-    cubes: CubeRegistry | None,
-) -> tuple[int, int, str | None, Mapping[str, RecipeVariant]]:
-    """Validate the strict supplier YAML contract and its recipe."""
-    if "production" in data:
-        raise SupplierError(f"поставщик {supplier_id}: production запрещён")
-    extra = sorted(str(key) for key in data if key not in _ALLOWED_KEYS)
-    if extra:
-        raise SupplierError(f"поставщик {supplier_id}: лишние ключи {', '.join(extra)}")
-    if "target" not in data:
-        raise SupplierError(f"поставщик {supplier_id}: нет ключа target")
-    if "refill_at" not in data:
-        raise SupplierError(f"поставщик {supplier_id}: нет ключа refill_at")
-    target = positive_int(data["target"])
-    if target is None:
-        raise SupplierError(f"поставщик {supplier_id}: target должен быть целым >= 1")
-    refill_at = non_negative_int(data["refill_at"])
-    if refill_at is None:
-        raise SupplierError(f"поставщик {supplier_id}: refill_at должен быть целым >= 0")
-    if refill_at >= target:
-        raise SupplierError(
-            f"поставщик {supplier_id}: refill_at ({refill_at}) должен быть меньше target ({target})"
-        )
+def _description(data: Mapping[str, Any], supplier_id: str) -> str | None:
+    """Return the optional human-readable description of the supplier."""
     description = data.get("description")
     if description is not None and not isinstance(description, str):
         raise SupplierError(f"поставщик {supplier_id}: description должен быть строкой")
-    if "recipe" not in data:
-        raise SupplierError(f"поставщик {supplier_id}: нет ключа recipe")
-    recipe = data["recipe"]
-    if not isinstance(recipe, Mapping):
-        raise SupplierError(f"поставщик {supplier_id}: recipe должен быть словарём")
-    extra_recipe = sorted(str(key) for key in recipe if key not in _RECIPE_KEYS)
-    if extra_recipe:
-        raise SupplierError(
-            f"поставщик {supplier_id}: в recipe лишние ключи {', '.join(extra_recipe)}"
-        )
-    if "variants" not in recipe:
-        raise SupplierError(f"поставщик {supplier_id}: нет recipe.variants")
-    raw_variants = recipe["variants"]
-    if not isinstance(raw_variants, Mapping) or not raw_variants:
-        raise SupplierError(
-            f"поставщик {supplier_id}: recipe.variants должен быть непустым словарём"
-        )
-    try:
-        variants = read_variants({"recipe": {"variants": raw_variants}}, directory, cubes=cubes)
-    except ProfileError as ex:
-        raise SupplierError(f"поставщик {supplier_id}: неверный рецепт: {ex}") from ex
-    if not variants:
-        raise SupplierError(f"поставщик {supplier_id}: recipe.variants не содержит вариантов")
-    _validate_stash_tail(variants, supplier_id)
-    ordered = {variant.id: variant for variant in variants}
-    return target, refill_at, description, ordered
-
-
-def _validate_stash_tail(variants: tuple[RecipeVariant, ...], supplier_id: str) -> None:
-    """Require the final step of every variant to stash the same supplier/type."""
-    for variant in variants:
-        last = variant.steps[-1]
-        if last.cube != "stash":
-            raise SupplierError(
-                f"поставщик {supplier_id}: последний шаг варианта {variant.id!r} должен быть stash"
-            )
-        config = last.config
-        if config.get("supplier_id") != supplier_id:
-            raise SupplierError(
-                f"поставщик {supplier_id}: stash варианта {variant.id!r} должен иметь "
-                f"supplier_id={supplier_id!r}"
-            )
-        if config.get("type") != variant.type.value:
-            raise SupplierError(
-                f"поставщик {supplier_id}: stash варианта {variant.id!r} должен иметь "
-                f"type={variant.type.value!r}"
-            )
+    return description
 
 
 __all__ = [

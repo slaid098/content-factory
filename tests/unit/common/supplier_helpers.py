@@ -18,17 +18,11 @@ def make_variant(
     content_type: str = "video",
     steps: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Build one valid supplier recipe variant ending with its stash step."""
+    """Build one valid supplier recipe variant of consumer steps."""
     if steps is None:
         steps = [
             {"id": "llm_step", "cube": "llm", "inputs": {}, "config": {}},
             {"id": "local_step", "cube": "prompts", "inputs": {}, "config": {}},
-            {
-                "id": "stash",
-                "cube": "stash",
-                "inputs": {},
-                "config": {"supplier_id": supplier_id, "type": content_type},
-            },
         ]
     return {"type": content_type, "steps": deepcopy(steps)}
 

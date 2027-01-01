@@ -50,7 +50,7 @@ def _make_profile(
                 "main": {
                     "type": "video",
                     "steps": [
-                        {"id": "vast", "cube": "comfy"},
+                        {"id": "vast", "cube": "claim"},
                         {"id": "clef", "cube": "clef"},
                         {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
                     ],
@@ -783,7 +783,7 @@ def test_recipe_variants_of_both_types_union_outputs_in_order(tmp_path: Path) ->
                 },
                 "cards": {
                     "type": "photo",
-                    "steps": [{"id": "draw", "cube": "patch"}],
+                    "steps": [{"id": "draw", "cube": "background"}],
                 },
             }
         },

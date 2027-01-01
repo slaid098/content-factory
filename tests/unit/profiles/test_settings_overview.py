@@ -115,26 +115,16 @@ def test_defaults_are_safe_and_do_not_create_files(
 
     assert result.prefect["available"] is True
     assert result.schedules["titles"]["schedule"] == "*/10 * * * *"
-    assert result.schedules["supplier_refill"]["schedule"] == "*/15 * * * *"
-    assert result.schedules["recipe_refill"]["schedule"] == "*/15 * * * *"
-    assert result.schedules["llm_tick"]["schedule"] == "*/10 * * * *"
-    assert result.schedules["local_tick"]["schedule"] == "*/10 * * * *"
-    assert result.schedules["generate_tick"]["schedule"] == "*/10 * * * *"
     assert "titles" in result.prefect["by_tick"]["*/10 * * * *"]
-    assert "generate_tick" in result.prefect["by_tick"]["*/10 * * * *"]
     steps_guard = {row.key: row for row in groups["steps_guard"].rows}
     assert "uniq_qc" not in steps_guard
     prefect_rows = {row.key: row for row in groups["prefect"].rows}
     assert set(prefect_rows) == {
         "collect / filter / download / queries",
         "titles",
-        "supplier_refill / recipe_refill",
-        "llm_tick / local_tick / generate_tick",
     }
     assert prefect_rows["collect / filter / download / queries"].value == "*/15 мин"
     assert prefect_rows["titles"].value == "*/10 мин"
-    assert prefect_rows["supplier_refill / recipe_refill"].value == "*/15 мин"
-    assert prefect_rows["llm_tick / local_tick / generate_tick"].value == "*/10 мин"
     assert result.profile_steps == []
     assert list(tmp_path.iterdir()) == []
 
@@ -236,7 +226,7 @@ def test_database_languages_steps_and_canonical_profile_ids_are_exposed(
             "main": {
                 "type": "video",
                 "steps": [
-                    {"id": "generation", "cube": "comfy"},
+                    {"id": "generation", "cube": "claim"},
                     {"id": "text", "cube": "llm"},
                 ],
             }

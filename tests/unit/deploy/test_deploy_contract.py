@@ -6,7 +6,6 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-import pytest
 import yaml
 
 from content_factory.constants import (
@@ -608,44 +607,6 @@ def test_prefect_titles_deployment_contract() -> None:
     assert callable(module.titles)
 
 
-@pytest.mark.parametrize(
-    ("name", "entrypoint", "flow_name"),
-    [
-        (
-            "supplier_refill",
-            "src/content_factory/flows/supplier_refill/flow.py:supplier_refill",
-            "supplier_refill",
-        ),
-        (
-            "recipe_refill",
-            "src/content_factory/flows/recipe_refill/flow.py:recipe_refill",
-            "recipe_refill",
-        ),
-    ],
-)
-def test_prefect_new_refill_deployment_contract(
-    name: str,
-    entrypoint: str,
-    flow_name: str,
-) -> None:
-    deployment = _deployment(name)
-
-    assert deployment["entrypoint"] == entrypoint
-    assert deployment["work_pool"]["name"] == "content-factory"
-    assert deployment["concurrency_limit"] == 1
-    assert deployment["schedules"] == [
-        {
-            "slug": "every-15-minutes",
-            "cron": "*/15 * * * *",
-            "timezone": "UTC",
-            "active": True,
-        }
-    ]
-
-    module = importlib.import_module(f"content_factory.flows.{name}.flow")
-    assert callable(getattr(module, flow_name))
-
-
 def test_prefect_declares_all_deployments() -> None:
     names = [deployment["name"] for deployment in _load("prefect.yaml")["deployments"]]
 
@@ -655,15 +616,7 @@ def test_prefect_declares_all_deployments() -> None:
         "download",
         "queries",
         "titles",
-        "supplier_refill",
-        "recipe_refill",
         "profiles_describe",
-        "generator_recovery",
-        "content-factory-incidents-prune",
-        "llm_tick",
-        "local_tick",
-        "generate_tick",
-        "supplier_session",
     ]
 
 
@@ -714,7 +667,7 @@ def test_prefect_omits_step_run_deployment() -> None:
     names = {deployment["name"] for deployment in _load("prefect.yaml")["deployments"]}
 
     assert "step_run" not in names
-    assert (_ROOT / "src/content_factory/flows/step_run/flow.py").is_file()
+    assert not (_ROOT / "src/content_factory/flows/step_run").exists()
 
 
 def test_prefect_profiles_describe_deployment_contract() -> None:
@@ -736,66 +689,3 @@ def test_prefect_profiles_describe_deployment_contract() -> None:
 
     module = importlib.import_module("content_factory.flows.profiles_describe.flow")
     assert callable(module.profiles_describe)
-
-
-def test_prefect_generator_recovery_deployment_contract() -> None:
-    deployment = _deployment("generator_recovery")
-
-    assert deployment["entrypoint"] == (
-        "src/content_factory/flows/generator_recovery/flow.py:generator_recovery"
-    )
-    assert deployment["work_pool"]["name"] == "content-factory"
-    assert deployment["concurrency_limit"] == 1
-    assert deployment["schedules"] == [
-        {
-            "slug": "every-2-minutes",
-            "cron": "*/2 * * * *",
-            "timezone": "UTC",
-            "active": True,
-        }
-    ]
-
-    module = importlib.import_module("content_factory.flows.generator_recovery.flow")
-    assert callable(module.generator_recovery)
-
-
-def test_prefect_incidents_prune_deployment_contract() -> None:
-    deployment = _deployment("content-factory-incidents-prune")
-
-    assert deployment["entrypoint"] == (
-        "src/content_factory/flows/incidents/flow.py:content_factory_incidents_prune"
-    )
-    assert deployment["work_pool"]["name"] == "content-factory"
-    assert deployment["concurrency_limit"] == 1
-    assert deployment["schedules"] == [
-        {
-            "slug": "daily",
-            "cron": "0 4 * * *",
-            "timezone": "UTC",
-            "active": True,
-        }
-    ]
-
-    module = importlib.import_module("content_factory.flows.incidents.flow")
-    assert callable(module.content_factory_incidents_prune)
-
-
-def test_prefect_generate_tick_deployment_contract() -> None:
-    deployment = _deployment("generate_tick")
-
-    assert deployment["entrypoint"] == (
-        "src/content_factory/flows/generate_tick/flow.py:generate_tick"
-    )
-    assert deployment["work_pool"]["name"] == "content-factory"
-    assert deployment["concurrency_limit"] == 1
-    assert deployment["schedules"] == [
-        {
-            "slug": "every-10-minutes",
-            "cron": "*/10 * * * *",
-            "timezone": "UTC",
-            "active": True,
-        }
-    ]
-
-    module = importlib.import_module("content_factory.flows.generate_tick.flow")
-    assert callable(module.generate_tick)

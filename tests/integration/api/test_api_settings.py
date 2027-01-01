@@ -367,18 +367,13 @@ def test_apply_write_error_returns_500(
 
 _GENERATOR_KEYS = {
     "rent_pool_size",
-    "videos_per_server",
     "max_servers",
     "items_per_server",
-    "session_max_minutes",
-    "session_max_rejects",
-    "session_max_cost_cents",
     "offer_refresh_seconds",
     "server_ready_timeout",
     "comfy_health_timeout",
     "comfy_job_timeout",
     "comfy_health_interval",
-    "max_cost_per_hour",
     "stale_instance_hours",
     "safety_enabled",
     "safety_frames",
@@ -394,8 +389,7 @@ def test_generator_settings_return_a_safe_read_only_dto(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("GENERATOR_RENT_POOL_SIZE", "5")
-    monkeypatch.setenv("GENERATOR_VIDEOS_PER_SERVER", "9")
-    monkeypatch.setenv("GENERATOR_MAX_COST_PER_HOUR", "1.25")
+    monkeypatch.setenv("GENERATOR_ITEMS_PER_SERVER", "9")
     monkeypatch.setenv("GENERATOR_MODEL", "custom-model")
     monkeypatch.setenv("VAST_API_TOKEN", "vast-secret")
     monkeypatch.setenv("OPENAI_API_KEY", "openai-secret")
@@ -406,14 +400,9 @@ def test_generator_settings_return_a_safe_read_only_dto(
     body = response.json()
     assert set(body) == _GENERATOR_KEYS
     assert body["rent_pool_size"] == 5
-    assert body["videos_per_server"] == 9
-    assert body["max_cost_per_hour"] == 1.25
     assert body["model"] == "custom-model"
     assert body["max_servers"] == 1
-    assert body["items_per_server"] == 1
-    assert body["session_max_minutes"] == 60
-    assert body["session_max_rejects"] == 10
-    assert body["session_max_cost_cents"] == 0
+    assert body["items_per_server"] == 9
     assert body["safety_enabled"] is True
     assert body["safety_frames"] == 12
     assert body["safety_threshold"] == 0.5

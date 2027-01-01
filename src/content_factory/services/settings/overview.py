@@ -179,18 +179,13 @@ def _generator_view(runtime: RuntimeConfig, generator: Any) -> dict[str, Any]:
         "target": runtime.generator.target,
         "refill_at": runtime.generator.refill_at,
         "rent_pool_size": generator.rent_pool_size,
-        "videos_per_server": generator.videos_per_server,
         "max_servers": generator.max_servers,
         "items_per_server": generator.items_per_server,
-        "session_max_minutes": generator.session_max_minutes,
-        "session_max_rejects": generator.session_max_rejects,
-        "session_max_cost_cents": generator.session_max_cost_cents,
         "offer_refresh_seconds": generator.offer_refresh_seconds,
         "server_ready_timeout": generator.server_ready_timeout,
         "comfy_health_timeout": generator.comfy_health_timeout,
         "comfy_job_timeout": generator.comfy_job_timeout,
         "comfy_health_interval": generator.comfy_health_interval,
-        "max_cost_per_hour": generator.max_cost_per_hour,
         "stale_instance_hours": generator.stale_instance_hours,
         "safety_enabled": generator.safety_enabled,
         "safety_frames": generator.safety_frames,
@@ -623,25 +618,6 @@ def _prefect_group(production_payload: Mapping[str, Any]) -> SettingGroup:
             "titles",
             "Тик названий",
             first(("titles",)),
-            "prefect",
-        ),
-        _row(
-            "supplier_refill / recipe_refill",
-            "Добор поставщиков и рецептов профилей",
-            first(("supplier_refill", "recipe_refill")),
-            "prefect",
-        ),
-        _row(
-            "llm_tick / local_tick / generate_tick",
-            "Тики кубиков: LLM, локальные и GPU-шаги",
-            " / ".join(
-                dict.fromkeys(
-                    _tick_label(views.get(name))
-                    for name in ("llm_tick", "local_tick", "generate_tick")
-                    if name in views
-                )
-            )
-            or "manual",
             "prefect",
         ),
     )

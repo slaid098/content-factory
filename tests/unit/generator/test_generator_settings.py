@@ -26,7 +26,6 @@ def test_defaults_and_secret_env_names(monkeypatch, tmp_path: Path) -> None:
     assert settings.api_url == "http://llm.test/v1"
     assert settings.model == "generator-model"
     assert settings.output_dir == tmp_path / "generated"
-    assert settings.max_cost_per_hour is None
 
 
 def test_generator_defaults_to_the_shared_endpoint(monkeypatch) -> None:
@@ -77,12 +76,10 @@ def test_unknown_reasoning_effort_names_the_variable(monkeypatch, name: str) -> 
 
 
 def test_blank_optional_values_become_none(monkeypatch) -> None:
-    monkeypatch.setenv("GENERATOR_MAX_COST_PER_HOUR", "")
     monkeypatch.setenv("OPENAI_API_KEY", "")
 
     settings = GeneratorSettings()
 
-    assert settings.max_cost_per_hour is None
     assert settings.api_key is None
 
 
@@ -105,32 +102,18 @@ def test_rent_pool_size_rejects_values_outside_the_pool(monkeypatch, value: str)
         load_generator_settings()
 
 
-def test_split_defaults_to_seven_videos_on_one_server() -> None:
+def test_split_defaults_to_one_server_with_fifty_items() -> None:
     settings = GeneratorSettings()
 
-    assert settings.videos_per_server == 7
     assert settings.max_servers == 1
-    assert settings.items_per_server == 1
-    assert settings.session_max_minutes == 60
-    assert settings.session_max_rejects == 10
-    assert settings.session_max_cost_cents == 0
-
-
-def test_split_limits_read_the_env(monkeypatch) -> None:
-    monkeypatch.setenv("GENERATOR_VIDEOS_PER_SERVER", "3")
-    monkeypatch.setenv("GENERATOR_MAX_SERVERS", "2")
-
-    settings = GeneratorSettings()
-
-    assert settings.videos_per_server == 3
-    assert settings.max_servers == 2
+    assert settings.items_per_server == 50
 
 
 @pytest.mark.parametrize(
     ("name", "field", "value"),
     [
-        ("GENERATOR_VIDEOS_PER_SERVER", "videos_per_server", "1"),
-        ("GENERATOR_VIDEOS_PER_SERVER", "videos_per_server", "100"),
+        ("GENERATOR_ITEMS_PER_SERVER", "items_per_server", "1"),
+        ("GENERATOR_ITEMS_PER_SERVER", "items_per_server", "1000"),
         ("GENERATOR_MAX_SERVERS", "max_servers", "1"),
         ("GENERATOR_MAX_SERVERS", "max_servers", "10"),
     ],
@@ -148,43 +131,13 @@ def test_split_limits_accept_the_window_edges(
 @pytest.mark.parametrize(
     ("name", "value"),
     [
-        ("GENERATOR_VIDEOS_PER_SERVER", "0"),
-        ("GENERATOR_VIDEOS_PER_SERVER", "101"),
+        ("GENERATOR_ITEMS_PER_SERVER", "0"),
+        ("GENERATOR_ITEMS_PER_SERVER", "1001"),
         ("GENERATOR_MAX_SERVERS", "0"),
         ("GENERATOR_MAX_SERVERS", "11"),
     ],
 )
 def test_split_limits_reject_values_outside_the_windows(monkeypatch, name: str, value: str) -> None:
-    monkeypatch.setenv(name, value)
-
-    with pytest.raises(ConfigError, match=name):
-        load_generator_settings()
-
-
-def test_session_limits_read_the_env(monkeypatch) -> None:
-    monkeypatch.setenv("GENERATOR_ITEMS_PER_SERVER", "2")
-    monkeypatch.setenv("GENERATOR_SESSION_MAX_MINUTES", "15")
-    monkeypatch.setenv("GENERATOR_SESSION_MAX_REJECTS", "0")
-    monkeypatch.setenv("GENERATOR_SESSION_MAX_COST_CENTS", "25")
-
-    settings = GeneratorSettings()
-
-    assert settings.items_per_server == 2
-    assert settings.session_max_minutes == 15
-    assert settings.session_max_rejects == 0
-    assert settings.session_max_cost_cents == 25
-
-
-@pytest.mark.parametrize(
-    ("name", "value"),
-    [
-        ("GENERATOR_ITEMS_PER_SERVER", "0"),
-        ("GENERATOR_SESSION_MAX_MINUTES", "0"),
-        ("GENERATOR_SESSION_MAX_REJECTS", "-1"),
-        ("GENERATOR_SESSION_MAX_COST_CENTS", "-1"),
-    ],
-)
-def test_session_limits_reject_invalid_values(monkeypatch, name: str, value: str) -> None:
     monkeypatch.setenv(name, value)
 
     with pytest.raises(ConfigError, match=name):

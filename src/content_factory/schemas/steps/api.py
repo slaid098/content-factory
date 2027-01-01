@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -56,17 +56,6 @@ class StepModeRequest(BaseModel):
     mode: StepMode
     target: int | None = Field(default=None, ge=0)
     refill_at: int | None = Field(default=None, ge=0)
-
-
-class StepRunResponse(BaseModel):
-    """Accepted manual run request of one recipe step."""
-
-    model_config = ConfigDict(frozen=True)
-
-    profile_id: str
-    step: str
-    status: Literal["started"] = "started"
-    flow_run_id: str | None = None
 
 
 class ProductionItemView(BaseModel):
@@ -129,7 +118,6 @@ __all__ = [
     "ProductionJournalEntryView",
     "ProductionJournalResponse",
     "StepModeRequest",
-    "StepRunResponse",
     "StepView",
     "StepsResponse",
 ]

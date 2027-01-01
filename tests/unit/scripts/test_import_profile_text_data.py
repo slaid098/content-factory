@@ -89,7 +89,7 @@ def _write_profile(
                 "main": {
                     "type": "video",
                     "steps": [
-                        {"id": "vast", "cube": "comfy"},
+                        {"id": "vast", "cube": "claim"},
                         {"id": "clef", "cube": "clef"},
                         {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
                     ],

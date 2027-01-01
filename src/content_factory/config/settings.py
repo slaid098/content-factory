@@ -309,17 +309,12 @@ class GeneratorSettings(_OpenAIEndpointSettings):
     judge_reasoning_effort: Literal["none", "low", "high", "max"] = "high"
     server_ready_timeout: int = Field(default=3600, ge=60)
     rent_pool_size: int = Field(default=1, ge=1, le=8)
-    videos_per_server: int = Field(default=7, ge=1, le=100)
     max_servers: int = Field(default=1, ge=1, le=10)
-    items_per_server: int = Field(default=1, ge=1, le=1000)
-    session_max_minutes: float = Field(default=60, gt=0)
-    session_max_rejects: int = Field(default=10, ge=0)
-    session_max_cost_cents: int = Field(default=0, ge=0)
+    items_per_server: int = Field(default=50, ge=1, le=1000)
     offer_refresh_seconds: int = Field(default=60, ge=10, le=600)
     comfy_health_timeout: int = Field(default=300, ge=10)
     comfy_job_timeout: int = Field(default=1800, ge=300)
     comfy_health_interval: int = Field(default=60, ge=10)
-    max_cost_per_hour: float | None = Field(default=None, gt=0)
     stale_instance_hours: int = Field(default=3, ge=1)
     output_dir: Path = Path("./app_data/generated")
     safety_enabled: bool = True
@@ -351,7 +346,7 @@ class GeneratorSettings(_OpenAIEndpointSettings):
     def _expand_uniq_path(cls, value: Path | None) -> Path | None:
         return None if value is None else value.expanduser()
 
-    @field_validator("vast_api_token", "max_cost_per_hour", mode="before")
+    @field_validator("vast_api_token", mode="before")
     @classmethod
     def _blank_to_none(cls, value: object) -> object:
         return _blank_to_none_value(value)

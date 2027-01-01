@@ -88,9 +88,8 @@ def _card_count(profile: ProfileInfo) -> int | None:
 def profile_goal_step(profile: ProfileInfo) -> str | StepName:
     """Return the virtual generation step that owns the profile goal.
 
-    ``recipe_refill`` reads the stored ``generation`` row for every recipe
-    profile, so the profile goal, target and refill threshold live there even
-    when the recipe steps use other ids.
+    The stored ``generation`` row keeps the profile goal, target and refill
+    threshold even when the recipe steps use other ids.
     """
     return StepName.GENERATION
 
@@ -102,8 +101,8 @@ def profile_steps(profile: ProfileInfo) -> tuple[str | StepName, ...]:
     pipeline declares the retained generation, text and assembly stages, but
     the work runs in ``uniq``/``uniq_qc`` and the other recipe steps. Every
     other profile keeps the pipeline-derived generation, text and assembly
-    rows. The virtual ``generation`` goal of ``recipe_refill`` is always part
-    of the view, matching the profile mode writes.
+    rows. The virtual ``generation`` goal is always part of the view,
+    matching the profile mode writes.
     """
     if profile.method is ProductionMethod.UNIQUEIZATION:
         recipe_steps = _recipe_step_ids(_raw_profile_data(profile))
@@ -275,12 +274,6 @@ def _recipe_steps(raw: Mapping[str, Any]) -> tuple[Mapping[str, Any], ...]:
             continue
         steps.extend(step for step in raw_steps if isinstance(step, Mapping))
     return tuple(steps)
-
-
-def _recipe_cubes(raw: Mapping[str, Any]) -> tuple[str, ...]:
-    """Return cube names of every recipe step in declaration order."""
-    cubes = (step.get("cube") for step in _recipe_steps(raw))
-    return tuple(dict.fromkeys(cube for cube in cubes if isinstance(cube, str) and cube))
 
 
 def _recipe_step_ids(raw: Mapping[str, Any]) -> tuple[str, ...]:
@@ -756,14 +749,10 @@ def _audio_label(profile: ProfileInfo, raw: Mapping[str, Any]) -> str:
 def _method_fact(profile: ProfileInfo, raw: Mapping[str, Any]) -> str:
     """Describe the method together with the recipe engine its steps name."""
     base = _METHOD_NAMES[profile.method]
-    cubes = _recipe_cubes(raw)
-    if profile.method is ProductionMethod.GENERATION:
-        if "comfy" in cubes or "server" in cubes:
-            return f"{base} · Vast"
-        return base
     if profile.method is ProductionMethod.PROGRAMMATIC:
         if profile.profile_type is ProfileType.POSTS:
             return f"{base} · card/photo"
+        cubes = {step.get("cube") for step in _recipe_steps(raw)}
         if "procedural_video" in cubes:
             return f"{base} · script"
         return base
