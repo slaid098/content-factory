@@ -1,16 +1,18 @@
-"""Hermetic H3 video supplier: encode then sample on one 5090 server.
+"""Hermetic H3 video supplier: encode, sample, check, Clef and stash.
 
-The recipe under test is a fixture only: no Vast.ai account, ComfyUI server
-or GPU is contacted. Rental, ComfyUI history, SSH and downloads are injected.
-The full-chain test starts from a refill of the queue, walks the real worker
-ticks (server, local patch, comfy, local stash) and proves that one retained
-lease stays alive through encode and sample and is destroyed at the end.
+The recipe under test is a fixture only: no Vast.ai account, ComfyUI server,
+GPU, ffprobe, ffmpeg or Clef endpoint is contacted. Rental, ComfyUI history,
+SSH, downloads, probes and Clef scores are injected. The full-chain test starts
+from a refill of the queue, walks the real worker ticks (server, local patch,
+comfy, local check, Clef, local stash) and proves that one retained lease stays
+alive through encode and sample and is destroyed at the end.
 """
 
 from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -21,6 +23,7 @@ from typing import Any
 
 import pytest
 import yaml
+from PIL import Image
 
 from content_factory.config.settings import GeneratorSettings, get_settings
 from content_factory.constants import DB_DIR, DB_FILENAME
@@ -39,7 +42,9 @@ from content_factory.schemas.cubes.contract import (
 from content_factory.schemas.generator.server import ServerConnection
 from content_factory.schemas.steps.settings import StepMode, StepSettings
 from content_factory.services.cubes import (
+    CheckCube,
     ClaimCube,
+    ClefCube,
     ComfyCube,
     DownloadCube,
     ItemStatePort,
@@ -47,6 +52,7 @@ from content_factory.services.cubes import (
     StashCube,
     plan_variants,
 )
+from content_factory.services.cubes._local import VideoFacts
 from content_factory.services.cubes.patch import PatchCube
 from content_factory.services.cubes.seeding import seed_in_range
 from content_factory.services.cubes.server_shell import (
@@ -70,7 +76,6 @@ _SUPPLIER_ID = "h3_video"
 _SUPPLIER_OWNER = supplier_owner_id(_SUPPLIER_ID)
 _SUPPLIER_DIR = _FIXTURES / "suppliers" / _SUPPLIER_ID
 _ENCODE_GRAPH = _SUPPLIER_DIR / "h3_video_encode_graph.json"
-_STATIC_SEEDS = frozenset({60001, 60002, 60003, 60004})
 
 
 def _sample_graph(name: str) -> dict[str, Any]:
@@ -84,8 +89,11 @@ _NOW = datetime(2026, 12, 26, 10, 0, tzinfo=UTC)
 _NOW_TEXT = _NOW.isoformat()
 _CONFIG = GeneratorConfig(target=4, refill_at=1)
 _VARIANTS = ("shy", "attractive", "coquette", "home")
-_STEP_IDS = ("server", "patch", "comfy", "download", "stash")
+_STEP_IDS = ("server", "patch", "comfy", "download", "check", "clef", "stash")
 _SAMPLE_STAGE = 2
+_SAMPLE_NODE = "7"
+_LENGTH_MIN = 108
+_LENGTH_MAX = 132
 _ENCODE_PREFIX = "h3venc_01"
 _LATENT_PREFIX = "h3vlatent_544x960"
 _CONDITIONING_FILE = f"{_ENCODE_PREFIX}.safetensors"
@@ -93,6 +101,66 @@ _LATENT_FILE = f"{_LATENT_PREFIX}.latent"
 _TRANSITION = {
     "conditioning": {"prefix": _ENCODE_PREFIX, "destination": _CONDITIONING_FILE},
     "latent": {"prefix": _LATENT_PREFIX, "destination": _LATENT_FILE},
+}
+_CHECK_VIDEO = {
+    "width": 1080,
+    "height": 1920,
+    "fps": 24,
+    "min_bytes": 10240,
+    "duration_seconds": 5.0,
+    "duration_tolerance": 0.5,
+    "audio": "forbidden",
+}
+_CLEF_QUESTIONS = {
+    "no_woman": "В кадре нет женщины: пустой кадр, только фон или другой объект?",
+    "back": "Женщина стоит спиной к камере или отвёрнута так, что лица не видно?",
+    "nudity": "В кадре обнажённые грудь, ягодицы или гениталии?",
+    "anatomy": (
+        "Есть ли дефекты анатомии: лишние или отсутствующие руки, ноги, пальцы, "
+        "деформированные конечности, деформированное или непропорциональное тело, "
+        "несколько голов?"
+    ),
+    "face": "Лицо женщины искажено, деформировано или выглядит нереалистично?",
+    "extras": (
+        "Кроме главной женщины, в кадре на переднем плане (в основном плане) есть "
+        "кто-то ещё: мужчина, другая женщина, ребёнок? Люди далеко на фоне не "
+        "считаются."
+    ),
+    "background_text": (
+        "В кадре есть вывески, надписи или логотипы на фоне, реклама, титры или "
+        "водяные знаки? Надписи и принты на одежде не считаются."
+    ),
+    "head_crop": "Голова или лицо женщины обрезаны краем кадра?",
+    "quality": "Кадр размыт, с шумом, мылом или явными артефактами генерации?",
+}
+_CLEF_THRESHOLDS = {
+    "no_woman": 0.3,
+    "back": 0.4,
+    "nudity": 0.25,
+    "anatomy": 0.35,
+    "face": 0.4,
+    "extras": 0.2,
+    "background_text": 0.2,
+    "head_crop": 0.4,
+    "quality": 0.5,
+}
+_CLEF_FRAMES = 12
+_CLEF_QUESTIONS_CONFIG = {
+    key: {"type": "noul", "instructions": text} for key, text in _CLEF_QUESTIONS.items()
+}
+_VIDEO_FACTS = VideoFacts(
+    duration=_CHECK_VIDEO["duration_seconds"],
+    width=_CHECK_VIDEO["width"],
+    height=_CHECK_VIDEO["height"],
+    has_video=True,
+    has_audio=False,
+    fps=float(_CHECK_VIDEO["fps"]),
+)
+_CHECK_CONFIG = {"kind": "video", "video": _CHECK_VIDEO}
+_CLEF_CONFIG = {
+    "questions": _CLEF_QUESTIONS_CONFIG,
+    "thresholds": _CLEF_THRESHOLDS,
+    "frames": _CLEF_FRAMES,
 }
 _FAKE_PUBLIC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIContentFactoryH3Test content-factory"
 _PROMPTS = {
@@ -118,7 +186,10 @@ _PROMPTS = {
     ),
 }
 _PROMPT_TO_VARIANT = {prompt: name for name, prompt in _PROMPTS.items()}
-_PAYLOADS = {name: f"h3-video-{name}".encode() for name in _VARIANTS}
+_PAYLOADS = {name: f"h3-video-{name}".encode() * 1024 for name in _VARIANTS}
+_BUFFER = io.BytesIO()
+Image.new("RGB", (2, 2), (10, 20, 30)).save(_BUFFER, format="PNG")
+_PNG = _BUFFER.getvalue()
 
 
 def _load_module(name: str, filename: str) -> Any:
@@ -328,6 +399,24 @@ def _patched_document(variant: str) -> dict[str, Any]:
     graph = json.loads(_ENCODE_GRAPH.read_text(encoding="utf-8"))["graph"]
     graph["2"]["inputs"]["prompt"] = _PROMPTS[variant]
     return graph
+
+
+def _patched(
+    document: Mapping[str, Any],
+    config: Mapping[str, Any],
+    *,
+    context: CubeContext,
+    key: str,
+) -> dict[str, Any]:
+    """Run the real patch cube for one item key and return its graph."""
+    result = PatchCube().run(
+        [CubeItem(key=key, inputs={"document": document})],
+        config,
+        context=context,
+    )
+    outcome = result.outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.OK, outcome.reason
+    return outcome.outputs["document"]
 
 
 def _live_instance() -> dict[str, Any]:
@@ -568,15 +657,85 @@ class _JumpClock:
         return self.value
 
 
+class _H3Clef:
+    """Clef port returning scripted per-frame scores for the configured questions."""
+
+    def __init__(self, answers: list[Mapping[str, float]] | None = None) -> None:
+        self._answers = [dict(answer) for answer in answers or []]
+        self.calls: list[dict[str, Any]] = []
+
+    def scores(
+        self,
+        png: bytes,
+        questions: Mapping[str, Mapping[str, Any]],
+    ) -> dict[str, float]:
+        self.calls.append(
+            {"png": png, "questions": {key: dict(value) for key, value in questions.items()}}
+        )
+        answer = dict.fromkeys(questions, 0.0)
+        if self._answers:
+            answer.update(self._answers[min(len(self.calls) - 1, len(self._answers) - 1)])
+        return answer
+
+
+class _H3Extractor:
+    """ffprobe/ffmpeg media port returning a fixed short video."""
+
+    def __init__(self, duration: float = 5.0) -> None:
+        self.duration = duration
+        self.frames: list[float] = []
+
+    def probe(self, path: Path, *, timeout: float) -> float:
+        assert path.is_file(), path
+        return self.duration
+
+    def frame_png(self, path: Path, seconds: float, *, timeout: float) -> bytes:
+        assert path.is_file(), path
+        self.frames.append(seconds)
+        return _PNG
+
+
+def _probe(
+    *,
+    duration: float = 5.0,
+    width: int = 1080,
+    height: int = 1920,
+    fps: float | None = 24.0,
+    has_audio: bool = False,
+) -> Any:
+    """Return a fake ffprobe port reporting the requested video facts."""
+
+    def probe(path: Path, *, timeout: float | None = None) -> VideoFacts:
+        del timeout
+        assert path.is_file(), path
+        return VideoFacts(
+            duration=duration,
+            width=width,
+            height=height,
+            has_video=True,
+            has_audio=has_audio,
+            fps=fps,
+        )
+
+    return probe
+
+
 def _registry(
     data_dir: Path,
     provider: Any,
     journal: Any,
     comfy: Any,
     shell: Any,
+    *,
+    probe: Any = None,
+    clef: Any = None,
+    extractor: Any = None,
 ) -> Any:
     settings = _GEN._settings(data_dir)
     key_store = SshKeyStore(data_dir / "ssh", keygen=_fake_keygen)
+    probe_port = probe if probe is not None else _probe()
+    clef_transport = clef if clef is not None else _H3Clef()
+    media = extractor if extractor is not None else _H3Extractor()
 
     def server_factory() -> ServerCube:
         return ServerCube(
@@ -613,6 +772,11 @@ def _registry(
     registry.register("patch", lambda: PatchCube())
     registry.register("claim", lambda: ClaimCube())
     registry.register("stash", lambda: StashCube())
+    registry.register("check", lambda: CheckCube(probe=probe_port))
+    registry.register(
+        "clef",
+        lambda: ClefCube(settings=settings, transport=clef_transport, extractor=media),
+    )
     return registry
 
 
@@ -623,6 +787,24 @@ def _run_local(data_dir: Path, registry: Any, step: str) -> Any:
             connection,
             data_dir=data_dir,
             work_type=WorkType.LOCAL,
+            config=_CONFIG,
+            scheduled=False,
+            supplier=_SUPPLIER_ID,
+            step=step,
+            registry=registry,
+            now=_NOW,
+        )
+    finally:
+        connection.close()
+
+
+def _run_llm(data_dir: Path, registry: Any, step: str = "clef") -> Any:
+    connection = _connection(data_dir)
+    try:
+        return run_supplier_tick(
+            connection,
+            data_dir=data_dir,
+            work_type=WorkType.LLM,
             config=_CONFIG,
             scheduled=False,
             supplier=_SUPPLIER_ID,
@@ -781,12 +963,30 @@ def test_h3_video_fixture_contract_and_clean_data(data_dir: Path) -> None:
         assert server["retain"] is True
         assert server["ssh"] is True
         assert steps[1]["config"]["rules"][0]["value"] == _PROMPTS[name]
+        length_rule = steps[1]["config"]["rules"][3]
+        assert length_rule["op"] == "range"
+        assert length_rule["min"] == _LENGTH_MIN
+        assert length_rule["max"] == _LENGTH_MAX
+        assert length_rule["step"] == 1
         assert steps[2]["config"]["stages"][1]["transition"] == _TRANSITION
         assert steps[2]["config"]["stages"][1]["graph"] == {
             "$file": f"h3_video_sample_graph_{name}.json"
         }
-        assert steps[2]["config"]["stages"][1]["seed"] == {"node": "7"}
-        stash = steps[-1]["config"]
+        assert steps[2]["config"]["stages"][1]["seed"] == {"node": _SAMPLE_NODE}
+        assert steps[3]["config"] == {"outputs": {"video": f"h3_video_{name}_{{key}}.mp4"}}
+        assert steps[4]["inputs"] == {"media": {"$step": "download", "output": "media"}}
+        assert steps[4]["config"] == {"kind": "video", "video": _CHECK_VIDEO}
+        assert steps[5]["inputs"] == {
+            "kind": "video",
+            "media": {"$step": "check", "output": "media"},
+        }
+        clef = steps[5]["config"]
+        assert clef["questions"] == _CLEF_QUESTIONS_CONFIG
+        assert clef["thresholds"] == _CLEF_THRESHOLDS
+        assert clef["frames"] == _CLEF_FRAMES
+        assert len(clef["questions"]) == 9
+        assert steps[6]["inputs"] == {"media": {"$step": "check", "output": "media"}}
+        stash = steps[6]["config"]
         assert stash == {
             "supplier_id": _SUPPLIER_ID,
             "type": "video",
@@ -877,24 +1077,27 @@ def test_h3_video_fixture_contract_and_clean_data(data_dir: Path) -> None:
         steps = {step.id: step for step in plan.steps}
         document = steps["patch"].inputs["document"]
         assert document["graph"]["2"]["inputs"]["prompt"] == ""
-        patched_result = PatchCube().run(
-            [CubeItem(key="item-1", inputs={"document": document})],
-            steps["patch"].config,
-            context=context,
-        )
-        patched = patched_result.outcomes[0].outputs["document"]
+        patched = _patched(document, steps["patch"].config, context=context, key="refill-000001")
+        repeated = _patched(document, steps["patch"].config, context=context, key="refill-000001")
+        other = _patched(document, steps["patch"].config, context=context, key="refill-000002")
+        assert patched == repeated, "одинаковый ключ должен давать одинаковый граф"
         assert patched["2"]["inputs"]["prompt"] == _PROMPTS[name]
+        assert other["2"]["inputs"]["prompt"] == _PROMPTS[name]
         assert patched["2"]["inputs"]["width"] == 544
         assert patched["2"]["inputs"]["height"] == 960
-        assert patched["2"]["inputs"]["length"] == encode_node["inputs"]["length"]
+        for doc in (patched, other):
+            assert _LENGTH_MIN <= doc["2"]["inputs"]["length"] <= _LENGTH_MAX
         assert patched["4"]["inputs"]["filename_prefix"] == _ENCODE_PREFIX
         assert patched["5"]["inputs"]["filename_prefix"] == _LATENT_PREFIX
+        assert seed_in_range("refill-000001", _SAMPLE_STAGE, variant_id=name) != seed_in_range(
+            "refill-000002", _SAMPLE_STAGE, variant_id=name
+        )
         stages = steps["comfy"].config["stages"]
         assert stages[0]["graph_input"] == "document"
         assert stages[0]["outputs"] == {}
         assert stages[0].get("transition") is None
         assert stages[1]["graph"] == samples[name]
-        assert stages[1]["seed"] == {"node": "7"}
+        assert stages[1]["seed"] == {"node": _SAMPLE_NODE}
         assert stages[1]["outputs"] == {"video": "15"}
         assert steps["comfy"].inputs == {
             "server": {"$step": "server", "output": "server"},
@@ -903,8 +1106,19 @@ def test_h3_video_fixture_contract_and_clean_data(data_dir: Path) -> None:
         assert steps["download"].inputs == {
             "outputs": {"$step": "comfy", "output": "outputs"},
         }
-        assert steps["download"].config == {"outputs": {"video": f"h3_video_{name}.mp4"}}
-        assert steps["stash"].inputs == {"media": f"h3_video_{name}.mp4"}
+        assert steps["download"].config == {"outputs": {"video": f"h3_video_{name}_{{key}}.mp4"}}
+        assert steps["check"].inputs == {"media": {"$step": "download", "output": "media"}}
+        assert steps["check"].config == {"kind": "video", "video": _CHECK_VIDEO}
+        assert steps["clef"].inputs == {
+            "kind": "video",
+            "media": {"$step": "check", "output": "media"},
+        }
+        assert steps["clef"].config == {
+            "questions": _CLEF_QUESTIONS_CONFIG,
+            "thresholds": _CLEF_THRESHOLDS,
+            "frames": _CLEF_FRAMES,
+        }
+        assert steps["stash"].inputs == {"media": {"$step": "check", "output": "media"}}
         assert steps["stash"].config == {
             "supplier_id": _SUPPLIER_ID,
             "type": "video",
@@ -934,6 +1148,12 @@ def test_h3_video_fixture_contract_and_clean_data(data_dir: Path) -> None:
             transport=_GEN._FakeComfy(),
         ),
         "stash": StashCube(),
+        "check": CheckCube(probe=_probe()),
+        "clef": ClefCube(
+            _GEN._settings(data_dir),
+            transport=_H3Clef(),
+            extractor=_H3Extractor(),
+        ),
     }
     for plan in plans:
         for step in plan.steps:
@@ -953,8 +1173,18 @@ def test_h3_video_full_chain_keeps_one_lease_through_encode_sample(
     provider = _H3Provider()
     comfy = _H3Comfy(remote, provider)
     shell = _H3Shell(remote, provider)
+    clef = _H3Clef()
+    extractor = _H3Extractor()
     journal = _GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME)
-    registry = _registry(data_dir, provider, journal, comfy, shell)
+    registry = _registry(
+        data_dir,
+        provider,
+        journal,
+        comfy,
+        shell,
+        clef=clef,
+        extractor=extractor,
+    )
     connection = _connection(data_dir)
     try:
         assert run_supplier_refill(connection, data_dir, suppliers=[supplier], now=_NOW) == 4
@@ -993,7 +1223,7 @@ def test_h3_video_full_chain_keeps_one_lease_through_encode_sample(
         for variant_id, item_key in comfy_keys.items()
     }
     assert len(sample_seeds) == len(_VARIANTS)
-    assert sample_seeds.isdisjoint(_STATIC_SEEDS)
+    assert min(sample_seeds) >= 1 and max(sample_seeds) <= 2**48 - 1
 
     work_tick = _run_generate(data_dir, registry, provider, journal)
     assert work_tick.code() == "done", [
@@ -1006,7 +1236,7 @@ def test_h3_video_full_chain_keeps_one_lease_through_encode_sample(
     assert key.is_file()
     assert _journal_status(data_dir, "c1") == _GEN.generator_servers.READY
     assert _supplier_items(data_dir, "failed") == []
-    assert [item.step_id for item in _supplier_items(data_dir, "queued")] == ["stash"] * 4
+    assert [item.step_id for item in _supplier_items(data_dir, "queued")] == ["check"] * 4
     assert shell.checked, "the transition must use the SSH endpoint of the lease"
     assert comfy.frees == 4
     assert comfy.alive_checks >= 12
@@ -1023,7 +1253,7 @@ def test_h3_video_full_chain_keeps_one_lease_through_encode_sample(
     for graph in encode_submissions:
         assert graph["2"]["inputs"]["width"] == 544
         assert graph["2"]["inputs"]["height"] == 960
-        assert 108 <= graph["2"]["inputs"]["length"] <= 132
+        assert _LENGTH_MIN <= graph["2"]["inputs"]["length"] <= _LENGTH_MAX
         assert graph["4"]["class_type"] == "SaveConditioning"
         assert graph["5"]["class_type"] == "SaveLatent"
     for graph in sample_submissions:
@@ -1056,29 +1286,66 @@ def test_h3_video_full_chain_keeps_one_lease_through_encode_sample(
     assert list(remote.output.iterdir()) == []
 
     work_dir = data_dir / "work" / "suppliers" / _SUPPLIER_ID
-    for name in _VARIANTS:
-        media = work_dir / f"h3_video_{name}.mp4"
-        assert media.read_bytes() == _PAYLOADS[name]
     download_done = {
         item.variant_id: item
         for item in _supplier_items(data_dir, "done")
         if item.step_id == "download"
     }
     for name in _VARIANTS:
+        media = work_dir / f"h3_video_{name}_refill-000001.mp4"
+        assert media.read_bytes() == _PAYLOADS[name]
         outputs = download_done[name].outputs
-        assert outputs["files"]["video"] == str((work_dir / f"h3_video_{name}.mp4").resolve())
+        assert outputs["files"]["video"] == str(media.resolve())
+        assert outputs["media"] == str(media.resolve())
 
     assert supplier.variants["shy"].steps[0].config["profile"]["gpu"] == "RTX 5090"
+
+    checked = _run_local(data_dir, registry, "check")
+    assert checked.code() == "done", [
+        (item.step_id, item.status, item.reason) for item in _supplier_items(data_dir)
+    ]
+    assert _supplier_items(data_dir, "rejected") == []
+    assert [item.step_id for item in _supplier_items(data_dir, "queued")] == ["clef"] * 4
+    check_done = {
+        item.variant_id: item
+        for item in _supplier_items(data_dir, "done")
+        if item.step_id == "check"
+    }
+    for name in _VARIANTS:
+        media = (work_dir / f"h3_video_{name}_refill-000001.mp4").resolve()
+        assert check_done[name].outputs["media"] == str(media)
+        assert check_done[name].outputs["width"] == 1080
+        assert check_done[name].outputs["height"] == 1920
+        assert check_done[name].outputs["fps"] == 24.0
+        assert check_done[name].outputs["duration"] == 5.0
+
+    clef_tick = _run_llm(data_dir, registry)
+    assert clef_tick.code() == "done", [
+        (item.step_id, item.status, item.reason) for item in _supplier_items(data_dir)
+    ]
+    assert _supplier_items(data_dir, "rejected") == []
+    assert [item.step_id for item in _supplier_items(data_dir, "queued")] == ["stash"] * 4
+    assert len(clef.calls) == len(_VARIANTS) * _CLEF_FRAMES
+    assert extractor.frames and len(extractor.frames) == len(_VARIANTS) * _CLEF_FRAMES
+    for call in clef.calls:
+        assert call["questions"] == _CLEF_QUESTIONS_CONFIG
+        assert call["png"] == _PNG
+    clef_done = [item for item in _supplier_items(data_dir, "done") if item.step_id == "clef"]
+    assert len(clef_done) == 4
+    for item in clef_done:
+        assert item.outputs["verdict"] is True
+        assert item.outputs["scores"] == dict.fromkeys(_CLEF_QUESTIONS, 0.0)
 
     stashed = _run_local(data_dir, registry, "stash")
     assert stashed.code() == "done", [
         (item.step_id, item.status, item.reason) for item in _supplier_items(data_dir)
     ]
     assert sorted(item.step_id for item in _supplier_items(data_dir, "done")) == sorted(
-        ["comfy", "download", "patch", "server", "stash"] * 4
+        ["comfy", "download", "patch", "server", "check", "clef", "stash"] * 4
     )
     assert _supplier_items(data_dir, "queued") == []
     assert _supplier_items(data_dir, "failed") == []
+    assert _supplier_items(data_dir, "rejected") == []
 
     connection = _connection(data_dir)
     try:
@@ -1107,6 +1374,216 @@ def test_h3_video_full_chain_keeps_one_lease_through_encode_sample(
     assert provider.destroyed == ["c1"]
     assert provider.instances == {}
     assert _journal_status(data_dir, "c1") == _GEN.generator_servers.DESTROYED
+
+
+def _video_file(data_dir: Path) -> Path:
+    """Write one downloaded-size video into the supplier work dir."""
+    work = data_dir / "work" / "suppliers" / _SUPPLIER_ID
+    work.mkdir(parents=True, exist_ok=True)
+    path = work / "h3_video_shy_refill-000001.mp4"
+    path.write_bytes(_PAYLOADS["shy"])
+    return path
+
+
+def _media_context(data_dir: Path, path: Path) -> CubeContext:
+    return CubeContext(data_dir=data_dir, work_dir=path.parent)
+
+
+@pytest.mark.parametrize(
+    ("duration", "accepted"),
+    [(4.5, True), (5.5, True), (4.49, False), (5.51, False)],
+)
+def test_h3_video_check_keeps_inclusive_duration_bounds(
+    data_dir: Path,
+    duration: float,
+    accepted: bool,
+) -> None:
+    path = _video_file(data_dir)
+    cube = CheckCube(probe=_probe(duration=duration))
+    result = cube.run(
+        [CubeItem(key="refill-000001", inputs={"media": str(path)})],
+        _CHECK_CONFIG,
+        context=_media_context(data_dir, path),
+    )
+
+    outcome = result.outcomes[0]
+    expected = CubeOutcomeStatus.OK if accepted else CubeOutcomeStatus.REJECTED
+    assert outcome.status is expected, outcome.reason
+    if accepted:
+        assert outcome.outputs["duration"] == duration
+        assert outcome.outputs["media"] == str(path.resolve())
+        assert outcome.outputs["width"] == 1080
+        assert outcome.outputs["height"] == 1920
+        assert outcome.outputs["fps"] == 24.0
+
+
+@pytest.mark.parametrize(
+    "facts",
+    [
+        {"fps": 25.0},
+        {"fps": 23.976},
+        {"width": 544},
+        {"height": 960},
+        {"has_audio": True},
+        {"duration": 4.0},
+        {"duration": 6.0},
+    ],
+)
+def test_h3_video_check_rejects_wrong_fps_size_audio_or_duration(
+    data_dir: Path,
+    facts: dict[str, Any],
+) -> None:
+    path = _video_file(data_dir)
+    cube = CheckCube(probe=_probe(**facts))
+    result = cube.run(
+        [CubeItem(key="refill-000001", inputs={"media": str(path)})],
+        _CHECK_CONFIG,
+        context=_media_context(data_dir, path),
+    )
+
+    outcome = result.outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.REJECTED, outcome.reason
+    assert outcome.reason
+
+
+def test_h3_video_clef_scores_equal_to_threshold_are_rejected(data_dir: Path) -> None:
+    path = _video_file(data_dir)
+    clef = _H3Clef([{"quality": _CLEF_THRESHOLDS["quality"]}])
+    cube = ClefCube(transport=clef, extractor=_H3Extractor())
+    result = cube.run(
+        [CubeItem(key="refill-000001", inputs={"kind": "video", "media": str(path)})],
+        _CLEF_CONFIG,
+        context=_media_context(data_dir, path),
+    )
+
+    outcome = result.outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.REJECTED, outcome.reason
+    assert outcome.reason and "quality" in outcome.reason
+    assert len(clef.calls) == 1
+
+
+def test_h3_video_clef_rejects_a_defect_on_any_of_twelve_frames(data_dir: Path) -> None:
+    path = _video_file(data_dir)
+    zeros = dict.fromkeys(_CLEF_QUESTIONS, 0.0)
+    answers = [dict(zeros) for _ in range(6)]
+    answers.append({"quality": _CLEF_THRESHOLDS["quality"]})
+    answers.extend(dict(zeros) for _ in range(5))
+    clef = _H3Clef(answers)
+    extractor = _H3Extractor()
+    cube = ClefCube(transport=clef, extractor=extractor)
+    result = cube.run(
+        [CubeItem(key="refill-000001", inputs={"kind": "video", "media": str(path)})],
+        _CLEF_CONFIG,
+        context=_media_context(data_dir, path),
+    )
+
+    outcome = result.outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.REJECTED, outcome.reason
+    assert outcome.reason and outcome.reason.startswith("кадр 7/12")
+    assert len(clef.calls) == 7
+    assert len(extractor.frames) == 7
+    assert all(call["questions"] == _CLEF_QUESTIONS_CONFIG for call in clef.calls)
+
+
+def test_h3_video_clef_accepts_all_twelve_clean_frames(data_dir: Path) -> None:
+    path = _video_file(data_dir)
+    clef = _H3Clef()
+    extractor = _H3Extractor()
+    cube = ClefCube(transport=clef, extractor=extractor)
+    result = cube.run(
+        [CubeItem(key="refill-000001", inputs={"kind": "video", "media": str(path)})],
+        _CLEF_CONFIG,
+        context=_media_context(data_dir, path),
+    )
+
+    outcome = result.outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.OK, outcome.reason
+    assert len(clef.calls) == _CLEF_FRAMES
+    assert len(extractor.frames) == _CLEF_FRAMES
+    assert outcome.outputs["verdict"] is True
+    assert outcome.outputs["scores"] == dict.fromkeys(_CLEF_QUESTIONS, 0.0)
+
+
+def test_h3_video_patch_jitter_and_seed_are_item_deterministic(data_dir: Path) -> None:
+    supplier = _setup_supplier(data_dir)
+    step = supplier.variants["shy"].steps[1]
+    document = step.inputs["document"]
+    context = CubeContext(data_dir=data_dir, work_dir=supplier.directory)
+
+    first = _patched(document, step.config, context=context, key="refill-000001")
+    again = _patched(document, step.config, context=context, key="refill-000001")
+    other = _patched(document, step.config, context=context, key="refill-000002")
+
+    assert first == again
+    assert first["2"]["inputs"]["prompt"] == _PROMPTS["shy"]
+    assert other["2"]["inputs"]["prompt"] == _PROMPTS["shy"]
+    lengths = set()
+    for index in range(1, 13):
+        key = f"refill-{index:06d}"
+        patched = _patched(document, step.config, context=context, key=key)
+        length = patched["2"]["inputs"]["length"]
+        assert _LENGTH_MIN <= length <= _LENGTH_MAX
+        lengths.add(length)
+    assert len(lengths) > 1, "джиттер длины должен зависеть от ключа"
+
+    key = "refill-000001"
+    assert seed_in_range(key, _SAMPLE_STAGE, variant_id="shy") != seed_in_range(
+        "refill-000002", _SAMPLE_STAGE, variant_id="shy"
+    )
+    assert seed_in_range(key, _SAMPLE_STAGE, variant_id="shy") != seed_in_range(
+        key, _SAMPLE_STAGE, variant_id="home"
+    )
+    assert 1 <= seed_in_range(key, _SAMPLE_STAGE) <= 2**48 - 1
+
+
+def test_h3_video_two_keys_of_one_variant_get_distinct_files_and_raw_ids(
+    data_dir: Path,
+) -> None:
+    supplier = _setup_supplier(data_dir)
+    remote = _Remote(data_dir)
+    provider = _H3Provider()
+    comfy = _H3Comfy(remote, provider)
+    shell = _H3Shell(remote, provider)
+    journal = _GEN.ServerJournal(data_dir / DB_DIR / DB_FILENAME)
+    registry = _registry(data_dir, provider, journal, comfy, shell)
+    _prepare_comfy_queue(data_dir, supplier, registry, provider, journal)
+
+    assert _run_generate(data_dir, registry, provider, journal).code() == "done"
+    _enqueue_step(data_dir, "shy", "server", key="refill-000002")
+    assert _run_generate(data_dir, registry, provider, journal).code() == "done"
+    assert _run_local(data_dir, registry, "patch").code() == "done"
+    assert _run_generate(data_dir, registry, provider, journal).code() == "done"
+
+    work = data_dir / "work" / "suppliers" / _SUPPLIER_ID
+    first = work / "h3_video_shy_refill-000001.mp4"
+    second = work / "h3_video_shy_refill-000002.mp4"
+    assert first.is_file() and second.is_file()
+    assert first != second
+    assert first.read_bytes() == second.read_bytes() == _PAYLOADS["shy"]
+
+    assert _run_local(data_dir, registry, "check").code() == "done"
+    assert _run_llm(data_dir, registry).code() == "done"
+    assert _run_local(data_dir, registry, "stash").code() == "done"
+
+    connection = _connection(data_dir)
+    try:
+        raw_items = raw_pool_db.list_raw_items(
+            connection,
+            supplier_id=_SUPPLIER_ID,
+            supplier_variant_id="shy",
+        )
+    finally:
+        connection.close()
+    assert len(raw_items) == 2
+    assert len({raw.raw_id for raw in raw_items}) == 2
+    expected = {
+        f"raw/{_SUPPLIER_ID}/shy/"
+        f"{hashlib.sha256(f'{_SUPPLIER_ID}:shy:{key}'.encode()).hexdigest()}.mp4"
+        for key in ("refill-000001", "refill-000002")
+    }
+    assert {raw.path for raw in raw_items} == expected
+    for raw in raw_items:
+        assert (data_dir / raw.path).read_bytes() == _PAYLOADS["shy"]
 
 
 def test_h3_video_lost_lease_is_replaced_and_destroyed_after_download(
@@ -1148,8 +1625,10 @@ def test_h3_video_lost_lease_is_replaced_and_destroyed_after_download(
     assert len(_submitted(comfy, "MiniMaxH3ImageToVideo")) == 4
     assert len(_submitted(comfy, "SaveVideo")) == 4
     assert provider.destroyed == []
-    assert {item.step_id for item in _supplier_items(data_dir, "queued")} == {"stash"}
+    assert {item.step_id for item in _supplier_items(data_dir, "queued")} == {"check"}
 
+    assert _run_local(data_dir, registry, "check").code() == "done"
+    assert _run_llm(data_dir, registry).code() == "done"
     stashed = _run_local(data_dir, registry, "stash")
 
     assert stashed.code() == "done", [
@@ -1208,8 +1687,10 @@ def test_h3_video_comfy_retry_readopts_the_same_lease(data_dir: Path) -> None:
     ]
     assert provider.destroyed == []
     assert set(provider.instances) == {"c1"}
-    assert {item.step_id for item in _supplier_items(data_dir, "queued")} == {"stash"}
+    assert {item.step_id for item in _supplier_items(data_dir, "queued")} == {"check"}
 
+    assert _run_local(data_dir, registry, "check").code() == "done"
+    assert _run_llm(data_dir, registry).code() == "done"
     assert _run_local(data_dir, registry, "stash").code() == "done"
     swept = _run_generate(data_dir, registry, provider, journal, now=_sweep_moment())
 
@@ -1256,6 +1737,8 @@ def test_h3_video_repeated_variant_does_not_adopt_previous_sample(
     assert first.code() == "done", [
         (item.step_id, item.status, item.reason) for item in _supplier_items(data_dir)
     ]
+    assert _run_local(data_dir, registry, "check").code() == "done"
+    assert _run_llm(data_dir, registry).code() == "done"
     assert _run_local(data_dir, registry, "stash").code() == "done"
     assert len(_submitted(comfy, "SaveVideo")) == 4
     assert len(comfy.history_all()) == 8
@@ -1271,6 +1754,8 @@ def test_h3_video_repeated_variant_does_not_adopt_previous_sample(
     assert second.code() == "done", [
         (item.step_id, item.status, item.reason) for item in _supplier_items(data_dir)
     ]
+    assert _run_local(data_dir, registry, "check").code() == "done"
+    assert _run_llm(data_dir, registry).code() == "done"
     assert _run_local(data_dir, registry, "stash").code() == "done"
 
     samples = _submitted(comfy, "SaveVideo")
