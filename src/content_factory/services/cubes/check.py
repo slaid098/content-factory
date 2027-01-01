@@ -46,6 +46,7 @@ _VIDEO_KEYS = frozenset(
     {
         "width",
         "height",
+        "fps",
         "min_bytes",
         "duration_seconds",
         "duration_tolerance",
@@ -56,6 +57,7 @@ _AUDIO_MODES = frozenset({"required", "forbidden", "any"})
 _DEFAULT_VIDEO_MIN_BYTES = 10240
 _DEFAULT_DURATION_RATIO = 0.15
 _DEFAULT_DURATION_TOLERANCE = 0.75
+_FPS_EPSILON = 1e-3
 
 
 def _reject_unknown(mapping: Mapping[str, Any], allowed: frozenset[str], label: str) -> None:
@@ -130,6 +132,7 @@ def _video_config(raw: Mapping[str, Any]) -> VideoCheckConfig:
     return VideoCheckConfig(
         width=_optional_positive_int(raw, "width", "config.video"),
         height=_optional_positive_int(raw, "height", "config.video"),
+        fps=_positive_float(raw, "fps", "config.video"),
         min_bytes=_min_bytes(raw, "config.video", _DEFAULT_VIDEO_MIN_BYTES),
         duration_seconds=duration,
         duration_tolerance=tolerance,
@@ -221,6 +224,53 @@ def _audio_problem(facts: VideoFacts, mode: str) -> str | None:
     return None
 
 
+def _fps_problem(facts: VideoFacts, expected: float) -> str | None:
+    """Return an fps mismatch for one probed video."""
+    if facts.fps is None:
+        return "не удалось определить fps видео"
+    if not math.isclose(facts.fps, expected, rel_tol=0.0, abs_tol=_FPS_EPSILON):
+        return f"fps {facts.fps:g} не совпадает с {expected:g}"
+    return None
+
+
+def _duration_problem(facts: VideoFacts, config: VideoCheckConfig) -> str | None:
+    """Check duration against inclusive bounds.
+
+    An explicitly configured ``duration_tolerance`` is used as-is; the
+    ``max(0.75, 0.15 * duration)`` heuristic only fills in a missing tolerance
+    for legacy configs.
+    """
+    expected = config.duration_seconds
+    if expected is None:
+        return None
+    if facts.duration is None:
+        return "не удалось определить длительность видео"
+    tolerance = config.duration_tolerance
+    if tolerance is None:
+        tolerance = max(_DEFAULT_DURATION_TOLERANCE, expected * _DEFAULT_DURATION_RATIO)
+    lower = expected - tolerance
+    upper = expected + tolerance
+    if facts.duration < lower or facts.duration > upper:
+        return f"длительность {facts.duration:.2f} с вне допуска {expected:.2f} ± {tolerance:.2f} с"
+    return None
+
+
+def _video_outputs(path: Path, facts: VideoFacts, size: int) -> dict[str, Any]:
+    """Build successful check outputs from probed video facts."""
+    outputs: dict[str, Any] = {
+        "media": str(path),
+        "kind": "video",
+        "width": facts.width,
+        "height": facts.height,
+        "bytes": size,
+    }
+    if facts.duration is not None:
+        outputs["duration"] = facts.duration
+    if facts.fps is not None:
+        outputs["fps"] = facts.fps
+    return outputs
+
+
 def _video_problem(
     facts: VideoFacts,
     size: int,
@@ -235,24 +285,14 @@ def _video_problem(
         return f"ширина {facts.width} не совпадает с {config.width}"
     if config.height is not None and facts.height != config.height:
         return f"высота {facts.height} не совпадает с {config.height}"
+    if config.fps is not None:
+        fps = _fps_problem(facts, config.fps)
+        if fps is not None:
+            return fps
     audio = _audio_problem(facts, config.audio)
     if audio is not None:
         return audio
-    if config.duration_seconds is not None:
-        if facts.duration is None:
-            return "не удалось определить длительность видео"
-        tolerance = config.duration_tolerance
-        if tolerance is None:
-            tolerance = max(
-                _DEFAULT_DURATION_TOLERANCE,
-                config.duration_seconds * _DEFAULT_DURATION_RATIO,
-            )
-        if abs(facts.duration - config.duration_seconds) > tolerance:
-            return (
-                f"длительность {facts.duration:.2f} с вне допуска "
-                f"{config.duration_seconds:.2f} ± {tolerance:.2f} с"
-            )
-    return None
+    return _duration_problem(facts, config)
 
 
 def _call_probe(probe: Callable[..., object], path: Path, timeout: float) -> object:
@@ -395,16 +435,11 @@ class CheckCube:
         problem = _video_problem(facts, size, config)
         if problem is not None:
             return _outcome(item, CubeOutcomeStatus.REJECTED, reason=problem)
-        outputs: dict[str, Any] = {
-            "media": str(path),
-            "kind": "video",
-            "width": facts.width,
-            "height": facts.height,
-            "bytes": size,
-        }
-        if facts.duration is not None:
-            outputs["duration"] = facts.duration
-        return _outcome(item, CubeOutcomeStatus.OK, outputs=outputs)
+        return _outcome(
+            item,
+            CubeOutcomeStatus.OK,
+            outputs=_video_outputs(path, facts, size),
+        )
 
 
 __all__ = ["CheckCube"]

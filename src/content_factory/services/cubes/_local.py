@@ -156,6 +156,7 @@ def probe_video(path: Path, *, timeout: float = _DEFAULT_TIMEOUT) -> VideoFacts:
         height=height,
         has_video=True,
         has_audio=has_audio,
+        fps=_frame_rate(video),
     )
 
 
@@ -165,20 +166,24 @@ def normalize_probed(raw: object) -> VideoFacts:
         return raw
     if isinstance(raw, dict):
         duration = raw.get("duration")
+        fps = raw.get("fps")
         return VideoFacts(
             duration=None if duration is None else float(duration),
             width=int(raw.get("width") or 0),
             height=int(raw.get("height") or 0),
             has_video=bool(raw.get("has_video", True)),
             has_audio=bool(raw.get("has_audio", False)),
+            fps=None if fps is None else float(fps),
         )
     duration = getattr(raw, "duration", None)
+    fps = getattr(raw, "fps", None)
     return VideoFacts(
         duration=None if duration is None else float(duration),
         width=int(getattr(raw, "width", 0) or 0),
         height=int(getattr(raw, "height", 0) or 0),
         has_video=bool(getattr(raw, "has_video", True)),
         has_audio=bool(getattr(raw, "has_audio", False)),
+        fps=None if fps is None else float(fps),
     )
 
 
@@ -205,6 +210,39 @@ def _positive_int(raw: object) -> int | None:
     except ValueError:
         return None
     return value if value > 0 else None
+
+
+def _frame_rate(stream: dict[str, Any]) -> float | None:
+    """Read the first positive frame rate reported by ffprobe."""
+    for key in ("r_frame_rate", "avg_frame_rate"):
+        value = _parse_rate(stream.get(key))
+        if value is not None:
+            return value
+    return None
+
+
+def _parse_rate(raw: object) -> float | None:
+    """Parse a rational or plain ffprobe frame rate."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int | float):
+        value = float(raw)
+    elif isinstance(raw, str):
+        numerator, _, denominator = raw.strip().partition("/")
+        try:
+            value = float(numerator)
+            if denominator:
+                divisor = float(denominator)
+                if divisor == 0:
+                    return None
+                value /= divisor
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return value
 
 
 def _duration(payload: dict[str, Any], video: dict[str, Any] | None) -> float | None:
