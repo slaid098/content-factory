@@ -21,7 +21,7 @@ from loguru import logger
 
 from content_factory.schemas.suppliers.registry import is_safe_supplier_id
 
-REJECTS_DIR = "rejects"
+_REJECTS_DIR = "rejects"
 """Directory of stored rejects inside the runtime data directory."""
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -111,7 +111,7 @@ def _reject_path(
     source: Path,
 ) -> Path:
     """Return the stored path of one reject, unique by its item key."""
-    return data_dir / REJECTS_DIR / supplier_id / variant_id / f"{item_key}{_extension(source)}"
+    return data_dir / _REJECTS_DIR / supplier_id / variant_id / f"{item_key}{_extension(source)}"
 
 
 def _extension(source: Path) -> str:

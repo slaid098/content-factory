@@ -5,7 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from content_factory.services.suppliers.rejects import store_reject
+import pytest
+
+from content_factory.services.suppliers import rejects
 
 
 def _work_file(tmp_path: Path, name: str = "render.mp4") -> Path:
@@ -21,7 +23,7 @@ def test_store_reject_moves_file_under_item_key(tmp_path: Path) -> None:
     data_dir = tmp_path / "app_data"
     source = _work_file(tmp_path)
 
-    stored = store_reject(
+    stored = rejects.store_reject(
         data_dir,
         supplier_id="h3_video",
         variant_id="shy",
@@ -39,7 +41,7 @@ def test_store_reject_creates_directories_and_falls_back_to_bin(tmp_path: Path) 
     data_dir = tmp_path / "app_data"
     source = _work_file(tmp_path, "render")
 
-    stored = store_reject(
+    stored = rejects.store_reject(
         data_dir,
         supplier_id="h3_video",
         variant_id="coquette",
@@ -60,7 +62,7 @@ def test_store_reject_keeps_foreign_file_and_source(tmp_path: Path) -> None:
     foreign.write_bytes(b"other-run")
     source = _work_file(tmp_path)
 
-    stored = store_reject(
+    stored = rejects.store_reject(
         data_dir,
         supplier_id="h3_video",
         variant_id="shy",
@@ -76,29 +78,56 @@ def test_store_reject_keeps_foreign_file_and_source(tmp_path: Path) -> None:
 def test_store_reject_logs_failed_move_without_raising(
     tmp_path: Path,
     log_records: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     data_dir = tmp_path / "app_data"
-    missing = tmp_path / "work" / "suppliers" / "h3_video" / "gone.mp4"
+    source = _work_file(tmp_path)
 
-    stored = store_reject(
+    def _fail_move(*_args: object, **_kwargs: object) -> None:
+        raise OSError("диск переполнен")
+
+    monkeypatch.setattr(rejects.shutil, "move", _fail_move)
+
+    stored = rejects.store_reject(
         data_dir,
         supplier_id="h3_video",
         variant_id="home",
         item_key="refill-000009",
+        source=source,
+    )
+
+    assert stored is None
+    assert source.read_bytes() == b"rejected-bytes"
+    messages = " ".join(str(record["message"]) for record in log_records)
+    assert "Не удалось перенести брак" in messages
+
+
+def test_store_reject_refuses_missing_source_without_creating_store(
+    tmp_path: Path,
+    log_records: list[dict[str, Any]],
+) -> None:
+    data_dir = tmp_path / "app_data"
+    missing = tmp_path / "work" / "suppliers" / "h3_video" / "gone.mp4"
+
+    stored = rejects.store_reject(
+        data_dir,
+        supplier_id="h3_video",
+        variant_id="home",
+        item_key="refill-000010",
         source=missing,
     )
 
     assert stored is None
-    messages = " ".join(str(record["message"]) for record in log_records)
-    assert "Брак" in messages
     assert not (data_dir / "rejects").exists()
+    messages = " ".join(str(record["message"]) for record in log_records)
+    assert "не сохранён" in messages
 
 
 def test_store_reject_refuses_unsafe_item_key(tmp_path: Path) -> None:
     data_dir = tmp_path / "app_data"
     source = _work_file(tmp_path)
 
-    stored = store_reject(
+    stored = rejects.store_reject(
         data_dir,
         supplier_id="h3_video",
         variant_id="shy",
