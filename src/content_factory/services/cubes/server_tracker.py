@@ -45,6 +45,7 @@ class PassServerTracker:
         provider: Any = None,
         journal: Any = None,
         wall_clock: Callable[[], float] = time.time,
+        hold: bool = False,
     ) -> None:
         """Create an empty tracker for one worker pass."""
         self._sleep = sleep or time.sleep
@@ -52,6 +53,7 @@ class PassServerTracker:
         self._provider = provider
         self._journal = journal
         self._wall_clock = wall_clock
+        self._hold = hold
         self._servers: dict[str, TrackedServer] = {}
         self._order: list[str] = []
         self._pending_sessions: list[Any] = []
@@ -67,6 +69,7 @@ class PassServerTracker:
             clock=self._wall_clock,
             destroy=self._destroy_entry,
             released=self._drop_current,
+            hold=lambda: self._hold,
         )
 
     def run_id(self) -> str:
@@ -326,7 +329,15 @@ class PassServerTracker:
         return shown is None
 
     def destroy_all(self) -> None:
-        """Tear down every server of the pass, keeping retained leases alive."""
+        """Tear down every server of the pass, keeping retained leases alive.
+
+        A tracker created with ``hold=True`` owns its servers for the whole
+        session run, so its retained recipe leases are released too instead
+        of waiting for the next tick.
+        """
+        if self._hold:
+            for contract_id in list(self._order):
+                self.lease.release(contract_id, reason="сессия завершена", force=True)
         kept: dict[str, TrackedServer] = {}
         destroyed: set[str] = set()
         for contract_id in list(self._order):

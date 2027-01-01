@@ -12,11 +12,12 @@ from content_factory.exceptions.errors import StepRunError, SupplierError
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.cubes.contract import WorkType
 from content_factory.schemas.steps.api import StepRunResponse
-from content_factory.schemas.steps.settings import StepName, require_step_id
+from content_factory.schemas.steps.settings import SESSION_STEP, StepName, require_step_id
 from content_factory.schemas.suppliers.registry import (
     require_supplier_id,
     supplier_owner_id,
 )
+from content_factory.schemas.suppliers.session import SESSION_DEPLOYMENT
 from content_factory.services.profiles import get_profile
 from content_factory.services.steps.catalog import (
     find_binding,
@@ -122,6 +123,8 @@ def _run_supplier_step(
     """Start one supplier step manually and return its owner descriptor."""
     supplier_id = require_supplier_id(supplier)
     info = get_supplier(data_dir, supplier_id)
+    if step_id == SESSION_STEP:
+        return _run_supplier_session(info, starter=starter)
     bindings = supplier_step_bindings(info)
     binding = find_binding(bindings, step_id)
     if binding is None:
@@ -150,6 +153,36 @@ def _run_supplier_step(
     return StepRunResponse(
         profile_id=owner,
         step=binding.id,
+        flow_run_id=_flow_run_id(result),
+    )
+
+
+def _run_supplier_session(
+    supplier: Any,
+    *,
+    starter: Callable[..., Any],
+) -> StepRunResponse:
+    """Start the supplier session deployment manually and return its owner."""
+    owner = supplier_owner_id(supplier.id)
+    parameters = {
+        "scheduled_tick": False,
+        "supplier": supplier.id,
+    }
+    try:
+        result = starter(SESSION_DEPLOYMENT, parameters=parameters, timeout=0)
+    except Exception as ex:
+        logger.bind(
+            supplier=supplier.id,
+            owner=owner,
+            step=SESSION_STEP,
+            deployment=SESSION_DEPLOYMENT,
+            error=ex,
+            error_type=type(ex).__name__,
+        ).error("Не удалось запустить сессию поставщика {}", supplier.id)
+        raise StepRunError("step run unavailable") from ex
+    return StepRunResponse(
+        profile_id=owner,
+        step=SESSION_STEP,
         flow_run_id=_flow_run_id(result),
     )
 

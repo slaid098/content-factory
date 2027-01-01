@@ -30,6 +30,7 @@ from content_factory.schemas.profiles.registry import ProfileInfo
 from content_factory.schemas.steps.api import StepView
 from content_factory.schemas.steps.catalog import StepTarget
 from content_factory.schemas.steps.settings import (
+    SESSION_STEP,
     StepMode,
     StepName,
     StepSettings,
@@ -240,7 +241,13 @@ def reset(
 
 
 def reset_mode(_step: _StepId) -> StepMode:
-    """Return the mode a reset restores for one step."""
+    """Return the mode a reset restores for one step.
+
+    A manual run session is opt-in: its reset restores the paused ``manual``
+    default, while every recipe step returns to ``auto``.
+    """
+    if str(_step) == SESSION_STEP:
+        return StepMode.MANUAL
     return StepMode.AUTO
 
 

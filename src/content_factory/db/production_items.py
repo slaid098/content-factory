@@ -135,6 +135,7 @@ def _select_candidates(
     profile_id: str,
     variant_id: str | None,
     step_id: str | None,
+    item_key: str | None,
     now: str,
     limit: int,
 ) -> list[tuple[str, str, str, str]]:
@@ -147,6 +148,9 @@ def _select_candidates(
     if step_id is not None:
         conditions.append("step_id = ?")
         params.append(step_id)
+    if item_key is not None:
+        conditions.append("item_key = ?")
+        params.append(item_key)
     conditions.append(
         "(status = 'queued' OR (status = 'running' AND (lease_until IS NULL OR lease_until <= ?)))"
     )
@@ -216,6 +220,7 @@ def claim(
     limit: int,
     variant_id: str | None = None,
     step_id: str | None = None,
+    item_key: str | None = None,
     lease_ttl: timedelta = DEFAULT_LEASE_TTL,
 ) -> list[ProductionItem]:
     """Atomically lease up to ``limit`` queued or stale-running rows.
@@ -233,6 +238,8 @@ def claim(
         limit: Maximum number of rows to claim.
         variant_id: Optional variant filter.
         step_id: Optional step filter.
+        item_key: Optional item filter used by a session worker that already
+            owns one item of the queue.
         lease_ttl: Lifetime of the lease; 30 minutes by default.
 
     Returns:
@@ -252,6 +259,7 @@ def claim(
             profile_id=profile,
             variant_id=variant_id,
             step_id=step_id,
+            item_key=item_key,
             now=moment,
             limit=limit - len(claimed),
         )

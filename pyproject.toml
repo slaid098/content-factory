@@ -636,6 +636,15 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/generator/session_factory.py"
 reason = "фабрика-адаптер аренды: db.server_journal — писатель журнала, ORM-моделей нет"
 
+# session.py — раннер ручной сессии поставщиков: атомарная выдача элементов
+# из production_items, режим шага session и журнал проходов идут через
+# db.connection и db.item_*; ORM-моделей в капсуле нет, а вынести очередь в
+# service.py нельзя: воркеры открывают своё соединение в своём потоке.
+[[tool.audit.ignore]]
+check_id = "orm_in_core"
+path = "src/content_factory/services/suppliers/session.py"
+reason = "раннер сессии: db.connection и db.item_* для очереди элементов, ORM-моделей нет"
+
 # index.py — адаптер синхронизации индекса стока: он открывает SQLite через
 # единую фабрику db.connection и пишет таблицу stock_items. ORM-моделей в
 # капсуле нет, поэтому протечка базы в ядро здесь ожидаема; сервисный

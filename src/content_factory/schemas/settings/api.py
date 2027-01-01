@@ -147,6 +147,10 @@ class GeneratorSettingsResponse(BaseModel):
     rent_pool_size: int
     videos_per_server: int
     max_servers: int
+    items_per_server: int
+    session_max_minutes: float
+    session_max_rejects: int
+    session_max_cost_cents: int
     offer_refresh_seconds: int
     server_ready_timeout: int
     comfy_health_timeout: int

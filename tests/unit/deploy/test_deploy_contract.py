@@ -663,6 +663,7 @@ def test_prefect_declares_all_deployments() -> None:
         "llm_tick",
         "local_tick",
         "generate_tick",
+        "supplier_session",
     ]
 
 
