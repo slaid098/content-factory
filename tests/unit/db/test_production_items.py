@@ -73,7 +73,7 @@ def test_migration_creates_tables_columns_and_indexes_idempotently(tmp_path: Pat
     """Migration 0034 creates both tables, their columns and indexes twice."""
     connection = _connect(tmp_path)
     try:
-        assert applied_versions(connection)[-1] == "0038"
+        assert applied_versions(connection)[-1] == "0039"
         assert connection.has_table("production_items")
         assert connection.has_table("production_item_journal")
         assert connection.columns("production_items") == {

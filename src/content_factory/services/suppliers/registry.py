@@ -28,6 +28,7 @@ from content_factory.schemas.suppliers.registry import (
     supplier_owner_id,
 )
 from content_factory.services.cubes import CubeRegistry, read_variants
+from content_factory.utils.fields import non_negative_int, positive_int
 from content_factory.utils.filesystem import read_yaml_mapping
 
 SUPPLIER_FILENAME = "supplier.yaml"
@@ -151,8 +152,12 @@ def _parse_supplier(
         raise SupplierError(f"поставщик {supplier_id}: нет ключа target")
     if "refill_at" not in data:
         raise SupplierError(f"поставщик {supplier_id}: нет ключа refill_at")
-    target = _positive_int(data["target"], "target", supplier_id)
-    refill_at = _non_negative_int(data["refill_at"], "refill_at", supplier_id)
+    target = positive_int(data["target"])
+    if target is None:
+        raise SupplierError(f"поставщик {supplier_id}: target должен быть целым >= 1")
+    refill_at = non_negative_int(data["refill_at"])
+    if refill_at is None:
+        raise SupplierError(f"поставщик {supplier_id}: refill_at должен быть целым >= 0")
     if refill_at >= target:
         raise SupplierError(
             f"поставщик {supplier_id}: refill_at ({refill_at}) должен быть меньше target ({target})"
@@ -186,18 +191,6 @@ def _parse_supplier(
     _validate_stash_tail(variants, supplier_id)
     ordered = {variant.id: variant for variant in variants}
     return target, refill_at, description, ordered
-
-
-def _positive_int(value: object, label: str, supplier_id: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise SupplierError(f"поставщик {supplier_id}: {label} должен быть целым >= 1")
-    return value
-
-
-def _non_negative_int(value: object, label: str, supplier_id: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise SupplierError(f"поставщик {supplier_id}: {label} должен быть целым >= 0")
-    return value
 
 
 def _validate_stash_tail(variants: tuple[RecipeVariant, ...], supplier_id: str) -> None:
