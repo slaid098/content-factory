@@ -11,6 +11,7 @@ from content_factory.services.cubes._shared import is_finite_number
 from content_factory.services.cubes.comfy_stage import (
     _Move,
     _Options,
+    _SeedTarget,
     _Stage,
     _Transition,
 )
@@ -19,7 +20,8 @@ from content_factory.services.cubes.comfy_transition import (
     DEFAULT_RELOAD_COMMAND,
 )
 
-_STAGE_KEYS = frozenset({"graph", "graph_input", "outputs", "transition"})
+_STAGE_KEYS = frozenset({"graph", "graph_input", "outputs", "transition", "seed"})
+_SEED_KEYS = frozenset({"node", "input"})
 
 
 def _node_id(raw: object, label: str) -> str:
@@ -85,6 +87,11 @@ def _parse_stage(raw: object, index: int) -> _Stage:
             )
         declared.append((raw_name, node_id))
     transition = _parse_transition(raw.get("transition"), index)
+    seed = _parse_seed(raw.get("seed"), index)
+    if graph and seed is not None and seed.node not in graph:
+        raise CubePermanentError(
+            f"стадия {index}: seed ссылается на отсутствующий узел {seed.node!r}"
+        )
     if not declared and transition is not None:
         raise CubePermanentError(
             f"стадия {index}: outputs должен быть непустым словарём у стадии с transition"
@@ -94,6 +101,7 @@ def _parse_stage(raw: object, index: int) -> _Stage:
         outputs=tuple(declared),
         graph_input=raw_graph_input,
         transition=transition,
+        seed=seed,
     )
 
 
@@ -152,6 +160,22 @@ def _parse_reload(raw: object, index: int) -> tuple[bool, str | None]:
     if "\x00" in command:
         raise CubePermanentError(f"стадия {index}: transition.reload содержит NUL")
     return True, command
+
+
+def _parse_seed(raw: object, index: int) -> _SeedTarget | None:
+    """Validate the optional seed injection target of one stage."""
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping) or not raw:
+        raise CubePermanentError(f"стадия {index}: seed должен быть непустым словарём")
+    unknown = sorted(str(key) for key in raw if key not in _SEED_KEYS)
+    if unknown:
+        raise CubePermanentError(f"стадия {index}: seed: неизвестные ключи {', '.join(unknown)}")
+    node = _node_id(raw.get("node"), f"стадия {index}: seed.node")
+    raw_input = raw.get("input", "noise_seed")
+    if not isinstance(raw_input, str) or not raw_input.strip():
+        raise CubePermanentError(f"стадия {index}: seed.input должен быть непустой строкой")
+    return _SeedTarget(node=node, input=raw_input.strip())
 
 
 def _basename(raw: object, label: str) -> str:

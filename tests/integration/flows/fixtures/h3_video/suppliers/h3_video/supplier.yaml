@@ -53,6 +53,8 @@ recipe:
               - graph: {"$file": "h3_video_sample_graph_shy.json"}
                 outputs:
                   video: "15"
+                seed:
+                  node: "7"
                 transition:
                   conditioning:
                     prefix: h3venc_01
@@ -126,6 +128,8 @@ recipe:
               - graph: {"$file": "h3_video_sample_graph_attractive.json"}
                 outputs:
                   video: "15"
+                seed:
+                  node: "7"
                 transition:
                   conditioning:
                     prefix: h3venc_01
@@ -199,6 +203,8 @@ recipe:
               - graph: {"$file": "h3_video_sample_graph_coquette.json"}
                 outputs:
                   video: "15"
+                seed:
+                  node: "7"
                 transition:
                   conditioning:
                     prefix: h3venc_01
@@ -272,6 +278,8 @@ recipe:
               - graph: {"$file": "h3_video_sample_graph_home.json"}
                 outputs:
                   video: "15"
+                seed:
+                  node: "7"
                 transition:
                   conditioning:
                     prefix: h3venc_01
