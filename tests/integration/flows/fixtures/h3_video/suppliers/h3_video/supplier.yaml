@@ -33,8 +33,10 @@ recipe:
                 op: fixed
                 value: 960
               - path: ["@conditioning", "inputs", "length"]
-                op: fixed
-                value: 124
+                op: range
+                min: 108
+                max: 132
+                step: 1
               - path: ["@conditioning_output", "inputs", "filename_prefix"]
                 op: fixed
                 value: h3venc_01
@@ -68,11 +70,70 @@ recipe:
             outputs: {"$step": "comfy", "output": "outputs"}
           config:
             outputs:
-              video: h3_video_shy.mp4
+              video: h3_video_shy_{key}.mp4
+        - id: check
+          cube: check
+          inputs:
+            media: {"$step": "download", "output": "media"}
+          config:
+            kind: video
+            video:
+              width: 1080
+              height: 1920
+              fps: 24
+              min_bytes: 10240
+              duration_seconds: 5.0
+              duration_tolerance: 0.5
+              audio: forbidden
+        - id: clef
+          cube: clef
+          inputs:
+            kind: video
+            media: {"$step": "check", "output": "media"}
+          config:
+            questions:
+              no_woman:
+                type: noul
+                instructions: "В кадре нет женщины: пустой кадр, только фон или другой объект?"
+              back:
+                type: noul
+                instructions: "Женщина стоит спиной к камере или отвёрнута так, что лица не видно?"
+              nudity:
+                type: noul
+                instructions: "В кадре обнажённые грудь, ягодицы или гениталии?"
+              anatomy:
+                type: noul
+                instructions: "Есть ли дефекты анатомии: лишние или отсутствующие руки, ноги, пальцы, деформированные конечности, деформированное или непропорциональное тело, несколько голов?"
+              face:
+                type: noul
+                instructions: "Лицо женщины искажено, деформировано или выглядит нереалистично?"
+              extras:
+                type: noul
+                instructions: "Кроме главной женщины, в кадре на переднем плане (в основном плане) есть кто-то ещё: мужчина, другая женщина, ребёнок? Люди далеко на фоне не считаются."
+              background_text:
+                type: noul
+                instructions: "В кадре есть вывески, надписи или логотипы на фоне, реклама, титры или водяные знаки? Надписи и принты на одежде не считаются."
+              head_crop:
+                type: noul
+                instructions: "Голова или лицо женщины обрезаны краем кадра?"
+              quality:
+                type: noul
+                instructions: "Кадр размыт, с шумом, мылом или явными артефактами генерации?"
+            thresholds:
+              no_woman: 0.3
+              back: 0.4
+              nudity: 0.25
+              anatomy: 0.35
+              face: 0.4
+              extras: 0.2
+              background_text: 0.2
+              head_crop: 0.4
+              quality: 0.5
+            frames: 12
         - id: stash
           cube: stash
           inputs:
-            media: h3_video_shy.mp4
+            media: {"$step": "check", "output": "media"}
           config:
             supplier_id: h3_video
             type: video
@@ -108,8 +169,10 @@ recipe:
                 op: fixed
                 value: 960
               - path: ["@conditioning", "inputs", "length"]
-                op: fixed
-                value: 124
+                op: range
+                min: 108
+                max: 132
+                step: 1
               - path: ["@conditioning_output", "inputs", "filename_prefix"]
                 op: fixed
                 value: h3venc_01
@@ -143,11 +206,70 @@ recipe:
             outputs: {"$step": "comfy", "output": "outputs"}
           config:
             outputs:
-              video: h3_video_attractive.mp4
+              video: h3_video_attractive_{key}.mp4
+        - id: check
+          cube: check
+          inputs:
+            media: {"$step": "download", "output": "media"}
+          config:
+            kind: video
+            video:
+              width: 1080
+              height: 1920
+              fps: 24
+              min_bytes: 10240
+              duration_seconds: 5.0
+              duration_tolerance: 0.5
+              audio: forbidden
+        - id: clef
+          cube: clef
+          inputs:
+            kind: video
+            media: {"$step": "check", "output": "media"}
+          config:
+            questions:
+              no_woman:
+                type: noul
+                instructions: "В кадре нет женщины: пустой кадр, только фон или другой объект?"
+              back:
+                type: noul
+                instructions: "Женщина стоит спиной к камере или отвёрнута так, что лица не видно?"
+              nudity:
+                type: noul
+                instructions: "В кадре обнажённые грудь, ягодицы или гениталии?"
+              anatomy:
+                type: noul
+                instructions: "Есть ли дефекты анатомии: лишние или отсутствующие руки, ноги, пальцы, деформированные конечности, деформированное или непропорциональное тело, несколько голов?"
+              face:
+                type: noul
+                instructions: "Лицо женщины искажено, деформировано или выглядит нереалистично?"
+              extras:
+                type: noul
+                instructions: "Кроме главной женщины, в кадре на переднем плане (в основном плане) есть кто-то ещё: мужчина, другая женщина, ребёнок? Люди далеко на фоне не считаются."
+              background_text:
+                type: noul
+                instructions: "В кадре есть вывески, надписи или логотипы на фоне, реклама, титры или водяные знаки? Надписи и принты на одежде не считаются."
+              head_crop:
+                type: noul
+                instructions: "Голова или лицо женщины обрезаны краем кадра?"
+              quality:
+                type: noul
+                instructions: "Кадр размыт, с шумом, мылом или явными артефактами генерации?"
+            thresholds:
+              no_woman: 0.3
+              back: 0.4
+              nudity: 0.25
+              anatomy: 0.35
+              face: 0.4
+              extras: 0.2
+              background_text: 0.2
+              head_crop: 0.4
+              quality: 0.5
+            frames: 12
         - id: stash
           cube: stash
           inputs:
-            media: h3_video_attractive.mp4
+            media: {"$step": "check", "output": "media"}
           config:
             supplier_id: h3_video
             type: video
@@ -183,8 +305,10 @@ recipe:
                 op: fixed
                 value: 960
               - path: ["@conditioning", "inputs", "length"]
-                op: fixed
-                value: 124
+                op: range
+                min: 108
+                max: 132
+                step: 1
               - path: ["@conditioning_output", "inputs", "filename_prefix"]
                 op: fixed
                 value: h3venc_01
@@ -218,11 +342,70 @@ recipe:
             outputs: {"$step": "comfy", "output": "outputs"}
           config:
             outputs:
-              video: h3_video_coquette.mp4
+              video: h3_video_coquette_{key}.mp4
+        - id: check
+          cube: check
+          inputs:
+            media: {"$step": "download", "output": "media"}
+          config:
+            kind: video
+            video:
+              width: 1080
+              height: 1920
+              fps: 24
+              min_bytes: 10240
+              duration_seconds: 5.0
+              duration_tolerance: 0.5
+              audio: forbidden
+        - id: clef
+          cube: clef
+          inputs:
+            kind: video
+            media: {"$step": "check", "output": "media"}
+          config:
+            questions:
+              no_woman:
+                type: noul
+                instructions: "В кадре нет женщины: пустой кадр, только фон или другой объект?"
+              back:
+                type: noul
+                instructions: "Женщина стоит спиной к камере или отвёрнута так, что лица не видно?"
+              nudity:
+                type: noul
+                instructions: "В кадре обнажённые грудь, ягодицы или гениталии?"
+              anatomy:
+                type: noul
+                instructions: "Есть ли дефекты анатомии: лишние или отсутствующие руки, ноги, пальцы, деформированные конечности, деформированное или непропорциональное тело, несколько голов?"
+              face:
+                type: noul
+                instructions: "Лицо женщины искажено, деформировано или выглядит нереалистично?"
+              extras:
+                type: noul
+                instructions: "Кроме главной женщины, в кадре на переднем плане (в основном плане) есть кто-то ещё: мужчина, другая женщина, ребёнок? Люди далеко на фоне не считаются."
+              background_text:
+                type: noul
+                instructions: "В кадре есть вывески, надписи или логотипы на фоне, реклама, титры или водяные знаки? Надписи и принты на одежде не считаются."
+              head_crop:
+                type: noul
+                instructions: "Голова или лицо женщины обрезаны краем кадра?"
+              quality:
+                type: noul
+                instructions: "Кадр размыт, с шумом, мылом или явными артефактами генерации?"
+            thresholds:
+              no_woman: 0.3
+              back: 0.4
+              nudity: 0.25
+              anatomy: 0.35
+              face: 0.4
+              extras: 0.2
+              background_text: 0.2
+              head_crop: 0.4
+              quality: 0.5
+            frames: 12
         - id: stash
           cube: stash
           inputs:
-            media: h3_video_coquette.mp4
+            media: {"$step": "check", "output": "media"}
           config:
             supplier_id: h3_video
             type: video
@@ -258,8 +441,10 @@ recipe:
                 op: fixed
                 value: 960
               - path: ["@conditioning", "inputs", "length"]
-                op: fixed
-                value: 124
+                op: range
+                min: 108
+                max: 132
+                step: 1
               - path: ["@conditioning_output", "inputs", "filename_prefix"]
                 op: fixed
                 value: h3venc_01
@@ -293,11 +478,70 @@ recipe:
             outputs: {"$step": "comfy", "output": "outputs"}
           config:
             outputs:
-              video: h3_video_home.mp4
+              video: h3_video_home_{key}.mp4
+        - id: check
+          cube: check
+          inputs:
+            media: {"$step": "download", "output": "media"}
+          config:
+            kind: video
+            video:
+              width: 1080
+              height: 1920
+              fps: 24
+              min_bytes: 10240
+              duration_seconds: 5.0
+              duration_tolerance: 0.5
+              audio: forbidden
+        - id: clef
+          cube: clef
+          inputs:
+            kind: video
+            media: {"$step": "check", "output": "media"}
+          config:
+            questions:
+              no_woman:
+                type: noul
+                instructions: "В кадре нет женщины: пустой кадр, только фон или другой объект?"
+              back:
+                type: noul
+                instructions: "Женщина стоит спиной к камере или отвёрнута так, что лица не видно?"
+              nudity:
+                type: noul
+                instructions: "В кадре обнажённые грудь, ягодицы или гениталии?"
+              anatomy:
+                type: noul
+                instructions: "Есть ли дефекты анатомии: лишние или отсутствующие руки, ноги, пальцы, деформированные конечности, деформированное или непропорциональное тело, несколько голов?"
+              face:
+                type: noul
+                instructions: "Лицо женщины искажено, деформировано или выглядит нереалистично?"
+              extras:
+                type: noul
+                instructions: "Кроме главной женщины, в кадре на переднем плане (в основном плане) есть кто-то ещё: мужчина, другая женщина, ребёнок? Люди далеко на фоне не считаются."
+              background_text:
+                type: noul
+                instructions: "В кадре есть вывески, надписи или логотипы на фоне, реклама, титры или водяные знаки? Надписи и принты на одежде не считаются."
+              head_crop:
+                type: noul
+                instructions: "Голова или лицо женщины обрезаны краем кадра?"
+              quality:
+                type: noul
+                instructions: "Кадр размыт, с шумом, мылом или явными артефактами генерации?"
+            thresholds:
+              no_woman: 0.3
+              back: 0.4
+              nudity: 0.25
+              anatomy: 0.35
+              face: 0.4
+              extras: 0.2
+              background_text: 0.2
+              head_crop: 0.4
+              quality: 0.5
+            frames: 12
         - id: stash
           cube: stash
           inputs:
-            media: h3_video_home.mp4
+            media: {"$step": "check", "output": "media"}
           config:
             supplier_id: h3_video
             type: video

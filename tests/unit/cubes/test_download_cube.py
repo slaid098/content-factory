@@ -82,7 +82,7 @@ def test_download_writes_atomic_file_mode_0644_and_returns_absolute_path(
     outcome = result.outcomes[0]
     assert outcome.status is CubeOutcomeStatus.OK
     expected = (tmp_path / "work" / "nested" / "dir" / "video.mp4").resolve()
-    assert outcome.outputs == {"files": {"video": str(expected)}}
+    assert outcome.outputs == {"files": {"video": str(expected)}, "media": str(expected)}
     assert expected.is_file()
     assert expected.read_bytes() == b"video-bytes"
     assert stat.S_IMODE(expected.stat().st_mode) == 0o644
@@ -424,10 +424,25 @@ def test_download_renders_item_key_into_template_destination(tmp_path: Path) -> 
     outcome = result.outcomes[0]
     expected = (tmp_path / "work" / "h3_video_shy_refill-000001.mp4").resolve()
     assert outcome.status is CubeOutcomeStatus.OK
-    assert outcome.outputs == {"files": {"video": str(expected)}}
+    assert outcome.outputs == {"files": {"video": str(expected)}, "media": str(expected)}
     assert expected.read_bytes() == b"video-bytes"
     assert expected.is_relative_to((tmp_path / "work").resolve())
     assert not [path for path in expected.parent.iterdir() if path.name.endswith(".tmp")]
+
+
+def test_download_multiple_outputs_do_not_invent_a_media_alias(tmp_path: Path) -> None:
+    outputs = {"video": _artifact(filename="out.mp4"), "photo": _artifact(filename="out.png")}
+
+    result = DownloadCube(transport=_Client(b"video", b"photo")).run(
+        [_item(outputs=outputs)],
+        {"outputs": {"video": "out.mp4", "photo": "out.png"}},
+        context=_context(tmp_path),
+    )
+
+    outcome = result.outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.OK
+    assert set(outcome.outputs["files"]) == {"video", "photo"}
+    assert "media" not in outcome.outputs
 
 
 def test_download_parallel_items_of_one_variant_write_distinct_files(tmp_path: Path) -> None:

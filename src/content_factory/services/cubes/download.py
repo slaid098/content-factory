@@ -529,7 +529,11 @@ class DownloadCube:
         client: Any,
         context: CubeContext,
     ) -> CubeOutcome:
-        """Download every planned output, atomically and resumably in a worker."""
+        """Download every planned output, atomically and resumably in a worker.
+
+        A single declared output is also exposed as ``media`` so the next local
+        step (check, stash) can take the file without rebuilding its keyed name.
+        """
         files: dict[str, str] = {}
         durable = context.state is not None
         state = load_state(plan.item) if durable else {}
@@ -543,7 +547,10 @@ class DownloadCube:
             if failure is not None:
                 return failure
             files[output.name] = str(output.destination)
-        return _outcome(plan.item, CubeOutcomeStatus.OK, outputs={"files": files})
+        outputs: dict[str, Any] = {"files": files}
+        if len(files) == 1:
+            outputs["media"] = next(iter(files.values()))
+        return _outcome(plan.item, CubeOutcomeStatus.OK, outputs=outputs)
 
     def _download_legacy(
         self,
