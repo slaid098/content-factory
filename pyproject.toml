@@ -1034,3 +1034,12 @@ reason = "провайдер Vast.ai строится из сохраняемо�
 check_id = "capsule_door"
 path = "src/content_factory/services/steps/generate_tick.py"
 reason = "GENERATOR_LABEL берётся из сохраняемого vast.py, дверь тянет удаляемый service.py (#391, #368)"
+
+# Путь services/generation/ закреплён планом переделки генерации (issue #476):
+# это новая капсула генерации, а services/generator/ — легаси, которое планово
+# вырезается. Имена соседствуют временно; переименование сломало бы контракт
+# пути из issue, поэтому сходство имён осознанное.
+[[tool.audit.ignore]]
+check_id = "similar_names"
+path = "src/content_factory/services/generation/__init__.py"
+reason = "путь services/generation/ закреплён планом issue #476, services/generator — легаси на вырезание"
