@@ -21,6 +21,7 @@ from content_factory.schemas.cubes.contract import (
 from content_factory.schemas.generator.server import ServerConnection
 from content_factory.services.cubes.comfy import ComfyCube
 from content_factory.services.cubes.comfy_stage import _Stage, stage_fingerprint
+from content_factory.services.cubes.seeding import SEED_MAX, SEED_MIN, seed_in_range
 from content_factory.services.cubes.server_shell import (
     COMFY_EMBEDDINGS_DIR,
     COMFY_INPUT_DIR,
@@ -45,6 +46,21 @@ def _graph(node: str) -> dict[str, Any]:
             "inputs": {"value": node},
         }
     }
+
+
+def _noise_graph(seed: int | None = None) -> dict[str, Any]:
+    inputs: dict[str, Any] = {} if seed is None else {"noise_seed": seed}
+    return {"7": {"class_type": "RandomNoise", "inputs": inputs}}
+
+
+def _seed_config(**seed: Any) -> dict[str, Any]:
+    return _config(
+        {
+            "graph": _noise_graph(),
+            "outputs": {"out": "7"},
+            "seed": {"node": "7", **seed},
+        }
+    )
 
 
 def _stage(node: str, output_name: str, *, file: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -557,6 +573,26 @@ def test_failure_on_second_stage_does_not_return_partial_outputs(tmp_path: Path)
         {"stages": [{"graph": {"1": {"class_type": "X", "inputs": []}}, "outputs": {"out": "1"}}]},
         {"stages": [{"graph": _graph("1"), "outputs": {"": "1"}}]},
         {"stages": [{"graph": _graph("1"), "outputs": {"out": "1"}, "extra": 1}]},
+        {"stages": [{"graph": _noise_graph(), "outputs": {"out": "7"}, "seed": {}}]},
+        {"stages": [{"graph": _noise_graph(), "outputs": {"out": "7"}, "seed": {"node": "9"}}]},
+        {
+            "stages": [
+                {
+                    "graph": _noise_graph(),
+                    "outputs": {"out": "7"},
+                    "seed": {"node": "7", "extra": 1},
+                }
+            ]
+        },
+        {
+            "stages": [
+                {
+                    "graph": _noise_graph(),
+                    "outputs": {"out": "7"},
+                    "seed": {"node": "7", "input": ""},
+                }
+            ]
+        },
         {"stages": [_stage("1", "out"), _stage("2", "out")]},
     ],
 )
@@ -632,6 +668,118 @@ def test_graph_input_valid_graph_runs_and_returns_declared_output(tmp_path: Path
     )
     assert result.outcomes[0].status is CubeOutcomeStatus.OK
     assert len(client.submitted) == 1
+
+
+def test_stage_seed_from_item_key_lands_in_noise_seed(tmp_path: Path) -> None:
+    client = _Client(histories=[_history("7"), _history("7")])
+    result = ComfyCube(transport=client).run(
+        [_item("refill-000001"), _item("refill-000002")],
+        _seed_config(),
+        context=_context(tmp_path),
+    )
+    assert [outcome.status for outcome in result.outcomes] == [CubeOutcomeStatus.OK] * 2
+    first, second = (graph["7"]["inputs"]["noise_seed"] for graph in client.submitted)
+    assert first == seed_in_range("refill-000001", 1)
+    assert second == seed_in_range("refill-000002", 1)
+    assert first != second
+    assert SEED_MIN <= first <= SEED_MAX
+    assert SEED_MIN <= second <= SEED_MAX
+
+
+def test_stage_seed_is_reproducible_for_the_same_item_key(tmp_path: Path) -> None:
+    def _seed_of(item_key: str) -> int:
+        client = _Client(histories=[_history("7")])
+        result = ComfyCube(transport=client).run(
+            [_item(item_key)],
+            _seed_config(),
+            context=_context(tmp_path),
+        )
+        assert result.outcomes[0].status is CubeOutcomeStatus.OK
+        return int(client.submitted[0]["7"]["inputs"]["noise_seed"])
+
+    assert _seed_of("refill-000003") == _seed_of("refill-000003")
+    assert _seed_of("refill-000003") == seed_in_range("refill-000003", 1)
+
+
+def test_stage_seed_distinguishes_variants_with_the_same_item_key(tmp_path: Path) -> None:
+    def _seed_of(variant_id: str) -> int:
+        client = _Client(histories=[_history("7")])
+        result = ComfyCube(transport=client).run(
+            [_item("refill-000001")],
+            _seed_config(),
+            context=CubeContext(
+                data_dir=tmp_path / "data",
+                work_dir=tmp_path / "work",
+                variant_id=variant_id,
+            ),
+        )
+        assert result.outcomes[0].status is CubeOutcomeStatus.OK
+        return int(client.submitted[0]["7"]["inputs"]["noise_seed"])
+
+    shorthand = _seed_of("shy")
+    assert shorthand == seed_in_range("refill-000001", 1, variant_id="shy")
+    assert shorthand != _seed_of("attractive")
+
+
+def test_stage_seed_replaces_static_noise_seed(tmp_path: Path) -> None:
+    client = _Client(histories=[_history("7")])
+    config = _config(
+        {
+            "graph": _noise_graph(60001),
+            "outputs": {"out": "7"},
+            "seed": {"node": "7"},
+        }
+    )
+    result = ComfyCube(transport=client).run(
+        [_item("refill-000004")],
+        config,
+        context=_context(tmp_path),
+    )
+    assert result.outcomes[0].status is CubeOutcomeStatus.OK
+    submitted = client.submitted[0]["7"]["inputs"]["noise_seed"]
+    assert submitted == seed_in_range("refill-000004", 1)
+    assert submitted != 60001
+
+
+def test_stage_seed_applies_to_graph_input_document(tmp_path: Path) -> None:
+    client = _Client(histories=[_history("7")])
+    document = _noise_graph()
+    item = CubeItem(key="refill-000005", inputs={"server": _SERVER, "graph": document})
+    config = _config(
+        {
+            "graph_input": "graph",
+            "outputs": {"out": "7"},
+            "seed": {"node": "7", "input": "noise_seed"},
+        }
+    )
+    result = ComfyCube(transport=client).run(
+        [item],
+        config,
+        context=_context(tmp_path),
+    )
+    assert result.outcomes[0].status is CubeOutcomeStatus.OK
+    assert client.submitted[0]["7"]["inputs"]["noise_seed"] == seed_in_range("refill-000005", 1)
+    assert document["7"]["inputs"] == {}
+
+
+def test_stage_seed_missing_node_fails_without_submit(tmp_path: Path) -> None:
+    client = _Client(histories=[_history("7")])
+    item = CubeItem(key="refill-000006", inputs={"server": _SERVER, "graph": _noise_graph()})
+    config = _config(
+        {
+            "graph_input": "graph",
+            "outputs": {"out": "7"},
+            "seed": {"node": "9"},
+        }
+    )
+    result = ComfyCube(transport=client).run(
+        [item],
+        config,
+        context=_context(tmp_path),
+    )
+    assert result.outcomes[0].status is CubeOutcomeStatus.FAILED
+    assert "9" in (result.outcomes[0].reason or "")
+    assert client.submitted == []
 
 
 class _LocalComfyTree:

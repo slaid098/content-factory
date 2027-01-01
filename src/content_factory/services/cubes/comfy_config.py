@@ -7,19 +7,23 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from content_factory.exceptions.cubes import CubePermanentError
+from content_factory.schemas.cubes.contract import CubeItem
 from content_factory.services.cubes._shared import is_finite_number
 from content_factory.services.cubes.comfy_stage import (
     _Move,
     _Options,
+    _SeedTarget,
     _Stage,
     _Transition,
+    apply_seed,
 )
 from content_factory.services.cubes.comfy_transition import (
     _TRANSITION_KINDS,
     DEFAULT_RELOAD_COMMAND,
 )
 
-_STAGE_KEYS = frozenset({"graph", "graph_input", "outputs", "transition"})
+_STAGE_KEYS = frozenset({"graph", "graph_input", "outputs", "transition", "seed"})
+_SEED_KEYS = frozenset({"node", "input"})
 
 
 def _node_id(raw: object, label: str) -> str:
@@ -85,6 +89,11 @@ def _parse_stage(raw: object, index: int) -> _Stage:
             )
         declared.append((raw_name, node_id))
     transition = _parse_transition(raw.get("transition"), index)
+    seed = _parse_seed(raw.get("seed"), index)
+    if graph and seed is not None and seed.node not in graph:
+        raise CubePermanentError(
+            f"стадия {index}: seed ссылается на отсутствующий узел {seed.node!r}"
+        )
     if not declared and transition is not None:
         raise CubePermanentError(
             f"стадия {index}: outputs должен быть непустым словарём у стадии с transition"
@@ -94,6 +103,7 @@ def _parse_stage(raw: object, index: int) -> _Stage:
         outputs=tuple(declared),
         graph_input=raw_graph_input,
         transition=transition,
+        seed=seed,
     )
 
 
@@ -154,6 +164,22 @@ def _parse_reload(raw: object, index: int) -> tuple[bool, str | None]:
     return True, command
 
 
+def _parse_seed(raw: object, index: int) -> _SeedTarget | None:
+    """Validate the optional seed injection target of one stage."""
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping) or not raw:
+        raise CubePermanentError(f"стадия {index}: seed должен быть непустым словарём")
+    unknown = sorted(str(key) for key in raw if key not in _SEED_KEYS)
+    if unknown:
+        raise CubePermanentError(f"стадия {index}: seed: неизвестные ключи {', '.join(unknown)}")
+    node = _node_id(raw.get("node"), f"стадия {index}: seed.node")
+    raw_input = raw.get("input", "noise_seed")
+    if not isinstance(raw_input, str) or not raw_input.strip():
+        raise CubePermanentError(f"стадия {index}: seed.input должен быть непустой строкой")
+    return _SeedTarget(node=node, input=raw_input.strip())
+
+
 def _basename(raw: object, label: str) -> str:
     """Require a safe file-name component without path separators."""
     if not isinstance(raw, str) or not raw.strip():
@@ -183,6 +209,42 @@ def _parse_stages(config: Mapping[str, Any]) -> tuple[_Stage, ...]:
             seen_names.add(name)
         stages.append(stage)
     return tuple(stages)
+
+
+def resolve_stage(
+    item: CubeItem,
+    stage: _Stage,
+    index: int,
+    *,
+    variant_id: str | None = None,
+) -> tuple[_Stage, str | None]:
+    """Resolve the stage graph from the item and write its seed before the run."""
+    if stage.graph_input is None and stage.seed is None:
+        return stage, None
+    graph = stage.graph
+    if stage.graph_input is not None:
+        raw_graph = item.inputs.get(stage.graph_input)
+        try:
+            graph = _parse_graph(raw_graph, index)
+        except CubePermanentError as ex:
+            return stage, str(ex)
+        for output_name, node_id in stage.outputs:
+            if node_id not in graph:
+                return stage, (
+                    f"стадия {index}: выход {output_name!r} ссылается "
+                    f"на отсутствующий узел {node_id!r}"
+                )
+    if stage.seed is not None:
+        try:
+            graph = apply_seed(graph, stage.seed, item.key, index, variant_id=variant_id)
+        except CubePermanentError as ex:
+            return stage, str(ex)
+    runtime = _Stage(
+        graph=graph,
+        outputs=stage.outputs,
+        transition=stage.transition,
+    )
+    return runtime, None
 
 
 def _config_int(config: Mapping[str, Any], key: str, default: int) -> int:

@@ -48,6 +48,7 @@ from content_factory.services.cubes import (
     plan_variants,
 )
 from content_factory.services.cubes.patch import PatchCube
+from content_factory.services.cubes.seeding import seed_in_range
 from content_factory.services.cubes.server_shell import (
     COMFY_EMBEDDINGS_DIR,
     COMFY_INPUT_DIR,
@@ -69,7 +70,7 @@ _SUPPLIER_ID = "h3_video"
 _SUPPLIER_OWNER = supplier_owner_id(_SUPPLIER_ID)
 _SUPPLIER_DIR = _FIXTURES / "suppliers" / _SUPPLIER_ID
 _ENCODE_GRAPH = _SUPPLIER_DIR / "h3_video_encode_graph.json"
-_SAMPLE_SEEDS = {"shy": 60001, "attractive": 60002, "coquette": 60003, "home": 60004}
+_STATIC_SEEDS = frozenset({60001, 60002, 60003, 60004})
 
 
 def _sample_graph(name: str) -> dict[str, Any]:
@@ -84,6 +85,7 @@ _NOW_TEXT = _NOW.isoformat()
 _CONFIG = GeneratorConfig(target=4, refill_at=1)
 _VARIANTS = ("shy", "attractive", "coquette", "home")
 _STEP_IDS = ("server", "patch", "comfy", "download", "stash")
+_SAMPLE_STAGE = 2
 _ENCODE_PREFIX = "h3venc_01"
 _LATENT_PREFIX = "h3vlatent_544x960"
 _CONDITIONING_FILE = f"{_ENCODE_PREFIX}.safetensors"
@@ -783,6 +785,7 @@ def test_h3_video_fixture_contract_and_clean_data(data_dir: Path) -> None:
         assert steps[2]["config"]["stages"][1]["graph"] == {
             "$file": f"h3_video_sample_graph_{name}.json"
         }
+        assert steps[2]["config"]["stages"][1]["seed"] == {"node": "7"}
         stash = steps[-1]["config"]
         assert stash == {
             "supplier_id": _SUPPLIER_ID,
@@ -839,9 +842,7 @@ def test_h3_video_fixture_contract_and_clean_data(data_dir: Path) -> None:
     )
     assert sample["3"]["inputs"]["conditioning_name"] == _CONDITIONING_FILE
     assert sample["5"]["inputs"]["latent"] == _LATENT_FILE
-    assert {
-        name: graph["7"]["inputs"]["noise_seed"] for name, graph in samples.items()
-    } == _SAMPLE_SEEDS
+    assert all("noise_seed" not in graph["7"]["inputs"] for graph in samples.values())
     assert sample["8"]["inputs"]["sampler_name"] == "res_multistep"
     assert sample["9"]["inputs"]["scheduler"] == "simple"
     assert sample["9"]["inputs"]["steps"] == 8
@@ -893,7 +894,7 @@ def test_h3_video_fixture_contract_and_clean_data(data_dir: Path) -> None:
         assert stages[0]["outputs"] == {}
         assert stages[0].get("transition") is None
         assert stages[1]["graph"] == samples[name]
-        assert stages[1]["graph"]["7"]["inputs"]["noise_seed"] == _SAMPLE_SEEDS[name]
+        assert stages[1]["seed"] == {"node": "7"}
         assert stages[1]["outputs"] == {"video": "15"}
         assert steps["comfy"].inputs == {
             "server": {"$step": "server", "output": "server"},
@@ -986,6 +987,13 @@ def test_h3_video_full_chain_keeps_one_lease_through_encode_sample(
     ]
     assert set(provider.instances) == {"c1"}
     assert {item.step_id for item in _supplier_items(data_dir, "queued")} == {"comfy"}
+    comfy_keys = {item.variant_id: item.item_key for item in _supplier_items(data_dir, "queued")}
+    sample_seeds = {
+        seed_in_range(item_key, _SAMPLE_STAGE, variant_id=variant_id)
+        for variant_id, item_key in comfy_keys.items()
+    }
+    assert len(sample_seeds) == len(_VARIANTS)
+    assert sample_seeds.isdisjoint(_STATIC_SEEDS)
 
     work_tick = _run_generate(data_dir, registry, provider, journal)
     assert work_tick.code() == "done", [
@@ -1021,7 +1029,7 @@ def test_h3_video_full_chain_keeps_one_lease_through_encode_sample(
     for graph in sample_submissions:
         assert graph["3"]["inputs"]["conditioning_name"] == _CONDITIONING_FILE
         assert graph["5"]["inputs"]["latent"] == _LATENT_FILE
-        assert graph["7"]["inputs"]["noise_seed"] in _SAMPLE_SEEDS.values()
+        assert graph["7"]["inputs"]["noise_seed"] in sample_seeds
         assert graph["12"]["inputs"] == {
             "image": ["11", 0],
             "width": 540,
@@ -1041,9 +1049,7 @@ def test_h3_video_full_chain_keeps_one_lease_through_encode_sample(
         if "RandomNoise" in {node["class_type"] for node in entry["prompt"][2].values()}
     ]
     assert len(history_samples) == 4
-    assert {graph["7"]["inputs"]["noise_seed"] for graph in history_samples} == set(
-        _SAMPLE_SEEDS.values()
-    )
+    assert {graph["7"]["inputs"]["noise_seed"] for graph in history_samples} == sample_seeds
 
     assert (remote.embeddings / _CONDITIONING_FILE).is_file()
     assert (remote.input / _LATENT_FILE).is_file()

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from content_factory.exceptions.cubes import CubePermanentError
 from content_factory.schemas.cubes.contract import CubeItem, CubeOutcomeStatus
 from content_factory.services.cubes._shared import (
     _ArtifactError,
@@ -15,6 +17,7 @@ from content_factory.services.cubes._shared import (
     is_permanent_comfy_error,
     parse_artifact,
 )
+from content_factory.services.cubes.seeding import seed_in_range
 
 _MEDIA_KEYS = ("gifs", "videos", "images")
 _ITEM_EXTRA_KEY = "content_factory_item"
@@ -60,6 +63,14 @@ class _Transition:
 
 
 @dataclass(frozen=True, slots=True)
+class _SeedTarget:
+    """Node input of one stage graph that receives the item seed."""
+
+    node: str
+    input: str = "noise_seed"
+
+
+@dataclass(frozen=True, slots=True)
 class _Stage:
     """Validated graph and declared output nodes of one stage."""
 
@@ -67,6 +78,7 @@ class _Stage:
     outputs: tuple[tuple[str, str], ...]
     graph_input: str | None = None
     transition: _Transition | None = None
+    seed: _SeedTarget | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +105,29 @@ class _Options:
 def stage_fingerprint(stage: _Stage, contract_id: str) -> str:
     """Hash the stage graph, declared outputs and server contract."""
     return graph_fingerprint(stage.graph, stage, contract_id)
+
+
+def apply_seed(
+    graph: Mapping[str, Any],
+    target: _SeedTarget,
+    item_key: str,
+    index: int,
+    *,
+    variant_id: str | None = None,
+) -> dict[str, Any]:
+    """Return a copy of *graph* with the seed of one item written into *target*."""
+    node = graph.get(target.node)
+    if not isinstance(node, Mapping):
+        raise CubePermanentError(f"стадия {index}: узел {target.node!r} для seed не найден")
+    inputs = node.get("inputs")
+    if not isinstance(inputs, Mapping):
+        raise CubePermanentError(f"стадия {index}: у узла {target.node!r} нет inputs для seed")
+    seeded = copy.deepcopy(dict(graph))
+    seeded[target.node]["inputs"] = {
+        **dict(inputs),
+        target.input: seed_in_range(item_key, index, variant_id=variant_id),
+    }
+    return seeded
 
 
 def graph_fingerprint(graph: object, stage: _Stage, contract_id: str) -> str:
@@ -515,6 +550,7 @@ def prompt_trace(client: Any, prompt_id: str) -> str:
 __all__ = [
     "_Move",
     "_Options",
+    "_SeedTarget",
     "_Stage",
     "_StageHealth",
     "_StageLeaseLost",
@@ -523,6 +559,7 @@ __all__ = [
     "_StageTimeout",
     "_StageTransient",
     "_Transition",
+    "apply_seed",
     "discover_prompt",
     "entry_extra_data",
     "entry_graph",

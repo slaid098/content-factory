@@ -41,9 +41,7 @@
   },
   "7": {
     "class_type": "RandomNoise",
-    "inputs": {
-      "noise_seed": 60003
-    }
+    "inputs": {}
   },
   "8": {
     "class_type": "KSamplerSelect",

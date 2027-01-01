@@ -17,10 +17,9 @@ from content_factory.schemas.cubes.contract import (
     WorkType,
 )
 from content_factory.services.cubes.prompts import _TemplateError, digest_index, render_template
+from content_factory.services.cubes.seeding import SEED_MAX, SEED_MIN, seed_in_range
 from content_factory.services.cubes.validation import _is_json_value, validate_unique_items
 
-_SEED_MIN = 1
-_SEED_MAX = 2**48 - 1
 _PATH_SEGMENT = str | int
 
 
@@ -119,9 +118,9 @@ def _build_template(rule: Mapping[str, Any], path: tuple[_PATH_SEGMENT, ...], in
 
 def _build_seed(rule: Mapping[str, Any], path: tuple[_PATH_SEGMENT, ...], index: int) -> _Rule:
     """Validate a seed rule and its 48-bit bounds."""
-    minimum = _require_int(rule, "min", index) if "min" in rule else _SEED_MIN
-    maximum = _require_int(rule, "max", index) if "max" in rule else _SEED_MAX
-    if not _SEED_MIN <= minimum <= maximum <= _SEED_MAX:
+    minimum = _require_int(rule, "min", index) if "min" in rule else SEED_MIN
+    maximum = _require_int(rule, "max", index) if "max" in rule else SEED_MAX
+    if not SEED_MIN <= minimum <= maximum <= SEED_MAX:
         raise CubePermanentError(f"правило {index}: seed вне диапазона")
     return _Rule(path=path, op="seed", minimum=minimum, maximum=maximum)
 
@@ -213,9 +212,7 @@ def _rule_value(rule: _Rule, item: CubeItem, index: int) -> Any:
         return _clone_json(rule.options[offset])
     if rule.op == "template":
         return render_template(rule.template, item.inputs, seed=f"{item.key}:{index}")
-    count = rule.maximum - rule.minimum + 1
-    offset = digest_index(f"{item.key}:{index}:seed", count)
-    return rule.minimum + offset
+    return seed_in_range(item.key, index, rule.minimum, rule.maximum)
 
 
 def _resolve_role_paths(rules: tuple[_Rule, ...], roles: Mapping[str, Any]) -> tuple[_Rule, ...]:
