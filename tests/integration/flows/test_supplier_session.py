@@ -13,7 +13,7 @@ from __future__ import annotations
 import importlib.util
 import os
 from collections.abc import Iterator, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -22,9 +22,11 @@ from tests.unit.common.supplier_helpers import add_supplier, make_variant
 
 from content_factory.config.settings import get_settings
 from content_factory.constants import DB_DIR, DB_FILENAME
+from content_factory.db import production_items as queue
 from content_factory.db import raw_pool as raw_pool_db
 from content_factory.db.connection import connect
 from content_factory.db.item_queries import list_items
+from content_factory.db.item_store import STATUS_DONE
 from content_factory.db.lock import GENERATOR_LOCK, lock_path, try_acquire
 from content_factory.db.server_journal import ServerJournal
 from content_factory.flows.supplier_session import flow as flow_module
@@ -320,6 +322,7 @@ def _run_synthetic(
     session: SessionSettings,
     clock: _Clock | None = None,
     supplier: str | None = None,
+    wall_clock: Any = None,
 ) -> tuple[SessionReport, _TrackerFactory]:
     """Run one synthetic session and return its report and tracker records."""
     registry = _photo_registry(media)
@@ -336,6 +339,7 @@ def _run_synthetic(
             tracker_factory=trackers,
             context_factory=_context_factory(data_dir),
             now=_NOW,
+            wall_clock=wall_clock or (lambda: _NOW),
             clock=clock or _Clock(),
             sleep=lambda _seconds: None,
         )
@@ -533,6 +537,89 @@ def test_transient_retry_resumes_at_the_failed_step(tmp_path: Path) -> None:
     assert media.calls == 2
     assert len(_raw_items(tmp_path, "photo_retry")) == 1
     assert trackers.created[0].destroyed
+
+
+def test_rewound_item_restarts_from_its_earliest_queued_step(tmp_path: Path) -> None:
+    supplier_id = "photo_rewind"
+    steps = _photo_steps(supplier_id)
+    steps[1]["inputs"] = {"server": {"$step": "server", "output": "server"}}
+    add_supplier(
+        tmp_path,
+        supplier_id,
+        target=2,
+        refill_at=0,
+        variants={
+            "main": make_variant(
+                supplier_id,
+                content_type="photo",
+                steps=steps,
+            )
+        },
+    )
+    owner = supplier_owner_id(supplier_id)
+    connection = _connection(tmp_path)
+    try:
+        for step_id in ("server", "media"):
+            assert queue.enqueue(
+                connection,
+                profile_id=owner,
+                variant_id="main",
+                item_key="refill-000001",
+                step_id=step_id,
+                inputs={},
+                now=_NOW,
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    report, _trackers = _run_synthetic(
+        tmp_path,
+        media=_MediaCube(),
+        session=_session(),
+        supplier=supplier_id,
+    )
+
+    assert report.code == "done"
+    assert report.accepted == 2
+    rows = [
+        row
+        for row in _items(tmp_path, owner, status=STATUS_DONE)
+        if row.item_key == "refill-000001"
+    ]
+    assert {row.step_id for row in rows} == {"server", "media", "stash"}
+    assert len(_raw_items(tmp_path, supplier_id)) == 2
+
+
+def test_session_claims_every_step_with_a_fresh_moment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _photo_supplier(tmp_path, "photo_moment")
+    moments = iter((_NOW, _NOW + timedelta(minutes=31), _NOW + timedelta(minutes=62)))
+    seen: list[datetime] = []
+    session_module = importlib.import_module("content_factory.services.suppliers.session")
+    original = session_module.run_step_pass
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        seen.append(args[8])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(session_module, "run_step_pass", recording)
+
+    report, _trackers = _run_synthetic(
+        tmp_path,
+        media=_MediaCube(),
+        session=_session(),
+        wall_clock=lambda: next(moments),
+    )
+
+    assert report.code == "done"
+    assert seen == [
+        _NOW,
+        _NOW + timedelta(minutes=31),
+        _NOW + timedelta(minutes=62),
+    ]
 
 
 # --------------------------------------------------------------------------- #

@@ -77,6 +77,11 @@ _MAX_ITEM_ATTEMPTS = 3
 _ARTIFACT_KEYS = ("media", "path", "image", "video", "file", "files")
 
 
+def _utc_now() -> datetime:
+    """Return the current UTC moment for one queue pass."""
+    return datetime.now(UTC)
+
+
 @dataclass(frozen=True, slots=True)
 class _ServerProfile:
     """GPU and image of the server step declared by one supplier."""
@@ -320,6 +325,7 @@ def run_supplier_session(
     tracker_factory: Callable[[], Any] | None = None,
     context_factory: Callable[[SupplierInfo, Any], CubeContext],
     now: datetime | None = None,
+    wall_clock: Callable[[], datetime] = _utc_now,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> SessionReport:
@@ -341,14 +347,16 @@ def run_supplier_session(
         context_factory: Builder of the per-supplier cube context; the flow
             passes the builder of the tick steps so the session stays a
             supplier-agnostic queue consumer.
-        now: Moment of the pass; defaults to UTC now.
+        now: Moment that seeds enqueued rows; defaults to UTC now.
+        wall_clock: Clock of every step claim; called before each pass so a
+            lease never starts from the session start and expires mid-run.
         clock: Monotonic clock for the time and cost limits.
         sleep: Wait between two attempts at one busy item.
 
     Returns:
         Per-group counters and the reason every group stopped.
     """
-    moment = now or datetime.now(UTC)
+    moment = now or wall_clock()
     cubes = registry if registry is not None else default_registry()
     suppliers = _selected_suppliers(data_dir, supplier, cubes=cubes)
     if scheduled:
@@ -369,6 +377,7 @@ def run_supplier_session(
             tracker_factory=factory,
             context_factory=context_factory,
             now=moment,
+            wall_clock=wall_clock,
             clock=clock,
             sleep=sleep,
         )
@@ -414,6 +423,7 @@ def _run_group(
     tracker_factory: Callable[[], Any],
     context_factory: Callable[[SupplierInfo, Any], CubeContext],
     now: datetime,
+    wall_clock: Callable[[], datetime],
     clock: Callable[[], float],
     sleep: Callable[[float], None],
 ) -> SessionGroupReport:
@@ -441,6 +451,7 @@ def _run_group(
                 tracker_factory,
                 context_factory,
                 now,
+                wall_clock,
                 sleep,
             ),
             daemon=True,
@@ -521,8 +532,9 @@ def _serve_item(
     tracker_factory: Callable[[], Any],
     context_factory: Callable[[SupplierInfo, Any], CubeContext],
     now: datetime,
+    wall_clock: Callable[[], datetime],
     sleep: Callable[[float], None],
-    attempts: dict[str, int],
+    attempts: dict[tuple[str, str], int],
 ) -> None:
     """Run the current item of one worker and account for its outcome."""
     if state.slot is None:
@@ -531,7 +543,7 @@ def _serve_item(
     slot = state.slot
     slot.max_cost = max(slot.max_cost, server_profile(picked.supplier).max_cost)
     shared.start_slot(worker, slot)
-    outcome = _process_item(
+    outcome, step_id = _process_item(
         connection,
         data_dir=data_dir,
         shared=shared,
@@ -540,7 +552,7 @@ def _serve_item(
         owner=owner,
         registry=registry,
         context_factory=context_factory,
-        now=now,
+        wall_clock=wall_clock,
         sleep=sleep,
     )
     if outcome == STATUS_DONE:
@@ -551,8 +563,9 @@ def _serve_item(
         _replace_rejected(connection, shared, picked, now)
     elif outcome == STATUS_FAILED:
         shared.add(failed=1)
-    elif outcome == "retry":
-        attempts[picked.item_key] = attempts.get(picked.item_key, 0) + 1
+    elif outcome == "retry" and step_id is not None:
+        key = (picked.item_key, step_id)
+        attempts[key] = attempts.get(key, 0) + 1
     if state.accepted_on_server >= shared.session.items_per_server:
         _close_slot(shared, worker, slot)
         state.slot = None
@@ -567,6 +580,7 @@ def _worker_main(
     tracker_factory: Callable[[], Any],
     context_factory: Callable[[SupplierInfo, Any], CubeContext],
     now: datetime,
+    wall_clock: Callable[[], datetime],
     sleep: Callable[[float], None],
 ) -> None:
     """Run one worker and always tear its server down."""
@@ -574,7 +588,7 @@ def _worker_main(
     if connection is None:
         return
     owner = f"session-{uuid.uuid4().hex}"
-    attempts: dict[str, int] = {}
+    attempts: dict[tuple[str, str], int] = {}
     state = _WorkerState()
     try:
         while not shared.stopped:
@@ -599,6 +613,7 @@ def _worker_main(
                 tracker_factory=tracker_factory,
                 context_factory=context_factory,
                 now=now,
+                wall_clock=wall_clock,
                 sleep=sleep,
                 attempts=attempts,
             )
@@ -632,7 +647,7 @@ def _pick_item(
     shared: _Shared,
     now: datetime,
     *,
-    excluded: Mapping[str, int],
+    excluded: Mapping[tuple[str, str], int],
 ) -> _Picked | None:
     """Take one queued item of the group or enqueue a missing unit."""
     for supplier in shared.group.suppliers:
@@ -647,9 +662,9 @@ def _queued_item(
     connection: Connection,
     supplier: SupplierInfo,
     variant: RecipeVariant,
-    excluded: Mapping[str, int],
+    excluded: Mapping[tuple[str, str], int],
 ) -> _Picked | None:
-    """Return the furthest queued row of one variant that still has attempts."""
+    """Return the earliest queued row of one variant with attempts left."""
     owner = supplier_owner_id(supplier.id)
     rows = list_items(
         connection,
@@ -659,14 +674,22 @@ def _queued_item(
         limit=100,
     )
     index = {step.id: position for position, step in enumerate(variant.steps)}
+    earliest: dict[str, tuple[Any, int]] = {}
+    for row in rows:
+        position = index.get(row.step_id)
+        if position is None:
+            continue
+        current = earliest.get(row.item_key)
+        if current is None or position < current[1]:
+            earliest[row.item_key] = (row, position)
     candidates = [
-        (row, index[row.step_id])
-        for row in rows
-        if row.step_id in index and excluded.get(row.item_key, 0) < _MAX_ITEM_ATTEMPTS
+        (row, position)
+        for item_key, (row, position) in earliest.items()
+        if excluded.get((item_key, row.step_id), 0) < _MAX_ITEM_ATTEMPTS
     ]
     if not candidates:
         return None
-    row, position = max(candidates, key=lambda item: (item[1], item[0].item_key))
+    row, position = min(candidates, key=lambda item: (item[1], item[0].item_key))
     return _Picked(
         supplier=supplier,
         variant=variant,
@@ -723,10 +746,10 @@ def _process_item(
     owner: str,
     registry: CubeRegistry,
     context_factory: Callable[[SupplierInfo, Any], CubeContext],
-    now: datetime,
+    wall_clock: Callable[[], datetime],
     sleep: Callable[[float], None],
-) -> str:
-    """Walk the recipe steps of one item and return its final status."""
+) -> tuple[str, str | None]:
+    """Walk the recipe steps of one item and return its status and step."""
     supplier = picked.supplier
     variant = picked.variant
     recipe_owner = supplier_owner_id(supplier.id)
@@ -746,28 +769,28 @@ def _process_item(
             step.config,
             context,
             1,
-            now,
+            wall_clock(),
             owner=owner,
             item_key=picked.item_key,
         )
         if report.claimed == 0:
-            return "busy"
+            return ("busy", step.id)
         row = _row(connection, recipe_owner, variant, picked.item_key, step)
         if row is None:
-            return "busy"
+            return ("busy", step.id)
         if row.status == STATUS_REJECTED:
             _store_artifact(connection, data_dir, picked, step)
-            return STATUS_REJECTED
+            return (STATUS_REJECTED, step.id)
         if row.status == STATUS_FAILED:
-            return STATUS_FAILED
+            return (STATUS_FAILED, step.id)
         if row.status == STATUS_QUEUED:
             sleep(0.001)
-            return "retry"
+            return ("retry", step.id)
         if row.status == STATUS_DONE and position + 1 < len(variant.steps):
             continue
         if row.status == STATUS_DONE:
-            return STATUS_DONE
-    return STATUS_FAILED
+            return (STATUS_DONE, step.id)
+    return (STATUS_FAILED, None)
 
 
 def _row(
