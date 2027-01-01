@@ -169,6 +169,14 @@ check_id = "flat_service"
 path = "src/content_factory/services/clef.py"
 reason = "общий транспорт Клева закреплён путём services/clef.py контрактом issue #215"
 
+# Провенанс — общий модуль потребителя и публикации, а не доменная капсула.
+# Путь services/provenance.py и тест tests/unit/test_provenance.py закреплены
+# контрактом issue #484; перенос в капсулу сменил бы оба пути.
+[[tool.audit.ignore]]
+check_id = "flat_service"
+path = "src/content_factory/services/provenance.py"
+reason = "путь services/provenance.py закреплён контрактом issue #484"
+
 [[tool.audit.ignore]]
 check_id = "sibling_import"
 path = "src/content_factory/services/generator/clef.py"
