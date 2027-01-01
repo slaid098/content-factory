@@ -56,6 +56,7 @@ from content_factory.services.cubes.validation import validate_unique_items
 _FILE_MODE = 0o644
 _TEMP_PREFIX = ".dl-"
 _TEMP_SUFFIX = ".tmp"
+_KEY_TOKEN = "{key}"
 
 
 class _PlanError(Exception):
@@ -64,11 +65,12 @@ class _PlanError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class _Target:
-    """Validated destination of one declared output."""
+    """Validated destination template of one declared output."""
 
     name: str
     relative: str
-    path: Path
+    root: Path
+    path: Path | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +92,14 @@ class _DownloadPlan:
     error: str | None = None
 
 
+def _work_root(work_dir: Path) -> Path:
+    """Resolve the work directory that contains every configured destination."""
+    try:
+        return work_dir.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as ex:
+        raise CubePermanentError(f"work_dir: {ex}") from ex
+
+
 def _parse_targets(
     config: Mapping[str, Any],
     context: CubeContext,
@@ -101,6 +111,7 @@ def _parse_targets(
     raw_outputs = config.get("outputs")
     if not isinstance(raw_outputs, Mapping) or not raw_outputs:
         raise CubePermanentError("config.outputs кубика download должен быть непустым словарём")
+    root = _work_root(context.work_dir)
     seen_relative: set[str] = set()
     seen_resolved: set[Path] = set()
     targets: list[_Target] = []
@@ -111,6 +122,7 @@ def _parse_targets(
             relative = validate_destination(raw_destination)
         except _ArtifactError as ex:
             raise CubePermanentError(f"config.outputs[{raw_name!r}]: {ex}") from ex
+        _validate_placeholders(relative, raw_name)
         if relative in seen_relative:
             raise CubePermanentError(f"config.outputs: повтор пути назначения {relative!r}")
         seen_relative.add(relative)
@@ -121,8 +133,56 @@ def _parse_targets(
         if resolved in seen_resolved:
             raise CubePermanentError(f"config.outputs: повтор пути назначения {relative!r}")
         seen_resolved.add(resolved)
-        targets.append(_Target(name=raw_name, relative=relative, path=resolved))
+        has_key = _KEY_TOKEN in relative
+        targets.append(
+            _Target(
+                name=raw_name,
+                relative=relative,
+                root=root,
+                path=None if has_key else resolved,
+            )
+        )
     return tuple(targets)
+
+
+def _validate_placeholders(relative: str, name: str) -> None:
+    """Reject template braces other than the supported ``{key}`` token."""
+    stripped = relative.replace(_KEY_TOKEN, "")
+    if "{" in stripped or "}" in stripped:
+        raise CubePermanentError(
+            f"config.outputs[{name!r}]: неизвестный плейсхолдер в {relative!r}, "
+            f"поддерживается только {_KEY_TOKEN}"
+        )
+
+
+def _target_path(target: _Target, item_key: str) -> Path:
+    """Resolve the destination of one output for one item key."""
+    if target.path is not None:
+        return target.path
+    key = _safe_key(item_key)
+    try:
+        relative = validate_destination(target.relative.replace(_KEY_TOKEN, key))
+    except _ArtifactError as ex:
+        raise _PlanError(f"подстановка ключа {item_key!r} в {target.name!r}: {ex}") from ex
+    try:
+        return resolve_destination(target.root, relative)
+    except _ArtifactError as ex:
+        raise _PlanError(f"подстановка ключа {item_key!r} в {target.name!r}: {ex}") from ex
+
+
+def _safe_key(item_key: str) -> str:
+    """Return the item key as one safe path segment or reject it."""
+    if not isinstance(item_key, str) or not item_key.strip():
+        raise _PlanError("ключ элемента для {key} не может быть пустым")
+    if "\x00" in item_key:
+        raise _PlanError(f"ключ элемента {item_key!r} содержит NUL")
+    if "/" in item_key or "\\" in item_key:
+        raise _PlanError(f"ключ элемента {item_key!r} не может содержать разделители пути")
+    if ".." in item_key:
+        raise _PlanError(f"ключ элемента {item_key!r} не может содержать '..'")
+    if Path(item_key).is_absolute():
+        raise _PlanError(f"ключ элемента {item_key!r} не может быть абсолютным путём")
+    return item_key
 
 
 def _plan_item(item: CubeItem, targets: Sequence[_Target]) -> _DownloadPlan:
@@ -144,6 +204,7 @@ def _plan_item(item: CubeItem, targets: Sequence[_Target]) -> _DownloadPlan:
             try:
                 artifact = parse_artifact(raw_artifact)
                 ref = _output_server(raw_artifact, top_server, target.name)
+                destination = _target_path(target, item.key)
             except _ArtifactError as ex:
                 raise _PlanError(str(ex)) from ex
             try:
@@ -154,7 +215,7 @@ def _plan_item(item: CubeItem, targets: Sequence[_Target]) -> _DownloadPlan:
                 _PlannedOutput(
                     name=target.name,
                     artifact=artifact,
-                    destination=target.path,
+                    destination=destination,
                     server=ref,
                 )
             )
@@ -750,7 +811,10 @@ def _cleanup_temps(directory: Path) -> None:
 _PASSPORT = CubePassport(
     name="download",
     work_type=WorkType.GENERATE,
-    description="Скачивание объявленных выходов ComfyUI в work_dir атомарной записью.",
+    description=(
+        "Скачивание объявленных выходов ComfyUI в work_dir атомарной записью; "
+        "имя пути может содержать {key} от ключа элемента."
+    ),
 )
 
 

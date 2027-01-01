@@ -410,3 +410,168 @@ def test_download_keeps_the_lease_when_an_output_is_not_saved(tmp_path: Path) ->
     assert result.outcomes[0].status is CubeOutcomeStatus.RETRY
     assert destroyed == []
     assert tracker.lease.retained() == ("c1",)
+
+
+def test_download_renders_item_key_into_template_destination(tmp_path: Path) -> None:
+    client = _Client(b"video-bytes")
+
+    result = DownloadCube(transport=client).run(
+        [_item("refill-000001")],
+        {"outputs": {"video": "h3_video_shy_{key}.mp4"}},
+        context=_context(tmp_path),
+    )
+
+    outcome = result.outcomes[0]
+    expected = (tmp_path / "work" / "h3_video_shy_refill-000001.mp4").resolve()
+    assert outcome.status is CubeOutcomeStatus.OK
+    assert outcome.outputs == {"files": {"video": str(expected)}}
+    assert expected.read_bytes() == b"video-bytes"
+    assert expected.is_relative_to((tmp_path / "work").resolve())
+    assert not [path for path in expected.parent.iterdir() if path.name.endswith(".tmp")]
+
+
+def test_download_parallel_items_of_one_variant_write_distinct_files(tmp_path: Path) -> None:
+    client = _Client(b"first", b"second")
+
+    result = DownloadCube(transport=client).run(
+        [_item("refill-000001"), _item("refill-000002")],
+        {"outputs": {"video": "h3_video_shy_{key}.mp4"}},
+        context=_context(tmp_path),
+    )
+
+    work = (tmp_path / "work").resolve()
+    first = work / "h3_video_shy_refill-000001.mp4"
+    second = work / "h3_video_shy_refill-000002.mp4"
+    assert [outcome.status for outcome in result.outcomes] == [
+        CubeOutcomeStatus.OK,
+        CubeOutcomeStatus.OK,
+    ]
+    assert result.outcomes[0].outputs["files"]["video"] == str(first)
+    assert result.outcomes[1].outputs["files"]["video"] == str(second)
+    assert first.read_bytes() == b"first"
+    assert second.read_bytes() == b"second"
+    assert {path.name for path in work.iterdir()} == {first.name, second.name}
+
+
+def test_download_repeat_of_one_key_overwrites_only_its_own_file(tmp_path: Path) -> None:
+    config = {"outputs": {"video": "h3_video_shy_{key}.mp4"}}
+    DownloadCube(transport=_Client(b"first", b"second")).run(
+        [_item("refill-000001"), _item("refill-000002")],
+        config,
+        context=_context(tmp_path),
+    )
+
+    repeated = DownloadCube(transport=_Client(b"first-again")).run(
+        [_item("refill-000001")],
+        config,
+        context=_context(tmp_path),
+    )
+
+    assert repeated.outcomes[0].status is CubeOutcomeStatus.OK
+    work = tmp_path / "work"
+    assert (work / "h3_video_shy_refill-000001.mp4").read_bytes() == b"first-again"
+    assert (work / "h3_video_shy_refill-000002.mp4").read_bytes() == b"second"
+
+
+def test_download_static_destination_keeps_previous_behaviour(tmp_path: Path) -> None:
+    result = DownloadCube(transport=_Client(b"one", b"two")).run(
+        [_item("refill-000001"), _item("refill-000002")],
+        {"outputs": {"video": "h3_video_shy.mp4"}},
+        context=_context(tmp_path),
+    )
+
+    destination = (tmp_path / "work" / "h3_video_shy.mp4").resolve()
+    assert [outcome.status for outcome in result.outcomes] == [
+        CubeOutcomeStatus.OK,
+        CubeOutcomeStatus.OK,
+    ]
+    assert result.outcomes[0].outputs["files"]["video"] == str(destination)
+    assert result.outcomes[1].outputs["files"]["video"] == str(destination)
+    assert destination.read_bytes() == b"two"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "../evil",
+        "..",
+        "a/evil",
+        "a\\evil",
+        "/absolute/evil",
+        "a\x00b",
+        "",
+        "   ",
+    ],
+)
+def test_unsafe_item_key_is_rejected_without_leaving_the_work_dir(
+    tmp_path: Path,
+    key: str,
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir(parents=True)
+    sibling = work / "other.mp4"
+    sibling.write_bytes(b"keep")
+    client = _Client(b"data")
+
+    result = DownloadCube(transport=client).run(
+        [_item(key)],
+        {"outputs": {"video": "h3_video_{key}.mp4"}},
+        context=_context(tmp_path),
+    )
+
+    outcome = result.outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert outcome.reason
+    assert client.downloads == []
+    assert sibling.read_bytes() == b"keep"
+    assert list(work.iterdir()) == [sibling]
+    assert not (tmp_path / "evil.mp4").exists()
+
+
+@pytest.mark.parametrize(
+    "destination",
+    [
+        "h3_video_{name}.mp4",
+        "h3_video_{key.mp4",
+        "h3_video_key}.mp4",
+    ],
+)
+def test_unknown_destination_placeholder_is_permanent(
+    tmp_path: Path,
+    destination: str,
+) -> None:
+    client = _Client(b"data")
+
+    with pytest.raises(CubePermanentError):
+        DownloadCube(transport=client).run(
+            [_item()],
+            {"outputs": {"video": destination}},
+            context=_context(tmp_path),
+        )
+
+    assert client.downloads == []
+
+
+def test_template_destination_failed_replace_keeps_the_existing_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    destination = tmp_path / "work" / "h3_video_shy_refill-000001.mp4"
+    destination.parent.mkdir(parents=True)
+    destination.write_bytes(b"old")
+
+    def broken_replace(src: Any, dst: Any) -> None:
+        del src, dst
+        raise OSError("rename failed")
+
+    monkeypatch.setattr(download_module.os, "replace", broken_replace)
+
+    result = DownloadCube(transport=_Client(b"new")).run(
+        [_item("refill-000001")],
+        {"outputs": {"video": "h3_video_shy_{key}.mp4"}},
+        context=_context(tmp_path),
+    )
+
+    assert result.outcomes[0].status is CubeOutcomeStatus.FAILED
+    assert destination.read_bytes() == b"old"
+    assert list(destination.parent.iterdir()) == [destination]
