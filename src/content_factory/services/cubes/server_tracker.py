@@ -45,6 +45,7 @@ class PassServerTracker:
         provider: Any = None,
         journal: Any = None,
         wall_clock: Callable[[], float] = time.time,
+        hold: bool = False,
     ) -> None:
         """Create an empty tracker for one worker pass."""
         self._sleep = sleep or time.sleep
@@ -52,6 +53,7 @@ class PassServerTracker:
         self._provider = provider
         self._journal = journal
         self._wall_clock = wall_clock
+        self._hold = hold
         self._servers: dict[str, TrackedServer] = {}
         self._order: list[str] = []
         self._pending_sessions: list[Any] = []
@@ -67,7 +69,17 @@ class PassServerTracker:
             clock=self._wall_clock,
             destroy=self._destroy_entry,
             released=self._drop_current,
+            hold=lambda: self._hold,
         )
+
+    def hold_servers(self) -> None:
+        """Keep every lease until :meth:`destroy_now` tears the pass down.
+
+        A supplier session owns its servers for the whole worker run, so a
+        recipe step that has already downloaded its outputs must not release
+        the server between two items of the same batch.
+        """
+        self._hold = True
 
     def run_id(self) -> str:
         """Return the journal run id marker used by this worker."""
@@ -356,6 +368,18 @@ class PassServerTracker:
                 self._pending_sessions.remove(session)
             self._destroy_session(session)
         self._candidates.clear()
+
+    def destroy_now(self) -> None:
+        """Tear down every tracked server now, including retained leases.
+
+        A session worker owns its server for the whole run and destroys it in
+        ``finally`` as soon as its accepted work is done. Retained leases of
+        the recipe are not left out: the verified teardown, journal trail and
+        cleanup of pending sessions are the same as in :meth:`destroy_all`.
+        """
+        for contract_id in list(self._order):
+            self.lease.release(contract_id, reason="сессия завершена", force=True)
+        self.destroy_all()
 
     def _destroy_cleanup(
         self,

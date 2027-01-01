@@ -172,6 +172,7 @@ def _claim_pass(
     limit: int,
     now: datetime,
     lease_ttl: timedelta,
+    item_key: str | None = None,
 ) -> tuple[int, list[queue.ProductionItem]]:
     """Release stale leases and claim a bounded batch, committing the pass."""
     try:
@@ -191,6 +192,7 @@ def _claim_pass(
             limit=limit,
             variant_id=variant.id,
             step_id=step.id,
+            item_key=item_key,
             lease_ttl=lease_ttl,
         )
         connection.commit()
@@ -419,6 +421,7 @@ def run_step_pass(
     now: datetime,
     *,
     owner: str | None = None,
+    item_key: str | None = None,
     lease_ttl: timedelta = queue.DEFAULT_LEASE_TTL,
 ) -> StepPassReport:
     """Run one bounded pass of one recipe step with *cube*.
@@ -442,6 +445,7 @@ def run_step_pass(
         limit: Maximum number of rows claimed in this pass.
         now: Moment of the pass.
         owner: Lease owner; a generated identifier when omitted.
+        item_key: Optional item filter for a worker that already owns one item.
         lease_ttl: Lifetime of claimed leases.
 
     Returns:
@@ -463,6 +467,7 @@ def run_step_pass(
         limit=limit,
         now=now,
         lease_ttl=lease_ttl,
+        item_key=item_key,
     )
     if not claimed:
         return StepPassReport(released=released)

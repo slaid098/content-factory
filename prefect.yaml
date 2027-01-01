@@ -193,3 +193,18 @@ deployments:
         timezone: UTC
         active: true
     concurrency_limit: 1
+
+  - name: supplier_session
+    description: "Сессия поставщиков: воркеры по формуле, один сервер на воркер, замена брака"
+    entrypoint: src/content_factory/flows/supplier_session/flow.py:supplier_session
+    work_pool:
+      name: content-factory
+    # Автодобор по умолчанию выключен: шаг session поставщика в manual, и тик
+    # выходит без аренды. Переключатель auto включает тот же flow по
+    # расписанию. Сессия держит GENERATOR_LOCK и гасит серверы в finally.
+    schedules:
+      - slug: every-15-minutes
+        cron: "*/15 * * * *"
+        timezone: UTC
+        active: true
+    concurrency_limit: 1

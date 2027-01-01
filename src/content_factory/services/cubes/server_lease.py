@@ -30,6 +30,7 @@ class ServerLease:
         clock: Callable[[], float],
         destroy: Callable[[str, TrackedServer], None],
         released: Callable[[str], None],
+        hold: Callable[[], bool] | None = None,
     ) -> None:
         """Bind the lease helper to the registry of its tracker."""
         self._servers = servers
@@ -37,6 +38,11 @@ class ServerLease:
         self._clock = clock
         self._destroy = destroy
         self._released = released
+        self._hold = hold
+
+    def held(self) -> bool:
+        """Return whether the owner holds every lease until its own teardown."""
+        return self._hold is not None and self._hold()
 
     def deadline(self) -> float:
         """Return the wall-clock moment of a fresh lease deadline."""
@@ -65,8 +71,18 @@ class ServerLease:
             if (entry := self._servers.get(contract_id)) is not None and entry.retain
         )
 
-    def release(self, contract_id: str, *, reason: str = "") -> bool:
-        """Release the lease of one tracked server with verified teardown."""
+    def release(self, contract_id: str, *, reason: str = "", force: bool = False) -> bool:
+        """Release the lease of one tracked server with verified teardown.
+
+        A session tracker owns its servers for the whole worker run: a recipe
+        step that has saved its outputs must not tear the server down between
+        two items. ``force`` is used by :meth:`PassServerTracker.destroy_now`.
+        """
+        if not force and self.held():
+            logger.bind(contract_id=contract_id, reason=reason).debug(
+                "Аренда сервера {} оставлена сессии до её завершения", contract_id
+            )
+            return False
         entry = self._servers.pop(contract_id, None)
         if entry is None:
             return False
@@ -88,6 +104,8 @@ class ServerLease:
         protected: Iterable[str] = (),
     ) -> tuple[str, ...]:
         """Release retained servers whose lease deadline has passed."""
+        if self.held():
+            return ()
         moment = self._clock() if now is None else now
         guarded = set(protected)
         expired = [

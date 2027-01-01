@@ -102,6 +102,11 @@ _DEPLOYMENTS: dict[str, tuple[str, str, list[dict[str, Any]]]] = {
         "generate_tick",
         _EVERY_10,
     ),
+    "supplier_session": (
+        "src/content_factory/flows/supplier_session/flow.py",
+        "supplier_session",
+        _EVERY_15,
+    ),
 }
 
 
@@ -113,7 +118,7 @@ def _deployment(name: str) -> dict[str, Any]:
     return next(item for item in _deployments() if item["name"] == name)
 
 
-def test_manifest_declares_the_thirteen_working_deployments() -> None:
+def test_manifest_declares_the_fourteen_working_deployments() -> None:
     names = [item["name"] for item in _deployments()]
 
     assert names == list(_DEPLOYMENTS)
