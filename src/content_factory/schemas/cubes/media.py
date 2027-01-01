@@ -14,6 +14,7 @@ class VideoFacts:
     height: int
     has_video: bool
     has_audio: bool
+    fps: float | None = None
 
 
 __all__ = ["VideoFacts"]

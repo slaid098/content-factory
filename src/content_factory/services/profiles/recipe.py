@@ -27,6 +27,7 @@ _SAFE_CHECK_PARAM_NUMBERS = frozenset(
     {
         "width",
         "height",
+        "fps",
         "min_bytes",
         "frames",
         "attempts",

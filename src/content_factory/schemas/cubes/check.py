@@ -21,6 +21,7 @@ class VideoCheckConfig:
 
     width: int | None = None
     height: int | None = None
+    fps: float | None = None
     min_bytes: int = 10240
     duration_seconds: float | None = None
     duration_tolerance: float | None = None

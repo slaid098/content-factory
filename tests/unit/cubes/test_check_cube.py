@@ -50,6 +50,7 @@ def _facts(**overrides: Any) -> VideoFacts:
         "height": 240,
         "has_video": True,
         "has_audio": True,
+        "fps": 24.0,
     }
     values.update(overrides)
     return VideoFacts(**values)
@@ -184,6 +185,8 @@ def test_check_missing_or_escaped_path_is_failed(tmp_path: Path) -> None:
         {"kind": "image", "image": {"height": 0}},
         {"kind": "image", "image": {"unknown": 1}},
         {"kind": "video", "video": {"audio": "maybe"}},
+        {"kind": "video", "video": {"fps": 0}},
+        {"kind": "video", "video": {"fps": True}},
         {"kind": "video", "video": {"duration_tolerance": 1.0}},
         {"kind": "video", "video": {"duration_seconds": -1}},
         {"kind": "video", "video": {"min_bytes": -1}},
@@ -278,6 +281,73 @@ def test_video_duration_boundary_and_audio_modes(tmp_path: Path) -> None:
     )
 
 
+def test_video_fps_must_match_configured_value(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    path = _video(tmp_path)
+    config = {"kind": "video", "video": {"min_bytes": 0, "fps": 24}}
+
+    good = CheckCube(probe=lambda _path, timeout=None: _facts(fps=24.0))
+    outcome = good.run(_item(path), config, context=context).outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.OK
+    assert outcome.outputs["fps"] == 24.0
+
+    wrong = CheckCube(probe=lambda _path, timeout=None: _facts(fps=25.0))
+    outcome = wrong.run(_item(path), config, context=context).outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.REJECTED
+    assert "fps" in str(outcome.reason)
+
+    fractional = CheckCube(probe=lambda _path, timeout=None: _facts(fps=23.976))
+    outcome = fractional.run(_item(path), config, context=context).outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.REJECTED
+    assert "fps" in str(outcome.reason)
+
+    unknown = CheckCube(probe=lambda _path, timeout=None: _facts(fps=None))
+    outcome = unknown.run(_item(path), config, context=context).outcomes[0]
+    assert outcome.status is CubeOutcomeStatus.REJECTED
+    assert "fps" in str(outcome.reason)
+
+
+def test_video_explicit_duration_bounds_are_inclusive_and_strict(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    path = _video(tmp_path)
+    config = {
+        "kind": "video",
+        "video": {
+            "width": 1080,
+            "height": 1920,
+            "fps": 24,
+            "min_bytes": 0,
+            "duration_seconds": 5.0,
+            "duration_tolerance": 0.5,
+            "audio": "forbidden",
+        },
+    }
+
+    def cube_for(duration: float, *, has_audio: bool = False) -> CheckCube:
+        return CheckCube(
+            probe=lambda _path, timeout=None: _facts(
+                duration=duration,
+                width=1080,
+                height=1920,
+                has_audio=has_audio,
+                fps=24.0,
+            )
+        )
+
+    for duration in (4.5, 5.5):
+        outcome = cube_for(duration).run(_item(path), config, context=context).outcomes[0]
+        assert outcome.status is CubeOutcomeStatus.OK, duration
+
+    for duration in (4.49, 5.51):
+        outcome = cube_for(duration).run(_item(path), config, context=context).outcomes[0]
+        assert outcome.status is CubeOutcomeStatus.REJECTED, duration
+        assert "длительность" in str(outcome.reason)
+
+    loud = cube_for(5.0, has_audio=True).run(_item(path), config, context=context).outcomes[0]
+    assert loud.status is CubeOutcomeStatus.REJECTED
+    assert "аудиодорожка" in str(loud.reason)
+
+
 def test_video_geometry_and_stream_rule_rejections(tmp_path: Path) -> None:
     context = _context(tmp_path)
     path = _video(tmp_path)
@@ -355,7 +425,15 @@ def test_probe_video_restricts_protocols_and_demuxers(
         seen["command"] = list(command)
         payload = {
             "format": {"duration": "2.5"},
-            "streams": [{"codec_type": "video", "width": 320, "height": 240}],
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "width": 320,
+                    "height": 240,
+                    "r_frame_rate": "24/1",
+                    "avg_frame_rate": "24/1",
+                }
+            ],
         }
         return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
 
@@ -363,6 +441,7 @@ def test_probe_video_restricts_protocols_and_demuxers(
     facts = _local.probe_video(path, timeout=1.0)
 
     assert facts.width == 320
+    assert facts.fps == 24.0
     command = seen["command"]
     protocol_index = command.index("-protocol_whitelist")
     assert command[protocol_index + 1] == "file"
