@@ -76,7 +76,8 @@ class ServerLease:
 
         A session tracker owns its servers for the whole worker run: a recipe
         step that has saved its outputs must not tear the server down between
-        two items. ``force`` is used by :meth:`PassServerTracker.destroy_now`.
+        two items. ``force`` is used by the session teardown in
+        :meth:`PassServerTracker.destroy_all`.
         """
         if not force and self.held():
             logger.bind(contract_id=contract_id, reason=reason).debug(

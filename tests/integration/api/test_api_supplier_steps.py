@@ -140,6 +140,54 @@ def test_run_supplier_step_starts_work_type_deployment(
     assert [call[2] for call in calls] == [0, 0, 0]
 
 
+def test_session_step_uses_the_generic_supplier_routes(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _add_recipe_supplier(data_dir)
+    calls: list[tuple[str, dict[str, Any], int]] = []
+
+    def fake_run(
+        deployment: str,
+        *,
+        parameters: dict[str, Any],
+        timeout: int,
+    ) -> SimpleNamespace:
+        calls.append((deployment, parameters, timeout))
+        return SimpleNamespace(id="session-run-1")
+
+    monkeypatch.setattr(steps_routes, "start_tick_deployment", fake_run)
+    client = _client()
+
+    run = _post(client, f"{_PREFIX}/feed/session/run")
+
+    assert run.status_code == 202
+    assert run.json() == {
+        "profile_id": _OWNER,
+        "step": "session",
+        "status": "started",
+        "flow_run_id": "session-run-1",
+    }
+    assert calls == [
+        (
+            "supplier_session/supplier_session",
+            {"scheduled_tick": False, "supplier": "feed"},
+            0,
+        )
+    ]
+
+    switched = _put(client, f"{_PREFIX}/feed/session/mode", {"mode": "auto"})
+    assert switched.status_code == 200
+    assert (switched.json()["step"], switched.json()["mode"]) == ("session", "auto")
+    alias = _put(client, f"{_PREFIX}/feed/session", {"mode": "manual"})
+    assert alias.status_code == 200
+    assert alias.json()["mode"] == "manual"
+
+    reset = _post(client, f"{_PREFIX}/feed/session/reset")
+    assert reset.status_code == 200
+    assert reset.json()["mode"] == "manual"
+
+
 def test_run_supplier_step_does_not_mutate_settings_guard_or_profiles(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,

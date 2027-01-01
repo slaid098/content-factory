@@ -38,13 +38,15 @@ from content_factory.schemas.cubes.contract import (
     CubeResult,
     WorkType,
 )
-from content_factory.schemas.steps.settings import SESSION_STEP, StepMode
+from content_factory.schemas.steps.settings import SESSION_STEP, StepMode, default_settings
 from content_factory.schemas.suppliers.registry import supplier_owner_id
 from content_factory.schemas.suppliers.session import SessionSettings, SessionStop
 from content_factory.services.cubes import CubeRegistry, StashCube
 from content_factory.services.cubes._local import VideoFacts
 from content_factory.services.cubes.server_tracker import PassServerTracker
+from content_factory.services.steps import build_supplier_cube_context
 from content_factory.services.steps.manual_run import run_step
+from content_factory.services.steps.pause import reset_mode
 from content_factory.services.suppliers.registry import get_supplier, list_suppliers
 from content_factory.services.suppliers.session import (
     SessionGroupReport,
@@ -94,6 +96,13 @@ def _connection(data_dir: Path) -> Any:
     return connect(data_dir / DB_DIR / DB_FILENAME)
 
 
+def _context_factory(data_dir: Path) -> Any:
+    """Bind the test data directory to the supplier cube context builder."""
+    return lambda supplier, servers: build_supplier_cube_context(
+        data_dir, supplier, servers=servers
+    )
+
+
 def _raw_items(data_dir: Path, supplier_id: str) -> list[Any]:
     connection = _connection(data_dir)
     try:
@@ -126,7 +135,7 @@ class _Tracker:
     def __init__(self) -> None:
         self.destroyed = False
 
-    def destroy_now(self) -> None:
+    def destroy_all(self) -> None:
         self.destroyed = True
 
 
@@ -325,6 +334,7 @@ def _run_synthetic(
             supplier=supplier,
             registry=registry,
             tracker_factory=trackers,
+            context_factory=_context_factory(data_dir),
             now=_NOW,
             clock=clock or _Clock(),
             sleep=lambda _seconds: None,
@@ -598,6 +608,7 @@ def _h3_session(
             provider=provider,
             journal=ServerJournal(data_dir / DB_DIR / DB_FILENAME),
             sleep=lambda _seconds: None,
+            hold=True,
         )
 
     connection = _connection(data_dir)
@@ -609,6 +620,7 @@ def _h3_session(
             session=session,
             registry=registry,
             tracker_factory=tracker_factory,
+            context_factory=_context_factory(data_dir),
             now=_NOW,
             sleep=lambda _seconds: None,
         )
@@ -843,6 +855,18 @@ def test_session_step_mode_and_reset_use_its_own_default(
 
     restored = reset_supplier_step(tmp_path, supplier_id, SESSION_STEP, config=config)
     assert restored.mode is StepMode.MANUAL
+
+
+def test_session_step_defaults_to_manual_and_reset_restores_it() -> None:
+    owner = supplier_owner_id("feed")
+    defaults = default_settings(
+        owner, SESSION_STEP, GeneratorConfig(target=0, refill_at=0), WorkType.GENERATE
+    )
+
+    assert defaults.mode is StepMode.MANUAL
+    assert (defaults.target, defaults.refill_at, defaults.limit) == (0, 0, 1)
+    assert reset_mode(SESSION_STEP) is StepMode.MANUAL
+    assert reset_mode("gen_step") is StepMode.AUTO
 
 
 # --------------------------------------------------------------------------- #

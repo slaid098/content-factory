@@ -17,6 +17,7 @@ from content_factory.schemas.suppliers.registry import (
     require_supplier_id,
     supplier_owner_id,
 )
+from content_factory.schemas.suppliers.session import SESSION_DEPLOYMENT
 from content_factory.services.profiles import get_profile
 from content_factory.services.steps.catalog import (
     find_binding,
@@ -24,7 +25,6 @@ from content_factory.services.steps.catalog import (
     supplier_step_bindings,
 )
 from content_factory.services.suppliers import get_supplier
-from content_factory.services.suppliers.session import SESSION_DEPLOYMENT
 
 _TICK_DEPLOYMENTS: Mapping[WorkType, str] = {
     WorkType.LLM: "llm_tick/llm_tick",

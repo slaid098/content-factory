@@ -63,7 +63,6 @@ from content_factory.services.cubes import (
     run_step_pass,
 )
 from content_factory.services.cubes.service import PassServerTracker
-from content_factory.services.steps.supplier_tick import build_supplier_cube_context
 from content_factory.services.suppliers.refill import (
     available_raw_count,
     next_supplier_seq,
@@ -72,9 +71,6 @@ from content_factory.services.suppliers.refill import (
 from content_factory.services.suppliers.registry import get_supplier, list_suppliers
 from content_factory.services.suppliers.rejects import store_reject
 
-SESSION_DEPLOYMENT = "supplier_session/supplier_session"
-"""Deployment that runs the same session core manually or by schedule."""
-
 _MAX_ITEM_ATTEMPTS = 3
 """Temporary retries of one item inside one session before it is left queued."""
 
@@ -82,7 +78,7 @@ _ARTIFACT_KEYS = ("media", "path", "image", "video", "file", "files")
 
 
 @dataclass(frozen=True, slots=True)
-class ServerProfile:
+class _ServerProfile:
     """GPU and image of the server step declared by one supplier."""
 
     gpu: str
@@ -101,10 +97,10 @@ class ServerProfile:
 
 
 @dataclass(frozen=True, slots=True)
-class SupplierGroup:
+class _SupplierGroup:
     """Suppliers served by one server profile and one session run."""
 
-    profile: ServerProfile
+    profile: _ServerProfile
     suppliers: tuple[SupplierInfo, ...]
 
 
@@ -132,7 +128,7 @@ class _Shared:
 
     def __init__(
         self,
-        group: SupplierGroup,
+        group: _SupplierGroup,
         session: SessionSettings,
         *,
         clock: Callable[[], float],
@@ -238,7 +234,7 @@ def workers_needed(need_accepted: int, max_servers: int, items_per_server: int) 
     return max(1, min(max_servers, math.ceil(need_accepted / items_per_server)))
 
 
-def server_profile(supplier: SupplierInfo) -> ServerProfile:
+def server_profile(supplier: SupplierInfo) -> _ServerProfile:
     """Read the server profile of *supplier* from its recipe data.
 
     The profile is the ``profile`` mapping of the first ``server`` cube step
@@ -254,14 +250,14 @@ def server_profile(supplier: SupplierInfo) -> ServerProfile:
             gpu = _text(source.get("gpu"))
             image = _text(source.get("image"))
             max_cost = _number(source.get("max_cost"))
-            return ServerProfile(gpu=gpu, image=image, max_cost=max_cost)
-    return ServerProfile(gpu="", image="", max_cost=0.0)
+            return _ServerProfile(gpu=gpu, image=image, max_cost=max_cost)
+    return _ServerProfile(gpu="", image="", max_cost=0.0)
 
 
-def group_suppliers(suppliers: Iterable[SupplierInfo]) -> tuple[SupplierGroup, ...]:
+def group_suppliers(suppliers: Iterable[SupplierInfo]) -> tuple[_SupplierGroup, ...]:
     """Group suppliers by the server profile declared in their data."""
     order: list[tuple[str, str]] = []
-    profiles: dict[tuple[str, str], ServerProfile] = {}
+    profiles: dict[tuple[str, str], _ServerProfile] = {}
     members: dict[tuple[str, str], list[SupplierInfo]] = {}
     for supplier in suppliers:
         profile = server_profile(supplier)
@@ -272,11 +268,11 @@ def group_suppliers(suppliers: Iterable[SupplierInfo]) -> tuple[SupplierGroup, .
             members[key] = []
         members[key].append(supplier)
     return tuple(
-        SupplierGroup(profile=profiles[key], suppliers=tuple(members[key])) for key in order
+        _SupplierGroup(profile=profiles[key], suppliers=tuple(members[key])) for key in order
     )
 
 
-def group_need(connection: Connection, group: SupplierGroup) -> int:
+def group_need(connection: Connection, group: _SupplierGroup) -> int:
     """Return accepted units still missing in every goal of *group*."""
     total = 0
     for supplier in group.suppliers:
@@ -322,7 +318,7 @@ def run_supplier_session(
     supplier: str | None = None,
     registry: CubeRegistry | None = None,
     tracker_factory: Callable[[], Any] | None = None,
-    context_factory: Callable[[SupplierInfo, Any], CubeContext] | None = None,
+    context_factory: Callable[[SupplierInfo, Any], CubeContext],
     now: datetime | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
@@ -342,7 +338,9 @@ def run_supplier_session(
         supplier: Optional safe supplier filter of a manual run.
         registry: Cube registry; the process registry when omitted.
         tracker_factory: Factory of a per-worker server tracker.
-        context_factory: Builder of the per-supplier cube context.
+        context_factory: Builder of the per-supplier cube context; the flow
+            passes the builder of the tick steps so the session stays a
+            supplier-agnostic queue consumer.
         now: Moment of the pass; defaults to UTC now.
         clock: Monotonic clock for the time and cost limits.
         sleep: Wait between two attempts at one busy item.
@@ -387,8 +385,8 @@ def run_supplier_session(
 
 
 def _default_tracker() -> PassServerTracker:
-    """Return a fresh tracker of one worker server."""
-    return PassServerTracker()
+    """Return a fresh tracker that holds its server for the whole worker run."""
+    return PassServerTracker(hold=True)
 
 
 def _selected_suppliers(
@@ -410,11 +408,11 @@ def _run_group(
     connection: Connection,
     *,
     data_dir: Path,
-    group: SupplierGroup,
+    group: _SupplierGroup,
     session: SessionSettings,
     registry: CubeRegistry,
     tracker_factory: Callable[[], Any],
-    context_factory: Callable[[SupplierInfo, Any], CubeContext] | None,
+    context_factory: Callable[[SupplierInfo, Any], CubeContext],
     now: datetime,
     clock: Callable[[], float],
     sleep: Callable[[float], None],
@@ -480,29 +478,104 @@ def _final_reason(connection: Connection, shared: _Shared, need: int) -> Session
     return SessionStop.NO_WORK
 
 
+@dataclass
+class _WorkerState:
+    """Server slot and accepted batch of one worker between two items."""
+
+    slot: _Slot | None = None
+    accepted_on_server: int = 0
+
+
+def _worker_connection(data_dir: Path, worker: int, shared: _Shared) -> Connection | None:
+    """Open the private database connection of one worker."""
+    try:
+        return connect(data_dir / DB_DIR / DB_FILENAME)
+    except Exception as ex:  # noqa: BLE001 — one worker must not break the group
+        logger.bind(
+            worker=worker,
+            error=ex,
+            error_type=type(ex).__name__,
+        ).error("Воркер сессии не открыл базу данных: {}", ex)
+        shared.add(failed=1)
+        return None
+
+
+def _rent_slot(shared: _Shared, worker: int, tracker_factory: Callable[[], Any]) -> _Slot:
+    """Create the tracker of one worker server and register its slot."""
+    tracker = tracker_factory()
+    slot = _Slot(tracker, shared.clock())
+    shared.start_slot(worker, slot)
+    return slot
+
+
+def _serve_item(
+    connection: Connection,
+    *,
+    data_dir: Path,
+    shared: _Shared,
+    picked: _Picked,
+    state: _WorkerState,
+    worker: int,
+    owner: str,
+    registry: CubeRegistry,
+    tracker_factory: Callable[[], Any],
+    context_factory: Callable[[SupplierInfo, Any], CubeContext],
+    now: datetime,
+    sleep: Callable[[float], None],
+    attempts: dict[str, int],
+) -> None:
+    """Run the current item of one worker and account for its outcome."""
+    if state.slot is None:
+        state.slot = _rent_slot(shared, worker, tracker_factory)
+        state.accepted_on_server = 0
+    slot = state.slot
+    slot.max_cost = max(slot.max_cost, server_profile(picked.supplier).max_cost)
+    shared.start_slot(worker, slot)
+    outcome = _process_item(
+        connection,
+        data_dir=data_dir,
+        shared=shared,
+        picked=picked,
+        slot=slot,
+        owner=owner,
+        registry=registry,
+        context_factory=context_factory,
+        now=now,
+        sleep=sleep,
+    )
+    if outcome == STATUS_DONE:
+        shared.add(accepted=1)
+        state.accepted_on_server += 1
+    elif outcome == STATUS_REJECTED:
+        shared.add(rejected=1)
+        _replace_rejected(connection, shared, picked, now)
+    elif outcome == STATUS_FAILED:
+        shared.add(failed=1)
+    elif outcome == "retry":
+        attempts[picked.item_key] = attempts.get(picked.item_key, 0) + 1
+    if state.accepted_on_server >= shared.session.items_per_server:
+        _close_slot(shared, worker, slot)
+        state.slot = None
+        state.accepted_on_server = 0
+
+
 def _worker_main(
     index: int,
     data_dir: Path,
     shared: _Shared,
     registry: CubeRegistry,
     tracker_factory: Callable[[], Any],
-    context_factory: Callable[[SupplierInfo, Any], CubeContext] | None,
+    context_factory: Callable[[SupplierInfo, Any], CubeContext],
     now: datetime,
     sleep: Callable[[float], None],
 ) -> None:
     """Run one worker and always tear its server down."""
+    connection = _worker_connection(data_dir, index, shared)
+    if connection is None:
+        return
     owner = f"session-{uuid.uuid4().hex}"
     attempts: dict[str, int] = {}
-    try:
-        connection = connect(data_dir / DB_DIR / DB_FILENAME)
-    except Exception as ex:  # noqa: BLE001 — one worker must not break the group
-        logger.bind(error=ex, error_type=type(ex).__name__).error(
-            "Воркер сессии не открыл базу данных: {}", ex
-        )
-        shared.add(failed=1)
-        return
-    slot: _Slot | None = None
-    accepted_on_server = 0
+    state = _WorkerState()
     try:
         while not shared.stopped:
             reason = shared.limit_reason()
@@ -514,41 +587,21 @@ def _worker_main(
                 # Another worker may still hold the item that covers the need.
                 # Leaving the loop without stopping the group keeps it alive.
                 break
-            if slot is None:
-                tracker = tracker_factory()
-                hold = getattr(tracker, "hold_servers", None)
-                if callable(hold):
-                    hold()
-                slot = _Slot(tracker, shared.clock())
-                accepted_on_server = 0
-            slot.max_cost = max(slot.max_cost, server_profile(picked.supplier).max_cost)
-            shared.start_slot(index, slot)
-            outcome = _process_item(
+            _serve_item(
                 connection,
                 data_dir=data_dir,
                 shared=shared,
                 picked=picked,
-                slot=slot,
+                state=state,
+                worker=index,
                 owner=owner,
                 registry=registry,
+                tracker_factory=tracker_factory,
                 context_factory=context_factory,
                 now=now,
                 sleep=sleep,
+                attempts=attempts,
             )
-            if outcome == STATUS_DONE:
-                shared.add(accepted=1)
-                accepted_on_server += 1
-            elif outcome == STATUS_REJECTED:
-                shared.add(rejected=1)
-                _replace_rejected(connection, shared, picked, now)
-            elif outcome == STATUS_FAILED:
-                shared.add(failed=1)
-            elif outcome == "retry":
-                attempts[picked.item_key] = attempts.get(picked.item_key, 0) + 1
-            if accepted_on_server >= shared.session.items_per_server:
-                _close_slot(shared, index, slot)
-                slot = None
-                accepted_on_server = 0
     except Exception as ex:  # noqa: BLE001 — teardown must still run
         logger.bind(
             worker=index,
@@ -558,8 +611,8 @@ def _worker_main(
         shared.add(failed=1)
         shared.stop(SessionStop.FAILED)
     finally:
-        if slot is not None:
-            _close_slot(shared, index, slot)
+        if state.slot is not None:
+            _close_slot(shared, index, state.slot)
         connection.close()
 
 
@@ -567,12 +620,7 @@ def _close_slot(shared: _Shared, worker: int, slot: _Slot) -> None:
     """Destroy the server of one worker right away and freeze its cost."""
     shared.close_slot(worker, slot)
     try:
-        tracker = slot.tracker
-        destroy = getattr(tracker, "destroy_now", None)
-        if callable(destroy):
-            destroy()
-        else:
-            tracker.destroy_all()
+        slot.tracker.destroy_all()
     except Exception as ex:  # noqa: BLE001 — the journal keeps a retryable state
         logger.bind(error=ex, error_type=type(ex).__name__).error(
             "Не удалось уничтожить сервер воркера сессии: {}", ex
@@ -674,7 +722,7 @@ def _process_item(
     slot: _Slot,
     owner: str,
     registry: CubeRegistry,
-    context_factory: Callable[[SupplierInfo, Any], CubeContext] | None,
+    context_factory: Callable[[SupplierInfo, Any], CubeContext],
     now: datetime,
     sleep: Callable[[float], None],
 ) -> str:
@@ -682,11 +730,7 @@ def _process_item(
     supplier = picked.supplier
     variant = picked.variant
     recipe_owner = supplier_owner_id(supplier.id)
-    context = (
-        build_supplier_cube_context(data_dir, supplier, servers=slot.tracker)
-        if context_factory is None
-        else context_factory(supplier, slot.tracker)
-    )
+    context = context_factory(supplier, slot.tracker)
     for position in range(picked.step_index, len(variant.steps)):
         step = variant.steps[position]
         try:
@@ -853,9 +897,6 @@ def _number(value: object) -> float:
 
 
 __all__ = [
-    "SESSION_DEPLOYMENT",
-    "ServerProfile",
-    "SupplierGroup",
     "enabled_suppliers",
     "group_need",
     "group_suppliers",

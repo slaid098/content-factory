@@ -72,15 +72,6 @@ class PassServerTracker:
             hold=lambda: self._hold,
         )
 
-    def hold_servers(self) -> None:
-        """Keep every lease until :meth:`destroy_now` tears the pass down.
-
-        A supplier session owns its servers for the whole worker run, so a
-        recipe step that has already downloaded its outputs must not release
-        the server between two items of the same batch.
-        """
-        self._hold = True
-
     def run_id(self) -> str:
         """Return the journal run id marker used by this worker."""
         return self._run_id
@@ -338,7 +329,15 @@ class PassServerTracker:
         return shown is None
 
     def destroy_all(self) -> None:
-        """Tear down every server of the pass, keeping retained leases alive."""
+        """Tear down every server of the pass, keeping retained leases alive.
+
+        A tracker created with ``hold=True`` owns its servers for the whole
+        session run, so its retained recipe leases are released too instead
+        of waiting for the next tick.
+        """
+        if self._hold:
+            for contract_id in list(self._order):
+                self.lease.release(contract_id, reason="сессия завершена", force=True)
         kept: dict[str, TrackedServer] = {}
         destroyed: set[str] = set()
         for contract_id in list(self._order):
@@ -368,18 +367,6 @@ class PassServerTracker:
                 self._pending_sessions.remove(session)
             self._destroy_session(session)
         self._candidates.clear()
-
-    def destroy_now(self) -> None:
-        """Tear down every tracked server now, including retained leases.
-
-        A session worker owns its server for the whole run and destroys it in
-        ``finally`` as soon as its accepted work is done. Retained leases of
-        the recipe are not left out: the verified teardown, journal trail and
-        cleanup of pending sessions are the same as in :meth:`destroy_all`.
-        """
-        for contract_id in list(self._order):
-            self.lease.release(contract_id, reason="сессия завершена", force=True)
-        self.destroy_all()
 
     def _destroy_cleanup(
         self,

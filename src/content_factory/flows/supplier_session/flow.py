@@ -26,7 +26,8 @@ from content_factory.db.lock import GENERATOR_LOCK, lock_path, try_acquire
 from content_factory.flows.schedule.flow import scheduled_run
 from content_factory.schemas.suppliers.session import SessionSettings
 from content_factory.services.cubes import default_registry
-from content_factory.services.suppliers.session import run_supplier_session
+from content_factory.services.steps import build_supplier_cube_context
+from content_factory.services.suppliers import run_supplier_session
 
 _FLOW = "supplier_session"
 _BUSY = "generator_busy"
@@ -85,6 +86,9 @@ def _run(
             scheduled=scheduled,
             supplier=supplier,
             registry=default_registry(),
+            context_factory=lambda supplier, servers: build_supplier_cube_context(
+                settings.data_dir, supplier, servers=servers
+            ),
         )
     finally:
         connection.close()

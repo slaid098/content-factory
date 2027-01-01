@@ -14,6 +14,9 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+SESSION_DEPLOYMENT = "supplier_session/supplier_session"
+"""Deployment that runs the same session core manually or by schedule."""
+
 
 class SessionSettings(BaseModel):
     """Bounded settings of one manual supplier run session."""
@@ -123,6 +126,7 @@ class SessionReport:
 
 
 __all__ = [
+    "SESSION_DEPLOYMENT",
     "SessionGroupReport",
     "SessionReport",
     "SessionSettings",
