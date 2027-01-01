@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from content_factory.exceptions.cubes import CubePermanentError
+from content_factory.schemas.cubes.contract import CubeItem
 from content_factory.services.cubes._shared import is_finite_number
 from content_factory.services.cubes.comfy_stage import (
     _Move,
@@ -14,6 +15,7 @@ from content_factory.services.cubes.comfy_stage import (
     _SeedTarget,
     _Stage,
     _Transition,
+    apply_seed,
 )
 from content_factory.services.cubes.comfy_transition import (
     _TRANSITION_KINDS,
@@ -207,6 +209,42 @@ def _parse_stages(config: Mapping[str, Any]) -> tuple[_Stage, ...]:
             seen_names.add(name)
         stages.append(stage)
     return tuple(stages)
+
+
+def resolve_stage(
+    item: CubeItem,
+    stage: _Stage,
+    index: int,
+    *,
+    variant_id: str | None = None,
+) -> tuple[_Stage, str | None]:
+    """Resolve the stage graph from the item and write its seed before the run."""
+    if stage.graph_input is None and stage.seed is None:
+        return stage, None
+    graph = stage.graph
+    if stage.graph_input is not None:
+        raw_graph = item.inputs.get(stage.graph_input)
+        try:
+            graph = _parse_graph(raw_graph, index)
+        except CubePermanentError as ex:
+            return stage, str(ex)
+        for output_name, node_id in stage.outputs:
+            if node_id not in graph:
+                return stage, (
+                    f"стадия {index}: выход {output_name!r} ссылается "
+                    f"на отсутствующий узел {node_id!r}"
+                )
+    if stage.seed is not None:
+        try:
+            graph = apply_seed(graph, stage.seed, item.key, index, variant_id=variant_id)
+        except CubePermanentError as ex:
+            return stage, str(ex)
+    runtime = _Stage(
+        graph=graph,
+        outputs=stage.outputs,
+        transition=stage.transition,
+    )
+    return runtime, None
 
 
 def _config_int(config: Mapping[str, Any], key: str, default: int) -> int:

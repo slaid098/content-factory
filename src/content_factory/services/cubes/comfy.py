@@ -34,9 +34,9 @@ from content_factory.services.cubes._shared import (
 )
 from content_factory.services.cubes.adoption import adopt_server, probe_ref_health
 from content_factory.services.cubes.comfy_config import (
-    _parse_graph,
     _parse_options,
     _parse_stages,
+    resolve_stage,
 )
 from content_factory.services.cubes.comfy_renew import StageLease
 from content_factory.services.cubes.comfy_stage import (
@@ -48,7 +48,6 @@ from content_factory.services.cubes.comfy_stage import (
     _StagePermanent,
     _StageTimeout,
     _StageTransient,
-    apply_seed,
     discover_prompt,
     extract_outputs,
     item_extra_data,
@@ -399,7 +398,7 @@ class ComfyCube:
                 reason = f"стадия {index}: аренда сервера {ref.contract_id} потеряна"
                 self._retire_dead(context, item, ref, reason)
                 return _outcome(item, CubeOutcomeStatus.RETRY, reason=reason)
-            runtime_stage, error = self._runtime_stage(item, stage, index, context)
+            runtime_stage, error = resolve_stage(item, stage, index, variant_id=context.variant_id)
             if error is not None:
                 return _outcome(item, CubeOutcomeStatus.FAILED, reason=error)
             if durable:
@@ -428,47 +427,6 @@ class ComfyCube:
             CubeOutcomeStatus.OK,
             outputs={"outputs": outputs},
         )
-
-    def _runtime_stage(
-        self,
-        item: CubeItem,
-        stage: _Stage,
-        index: int,
-        context: CubeContext,
-    ) -> tuple[_Stage, str | None]:
-        """Resolve the stage graph and write the item seed into it before it runs."""
-        if stage.graph_input is None and stage.seed is None:
-            return stage, None
-        graph = stage.graph
-        if stage.graph_input is not None:
-            raw_graph = item.inputs.get(stage.graph_input)
-            try:
-                graph = _parse_graph(raw_graph, index)
-            except CubePermanentError as ex:
-                return stage, str(ex)
-            for output_name, node_id in stage.outputs:
-                if node_id not in graph:
-                    return stage, (
-                        f"стадия {index}: выход {output_name!r} ссылается "
-                        f"на отсутствующий узел {node_id!r}"
-                    )
-        if stage.seed is not None:
-            try:
-                graph = apply_seed(
-                    graph,
-                    stage.seed,
-                    item.key,
-                    index,
-                    variant_id=context.variant_id,
-                )
-            except CubePermanentError as ex:
-                return stage, str(ex)
-        runtime = _Stage(
-            graph=graph,
-            outputs=stage.outputs,
-            transition=stage.transition,
-        )
-        return runtime, None
 
     def _lease_loss(
         self,
