@@ -3,6 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
+
+
+@dataclass(frozen=True, slots=True)
+class RentedServer:
+    """One rented Vast.ai server: contract, prices, address and rent time."""
+
+    contract_id: str
+    gpu: str
+    price_per_hour: float
+    inet_up_cost: float
+    inet_down_cost: float
+    ip: str | None
+    port: int | None
+    ssh_key: str
+    rented_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
