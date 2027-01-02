@@ -516,9 +516,9 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/cubes/state.py"
 reason = "порт durable-состояния шага: db.production_items через db-порт, ORM-моделей нет (#345)"
 
-# raw_pool.py и claim.py — локальные кубики сырого пула: доступ к
-# raw_items/raw_claims идёт через db.raw_pool и открытое соединение db-порта;
-# ORM-моделей и обхода слоя в капсуле нет.
+# claim.py — локальный кубик сырого пула: доступ к raw_items/raw_claims идёт
+# через db.raw_pool и открытое соединение db-порта; ORM-моделей и обхода слоя
+# в капсуле нет.
 [[tool.audit.ignore]]
 check_id = "orm_in_core"
 path = "src/content_factory/services/cubes/claim.py"
