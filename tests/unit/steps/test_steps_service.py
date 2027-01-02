@@ -506,13 +506,21 @@ def test_update_step_mode_rejects_a_missing_profile(tmp_path: Path) -> None:
 def test_list_step_views_reports_every_registry_profile(tmp_path: Path) -> None:
     add_profile(tmp_path, "dating", "profile_1")
     add_profile(tmp_path, "dating", "profile_2")
-    set_profile_step(tmp_path, "dating/profile_2", step="vast", target=5, refill_at=1)
+    set_profile_step(
+        tmp_path,
+        "dating/profile_2",
+        step="vast",
+        mode=StepMode.MANUAL,
+        target=5,
+        refill_at=1,
+    )
 
     views = [view for view in service.list_step_views(tmp_path, _CONFIG) if view.step == "vast"]
 
     assert [view.profile_id for view in views] == ["profile_1", "profile_2"]
-    assert views[0].mode is StepMode.MANUAL
-    assert views[1].mode is StepMode.AUTO
+    # A local recipe step starts automatically; the stored row wins.
+    assert views[0].mode is StepMode.AUTO
+    assert views[1].mode is StepMode.MANUAL
     assert views[1].target == 5
 
 
@@ -525,7 +533,10 @@ def test_queue_steps_start_auto_with_their_own_limit(tmp_path: Path) -> None:
     assert views["mp4"].mode is StepMode.AUTO
     assert views["clef"].limit == 5
     assert views["mp4"].limit == 5
-    assert views["vast"].mode is StepMode.MANUAL
+    assert views["vast"].mode is StepMode.AUTO
+    # The generation goal stays paused: generation is the expensive step.
+    assert views["generation"].mode is StepMode.MANUAL
+    assert views["generation"].limit == 1
     assert "uniq" not in views
     assert "uniq_qc" not in views
 
@@ -553,7 +564,9 @@ def test_queue_steps_follow_the_profile_pipeline(tmp_path: Path) -> None:
     modes = {(view.profile_id, view.step): view.mode for view in views}
     assert modes[("profile_3", "uniq_qc")] is StepMode.AUTO
     assert modes[("profile_4", "uniq")] is StepMode.AUTO
-    assert modes[("profile_1", "vast")] is StepMode.MANUAL
+    assert modes[("profile_1", "vast")] is StepMode.AUTO
+    assert modes[("profile_1", "generation")] is StepMode.MANUAL
+    assert modes[("profile_5", "generation")] is StepMode.MANUAL
 
 
 def test_old_rows_of_absent_blocks_are_inert(tmp_path: Path) -> None:

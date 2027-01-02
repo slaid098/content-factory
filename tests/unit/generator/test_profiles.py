@@ -56,7 +56,7 @@ def test_profile_uses_recipe_variants_and_shared_font(tmp_path: Path) -> None:
     assert profile.niche == "dating"
     assert len(profile.looks) == 3
     assert [variant.id for variant in profile.variants] == ["main"]
-    assert [step.cube for step in profile.variants[0].steps] == ["comfy", "clef", "check"]
+    assert [step.cube for step in profile.variants[0].steps] == ["background", "clef", "check"]
     assert profile.font is not None and profile.font.name == "arialbd.ttf"
     assert profile.audio_tracks[0].name == "neutral_1.mp3"
     assert profile.negative_prompt == "blurry, low quality"

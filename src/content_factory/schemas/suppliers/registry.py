@@ -1,14 +1,12 @@
-"""Registry DTO and identifiers of suppliers and their recipe variants."""
+"""Registry DTO and identifiers of suppliers."""
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from content_factory.exceptions.errors import SupplierError
-from content_factory.schemas.cubes.recipe import RecipeVariant
 
 SUPPLIER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 """Safe supplier id: lowercase slug without path separators."""
@@ -16,18 +14,10 @@ SUPPLIER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 @dataclass(frozen=True, slots=True)
 class SupplierInfo:
-    """One supplier from ``data_dir/suppliers/<id>/supplier.yaml``.
-
-    ``variants`` maps the declared variant ids to their validated recipes in
-    YAML declaration order. ``target`` and ``refill_at`` describe the raw pool
-    refill goal of every variant.
-    """
+    """One supplier from ``data_dir/suppliers/<id>/supplier.yaml``."""
 
     id: str
     directory: Path
-    variants: Mapping[str, RecipeVariant]
-    target: int
-    refill_at: int
     description: str | None = field(default=None)
 
 

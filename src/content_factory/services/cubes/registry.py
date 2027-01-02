@@ -10,34 +10,24 @@ from content_factory.services.cubes.background import BackgroundCube
 from content_factory.services.cubes.check import CheckCube
 from content_factory.services.cubes.claim import ClaimCube
 from content_factory.services.cubes.clef import ClefCube
-from content_factory.services.cubes.comfy import ComfyCube
-from content_factory.services.cubes.download import DownloadCube
 from content_factory.services.cubes.llm import LlmCube
 from content_factory.services.cubes.overlay import OverlayCube
-from content_factory.services.cubes.patch import PatchCube
 from content_factory.services.cubes.procedural_video import ProceduralVideoCube
 from content_factory.services.cubes.prompts import PromptsCube
 from content_factory.services.cubes.publish import PublishCube
-from content_factory.services.cubes.raw_pool import StashCube
-from content_factory.services.cubes.server import ServerCube
 from content_factory.services.cubes.sidecar import SidecarCube
 from content_factory.services.cubes.texts import TextsCube
 from content_factory.services.cubes.uniq import UniqCube
 from content_factory.services.cubes.uniq_qc import UniqQcCube
 
 _PROMPTS_CUBE = "prompts"
-_PATCH_CUBE = "patch"
 _CLEF_CUBE = "clef"
 _LLM_CUBE = "llm"
-_SERVER_CUBE = "server"
-_COMFY_CUBE = "comfy"
-_DOWNLOAD_CUBE = "download"
 _CHECK_CUBE = "check"
 _OVERLAY_CUBE = "overlay"
 _SIDECAR_CUBE = "sidecar"
 _TEXTS_CUBE = "texts"
 _PUBLISH_CUBE = "publish"
-_STASH_CUBE = "stash"
 _CLAIM_CUBE = "claim"
 _BACKGROUND_CUBE = "background"
 _PROCEDURAL_VIDEO_CUBE = "procedural_video"
@@ -52,11 +42,6 @@ def _prompts() -> Cube:
     return PromptsCube()
 
 
-def _patch() -> Cube:
-    """Build the pure local patch cube."""
-    return PatchCube()
-
-
 def _clef() -> Cube:
     """Build the universal Clef check cube."""
     return ClefCube()
@@ -65,21 +50,6 @@ def _clef() -> Cube:
 def _llm() -> Cube:
     """Build the universal LLM cube."""
     return LlmCube()
-
-
-def _server() -> Cube:
-    """Build the generator server rental cube."""
-    return ServerCube()
-
-
-def _comfy() -> Cube:
-    """Build the generator ComfyUI graph stages cube."""
-    return ComfyCube()
-
-
-def _download() -> Cube:
-    """Build the generator output download cube."""
-    return DownloadCube()
 
 
 def _check() -> Cube:
@@ -105,11 +75,6 @@ def _texts() -> Cube:
 def _publish() -> Cube:
     """Build the local stock publish cube."""
     return PublishCube()
-
-
-def _stash() -> Cube:
-    """Build the local raw pool stash cube."""
-    return StashCube()
 
 
 def _claim() -> Cube:
@@ -139,18 +104,13 @@ def _uniq_qc() -> Cube:
 
 _BUILTINS: Mapping[str, _CubeFactory] = {
     _PROMPTS_CUBE: _prompts,
-    _PATCH_CUBE: _patch,
     _CLEF_CUBE: _clef,
     _LLM_CUBE: _llm,
-    _SERVER_CUBE: _server,
-    _COMFY_CUBE: _comfy,
-    _DOWNLOAD_CUBE: _download,
     _CHECK_CUBE: _check,
     _OVERLAY_CUBE: _overlay,
     _SIDECAR_CUBE: _sidecar,
     _TEXTS_CUBE: _texts,
     _PUBLISH_CUBE: _publish,
-    _STASH_CUBE: _stash,
     _CLAIM_CUBE: _claim,
     _BACKGROUND_CUBE: _background,
     _PROCEDURAL_VIDEO_CUBE: _procedural_video,

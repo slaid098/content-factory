@@ -173,7 +173,7 @@ def test_old_profile_yaml_without_new_fields_is_readable(tmp_path: Path) -> None
                     "variants": {
                         "main": {
                             "type": "video",
-                            "steps": [{"id": "vast", "cube": "comfy"}],
+                            "steps": [{"id": "vast", "cube": "background"}],
                         }
                     }
                 },

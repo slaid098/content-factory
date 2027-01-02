@@ -4,7 +4,7 @@ The supplier API never writes: it reads ``supplier.yaml`` directories and
 answers the stored mode, goal, threshold and last error of every supplier. The
 database stays in the capsule entry ``service.py``; this module only shapes
 schemas. A broken supplier directory is skipped by the registry, so one bad
-recipe never hides the rest.
+supplier never hides the rest.
 """
 
 from __future__ import annotations

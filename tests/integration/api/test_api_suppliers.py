@@ -87,8 +87,6 @@ def test_list_returns_supplier_generation_state_without_recipe_steps(
     add_supplier(
         data_dir,
         "feed",
-        target=10,
-        refill_at=3,
         description="Тестовый поставщик",
     )
     response = _get(_client(), _PREFIX)
@@ -205,7 +203,7 @@ def test_list_skips_a_broken_supplier_directory(data_dir: Path) -> None:
     add_supplier(data_dir, "feed")
     broken = data_dir / SUPPLIERS_DIR / "broken"
     broken.mkdir(parents=True)
-    (broken / "supplier.yaml").write_text("target: 0\n", encoding="utf-8")
+    (broken / "supplier.yaml").write_text("description: [\n", encoding="utf-8")
 
     body = _get(_client(), _PREFIX).json()
 

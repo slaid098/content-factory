@@ -753,13 +753,15 @@ def _audio_label(profile: ProfileInfo, raw: Mapping[str, Any]) -> str:
 
 
 def _method_fact(profile: ProfileInfo, raw: Mapping[str, Any]) -> str:
-    """Describe the method together with the recipe engine its steps name."""
+    """Describe the method together with the engine that produces the content.
+
+    Generation always runs on Vast, so its label is fixed; programmatic
+    profiles name the cube their steps use.
+    """
     base = _METHOD_NAMES[profile.method]
     cubes = _recipe_cubes(raw)
     if profile.method is ProductionMethod.GENERATION:
-        if "comfy" in cubes or "server" in cubes:
-            return f"{base} · Vast"
-        return base
+        return f"{base} · Vast"
     if profile.method is ProductionMethod.PROGRAMMATIC:
         if profile.profile_type is ProfileType.POSTS:
             return f"{base} · card/photo"

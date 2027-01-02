@@ -1,4 +1,4 @@
-"""Schemas and identifiers of supplier recipes."""
+"""Schemas and identifiers of suppliers."""
 
 from content_factory.schemas.suppliers.registry import (
     SUPPLIER_ID_RE,

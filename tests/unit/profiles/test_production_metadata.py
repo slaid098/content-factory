@@ -324,7 +324,7 @@ def test_dynamic_check_and_producer_appear_in_profile_metadata(tmp_path: Path) -
                     "main": {
                         "type": "video",
                         "steps": [
-                            {"id": "dynamic_producer", "cube": "comfy"},
+                            {"id": "dynamic_producer", "cube": "background"},
                             {"id": "clef", "cube": "clef"},
                             {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
                             {"id": "dynamic_check", "cube": "clef"},
@@ -467,7 +467,7 @@ def test_profile_detail_fails_explicitly_when_check_metadata_is_missing(
                     "main": {
                         "type": "video",
                         "steps": [
-                            {"id": "vast", "cube": "comfy"},
+                            {"id": "vast", "cube": "background"},
                             {"id": "clef", "cube": "clef"},
                             {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
                             {"id": "orphan_check", "cube": "clef"},
@@ -746,7 +746,7 @@ def test_recipe_sidecar_step_does_not_break_profile_detail(tmp_path: Path) -> No
                 "main": {
                     "type": "video",
                     "steps": [
-                        {"id": "vast", "cube": "comfy"},
+                        {"id": "vast", "cube": "background"},
                         {"id": "clef", "cube": "clef"},
                         {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
                         {"id": "sidecar", "cube": "sidecar"},

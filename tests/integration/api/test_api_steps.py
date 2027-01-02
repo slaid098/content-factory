@@ -183,7 +183,7 @@ def test_list_returns_every_profile_with_defaults(data_dir: Path) -> None:
     assert response.status_code == 200
     assert response.json() == {
         "steps": [
-            _view("profile_2"),
+            _queue_view("profile_2", "vast"),
             _queue_view("profile_2", "clef"),
             _queue_view("profile_2", "mp4"),
             _goal_view("profile_2"),
@@ -214,7 +214,10 @@ def test_put_switches_the_mode_and_keeps_the_settings(data_dir: Path) -> None:
     body = response.json()
     assert body["mode"] == "manual"
     assert body["target"] == 5
-    assert _get(_client()).json()["steps"][0]["mode"] == "manual"
+    generation = next(
+        item for item in _get(_client()).json()["steps"] if item["step"] == "generation"
+    )
+    assert generation["mode"] == "manual"
 
 
 def test_put_switches_only_the_selected_uniq_profile(data_dir: Path) -> None:
