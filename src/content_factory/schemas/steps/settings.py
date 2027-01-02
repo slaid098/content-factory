@@ -25,9 +25,6 @@ MAX_STEP_ID_LENGTH = 64
 
 STEP_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
-SESSION_STEP = "session"
-"""Stable step id of the manual supplier run session in ``step_settings``."""
-
 
 class StepName(StrEnum):
     """Legacy production steps with their own settings and guard.

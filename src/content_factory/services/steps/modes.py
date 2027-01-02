@@ -1,10 +1,9 @@
-"""Pause and mode changes of one production step.
+"""Mode and reset changes of production steps.
 
-A pause is not a guard trip: the counters stay as they are, but the pair moves
-to ``manual`` and its trip reason names the incompatibility. The caller still
-gets the critical alert of a stopped step, so a blocked step is not a silent
-idle. Mode and reset writes live here with the pause: all three are one-row
-adapters over the step settings and state.
+Mode changes and resets are one-row adapters over the step settings and
+state: they read the effective settings first and write the whole row back,
+because the settings store replaces it. Profile mode changes write every
+pipeline step in one transaction.
 """
 
 from __future__ import annotations
@@ -14,13 +13,11 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-from loguru import logger
-
 from content_factory.constants import DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
 from content_factory.db.steps import get_settings as read_settings
-from content_factory.db.steps import get_state, reset_state, upsert_settings, upsert_state
+from content_factory.db.steps import get_state, reset_state, upsert_settings
 from content_factory.exceptions.errors import ProfileStorageError
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
@@ -30,7 +27,6 @@ from content_factory.schemas.profiles.registry import ProfileInfo
 from content_factory.schemas.steps.api import StepView
 from content_factory.schemas.steps.catalog import StepTarget
 from content_factory.schemas.steps.settings import (
-    SESSION_STEP,
     StepMode,
     StepName,
     StepSettings,
@@ -54,110 +50,6 @@ def _step_for_context(step: _StepId, work_type: WorkType | None) -> _StepId:
     if work_type is not None:
         return require_step_id(step)
     return normalize_step(step)
-
-
-def pause(
-    connection: Connection,
-    profile_id: str,
-    step: _StepId,
-    reason: str,
-    *,
-    config: GeneratorConfig,
-    now: datetime,
-    work_type: WorkType | None = None,
-) -> StepSettings:
-    """Pause one profile and step with an observable reason.
-
-    Args:
-        connection: Open connection to the operational database.
-        profile_id: Profile identifier such as ``dating/profile_2``.
-        step: Legacy production step or dynamic recipe step id.
-        reason: Why the step cannot continue automatically.
-        config: Global generator goal and threshold for a missing row.
-        now: Moment of the pause.
-        work_type: Cube work type for the default of a recipe step.
-
-    Returns:
-        The effective settings after the pause.
-    """
-    from content_factory.services.steps.service import _notify_trip
-
-    step = _step_for_context(step, work_type)
-    step_id = require_step_id(step)
-    current = read_settings(connection, profile_id, step, config, work_type)
-    updated = replace(current, mode=StepMode.MANUAL)
-    state = get_state(connection, profile_id, step)
-    moment = now.isoformat()
-    upsert_settings(connection, updated, moment)
-    upsert_state(
-        connection,
-        profile_id,
-        step,
-        replace(state, tripped_at=moment, trip_reason=reason),
-        moment,
-    )
-    connection.commit()
-    logger.bind(
-        profile_id=profile_id,
-        step=step_id,
-        reason=reason,
-    ).warning("Шаг {} профиля {} поставлен на паузу: {}", step_id, profile_id, reason)
-    _notify_trip(connection, current, reason, now)
-    return updated
-
-
-def pause_step(
-    data_dir: Path,
-    profile_id: str,
-    step: _StepId,
-    reason: str,
-    *,
-    config: GeneratorConfig,
-    now: datetime | None = None,
-    cubes: CubeRegistry | None = None,
-) -> StepView:
-    """Validate the profile, pause its step and return the effective view.
-
-    Args:
-        data_dir: Root of the runtime data directory, usually ``app_data``.
-        profile_id: Profile identifier such as ``dating/profile_2``.
-        step: Legacy production step or dynamic recipe step id.
-        reason: Why the step cannot continue automatically.
-        config: Global generator goal and threshold for a missing row.
-        now: Moment of the pause; defaults to UTC now.
-        cubes: Optional cube registry for recipe validation.
-
-    Returns:
-        The effective settings and the current guard state.
-
-    Raises:
-        ProfileError: The profile is missing or malformed, or the step does
-            not belong to it.
-    """
-    moment = now or datetime.now(UTC)
-    target = _require_applicable(data_dir, profile_id, step, cubes=cubes)
-    try:
-        connection = connect(data_dir / DB_DIR / DB_FILENAME)
-    except (OSError, DatabaseError) as ex:
-        log_storage_failure(ex, "остановить", subject="настройки шага")
-        raise ProfileStorageError("не удалось остановить шаг") from ex
-    try:
-        updated = pause(
-            connection,
-            target.profile.id,
-            target.step,
-            reason,
-            config=config,
-            now=moment,
-            work_type=target.work_type,
-        )
-        state = get_state(connection, target.profile.id, target.step)
-    except DatabaseError as ex:
-        log_storage_failure(ex, "остановить", subject="настройки шага")
-        raise ProfileStorageError("не удалось остановить шаг") from ex
-    finally:
-        connection.close()
-    return _view(updated, state, target.profile.public_id)
 
 
 def set_mode(
@@ -233,22 +125,11 @@ def reset(
     step = _step_for_context(step, work_type)
     require_step_id(step)
     current = read_settings(connection, profile_id, step, config, work_type)
-    updated = replace(current, mode=reset_mode(step))
+    updated = replace(current, mode=StepMode.AUTO)
     upsert_settings(connection, updated, now.isoformat())
     reset_state(connection, profile_id, step)
     connection.commit()
     return updated
-
-
-def reset_mode(_step: _StepId) -> StepMode:
-    """Return the mode a reset restores for one step.
-
-    A manual run session is opt-in: its reset restores the paused ``manual``
-    default, while every recipe step returns to ``auto``.
-    """
-    if str(_step) == SESSION_STEP:
-        return StepMode.MANUAL
-    return StepMode.AUTO
 
 
 def update_step_mode(
@@ -515,10 +396,7 @@ def _view(
 
 __all__ = [
     "StepTarget",
-    "pause",
-    "pause_step",
     "reset",
-    "reset_mode",
     "set_mode",
     "update_profile_mode",
     "update_step_mode",

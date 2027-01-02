@@ -561,13 +561,13 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/production/uniq_shadow.py"
 reason = "адаптер shadow-прогона: чтение sources и connection через db-порт, ORM-моделей нет"
 
-# pause — адаптер шага: читает и пишет settings/state через db-порт, как и
-# service.py этой капсулы. Вынос в repository разорвал бы одну транзакцию
-# паузы и алерта.
+# modes — адаптер режимов шага: читает и пишет settings/state через db-порт,
+# как и service.py этой капсулы. Вынос в repository разорвал бы одну
+# транзакцию смены режима профиля.
 [[tool.audit.ignore]]
 check_id = "orm_in_core"
-path = "src/content_factory/services/steps/pause.py"
-reason = "адаптер паузы шага: settings/state через db-порт, ORM-моделей нет"
+path = "src/content_factory/services/steps/modes.py"
+reason = "адаптер режимов шага: settings/state через db-порт, ORM-моделей нет"
 
 # items.py — read-only адаптер очереди и журнала шагов: открывает соединение
 # через единую фабрику db.connection и читает строки через db.item_queries и
@@ -645,15 +645,6 @@ reason = "тривиальная apply-обёртка миграции; общи
 check_id = "orm_in_core"
 path = "src/content_factory/services/generator/session_factory.py"
 reason = "фабрика-адаптер аренды: db.server_journal — писатель журнала, ORM-моделей нет"
-
-# session.py — раннер ручной сессии поставщиков: атомарная выдача элементов
-# из production_items, режим шага session и журнал проходов идут через
-# db.connection и db.item_*; ORM-моделей в капсуле нет, а вынести очередь в
-# service.py нельзя: воркеры открывают своё соединение в своём потоке.
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/suppliers/session.py"
-reason = "раннер сессии: db.connection и db.item_* для очереди элементов, ORM-моделей нет"
 
 # index.py — адаптер синхронизации индекса стока: он открывает SQLite через
 # единую фабрику db.connection и пишет таблицу stock_items. ORM-моделей в
@@ -956,28 +947,6 @@ reason = "read-only обзор собирает метаданные контр�
 check_id = "orm_in_core"
 path = "src/content_factory/services/settings/overview.py"
 reason = "read-only чтение languages/step_settings через db.connection без записи и ORM; БД не создаётся (#313)"
-
-# refill.py — адаптер добора сырого пула: считает raw_items/raw_claims и
-# pending по production_items через db.item_store/db-порт. ORM-моделей нет (#363).
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/suppliers/refill.py"
-reason = "адаптер добора поставщиков: raw pool и очередь через db-порт, ORM-моделей нет (#363)"
-
-# steps.py — адаптер управления шагами поставщика: пишет settings/state через
-# db.connection и db.steps, как pause.py. ORM-моделей нет (#363).
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/suppliers/steps.py"
-reason = "адаптер шагов поставщика: settings/state через db-порт, ORM-моделей нет (#363)"
-
-# Шаги поставщика переиспользуют recipe catalog и writers паузы шагов, чтобы не
-# дублировать поиск binding и запись settings/state. Импорт через дверь steps
-# создал бы цикл steps → suppliers → steps, поэтому берём адаптеры напрямую.
-[[tool.audit.ignore]]
-check_id = "capsule_door"
-path = "src/content_factory/services/suppliers/steps.py"
-reason = "шаги поставщика переиспользуют catalog и pause шагов; дверь steps дала бы цикл steps → suppliers (#363)"
 
 # Процедурный рендер фона перенесён в капсулу cubes независимо от legacy
 # generator/background.py: импорт запрещён контрактом issue #364. Формулы
