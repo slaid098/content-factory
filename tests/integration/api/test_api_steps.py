@@ -19,7 +19,7 @@ from tests.unit.common.profile_helpers import (
 
 from content_factory.api.app import create_app
 from content_factory.config.settings import get_settings as config_settings
-from content_factory.constants import DB_DIR, DB_FILENAME
+from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, DB_DIR, DB_FILENAME
 from content_factory.db import production_items as item_queue
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError, OperationalError
@@ -588,6 +588,89 @@ def test_reset_missing_profile_returns_422(data_dir: Path) -> None:
 
     assert response.status_code == 422
     assert response.json() == {"detail": "profile not found"}
+
+
+def test_flat_profile_id_mode_and_reset_routes(data_dir: Path) -> None:
+    add_profile(data_dir, "dating", "profile_1")
+    client = _client()
+
+    switched = _put(client, "/api/v1/production/profiles/profile_1/mode", {"mode": "auto"})
+    assert switched.status_code == 200
+    assert [item["step"] for item in switched.json()["steps"]] == [
+        "vast",
+        "clef",
+        "mp4",
+        "generation",
+    ]
+    assert all(item["mode"] == "auto" for item in switched.json()["steps"])
+
+    reset = _post(client, "/api/v1/production/profiles/profile_1/reset")
+    assert reset.status_code == 200
+    assert all(item["mode"] == "auto" for item in reset.json()["steps"])
+
+
+def test_flat_profile_id_routes_map_unsafe_and_missing_ids(data_dir: Path) -> None:
+    client = _client()
+
+    unsafe = _put(
+        client,
+        "/api/v1/production/profiles/dating%5Cescape/mode",
+        {"mode": "auto"},
+    )
+    assert unsafe.status_code == 422
+    assert unsafe.json() == {"detail": "unsafe profile id"}
+
+    missing = _put(client, "/api/v1/production/profiles/profile_999/mode", {"mode": "auto"})
+    assert missing.status_code == 422
+    assert missing.json() == {"detail": "profile not found"}
+
+    reset = _post(client, "/api/v1/production/profiles/profile_999/reset")
+    assert reset.status_code == 422
+    assert reset.json() == {"detail": "profile not found"}
+
+
+def test_flat_step_id_routes_switch_and_reset_one_step(data_dir: Path) -> None:
+    add_profile(data_dir, "dating", "profile_1")
+    client = _client()
+
+    switched = _put(client, f"{_PREFIX}/profile_1/vast", {"mode": "manual", "target": 4})
+    assert switched.status_code == 200
+    body = switched.json()
+    assert body["profile_id"] == "profile_1"
+    assert body["step"] == "vast"
+    assert body["mode"] == "manual"
+    assert body["target"] == 4
+
+    reset = _post(client, f"{_PREFIX}/profile_1/vast/reset")
+    assert reset.status_code == 200
+    assert reset.json()["mode"] == "auto"
+    assert reset.json()["target"] == 4
+
+
+def test_flat_step_id_routes_reject_broken_step_or_missing_profile(data_dir: Path) -> None:
+    add_profile(data_dir, "dating", "profile_1")
+    client = _client()
+
+    broken_step = _put(client, f"{_PREFIX}/profile_1/bad%20step", {"mode": "auto"})
+    assert broken_step.status_code == 422
+
+    missing = _put(client, f"{_PREFIX}/profile_999/vast", {"mode": "auto"})
+    assert missing.status_code == 422
+    assert missing.json() == {"detail": "profile not found"}
+
+    unknown = _put(client, f"{_PREFIX}/profile_1/rendering", {"mode": "auto"})
+    assert unknown.status_code == 422
+
+
+def test_invalid_runtime_config_maps_to_500(data_dir: Path) -> None:
+    config_path = data_dir / CONFIG_DIR / CONFIG_FILENAME
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text("generator: [", encoding="utf-8")
+
+    response = _get(_client())
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "steps unavailable"}
 
 
 @pytest.mark.parametrize(

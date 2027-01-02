@@ -12,7 +12,7 @@ from content_factory.db import raw_pool as raw_pool_db
 from content_factory.db.connection import connect
 from content_factory.exceptions.cubes import CubePermanentError
 from content_factory.schemas.cubes.contract import CubeContext, CubeItem
-from content_factory.services.cubes.raw_pool import ClaimCube
+from content_factory.services.cubes.claim import ClaimCube
 
 _NOW = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
 

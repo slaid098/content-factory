@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import threading
 from pathlib import Path
 from typing import Any
@@ -1538,3 +1539,78 @@ def test_duplicate_item_keys_are_permanent(tmp_path: Path) -> None:
     config = {"type": "video", "niche": "general", "language": "ru"}
     with pytest.raises(CubePermanentError):
         PublishCube().run([item, item], config, context=context)
+
+
+def test_publish_config_must_be_a_mapping(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+
+    with pytest.raises(CubePermanentError, match="должен быть словарём"):
+        PublishCube().run([], [], context=context)  # type: ignore[arg-type]
+
+
+def test_unreadable_sidecar_and_wrong_photo_text_type_are_failed(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    config = {"type": "video", "niche": "general", "language": "ru"}
+    media, sidecar = _pair(context)
+    sidecar.write_bytes(b"\xff\xfe")
+    assert _run(context, media, sidecar, config).status is CubeOutcomeStatus.FAILED
+
+    photo_config = {
+        "type": "photo",
+        "niche": "dating",
+        "language": "ru",
+        "profile_id": "dating/profile_1",
+    }
+    photo, photo_sidecar = _pair(
+        context,
+        media_name="photo.jpg",
+        media=b"photo",
+        sidecar={"type": "photo", "language": "ru", "text": 5},
+    )
+    outcome = _run(context, photo, photo_sidecar, photo_config)
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert "text" in str(outcome.reason)
+
+
+def test_media_without_suffix_is_failed(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    config = {"type": "video", "niche": "general", "language": "ru"}
+    media, sidecar = _pair(context, media_name="clip", sidecar={"type": "video", "language": "ru"})
+
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert "расширения" in str(outcome.reason)
+
+
+def test_symlinked_content_root_is_failed(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    config = {"type": "video", "niche": "general", "language": "ru"}
+    media, sidecar = _pair(context)
+    (context.data_dir / "content").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert "симлинком" in str(outcome.reason)
+
+
+def test_occupied_destination_and_unwritable_lock_dir_are_failed(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    config = {"type": "video", "niche": "general", "language": "ru"}
+    media, sidecar = _pair(context)
+    destination = context.data_dir / "content" / "general" / "ru" / "clip.mp4"
+    destination.mkdir(parents=True)
+
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert "занято не файлом" in str(outcome.reason)
+    assert not destination.with_suffix(".json").exists()
+
+    shutil.rmtree(context.data_dir / "db")
+    (context.data_dir / "db").write_text("not a directory", encoding="utf-8")
+    outcome = _run(context, media, sidecar, config)
+
+    assert outcome.status is CubeOutcomeStatus.FAILED
+    assert "lock-файл" in str(outcome.reason)

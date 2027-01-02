@@ -569,13 +569,13 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/production/uniq_shadow.py"
 reason = "адаптер shadow-прогона: чтение sources и connection через db-порт, ORM-моделей нет"
 
-# pause — адаптер шага: читает и пишет settings/state через db-порт, как и
+# modes — адаптер шага: читает и пишет settings/state через db-порт, как и
 # service.py этой капсулы. Вынос в repository разорвал бы одну транзакцию
-# паузы и алерта.
+# смены режима и сброса предохранителя.
 [[tool.audit.ignore]]
 check_id = "orm_in_core"
-path = "src/content_factory/services/steps/pause.py"
-reason = "адаптер паузы шага: settings/state через db-порт, ORM-моделей нет"
+path = "src/content_factory/services/steps/modes.py"
+reason = "адаптер режима шага: settings/state через db-порт, ORM-моделей нет"
 
 # recipe_tick — адаптер тика шагов: читает settings и очередь production_items
 # через db-порт в тех же транзакциях прохода, как pause.py. Вынос в repository

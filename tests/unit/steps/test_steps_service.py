@@ -18,6 +18,7 @@ from tests.unit.common.profile_helpers import (
     set_profile_step,
 )
 
+from content_factory.db import steps as step_store
 from content_factory.db.connection import connect
 from content_factory.db.errors import OperationalError
 from content_factory.db.steps import get_settings, get_state, upsert_settings, upsert_state
@@ -661,3 +662,133 @@ def test_send_trip_alert_propagates_config_errors(
 
     with pytest.raises(ConfigError):
         service._send_trip_alert(connection, "текст", _NOW)
+
+
+def test_list_step_views_wraps_connect_and_database_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_profile(tmp_path, "dating", "profile_1")
+
+    def _no_connect(*_args: object, **_kwargs: object) -> Connection:
+        raise OSError("disk is gone")
+
+    monkeypatch.setattr(service, "connect", _no_connect)
+    with pytest.raises(ProfileStorageError):
+        service.list_step_views(tmp_path, _CONFIG)
+
+    monkeypatch.undo()
+    original = step_store.get_settings
+
+    def _fail(*_args: object, **_kwargs: object) -> StepSettings:
+        raise OperationalError("table is locked")
+
+    monkeypatch.setattr(step_store, "get_settings", _fail)
+    with pytest.raises(ProfileStorageError):
+        service.list_step_views(tmp_path, _CONFIG)
+    monkeypatch.setattr(step_store, "get_settings", original)
+
+
+def test_list_step_views_skips_broken_and_empty_profiles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_profile(tmp_path, "dating", "profile_1")
+    add_profile(tmp_path, "dating", "profile_2")
+
+    def _pipeline(profile: object) -> tuple[object, ...]:
+        if getattr(profile, "id", "").endswith("profile_1"):
+            raise ProfileError("broken recipe")
+        return ()
+
+    monkeypatch.setattr(service, "_pipeline_steps", _pipeline)
+
+    assert service.list_step_views(tmp_path, _CONFIG) == ()
+
+
+def test_reset_step_wraps_connect_and_database_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_profile(tmp_path, "dating", "profile_1")
+
+    def _no_connect(*_args: object, **_kwargs: object) -> Connection:
+        raise OperationalError("disk is gone")
+
+    monkeypatch.setattr(service, "connect", _no_connect)
+    with pytest.raises(ProfileStorageError):
+        service.reset_step(
+            tmp_path,
+            "dating/profile_1",
+            StepName.GENERATION,
+            config=_CONFIG,
+            now=_NOW,
+        )
+
+    monkeypatch.undo()
+    real_connect = connect
+
+    def _fail(*_args: object, **_kwargs: object) -> object:
+        raise OperationalError("table is locked")
+
+    monkeypatch.setattr(service, "connect", real_connect)
+    monkeypatch.setattr(service, "reset", _fail)
+    with pytest.raises(ProfileStorageError):
+        service.reset_step(
+            tmp_path,
+            "dating/profile_1",
+            StepName.GENERATION,
+            config=_CONFIG,
+            now=_NOW,
+        )
+
+
+def test_reset_profile_wraps_connect_and_rolls_back_database_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_profile(tmp_path, "dating", "profile_1")
+
+    def _no_connect(*_args: object, **_kwargs: object) -> Connection:
+        raise OSError("disk is gone")
+
+    monkeypatch.setattr(service, "connect", _no_connect)
+    with pytest.raises(ProfileStorageError):
+        service.reset_profile(tmp_path, "dating/profile_1", config=_CONFIG, now=_NOW)
+
+    monkeypatch.undo()
+    rolled_back: list[bool] = []
+
+    class _Connection:
+        def rollback(self) -> None:
+            rolled_back.append(True)
+            raise OperationalError("rollback failed")
+
+        def close(self) -> None:
+            return None
+
+    def _fail(*_args: object, **_kwargs: object) -> object:
+        raise OperationalError("table is locked")
+
+    monkeypatch.setattr(service, "connect", lambda *_a, **_k: _Connection())
+    monkeypatch.setattr(step_store, "get_settings", _fail)
+    with pytest.raises(ProfileStorageError):
+        service.reset_profile(tmp_path, "dating/profile_1", config=_CONFIG, now=_NOW)
+    assert rolled_back == [True]
+
+
+def test_send_trip_alert_returns_none_when_not_sent(
+    connection: Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(service, "get_settings", lambda: SimpleNamespace(data_dir=tmp_path))
+    monkeypatch.setattr(
+        service,
+        "load_runtime_config",
+        lambda *_args, **_kwargs: SimpleNamespace(alerts=SimpleNamespace(cooldown=3600)),
+    )
+    monkeypatch.setattr(service, "load_alert_times", lambda _connection: {})
+    monkeypatch.setattr(service, "send_critical", lambda *_a, **_k: None)
+
+    assert service._send_trip_alert(connection, "текст", _NOW) is None

@@ -213,7 +213,7 @@ def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path)
         "pipeline_summary": "Генерация → Текст → Сборка",
         "facts": [
             {"label": "Тип", "value": "Шортсы · видео"},
-            {"label": "Способ", "value": "Генерация · Vast"},
+            {"label": "Способ", "value": "Генерация"},
             {"label": "Язык", "value": "Английский (EN)"},
             {"label": "Тематика", "value": "Auto"},
             {"label": "Аудио", "value": "да"},
@@ -231,8 +231,8 @@ def test_list_returns_profiles_with_stock_overrides_and_last_run(data_dir: Path)
         ],
         "format_options": None,
         "default_role": "text",
-        "supplier": None,
-        "suppliers": [],
+        "supplier": {"id": "feed", "variant": None},
+        "suppliers": [{"id": "feed", "variant": None}],
         "yt": None,
     }
     assert second["stock"] == 2
@@ -1403,7 +1403,7 @@ def test_get_detail_exposes_read_only_recipe_variants_and_checks(data_dir: Path)
             "id": "photo",
             "type": "photo",
             "steps": [
-                {"id": "gen_step", "cube": "claim", "work_type": "generate"},
+                {"id": "gen_step", "cube": "claim", "work_type": "local"},
                 {"id": "llm_step", "cube": "llm", "work_type": "llm"},
             ],
         },

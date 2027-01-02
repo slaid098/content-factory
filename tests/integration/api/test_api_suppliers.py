@@ -13,6 +13,7 @@ from tests.unit.common.supplier_helpers import add_supplier
 
 from content_factory.api.app import create_app
 from content_factory.constants import DB_DIR, DB_FILENAME, PROFILES_DIR
+from content_factory.exceptions.errors import ProfileStorageError
 
 _TOKEN = "delivery-secret"
 _PREFIX = "/api/v1/production/suppliers"
@@ -243,3 +244,23 @@ def test_profile_claim_config_from_a_file_exposes_the_supplier(data_dir: Path) -
     assert detail["suppliers"] == [{"id": "feed", "variant": "main"}]
     assert listed["profile_1"]["supplier"] == {"id": "feed", "variant": "main"}
     assert listed["profile_1"]["suppliers"] == [{"id": "feed", "variant": "main"}]
+
+
+def test_supplier_storage_errors_map_to_500(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from content_factory.api.v1.routes import suppliers as routes
+
+    def _fail(*_args: object, **_kwargs: object) -> object:
+        raise ProfileStorageError("database is locked")
+
+    monkeypatch.setattr(routes, "list_supplier_views", _fail)
+    response = _get(_client(), _PREFIX)
+    assert response.status_code == 500
+    assert response.json() == {"detail": "suppliers unavailable"}
+
+    monkeypatch.setattr(routes, "get_supplier_view", _fail)
+    response = _get(_client(), f"{_PREFIX}/feed")
+    assert response.status_code == 500
+    assert response.json() == {"detail": "supplier unavailable"}

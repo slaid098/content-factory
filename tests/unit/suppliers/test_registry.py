@@ -115,3 +115,45 @@ def test_owner_helpers_round_trip() -> None:
     for value in ("feed", "profile/feed", "supplier/", "supplier/a/b", None):
         with pytest.raises(SupplierError):
             supplier_id_from_owner(value)
+
+
+def test_get_supplier_rejects_a_symlinked_root(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / "suppliers").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(SupplierError):
+        get_supplier(tmp_path, "feed")
+
+
+def test_list_suppliers_rejects_a_symlinked_or_plain_root(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / "suppliers").symlink_to(outside, target_is_directory=True)
+    assert list_suppliers(tmp_path) == ()
+
+    (tmp_path / "suppliers").unlink()
+    (tmp_path / "suppliers").write_text("not a directory", encoding="utf-8")
+    assert list_suppliers(tmp_path) == ()
+
+
+def test_list_suppliers_skips_symlinked_and_plain_entries(tmp_path: Path) -> None:
+    add_supplier(tmp_path, "feed", description="Целый")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / "suppliers" / "link").symlink_to(outside, target_is_directory=True)
+    (tmp_path / "suppliers" / "plain").write_text("x", encoding="utf-8")
+
+    assert [supplier.id for supplier in list_suppliers(tmp_path)] == ["feed"]
+
+
+def test_get_supplier_rejects_a_symlinked_yaml(tmp_path: Path) -> None:
+    add_supplier(tmp_path, "feed")
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("description: x\n", encoding="utf-8")
+    yaml_path = tmp_path / "suppliers" / "feed" / "supplier.yaml"
+    yaml_path.unlink()
+    yaml_path.symlink_to(outside)
+
+    with pytest.raises(SupplierError):
+        get_supplier(tmp_path, "feed")

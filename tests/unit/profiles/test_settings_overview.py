@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from tests.unit.common.profile_helpers import (
@@ -15,6 +16,7 @@ from tests.unit.common.profile_helpers import (
 from content_factory.config.settings import get_settings
 from content_factory.constants import DB_DIR, DB_FILENAME
 from content_factory.db.connection import connect
+from content_factory.db.errors import OperationalError
 from content_factory.db.profiles import update_language_target
 from content_factory.exceptions.errors import ConfigError
 from content_factory.schemas.steps.settings import StepMode
@@ -286,3 +288,134 @@ def test_invalid_runtime_config_raises_config_error(
 
     with pytest.raises(ConfigError, match="YAML"):
         overview.read_only_settings(tmp_path)
+
+
+def test_catalog_languages_returns_empty_when_database_is_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(overview, "db_exists", lambda _path: True)
+
+    def _no_connect(*_args: object, **_kwargs: object) -> object:
+        raise OSError("locked")
+
+    monkeypatch.setattr(overview, "connect_readonly", _no_connect)
+    assert overview._catalog_languages(tmp_path) == []
+
+    class _Broken:
+        def execute(self, *_args: object, **_kwargs: object) -> object:
+            raise OperationalError("no table")
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(overview, "connect_readonly", lambda _path: _Broken())
+    assert overview._catalog_languages(tmp_path) == []
+
+
+def test_read_document_reports_broken_config_documents(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    assert overview._read_document(path) == {}
+
+    path.write_text("", encoding="utf-8")
+    assert overview._read_document(path) == {}
+
+    path.write_text("a: [", encoding="utf-8")
+    with pytest.raises(ConfigError, match="не удалось прочитать"):
+        overview._read_document(path)
+
+    path.write_text("- a\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="ожидался словарь"):
+        overview._read_document(path)
+
+
+def test_duration_helpers_render_hours_minutes_and_seconds() -> None:
+    assert overview._duration_default(7200) == "2h"
+    assert overview._duration_default(120) == "2m"
+    assert overview._duration_default(45) == "45s"
+
+    assert overview._duration_ru(None) == "—"
+    assert overview._duration_ru("15m") == "15 мин"
+    assert overview._duration_ru("2h") == "2 ч"
+    assert overview._duration_ru("30s") == "30 с"
+    assert overview._duration_ru("custom text") == "custom text"
+
+
+def test_group_schedules_skips_broken_entries_and_marks_unknown_ticks() -> None:
+    grouped = overview._group_schedules(
+        {
+            "broken": "not a mapping",
+            "empty": {"schedule": ""},
+            "number": {"schedule": 5},
+            "cron": {"schedule": "*/5 * * * *"},
+        }
+    )
+
+    assert grouped == {
+        "unknown": ["empty", "number"],
+        "*/5 * * * *": ["cron"],
+    }
+
+
+def test_tick_label_renders_manual_unknown_and_cron_values() -> None:
+    assert overview._tick_label(None) == "manual"
+    assert overview._tick_label({"schedule": "manual"}) == "manual"
+    assert overview._tick_label({"manual": True}) == "manual"
+    assert overview._tick_label({"active": False}) == "manual"
+    assert overview._tick_label({"schedule": "*/5 * * * *"}) == "*/5 мин"
+    assert overview._tick_label({"schedule": "0 * * * *"}) == "0 * * * *"
+    assert overview._tick_label({}) == "—"
+
+
+def test_production_group_handles_missing_and_broken_language_rows() -> None:
+    editable = SimpleNamespace(
+        run=SimpleNamespace(batch=1, interval="15m"),
+        session=SimpleNamespace(queries=10, duration="30m"),
+        delivery=SimpleNamespace(max_count=5),
+    )
+    runtime = SimpleNamespace(generator=SimpleNamespace(target=20, refill_at=2))
+
+    without_languages = overview._production_group(runtime, editable, {})
+    assert not any(row.key.startswith("languages.") for row in without_languages.rows)
+
+    broken = overview._production_group(
+        runtime,
+        editable,
+        {"languages": {"ru": "not a mapping", "en": {"title": "English", "stock_target": 7}}},
+    )
+    language_rows = [row for row in broken.rows if row.key.startswith("languages.")]
+    assert [row.key for row in language_rows] == ["languages.en.stock_target"]
+    assert language_rows[0].value == "7"
+
+
+def test_secrets_group_renders_without_titles_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fail() -> object:
+        raise ConfigError("нет env")
+
+    monkeypatch.setattr(overview, "load_titles_settings", _fail)
+    generator = SimpleNamespace(model=None, judge_model=None)
+
+    group = overview._secrets_llm_group(generator)
+
+    values = {row.key: row.value for row in group.rows}
+    assert values["OPENAI_BASE_URL"] == "из env"
+    assert values["OPENAI_API_KEY"] == "не задан"
+    assert values["TITLES_MODEL · GENERATOR_MODEL · GENERATOR_JUDGE_MODEL"] == "из env"
+
+
+def test_step_views_returns_empty_when_the_service_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from content_factory.services import steps as steps_service
+
+    monkeypatch.setattr(overview, "db_exists", lambda _path: True)
+
+    def _fail(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("broken steps")
+
+    monkeypatch.setattr(steps_service, "list_step_views", _fail)
+
+    assert overview._profile_steps(tmp_path, SimpleNamespace(generator=object())) == []
