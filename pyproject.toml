@@ -48,7 +48,6 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/content_factory"]
-include = ["src/content_factory/services/generator/data/*.json"]
 
 [tool.ruff]
 line-length = 100
@@ -245,7 +244,7 @@ reason = "обёртки commit/rollback/close отличаются только
 # поэтому находка «нет docker-compose.yml в корне» — ложное срабатывание.
 [[tool.audit.ignore]]
 check_id = "docker_layout"
-path = "docker-compose.yml"
+path = "compose.yaml"
 reason = "канонический compose-файл называется compose.yaml; проверка ждёт legacy-имя"
 
 # orm_in_core запрещает db-импорты в ядре капсулы, ожидая ORM-модели.
@@ -296,29 +295,12 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/delivery/assets.py"
 reason = "адаптер чтения content_manifest по asset_id через db.manifest, ORM-моделей нет"
 
-# publish.py — адаптер публикации: под DELIVERY_LOCK связывает появление
-# файла стока с записью его metadata уникализации через db-порт. ORM-моделей
-# и обхода слоя здесь нет; ядро капсулы (postprocess) базы не импортирует.
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/generator/publish.py"
-reason = "адаптер публикации: файл стока и metadata uniq под одним db.lock, ORM-моделей нет"
-
 # publish.py кубика — локальный адаптер публикации: пишет manifest, stock-строку
 # и title в одной транзакции через db-порт. ORM-моделей и обхода слоя нет.
 [[tool.audit.ignore]]
 check_id = "orm_in_core"
 path = "src/content_factory/services/cubes/publish.py"
 reason = "адаптер публикации: manifest, stock и title в одной транзакции через db-порт, ORM-моделей нет"
-
-# text_data.py — адаптер текстового шага: карточки, проверки, темы, история
-# заголовков и настройки читаются через db.profile_text по открытому
-# соединению. ORM-моделей и обхода слоя в ядре капсулы нет: postprocess
-# работает с простыми записями и схемами.
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/generator/text_data.py"
-reason = "адаптер текстового шага: чтение profile_text и connection через db-порт, ORM-моделей нет"
 
 [[tool.audit.ignore]]
 check_id = "orm_in_core"
@@ -542,15 +524,6 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/cubes/claim.py"
 reason = "кубик сырого пула: db.raw_pool через db-порт, ORM-моделей нет (#360)"
 
-# Producer теневого прогона — адаптер внешнего движка, как и UniqProducer:
-# источники и публикация идут через db-порт (connection/sources), ORM-моделей
-# в капсуле нет. Вынести доступ в отдельный repository ради проверки значило
-# бы продублировать адаптер UniqProducer.
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/production/uniq_shadow.py"
-reason = "адаптер shadow-прогона: чтение sources и connection через db-порт, ORM-моделей нет"
-
 # modes — адаптер режимов шага: читает и пишет settings/state через db-порт,
 # как и service.py этой капсулы. Вынос в repository разорвал бы одну
 # транзакцию смены режима профиля.
@@ -593,11 +566,6 @@ check_id = "models_location"
 path = "src/content_factory/services/generator/texts.py"
 reason = "TextOutcome — внутренний результат шага с приватной карточкой _Overlay, не сериализуемая модель схемы"
 
-[[tool.audit.ignore]]
-check_id = "models_location"
-path = "src/content_factory/services/generator/postprocess.py"
-reason = "WrittenText — внутренний результат шага с приватной карточкой _Overlay, не сериализуемая модель схемы"
-
 # Пара «клиент — его результат» одного текстового шага: TextClient пишет
 # карточку, TextOutcome возвращает принятую. Дробление ради формы проверки
 # разорвало бы эту пару по разным модулям.
@@ -605,13 +573,6 @@ reason = "WrittenText — внутренний результат шага с п
 check_id = "one_public_class_per_file"
 path = "src/content_factory/services/generator/texts.py"
 reason = "TextClient и его результат TextOutcome описывают один текстовый шаг"
-
-# MissingSource — ошибка шага, WrittenText — его результат; обе сущности
-# относятся к одному локальному шагу текста и лежат рядом.
-[[tool.audit.ignore]]
-check_id = "one_public_class_per_file"
-path = "src/content_factory/services/generator/postprocess.py"
-reason = "WrittenText — результат шага рядом с его ошибкой MissingSource"
 
 # Цикл добора и его запросы объявлены контрактом issue #232 вместе с
 # таблицами supplier_cycles и supplier_cycle_queries; их потребитель —
@@ -698,33 +659,6 @@ check_id = "one_public_class_per_file"
 path = "src/content_factory/schemas/incidents/store.py"
 reason = "issue #257 фиксирует IncidentMeta и StoredIncident в одном модуле схем"
 
-# Очередь уникализатора — инфраструктурный адаптер: connect(), репозиторий
-# источников и обработка DatabaseError. ORM-моделей и обхода слоя здесь нет;
-# сервисного entry service.py у капсулы нет, вход — CLI main.py.
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/uniqueizer/importer.py"
-reason = "импортёр источников: db.connection.connect и db.sources, ORM-моделей нет"
-
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/uniqueizer/queue.py"
-reason = "очередь копий: db.connection.connect и db.sources, ORM-моделей нет"
-
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/uniqueizer/main.py"
-reason = "CLI импортёра: db.errors для обработки отказа базы, ORM-моделей нет"
-
-# intake.py — оркестрация ручного приёма исходников: source-lock берётся через
-# db.lock (fcntl), как в importer.py, queue.py и main.py этой капсулы. ORM-
-# моделей и доступа к таблицам здесь нет, блокировка файловая.
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/uniqueizer/intake.py"
-reason = "приём источников: source-lock через db.lock (fcntl), ORM-моделей нет"
-
-
 # Фильтр access-log uvicorn обязан быть stdlib logging.Filter: он правит
 # args записи uvicorn.access до форматирования. Loguru перехватывает записи
 # stdlib через свой sink, но фильтр на stdlib-логгере остаётся единственным
@@ -746,40 +680,6 @@ check_id = "dead_module"
 path = "src/content_factory/db/migrations/0006_generator_runs.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
 
-# resume.py — композиционный адаптер восстановления рана, а не ядро
-# генерации: он читает журнал ранов и серверов через db-репозитории и
-# собирает producers. Ядро service.py и batch.py базы не знают; ORM-моделей
-# в resume.py нет, только строки журнала и вызовы репозиториев.
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/generator/resume.py"
-reason = "адаптер восстановления: читает журнал через db-репозитории, ORM-моделей нет"
-
-# queue_lane.py — деталь входа service.py: он связывает переходы
-# generator_runs и настройки шага в один тик. Это функции-репозитории, а не
-# ORM-модели; перенос в db/ привязал бы линию к одному шагу.
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/generator/queue_lane.py"
-reason = "композиция линии для входа service.py: generator_runs и настройки шага через порт, ORM-моделей нет"
-
-# resume_report.py собирает run.json восстановленного рана из строк журнала.
-# Он выделен из resume.py ради лимита файла; доступ к базе — то же чтение
-# журнала, ORM-моделей нет.
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/generator/resume_report.py"
-reason = "сборка run.json из строк журнала, выделена из resume.py; db-порт, ORM-моделей нет"
-
-# rotation.py пишет курсор text_rotation.json атомарно под файловой
-# блокировкой db.lock (fcntl), как overlay_cli.py и адаптеры uniqueizer.
-# ORM-моделей и обхода слоя здесь нет; запись курсора вызывает postprocess
-# той же капсулы, поэтому вынос блокировки в service.py разорвал бы вызов.
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/generator/rotation.py"
-reason = "атомарная запись text_rotation.json под файловой блокировкой db.lock (fcntl); ORM-моделей нет"
-
 # text_report.py — чистый слой отчёта: БД читает операторский CLI
 # scripts/text_report.py. Граф достижимости намеренно не считает CLI входом
 # капсулы, поэтому модуль выглядит недостижимым, хотя он не мёртв и покрыт
@@ -788,20 +688,6 @@ reason = "атомарная запись text_rotation.json под файлов
 check_id = "capsule_part_reachable"
 path = "src/content_factory/services/generator/text_report.py"
 reason = "у модуля ровно один вход — операторский CLI scripts/text_report.py; граф достижимости намеренно не считает CLI входом капсулы, модуль не мёртв и покрыт тестами"
-
-# overlay_cli — отдельный CLI-вход партии оверлеев: имя следующего профиля и
-# отчёт печатаются в stdout, это контракт для агента и shell, а не лог.
-[[tool.audit.ignore]]
-check_id = "logging_style"
-path = "src/content_factory/services/generator/overlay_cli.py"
-reason = "CLI партии оверлеев: stdout — контракт вывода для агента/шелла, не логи"
-
-# Тот же CLI берёт общий generator lock через db.lock (fcntl), ORM-моделей
-# в капсуле нет: блокировка файловая, как в delivery/jobs.py и delivery/queries.py.
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/generator/overlay_cli.py"
-reason = "CLI берёт общий generator lock через db.lock (fcntl); ORM-моделей нет"
 
 # Repository — единственный писатель таблиц videos и downloads. Статус строки
 # и её строка скачивания меняются одной транзакцией (save_download,
@@ -847,40 +733,6 @@ reason = "контракт prefect.yaml на стыке доменов: отде
 check_id = "tests_layout"
 path = "tests/unit/test_provenance.py"
 reason = "путь tests/unit/test_provenance.py закреплён контрактом issue #484"
-
-# uniq.py — адаптер независимого шага uniq: claim/lease и источник читаются
-# через db.uniq и db.sources, ORM-моделей и обхода слоя здесь нет. Шаг
-# вызывается оркестратором как отдельный producer и не имеет своего service.py.
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/production/uniq.py"
-reason = "адаптер шага uniq: db.uniq и db.sources — порт базы, ORM-моделей нет"
-
-# uniq_qc.py — адаптер независимого QC шага uniq: очередь, claim/lease и
-# журнал item читаются через db.uniq_qc, db.generator_runs и db.sources;
-# ORM-моделей и обхода слоя здесь нет. Своего service.py у шага нет, вход —
-# flow uniq_qc.
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/production/uniq_qc.py"
-reason = "адаптер QC uniq: db.uniq_qc/db.generator_runs/db.sources — порт базы, ORM-моделей нет"
-
-# uniq_qc_support.py — вынесенные из uniq_qc.py хелперы того же адаптера:
-# проверка claim/probe, пороги Content ID и переходы через db.uniq_qc
-# и db.sources. ORM-моделей и обхода слоя здесь нет.
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/production/uniq_qc_support.py"
-reason = "часть адаптера QC uniq: db.uniq_qc/db.sources — порт базы, ORM-моделей нет"
-
-# flow uniq_qc — единственный вход шага. Капсула production не имеет service.py,
-# а её публичная дверь уже импортируется генератором: импорт uniq_qc из двери
-# замкнул бы цикл services.generator.profiles → production → uniq_qc. Поэтому
-# flow берёт внутренний модуль напрямую; service.py-двери у капсулы нет.
-[[tool.audit.ignore]]
-check_id = "capsule_door"
-path = "src/content_factory/flows/uniq_qc/flow.py"
-reason = "единственный вход шага: дверь production замыкает цикл с services.generator.profiles"
 
 # Миграция 0017 подключается по строке из MIGRATION_MODULES, как остальные
 # миграции: прямой импорт модуля не требуется.
