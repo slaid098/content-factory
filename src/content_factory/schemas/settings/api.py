@@ -144,17 +144,20 @@ class GeneratorSettingsResponse(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    rent_pool_size: int
-    videos_per_server: int
     max_servers: int
     items_per_server: int
     offer_refresh_seconds: int
     server_ready_timeout: int
     comfy_health_timeout: int
-    comfy_job_timeout: int
     comfy_health_interval: int
-    max_cost_per_hour: float | None
-    stale_instance_hours: int
+    cold_start_timeout: int
+    video_timeout: int
+    max_cost_per_hour: float
+    max_inet_cost_per_gb: float
+    inet_down: int
+    image_gb: float
+    video_gb: float
+    avg_video_min: float
     safety_enabled: bool
     safety_frames: int
     safety_threshold: float

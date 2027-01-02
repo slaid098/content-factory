@@ -512,7 +512,7 @@ def test_readonly_settings_api_returns_safe_values_and_hides_secrets(
 ) -> None:
     monkeypatch.setenv("CONTENT_FACTORY_DEVICE_GATE_ENABLED", "true")
     monkeypatch.setenv("CONTENT_FACTORY_DELIVERY_RETENTION_HOURS", "24")
-    monkeypatch.setenv("GENERATOR_RENT_POOL_SIZE", "1")
+    monkeypatch.setenv("GENERATOR_MAX_SERVERS", "1")
     monkeypatch.setenv("OPENAI_API_KEY", "openai-secret-value")
     monkeypatch.setenv("VAST_API_TOKEN", "vast-secret-value")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "telegram-secret-value")
@@ -542,13 +542,15 @@ def test_readonly_settings_api_returns_safe_values_and_hides_secrets(
     assert body["device"]["link_ttl_hours"] == 24
     assert body["device"]["ttl_days"] == 180
     assert body["device"]["gate_enabled"] is True
-    assert body["env"]["GENERATOR_RENT_POOL_SIZE"] == 1
+    assert body["env"]["GENERATOR_MAX_SERVERS"] == 1
     assert body["safety"]["frames"] == 12
     assert body["safety"]["threshold"] == 0.5
     assert body["safety"]["nude_threshold"] == 0.3
     assert body["safety"]["frame_attempts"] == 2
-    assert body["safety"]["job_timeout_seconds"] == 1800
+    assert body["safety"]["server_ready_timeout_seconds"] == 3600
+    assert body["safety"]["video_timeout_seconds"] == 600
     assert body["safety"]["health_timeout_seconds"] == 300
+    assert body["safety"]["cold_start_timeout_seconds"] == 900
     assert body["steps"]["generation"]["mode"] == "manual"
     assert body["steps"]["generation"]["target"] == 20
     assert body["steps"]["generation"]["refill_at"] == 2
@@ -625,7 +627,7 @@ def test_readonly_settings_api_reports_unknown_prefect_and_bad_env(
     assert body["prefect"]["status"] == "unknown"
     assert body["schedules"] == {}
 
-    monkeypatch.setenv("GENERATOR_RENT_POOL_SIZE", "not-a-number")
+    monkeypatch.setenv("GENERATOR_MAX_SERVERS", "not-a-number")
     broken = _get(_client(), f"{_SETTINGS_PREFIX}/readonly")
 
     assert broken.status_code == 500

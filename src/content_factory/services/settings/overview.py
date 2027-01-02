@@ -114,13 +114,22 @@ def _base_payload(
         "link_ttl_seconds": contract["device"]["link_ttl_seconds"],
         "device_ttl_days": contract["device"]["ttl_days"],
         "device_ttl_days_value": contract["device"]["ttl_days"],
-        "rent_pool_size": generator.rent_pool_size,
+        "max_servers": generator.max_servers,
+        "items_per_server": generator.items_per_server,
+        "server_ready_timeout": generator.server_ready_timeout,
+        "comfy_health_timeout": generator.comfy_health_timeout,
+        "cold_start_timeout": generator.cold_start_timeout,
+        "video_timeout": generator.video_timeout,
+        "max_cost_per_hour": generator.max_cost_per_hour,
+        "max_inet_cost_per_gb": generator.max_inet_cost_per_gb,
+        "inet_down": generator.inet_down,
+        "image_gb": generator.image_gb,
+        "video_gb": generator.video_gb,
+        "avg_video_min": generator.avg_video_min,
         "safety_frames": generator.safety_frames,
         "safety_threshold": generator.safety_threshold,
         "safety_nude_threshold": generator.safety_nude_threshold,
         "safety_frame_attempts": generator.safety_frame_attempts,
-        "comfy_job_timeout": generator.comfy_job_timeout,
-        "comfy_health_timeout": generator.comfy_health_timeout,
     }
 
 
@@ -178,17 +187,20 @@ def _generator_view(runtime: RuntimeConfig, generator: Any) -> dict[str, Any]:
     return {
         "target": runtime.generator.target,
         "refill_at": runtime.generator.refill_at,
-        "rent_pool_size": generator.rent_pool_size,
-        "videos_per_server": generator.videos_per_server,
         "max_servers": generator.max_servers,
         "items_per_server": generator.items_per_server,
         "offer_refresh_seconds": generator.offer_refresh_seconds,
         "server_ready_timeout": generator.server_ready_timeout,
         "comfy_health_timeout": generator.comfy_health_timeout,
-        "comfy_job_timeout": generator.comfy_job_timeout,
         "comfy_health_interval": generator.comfy_health_interval,
+        "cold_start_timeout": generator.cold_start_timeout,
+        "video_timeout": generator.video_timeout,
         "max_cost_per_hour": generator.max_cost_per_hour,
-        "stale_instance_hours": generator.stale_instance_hours,
+        "max_inet_cost_per_gb": generator.max_inet_cost_per_gb,
+        "inet_down": generator.inet_down,
+        "image_gb": generator.image_gb,
+        "video_gb": generator.video_gb,
+        "avg_video_min": generator.avg_video_min,
         "safety_enabled": generator.safety_enabled,
         "safety_frames": generator.safety_frames,
         "safety_threshold": generator.safety_threshold,
@@ -456,9 +468,36 @@ def _generator_qa_group(generator: Any, contract: Mapping[str, Any]) -> SettingG
     safety = contract.get("safety", {})
     rows = (
         _row(
-            "GENERATOR_RENT_POOL_SIZE",
-            "Сколько серверов поднимать одновременно",
-            generator.rent_pool_size,
+            "GENERATOR_MAX_SERVERS / ITEMS_PER_SERVER",
+            "Потолок серверов и роликов на сервер",
+            f"{generator.max_servers} / {generator.items_per_server}",
+            "env",
+        ),
+        _row(
+            "server ready / health",
+            "Ожидание сервера и проверка живости ComfyUI",
+            f"{generator.server_ready_timeout} с / {generator.comfy_health_timeout} с",
+            "env",
+        ),
+        _row(
+            "cold start / video",
+            "Первый ролик и ожидание задания видео",
+            f"{generator.cold_start_timeout} с / {generator.video_timeout} с",
+            "env",
+        ),
+        _row(
+            "cost / inet",
+            "Потолки цены сервера и интернета, скорость входящего канала",
+            (
+                f"${generator.max_cost_per_hour}/ч · "
+                f"${generator.max_inet_cost_per_gb}/ГБ · {generator.inet_down} Мбит/с"
+            ),
+            "env",
+        ),
+        _row(
+            "traffic / time estimates",
+            "Оценки трафика и времени на ролик",
+            f"{generator.image_gb} ГБ · {generator.video_gb} ГБ · {generator.avg_video_min} мин",
             "env",
         ),
         _row(
@@ -486,15 +525,6 @@ def _generator_qa_group(generator: Any, contract: Mapping[str, Any]) -> SettingG
             "safety.attempts",
             "Попыток при срабатывании проверки",
             safety.get("frame_attempts", generator.safety_frame_attempts),
-            "env",
-        ),
-        _row(
-            "job timeout / health",
-            "Ожидание задания и проверка живости сервера",
-            (
-                f"{safety.get('job_timeout_seconds', generator.comfy_job_timeout)} с / "
-                f"{safety.get('health_timeout_seconds', generator.comfy_health_timeout)} с"
-            ),
             "env",
         ),
     )

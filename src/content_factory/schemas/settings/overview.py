@@ -72,13 +72,22 @@ class SettingsOverviewResponse(BaseModel):
     link_ttl_seconds: int
     device_ttl_days: int
     device_ttl_days_value: int
-    rent_pool_size: int
+    max_servers: int
+    items_per_server: int
+    server_ready_timeout: int
+    comfy_health_timeout: int
+    cold_start_timeout: int
+    video_timeout: int
+    max_cost_per_hour: float
+    max_inet_cost_per_gb: float
+    inet_down: int
+    image_gb: float
+    video_gb: float
+    avg_video_min: float
     safety_frames: int
     safety_threshold: float
     safety_nude_threshold: float
     safety_frame_attempts: int
-    comfy_job_timeout: int
-    comfy_health_timeout: int
     groups: tuple[SettingGroup, ...] = ()
 
 

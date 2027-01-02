@@ -26,7 +26,6 @@ def test_defaults_and_secret_env_names(monkeypatch, tmp_path: Path) -> None:
     assert settings.api_url == "http://llm.test/v1"
     assert settings.model == "generator-model"
     assert settings.output_dir == tmp_path / "generated"
-    assert settings.max_cost_per_hour is None
 
 
 def test_generator_defaults_to_the_shared_endpoint(monkeypatch) -> None:
@@ -77,57 +76,35 @@ def test_unknown_reasoning_effort_names_the_variable(monkeypatch, name: str) -> 
 
 
 def test_blank_optional_values_become_none(monkeypatch) -> None:
-    monkeypatch.setenv("GENERATOR_MAX_COST_PER_HOUR", "")
     monkeypatch.setenv("OPENAI_API_KEY", "")
 
     settings = GeneratorSettings()
 
-    assert settings.max_cost_per_hour is None
     assert settings.api_key is None
 
 
-def test_rent_pool_size_defaults_to_one() -> None:
-    assert GeneratorSettings().rent_pool_size == 1
-
-
-@pytest.mark.parametrize("value", ["1", "3"])
-def test_rent_pool_size_reads_the_env(monkeypatch, value: str) -> None:
-    monkeypatch.setenv("GENERATOR_RENT_POOL_SIZE", value)
-
-    assert GeneratorSettings().rent_pool_size == int(value)
-
-
-@pytest.mark.parametrize("value", ["0", "9"])
-def test_rent_pool_size_rejects_values_outside_the_pool(monkeypatch, value: str) -> None:
-    monkeypatch.setenv("GENERATOR_RENT_POOL_SIZE", value)
-
-    with pytest.raises(ConfigError, match="GENERATOR_RENT_POOL_SIZE"):
-        load_generator_settings()
-
-
-def test_split_defaults_to_seven_videos_on_one_server() -> None:
+def test_split_defaults_to_fifty_items_on_one_server() -> None:
     settings = GeneratorSettings()
 
-    assert settings.videos_per_server == 7
     assert settings.max_servers == 1
-    assert settings.items_per_server == 1
+    assert settings.items_per_server == 50
 
 
 def test_split_limits_read_the_env(monkeypatch) -> None:
-    monkeypatch.setenv("GENERATOR_VIDEOS_PER_SERVER", "3")
+    monkeypatch.setenv("GENERATOR_ITEMS_PER_SERVER", "3")
     monkeypatch.setenv("GENERATOR_MAX_SERVERS", "2")
 
     settings = GeneratorSettings()
 
-    assert settings.videos_per_server == 3
+    assert settings.items_per_server == 3
     assert settings.max_servers == 2
 
 
 @pytest.mark.parametrize(
     ("name", "field", "value"),
     [
-        ("GENERATOR_VIDEOS_PER_SERVER", "videos_per_server", "1"),
-        ("GENERATOR_VIDEOS_PER_SERVER", "videos_per_server", "100"),
+        ("GENERATOR_ITEMS_PER_SERVER", "items_per_server", "1"),
+        ("GENERATOR_ITEMS_PER_SERVER", "items_per_server", "1000"),
         ("GENERATOR_MAX_SERVERS", "max_servers", "1"),
         ("GENERATOR_MAX_SERVERS", "max_servers", "10"),
     ],
@@ -145,8 +122,8 @@ def test_split_limits_accept_the_window_edges(
 @pytest.mark.parametrize(
     ("name", "value"),
     [
-        ("GENERATOR_VIDEOS_PER_SERVER", "0"),
-        ("GENERATOR_VIDEOS_PER_SERVER", "101"),
+        ("GENERATOR_ITEMS_PER_SERVER", "0"),
+        ("GENERATOR_ITEMS_PER_SERVER", "1001"),
         ("GENERATOR_MAX_SERVERS", "0"),
         ("GENERATOR_MAX_SERVERS", "11"),
     ],
@@ -199,20 +176,68 @@ def test_offer_refresh_rejects_values_outside_the_window(monkeypatch, value: str
         load_generator_settings()
 
 
-def test_stale_instance_hours_defaults_to_three() -> None:
-    assert GeneratorSettings().stale_instance_hours == 3
+def test_rent_timing_and_cost_defaults() -> None:
+    settings = GeneratorSettings()
+
+    assert settings.server_ready_timeout == 3600
+    assert settings.comfy_health_timeout == 300
+    assert settings.cold_start_timeout == 900
+    assert settings.video_timeout == 600
+    assert settings.max_cost_per_hour == 1.0
+    assert settings.max_inet_cost_per_gb == 0.004
+    assert settings.inet_down == 500
+    assert settings.image_gb == 8.0
+    assert settings.video_gb == 0.005
+    assert settings.avg_video_min == 5.0
 
 
-def test_stale_instance_hours_reads_the_env(monkeypatch) -> None:
-    monkeypatch.setenv("GENERATOR_STALE_INSTANCE_HOURS", "5")
+def test_rent_timing_and_cost_values_read_the_env(monkeypatch) -> None:
+    monkeypatch.setenv("GENERATOR_SERVER_READY_TIMEOUT", "7200")
+    monkeypatch.setenv("GENERATOR_COMFY_HEALTH_TIMEOUT", "120")
+    monkeypatch.setenv("GENERATOR_COLD_START_TIMEOUT", "1200")
+    monkeypatch.setenv("GENERATOR_VIDEO_TIMEOUT", "900")
+    monkeypatch.setenv("GENERATOR_MAX_COST_PER_HOUR", "0.8")
+    monkeypatch.setenv("GENERATOR_MAX_INET_COST_PER_GB", "0.002")
+    monkeypatch.setenv("GENERATOR_INET_DOWN", "1000")
+    monkeypatch.setenv("GENERATOR_IMAGE_GB", "6.5")
+    monkeypatch.setenv("GENERATOR_VIDEO_GB", "0.01")
+    monkeypatch.setenv("GENERATOR_AVG_VIDEO_MIN", "7.5")
 
-    assert GeneratorSettings().stale_instance_hours == 5
+    settings = GeneratorSettings()
+
+    assert settings.server_ready_timeout == 7200
+    assert settings.comfy_health_timeout == 120
+    assert settings.cold_start_timeout == 1200
+    assert settings.video_timeout == 900
+    assert settings.max_cost_per_hour == 0.8
+    assert settings.max_inet_cost_per_gb == 0.002
+    assert settings.inet_down == 1000
+    assert settings.image_gb == 6.5
+    assert settings.video_gb == 0.01
+    assert settings.avg_video_min == 7.5
 
 
-def test_stale_instance_hours_rejects_zero(monkeypatch) -> None:
-    monkeypatch.setenv("GENERATOR_STALE_INSTANCE_HOURS", "0")
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("GENERATOR_SERVER_READY_TIMEOUT", "59"),
+        ("GENERATOR_COMFY_HEALTH_TIMEOUT", "9"),
+        ("GENERATOR_COLD_START_TIMEOUT", "59"),
+        ("GENERATOR_VIDEO_TIMEOUT", "59"),
+        ("GENERATOR_MAX_COST_PER_HOUR", "0"),
+        ("GENERATOR_MAX_INET_COST_PER_GB", "0"),
+        ("GENERATOR_INET_DOWN", "0"),
+        ("GENERATOR_IMAGE_GB", "0"),
+        ("GENERATOR_VIDEO_GB", "0"),
+        ("GENERATOR_AVG_VIDEO_MIN", "0"),
+    ],
+)
+def test_rent_timing_and_cost_values_reject_values_below_the_floor(
+    monkeypatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv(name, value)
 
-    with pytest.raises(ConfigError, match="GENERATOR_STALE_INSTANCE_HOURS"):
+    with pytest.raises(ConfigError, match=name):
         load_generator_settings()
 
 
@@ -305,32 +330,18 @@ def test_safety_thresholds_stay_inside_probability(monkeypatch, name: str, value
         load_generator_settings()
 
 
-def test_comfy_job_timeout_and_health_interval_defaults() -> None:
-    settings = GeneratorSettings()
-
-    assert settings.comfy_job_timeout == 1800
-    assert settings.comfy_health_interval == 60
+def test_comfy_health_interval_defaults() -> None:
+    assert GeneratorSettings().comfy_health_interval == 60
 
 
-def test_comfy_job_timeout_and_health_interval_read_the_env(monkeypatch) -> None:
-    monkeypatch.setenv("GENERATOR_COMFY_JOB_TIMEOUT", "900")
+def test_comfy_health_interval_reads_the_env(monkeypatch) -> None:
     monkeypatch.setenv("GENERATOR_COMFY_HEALTH_INTERVAL", "30")
 
-    settings = GeneratorSettings()
-
-    assert settings.comfy_job_timeout == 900
-    assert settings.comfy_health_interval == 30
+    assert GeneratorSettings().comfy_health_interval == 30
 
 
-@pytest.mark.parametrize(
-    ("name", "value"),
-    [
-        ("GENERATOR_COMFY_JOB_TIMEOUT", "299"),
-        ("GENERATOR_COMFY_HEALTH_INTERVAL", "9"),
-    ],
-)
-def test_comfy_limits_reject_values_below_the_floor(monkeypatch, name: str, value: str) -> None:
-    monkeypatch.setenv(name, value)
+def test_comfy_health_interval_rejects_values_below_the_floor(monkeypatch) -> None:
+    monkeypatch.setenv("GENERATOR_COMFY_HEALTH_INTERVAL", "9")
 
-    with pytest.raises(ConfigError, match=name):
+    with pytest.raises(ConfigError, match="GENERATOR_COMFY_HEALTH_INTERVAL"):
         load_generator_settings()

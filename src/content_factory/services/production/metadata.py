@@ -526,7 +526,7 @@ def _vast_producer() -> dict[str, Any]:
         "engine": "vast+comfyui",
         "outputs": ["video"],
         "rules": [
-            "один сервер за раз (GENERATOR_RENT_POOL_SIZE)",
+            "один сервер за раз (GENERATOR_MAX_SERVERS=1)",
             "сервер жив только при ответе /system_stats и результате задания",
             "исходник проверяется Clef до наложения текста",
         ],
