@@ -429,8 +429,8 @@ def _pipeline_steps(
 ) -> tuple[StepTarget, ...]:
     """Return every recipe step plus the virtual generation goal.
 
-    The virtual ``generation`` step is the goal ``recipe_refill`` reads, so a
-    profile mode change must write it together with the recipe steps. A recipe
+    The virtual ``generation`` step is the profile goal, so a profile mode
+    change must write it together with the recipe steps. A recipe
     that already declares a step with this id keeps its own cube work type and
     is not duplicated.
     """

@@ -161,19 +161,19 @@ def test_detail_exposes_ordered_pipeline_stages_and_checks_for_shorts(
         assert stage["block"] == stage["id"]
         assert stage["name"]
         assert stage["description"]
-        assert stage["flow"]
+        assert stage["flow"] == stage["id"]
         assert stage["mode"] in {"manual", "auto"}
-        assert stage["schedule"]
-        assert stage["tick"]
-        assert stage["schedule_status"] == "known"
+        assert stage["schedule"] is None
+        assert stage["tick"] is None
+        assert stage["schedule_status"] == "unknown"
         assert stage["rules"]
         assert "prompt_links" in stage
         assert "rubric_links" in stage
 
     generation = _stage(body["stages"], "generation")
     assert generation["producer"] == "vast"
-    assert generation["flow"] == "generate_tick"
-    assert generation["schedule"] == "*/10 * * * *"
+    assert generation["flow"] == "generation"
+    assert generation["schedule"] is None
     assert generation["mode"] == "manual"
     assert generation["prompts"] == [
         "prompt_template.txt",
@@ -189,19 +189,19 @@ def test_detail_exposes_ordered_pipeline_stages_and_checks_for_shorts(
     assert clef["nude_threshold"] == 0.3
     assert clef["preflight"] is True
     assert clef["flow"] == generation["flow"]
-    assert clef["schedule"] == generation["schedule"]
-    assert clef["schedule_status"] == "known"
+    assert clef["schedule"] is None
+    assert clef["schedule_status"] == "unknown"
     assert clef["mode"] == generation["mode"]
 
     text = _stage(body["stages"], "text")
-    assert text["flow"] == "llm_tick"
-    assert text["schedule"] == "*/10 * * * *"
+    assert text["flow"] == "text"
+    assert text["schedule"] is None
     assert text["mode"] == "auto"
     assert text["checks"] == []
 
     assembly = _stage(body["stages"], "assembly")
-    assert assembly["flow"] == "local_tick"
-    assert assembly["schedule"] == "*/10 * * * *"
+    assert assembly["flow"] == "assembly"
+    assert assembly["schedule"] is None
     checks = {check["id"]: check for check in assembly["checks"]}
     assert checks["check_video"]["min_kib"] == 10
     assert checks["check_video"]["duration_tolerance"]["min_seconds"] == 0.75
@@ -233,7 +233,7 @@ def test_titles_metadata_uses_own_flow_and_schedule_when_assembly_is_manual(
     body = response.json()
     assembly = _stage(body["stages"], "assembly")
     assert assembly["mode"] == "manual"
-    assert assembly["flow"] == "local_tick"
+    assert assembly["flow"] == "assembly"
     checks = {check["id"]: check for check in assembly["checks"]}
     titles = checks["titles"]
     assert titles["flow"] == "titles"
@@ -242,27 +242,17 @@ def test_titles_metadata_uses_own_flow_and_schedule_when_assembly_is_manual(
     assert titles["tick"] == "*/10 * * * *"
     assert titles["mode"] == "auto"
     assert titles["schedule_status"] == "known"
-    assert checks["check_video"]["flow"] == "local_tick"
+    assert checks["check_video"]["flow"] == "assembly"
     assert checks["check_video"]["mode"] == "manual"
 
 
-def test_titles_check_keeps_unknown_schedule_when_its_deployment_is_missing(
+def test_pipeline_stages_keep_unknown_schedule_without_their_deployments(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _full_profile(data_dir, "dating/profile_1")
     prefect_config = data_dir / "prefect.yaml"
-    prefect_config.write_text(
-        "deployments:\n"
-        "  - name: local_tick\n"
-        "    entrypoint: src/content_factory/flows/local_tick/flow.py:local_tick\n"
-        "    schedules:\n"
-        "      - slug: hourly\n"
-        '        cron: "0 * * * *"\n'
-        "        timezone: UTC\n"
-        "        active: false\n",
-        encoding="utf-8",
-    )
+    prefect_config.write_text("deployments: []\n", encoding="utf-8")
     monkeypatch.setenv("CONTENT_FACTORY_PREFECT_CONFIG", str(prefect_config))
 
     response = _get(_client(), f"{_PREFIX}/profile_1")
@@ -270,10 +260,10 @@ def test_titles_check_keeps_unknown_schedule_when_its_deployment_is_missing(
     assert response.status_code == 200
     body = response.json()
     assembly = _stage(body["stages"], "assembly")
-    assert assembly["flow"] == "local_tick"
-    assert assembly["schedule"] == "0 * * * *"
-    assert assembly["active"] is False
-    assert assembly["schedule_status"] == "known"
+    assert assembly["flow"] == "assembly"
+    assert assembly["schedule"] is None
+    assert assembly["active"] is None
+    assert assembly["schedule_status"] == "unknown"
     titles = next(check for check in assembly["checks"] if check["id"] == "titles")
     assert titles["flow"] == "titles"
     assert titles["prefect_deployment"] == "titles"
@@ -572,8 +562,6 @@ def test_readonly_settings_api_returns_safe_values_and_hides_secrets(
         "max_idle_ticks": 6,
     }
     assert body["schedules"]["titles"]["schedule"] == "*/10 * * * *"
-    assert body["schedules"]["supplier_refill"]["schedule"] == "*/15 * * * *"
-    assert body["schedules"]["generate_tick"]["schedule"] == "*/10 * * * *"
     checks = body["checks"]
     for check_id in ("clef", "jade", "check_video", "check_image", "titles"):
         assert check_id in checks

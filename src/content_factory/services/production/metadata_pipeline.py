@@ -36,35 +36,33 @@ from content_factory.services.production.metadata import (
     _source,
     check_block_for_stage,
     check_contract,
-    deployment_view,
     has_producer_metadata,
     load_prefect_deployments,
 )
 
-_RECIPE_TICK_FLOWS: Mapping[PipelineBlock, str] = {
-    PipelineBlock.GENERATION: "generate_tick",
-    PipelineBlock.TEXT: "llm_tick",
-    PipelineBlock.ASSEMBLY: "local_tick",
-}
-
 
 def _stage_context(block: PipelineBlock, path: Path | None = None) -> dict[str, Any]:
-    """Return the recipe tick deployment that serves one pipeline block."""
-    flow = _RECIPE_TICK_FLOWS[block]
-    view = deployment_view(flow, path)
+    """Return the logical flow and schedule context of one pipeline block.
+
+    A pipeline block is not a deployment of its own: its work is split between
+    independent production flows. Until those flows declare their schedule in
+    ``prefect.yaml`` the stage reports the block as its flow label and an
+    unknown manual schedule.
+    """
+    del path
     return {
-        "flow": flow,
-        "prefect_deployment": flow,
-        "flows": (flow,),
-        "schedule": view.get("schedule"),
-        "cron": view.get("cron"),
-        "timezone": view.get("timezone"),
-        "schedule_active": view.get("schedule_active"),
-        "active": view.get("active"),
-        "tick": view.get("tick"),
-        "schedule_status": view.get("schedule_status", "unknown"),
-        "entrypoint": view.get("entrypoint"),
-        "deployment": view,
+        "flow": block.value,
+        "prefect_deployment": None,
+        "flows": (),
+        "schedule": None,
+        "cron": None,
+        "timezone": None,
+        "schedule_active": None,
+        "active": None,
+        "tick": None,
+        "schedule_status": "unknown",
+        "entrypoint": None,
+        "deployment": {},
     }
 
 

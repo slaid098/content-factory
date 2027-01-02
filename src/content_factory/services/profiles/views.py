@@ -88,9 +88,8 @@ def _card_count(profile: ProfileInfo) -> int | None:
 def profile_goal_step(profile: ProfileInfo) -> str | StepName:
     """Return the virtual generation step that owns the profile goal.
 
-    ``recipe_refill`` reads the stored ``generation`` row for every recipe
-    profile, so the profile goal, target and refill threshold live there even
-    when the recipe steps use other ids.
+    The stored ``generation`` row keeps the profile goal, target and refill
+    threshold even when the recipe steps use other ids.
     """
     return StepName.GENERATION
 
@@ -102,8 +101,8 @@ def profile_steps(profile: ProfileInfo) -> tuple[str | StepName, ...]:
     pipeline declares the retained generation, text and assembly stages, but
     the work runs in ``uniq``/``uniq_qc`` and the other recipe steps. Every
     other profile keeps the pipeline-derived generation, text and assembly
-    rows. The virtual ``generation`` goal of ``recipe_refill`` is always part
-    of the view, matching the profile mode writes.
+    rows. The virtual ``generation`` goal is always part of the view, matching
+    the profile mode writes.
     """
     if profile.method is ProductionMethod.UNIQUEIZATION:
         recipe_steps = _recipe_step_ids(_raw_profile_data(profile))

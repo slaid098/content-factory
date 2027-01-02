@@ -42,7 +42,6 @@ except ImportError:  # pragma: no cover - Windows has no fcntl
 DELIVERY_LOCK = "delivery"
 DELIVERY_BUILD_LOCK = "delivery-build"
 DELIVERY_START_LOCK = "delivery-start"
-GENERATOR_LOCK = "generator"
 PUBLISH_LOCK = "publish"
 SOURCE_IMPORT_LOCK = "source-import"
 UNIQ_LOCK = "uniq"
