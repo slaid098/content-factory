@@ -70,6 +70,14 @@ _EVERY_15 = [
         "active": True,
     }
 ]
+_EVERY_2 = [
+    {
+        "slug": "every-2-minutes",
+        "cron": "*/2 * * * *",
+        "timezone": "UTC",
+        "active": True,
+    }
+]
 _EVERY_10 = [
     {
         "slug": "every-10-minutes",
@@ -91,6 +99,11 @@ _DEPLOYMENTS: dict[str, tuple[str, str, list[dict[str, Any]]]] = {
         "src/content_factory/flows/profiles_describe/flow.py",
         "profiles_describe",
         _DAILY,
+    ),
+    "generation_manager": (
+        "src/content_factory/flows/generation_manager/flow.py",
+        "generation_manager",
+        _EVERY_2,
     ),
 }
 

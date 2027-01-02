@@ -95,3 +95,16 @@ deployments:
         timezone: UTC
         active: true
     concurrency_limit: 1
+
+  - name: generation_manager
+    description: "Убийство серверов, добор активных поставщиков и аренда GPU"
+    entrypoint: src/content_factory/flows/generation_manager/flow.py:generation_manager
+    work_pool:
+      name: content-factory
+    # Тик каждые 2 минуты. Пустой тик читает БД и выходит до вызова Vast.ai.
+    schedules:
+      - slug: every-2-minutes
+        cron: "*/2 * * * *"
+        timezone: UTC
+        active: true
+    concurrency_limit: 1

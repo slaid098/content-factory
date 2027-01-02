@@ -12,12 +12,24 @@ from datetime import datetime
 from content_factory.schemas.database.port import Connection
 from content_factory.schemas.generation.supplier_state import SupplierState
 from content_factory.services.generation.records import (
+    SUPPLIER_ACTIVE,
     SUPPLIER_PAUSED,
     _iso,
     _non_negative_int,
     _state_from_row,
     _text,
 )
+
+
+def active_supplier_states(connection: Connection) -> list[SupplierState]:
+    """Return suppliers whose automatic top-up is not paused."""
+    rows = connection.execute(
+        "SELECT supplier_id, mode, target, threshold, pause_reason, last_error, "
+        "rent_fail_streak, updated_at FROM gen_supplier_state "
+        "WHERE mode = ? ORDER BY supplier_id ASC",
+        (SUPPLIER_ACTIVE,),
+    ).fetchall()
+    return [_state_from_row(row) for row in rows]
 
 
 def get_supplier_state(connection: Connection, supplier_id: str) -> SupplierState | None:

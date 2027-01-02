@@ -66,11 +66,15 @@ from content_factory.services.generation.servers import (
     create_server,
     finish_server_kill,
     get_server,
+    live_servers,
     purge_generation_older_than,
     request_server_kill,
+    server_supplier_id,
+    to_kill_servers,
     touch_server_health,
 )
 from content_factory.services.generation.suppliers import (
+    active_supplier_states,
     ensure_supplier_state,
     force_pause_supplier,
     get_supplier_state,
@@ -242,6 +246,46 @@ def queued_videos(
         params,
     ).fetchall()
     return [_video_from_row(row) for row in rows]
+
+
+def queued_video_count(connection: Connection, *, supplier_id: str | None = None) -> int:
+    """Return how many queued videos of running orders are waiting."""
+    conditions = ["v.status = ?", "o.status = ?"]
+    params: list[object] = [VIDEO_QUEUED, ORDER_RUNNING]
+    if supplier_id is not None:
+        conditions.append("v.supplier_id = ?")
+        params.append(_text(supplier_id, "supplier_id"))
+    row = connection.execute(
+        f"""
+        SELECT COUNT(*)
+        FROM gen_videos AS v
+        JOIN gen_orders AS o ON o.id = v.order_id
+        WHERE {" AND ".join(conditions)}
+        """,
+        params,
+    ).fetchone()
+    return 0 if row is None else int(row[0])
+
+
+def pending_video_count(connection: Connection, *, supplier_id: str) -> int:
+    """Return videos of running orders that are not verified raw items yet."""
+    row = connection.execute(
+        """
+        SELECT COUNT(*)
+        FROM gen_videos AS v
+        JOIN gen_orders AS o ON o.id = v.order_id
+        WHERE v.supplier_id = ? AND o.status = ?
+          AND v.status IN (?, ?, ?)
+        """,
+        (
+            _text(supplier_id, "supplier_id"),
+            ORDER_RUNNING,
+            VIDEO_QUEUED,
+            VIDEO_SUBMITTED,
+            VIDEO_DOWNLOADED,
+        ),
+    ).fetchone()
+    return 0 if row is None else int(row[0])
 
 
 def assign_server(
@@ -651,6 +695,7 @@ __all__ = [
     "VideoFailure",
     "activate_server",
     "active_server",
+    "active_supplier_states",
     "assign_server",
     "bind_server_contract",
     "create_order",
@@ -663,6 +708,7 @@ __all__ = [
     "get_server",
     "get_supplier_state",
     "get_video",
+    "live_servers",
     "mark_checked_ok",
     "mark_downloaded",
     "mark_generation_finished",
@@ -671,7 +717,9 @@ __all__ = [
     "mark_submitted",
     "new_video_key",
     "order_progress",
+    "pending_video_count",
     "purge_generation_older_than",
+    "queued_video_count",
     "queued_videos",
     "record_rent_failure",
     "register_video_failure",
@@ -679,5 +727,7 @@ __all__ = [
     "request_server_kill",
     "requeue_server_videos",
     "reset_rent_failures",
+    "server_supplier_id",
+    "to_kill_servers",
     "touch_server_health",
 ]
