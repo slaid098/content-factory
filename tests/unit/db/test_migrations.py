@@ -1058,6 +1058,7 @@ def test_profile_registry_migration_upgrades_a_populated_database(
                 "0037_audio_rotation",
                 "0038_server_lease",
                 "0039_generation_rework",
+                "0040_asset_provenance",
             )
         )
     )
@@ -1097,8 +1098,9 @@ def test_profile_registry_migration_upgrades_a_populated_database(
             "0037",
             "0038",
             "0039",
+            "0040",
         )
-        assert applied_versions(connection)[-1] == "0039"
+        assert applied_versions(connection)[-1] == "0040"
         assert connection.has_table("profile_prompts")
         assert connection.has_table("themes")
         assert connection.has_table("languages")

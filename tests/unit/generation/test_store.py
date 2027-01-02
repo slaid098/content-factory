@@ -123,7 +123,7 @@ def test_migration_creates_generation_tables_columns_and_indexes(
     connection: Connection,
 ) -> None:
     """Migration 0039 creates the four tables, their columns and indexes twice."""
-    assert applied_versions(connection)[-1] == "0039"
+    assert applied_versions(connection)[-1] == "0040"
     assert connection.columns("gen_orders") == {
         "id",
         "supplier_id",

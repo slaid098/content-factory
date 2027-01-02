@@ -343,7 +343,7 @@ def _upsert_publish_rows(
     payload_data: Mapping[str, Any],
     profile: Any,
     provenance: _UniqProvenance | None = None,
-) -> None:
+) -> str:
     """Insert or refresh manifest and stock rows in the caller's transaction."""
     from content_factory.db.manifest import ensure_asset
     from content_factory.db.stock import upsert_item
@@ -387,6 +387,89 @@ def _upsert_publish_rows(
     )
     if provenance is not None:
         _upsert_uniqueization_row(connection, relative, provenance, created_at)
+    return manifest.asset_id
+
+
+def _mapping(value: object) -> Mapping[str, Any] | None:
+    """Return a JSON object input or ``None`` when it is absent."""
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise _PublishItemError("провенанс публикации должен быть JSON-объектом")
+    return value
+
+
+def _chain_value(
+    key: str,
+    payload: Mapping[str, Any],
+    inputs: Mapping[str, Any],
+    state: Mapping[str, Any],
+) -> str | None:
+    """Return the first non-empty chain value of one publication."""
+    explicit = _mapping(inputs.get("provenance"))
+    meta = _mapping(payload.get("meta"))
+    claim = _mapping(state.get("claim"))
+    for source in (inputs, explicit, claim, meta, payload):
+        if source is None:
+            continue
+        value = source.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _publication_payload(
+    config: PublishCubeConfig,
+    payload: Mapping[str, Any],
+    profile: Any,
+    inputs: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build the JSON payload of one publication for the provenance table."""
+    data: dict[str, Any] = {}
+    meta = _mapping(payload.get("meta"))
+    if meta is not None:
+        data.update(meta)
+    explicit = _mapping(inputs.get("provenance"))
+    if explicit is not None:
+        data.update(explicit)
+    data.update({key: value for key, value in payload.items() if key != "meta"})
+    data.update(
+        {
+            "profile_id": profile.id,
+            "profile_type": profile.profile_type.value,
+            "method": profile.method.value,
+            "content_type": config.type,
+            "origin": config.origin,
+        }
+    )
+    return data
+
+
+def _record_provenance(
+    connection: Any,
+    asset_id: str,
+    config: PublishCubeConfig,
+    payload: Mapping[str, Any],
+    profile: Any,
+    inputs: Mapping[str, Any],
+    state: Mapping[str, Any],
+    created_at: str,
+) -> None:
+    """Store the provenance chain of one profile asset in the caller's transaction."""
+    from datetime import datetime
+
+    from content_factory.services.provenance import record_provenance
+
+    record_provenance(
+        connection,
+        asset_id=asset_id,
+        raw_id=_chain_value("raw_id", payload, inputs, state),
+        generation_key=_chain_value("generation_key", payload, inputs, state),
+        supplier_id=_chain_value("supplier_id", payload, inputs, state),
+        variant_id=_chain_value("variant_id", payload, inputs, state),
+        payload=_publication_payload(config, payload, profile, inputs),
+        now=datetime.fromisoformat(created_at),
+    )
 
 
 def _save_published_title(
@@ -436,6 +519,8 @@ def _record_published(
     sidecar_destination: Path,
     profile: Any = None,
     provenance: _UniqProvenance | None = None,
+    inputs: Mapping[str, Any] | None = None,
+    state: Mapping[str, Any] | None = None,
 ) -> None:
     """Записать manifest и stock-строку опубликованного элемента в одной транзакции."""
     from datetime import UTC, datetime
@@ -458,7 +543,7 @@ def _record_published(
     )
     connection = connect_manifest(data_root)
     try:
-        _upsert_publish_rows(
+        asset_id = _upsert_publish_rows(
             connection,
             config,
             relative,
@@ -469,6 +554,17 @@ def _record_published(
             profile,
             provenance,
         )
+        if profile is not None:
+            _record_provenance(
+                connection,
+                asset_id,
+                config,
+                payload,
+                profile,
+                {} if inputs is None else inputs,
+                {} if state is None else state,
+                created_at,
+            )
         _save_published_title(connection, config, payload, destination, created_at, profile)
         connection.commit()
     finally:
@@ -484,6 +580,8 @@ def _record_or_rollback(
     profile: Any,
     provenance: _UniqProvenance | None,
     created: Sequence[tuple[Path, os.stat_result]],
+    inputs: Mapping[str, Any],
+    state: Mapping[str, Any],
 ) -> None:
     """Write the stock rows or remove every newly created file on any failure."""
     try:
@@ -495,6 +593,8 @@ def _record_or_rollback(
             sidecar_destination,
             profile,
             provenance,
+            inputs,
+            state,
         )
     except Exception as ex:
         for path, stat in reversed(created):
@@ -870,6 +970,8 @@ class PublishCube:
                     profile,
                     provenance,
                     created,
+                    item.inputs,
+                    item.state,
                 )
         except _PublishItemError as ex:
             return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))

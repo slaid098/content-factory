@@ -169,6 +169,22 @@ check_id = "flat_service"
 path = "src/content_factory/services/clef.py"
 reason = "общий транспорт Клева закреплён путём services/clef.py контрактом issue #215"
 
+# Провенанс по контракту issue #484 живёт плоским модулем
+# services/provenance.py: команда проверки work order обращается именно к
+# этому пути. Модель AssetProvenance при этом лежит в
+# schemas/content/provenance.py, поэтому дублирования типа нет.
+[[tool.audit.ignore]]
+check_id = "flat_service"
+path = "src/content_factory/services/provenance.py"
+reason = "путь services/provenance.py закреплён контрактом issue #484"
+
+# publish импортирует провенанс из плоского модуля, закреплённого контрактом
+# issue #484: это общий модуль публикации, а не доменная капсула-сосед.
+[[tool.audit.ignore]]
+check_id = "sibling_import"
+path = "src/content_factory/services/cubes/publish.py"
+reason = "провенанс закреплён контрактом issue #484 плоским модулем services/provenance.py"
+
 [[tool.audit.ignore]]
 check_id = "sibling_import"
 path = "src/content_factory/services/generator/clef.py"
@@ -338,6 +354,11 @@ reason = "миграция подключается по строке из MIGRA
 [[tool.audit.ignore]]
 check_id = "dead_module"
 path = "src/content_factory/db/migrations/0039_generation_rework.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
+[[tool.audit.ignore]]
+check_id = "dead_module"
+path = "src/content_factory/db/migrations/0040_asset_provenance.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
 
 [[tool.audit.ignore]]
@@ -869,6 +890,13 @@ reason = "отправка алертов читает cooldown и runtime_state
 check_id = "tests_layout"
 path = "tests/unit/test_prefect_manifest.py"
 reason = "контракт prefect.yaml на стыке доменов: отдельной доменной папки у манифеста нет"
+
+# Провенанс: путь tests/unit/test_provenance.py закреплён контрактом issue
+# #484 и командой проверки work order; доменной папки у общего модуля нет.
+[[tool.audit.ignore]]
+check_id = "tests_layout"
+path = "tests/unit/test_provenance.py"
+reason = "путь tests/unit/test_provenance.py закреплён контрактом issue #484"
 
 # uniq.py — адаптер независимого шага uniq: claim/lease и источник читаются
 # через db.uniq и db.sources, ORM-моделей и обхода слоя здесь нет. Шаг

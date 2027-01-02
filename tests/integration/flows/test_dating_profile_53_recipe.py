@@ -105,6 +105,10 @@ _ROTATION_KEY = "dating_ru_53"
 _NOW = datetime(2026, 12, 27, 10, 0, tzinfo=UTC)
 _RAW_ID = "raw-1"
 _RAW_VARIANT = "home"
+_GEN_KEY = "gen-1"
+_PROMPT = "девушка танцует на закате"
+_MODEL = "h3"
+_GRAPH = "h3_video"
 
 
 def _load_module(name: str, filename: str) -> Any:
@@ -276,7 +280,12 @@ def _seed_raw(data_dir: Path) -> None:
             variant_id=_RAW_VARIANT,
             content_type="video",
             path=f"raw/{_SUPPLIER_ID}/{_RAW_VARIANT}/{_RAW_ID}.mp4",
-            meta={"prompt_key": _RAW_VARIANT},
+            meta={
+                "prompt_key": _RAW_VARIANT,
+                "prompt": _PROMPT,
+                "model": _MODEL,
+                "graph": _GRAPH,
+            },
             now=_NOW,
         )
         connection.commit()
@@ -292,6 +301,51 @@ def _setup_chain(data_dir: Path) -> None:
     work = data_dir / "work" / "dating" / _PROFILE_DIRNAME
     work.mkdir(parents=True, exist_ok=True)
     (work / "Montserrat-Black.ttf").write_bytes(b"fake font")
+
+
+def _seed_generation(data_dir: Path) -> None:
+    """Attach a planned video and its rented server to the seeded raw item."""
+    connection = _connection(data_dir)
+    try:
+        connection.execute(
+            """
+            INSERT INTO gen_servers (id, gpu, status, rented_at, price_per_hour)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            ("srv-1", "RTX 5090", "killed", _NOW.isoformat(), 1.0),
+        )
+        connection.execute(
+            """
+            INSERT INTO gen_videos
+                (key, order_id, supplier_id, variant_id, prompt_key, seed,
+                 length_frames, status, attempts, server_id, raw_id, created_at,
+                 submitted_at, generation_started_at, generation_finished_at,
+                 downloaded_at, checked_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                _GEN_KEY,
+                "order-1",
+                _SUPPLIER_ID,
+                _RAW_VARIANT,
+                _RAW_VARIANT,
+                424242,
+                120,
+                "checked_ok",
+                1,
+                "srv-1",
+                _RAW_ID,
+                _NOW.isoformat(),
+                _NOW.isoformat(),
+                _NOW.isoformat(),
+                _NOW.isoformat(),
+                _NOW.isoformat(),
+                _NOW.isoformat(),
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
 
 
 class _ClefTransport:
@@ -633,6 +687,7 @@ def test_dating_profile_53_full_chain_publishes_style53_and_title(
 ) -> None:
     """claim -> clef -> texts -> overlay -> sidecar -> publish on real ticks."""
     _setup_chain(data_dir)
+    _seed_generation(data_dir)
     clef = _ClefTransport(_clef_answers())
     llm = _LlmTransport(_llm_answer())
     ffmpeg = _FakeFfmpeg()
@@ -708,8 +763,36 @@ def test_dating_profile_53_full_chain_publishes_style53_and_title(
     connection = _connection(data_dir)
     try:
         assert raw_pool_db.count_claims(connection, _RAW_ID) == 1
+        provenance_row = connection.execute(
+            """
+            SELECT p.* FROM asset_provenance p
+            JOIN stock_items s ON s.asset_id = p.asset_id
+            WHERE s.path = ?
+            """,
+            (f"{CONTENT_DIR}/dating/ru/{_OUTPUT}",),
+        ).fetchone()
     finally:
         connection.close()
+
+    assert provenance_row is not None
+    provenance = json.loads(provenance_row["payload"])
+    assert provenance_row["raw_id"] == _RAW_ID
+    assert provenance_row["generation_key"] == _GEN_KEY
+    assert provenance_row["supplier_id"] == _SUPPLIER_ID
+    assert provenance_row["variant_id"] == _RAW_VARIANT
+    assert provenance["prompt"] == _PROMPT
+    assert provenance["seed"] == 424242
+    assert provenance["length_frames"] == 120
+    assert provenance["model"] == _MODEL
+    assert provenance["graph"] == _GRAPH
+    assert provenance["gpu"] == "RTX 5090"
+    assert provenance["server_id"] == "srv-1"
+    assert provenance["generation_started_at"] == _NOW.isoformat()
+    assert provenance["generation_finished_at"] == _NOW.isoformat()
+    assert provenance["profile_id"] == _PROFILE_ID
+    assert provenance["profile_type"] == "shorts"
+    assert provenance["method"] == "generation"
+    assert provenance["title"] == _TITLE
 
 
 def test_dating_profile_53_clef_reject_does_not_publish(
