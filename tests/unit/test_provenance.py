@@ -209,24 +209,17 @@ def _media_pair(context: CubeContext) -> tuple[Path, Path]:
 def test_publish_writes_provenance_without_an_extra_json_sidecar(tmp_path: Path) -> None:
     context = _context(tmp_path)
     make_programmatic_profile(context.data_dir, "dating", "profile_1")
+    database = connect(context.data_dir / DB_DIR / DB_FILENAME)
+    try:
+        _seed_generation(database)
+        database.commit()
+    finally:
+        database.close()
     media, sidecar = _media_pair(context)
     item = CubeItem(
         key="item-1",
-        inputs={
-            "media": media,
-            "sidecar": sidecar,
-            "raw_id": "raw-1",
-            "provenance": {
-                "generation_key": "gen-1",
-                "supplier_id": "h3_video",
-                "variant_id": "attractive",
-                "seed": 7,
-                "length_frames": 120,
-                "gpu": "RTX 5090",
-                "server_id": "srv-1",
-                "text": "надпись",
-            },
-        },
+        inputs={"media": media, "sidecar": sidecar},
+        state={"claim": {"raw_id": "raw-1", "supplier_id": "h3_video", "claim_index": 1}},
     )
     config = {
         "type": "video",
@@ -255,11 +248,15 @@ def test_publish_writes_provenance_without_an_extra_json_sidecar(tmp_path: Path)
     assert row["supplier_id"] == "h3_video"
     assert row["variant_id"] == "attractive"
     assert payload["prompt"] == "закат"
-    assert payload["seed"] == 7
+    assert payload["seed"] == 424242
     assert payload["length_frames"] == 120
+    assert payload["model"] == "h3"
+    assert payload["graph"] == "g1"
     assert payload["gpu"] == "RTX 5090"
     assert payload["server_id"] == "srv-1"
+    assert payload["generation_started_at"].startswith("2026-08-01T10:40")
+    assert payload["generation_finished_at"].startswith("2026-08-01T10:50")
     assert payload["profile_id"] == "dating/profile_1"
     assert payload["profile_type"] == "shorts"
     assert payload["method"] == "programmatic"
-    assert payload["text"] == "надпись"
+    assert payload["title"] == "Красивый вечерний закат над морем"

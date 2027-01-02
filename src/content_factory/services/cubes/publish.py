@@ -403,11 +403,13 @@ def _chain_value(
     key: str,
     payload: Mapping[str, Any],
     inputs: Mapping[str, Any],
+    state: Mapping[str, Any],
 ) -> str | None:
     """Return the first non-empty chain value of one publication."""
     explicit = _mapping(inputs.get("provenance"))
     meta = _mapping(payload.get("meta"))
-    for source in (inputs, explicit, meta, payload):
+    claim = _mapping(state.get("claim"))
+    for source in (inputs, explicit, claim, meta, payload):
         if source is None:
             continue
         value = source.get(key)
@@ -450,6 +452,7 @@ def _record_provenance(
     payload: Mapping[str, Any],
     profile: Any,
     inputs: Mapping[str, Any],
+    state: Mapping[str, Any],
     created_at: str,
 ) -> None:
     """Store the provenance chain of one profile asset in the caller's transaction."""
@@ -460,10 +463,10 @@ def _record_provenance(
     record_provenance(
         connection,
         asset_id=asset_id,
-        raw_id=_chain_value("raw_id", payload, inputs),
-        generation_key=_chain_value("generation_key", payload, inputs),
-        supplier_id=_chain_value("supplier_id", payload, inputs),
-        variant_id=_chain_value("variant_id", payload, inputs),
+        raw_id=_chain_value("raw_id", payload, inputs, state),
+        generation_key=_chain_value("generation_key", payload, inputs, state),
+        supplier_id=_chain_value("supplier_id", payload, inputs, state),
+        variant_id=_chain_value("variant_id", payload, inputs, state),
         payload=_publication_payload(config, payload, profile, inputs),
         now=datetime.fromisoformat(created_at),
     )
@@ -517,6 +520,7 @@ def _record_published(
     profile: Any = None,
     provenance: _UniqProvenance | None = None,
     inputs: Mapping[str, Any] | None = None,
+    state: Mapping[str, Any] | None = None,
 ) -> None:
     """Записать manifest и stock-строку опубликованного элемента в одной транзакции."""
     from datetime import UTC, datetime
@@ -558,6 +562,7 @@ def _record_published(
                 payload,
                 profile,
                 {} if inputs is None else inputs,
+                {} if state is None else state,
                 created_at,
             )
         _save_published_title(connection, config, payload, destination, created_at, profile)
@@ -576,6 +581,7 @@ def _record_or_rollback(
     provenance: _UniqProvenance | None,
     created: Sequence[tuple[Path, os.stat_result]],
     inputs: Mapping[str, Any],
+    state: Mapping[str, Any],
 ) -> None:
     """Write the stock rows or remove every newly created file on any failure."""
     try:
@@ -588,6 +594,7 @@ def _record_or_rollback(
             profile,
             provenance,
             inputs,
+            state,
         )
     except Exception as ex:
         for path, stat in reversed(created):
@@ -964,6 +971,7 @@ class PublishCube:
                     provenance,
                     created,
                     item.inputs,
+                    item.state,
                 )
         except _PublishItemError as ex:
             return _outcome(item, CubeOutcomeStatus.FAILED, reason=str(ex))
