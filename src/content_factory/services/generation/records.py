@@ -8,7 +8,7 @@ connection code, so the SQL lives in the sibling store modules.
 
 from __future__ import annotations
 
-import uuid
+import secrets
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
@@ -106,8 +106,8 @@ _SERVER_FIELDS = (
 
 
 def new_video_key() -> str:
-    """Return a random key id of one video."""
-    return uuid.uuid4().hex
+    """Return a random 12-hex key id of one video."""
+    return secrets.token_hex(6)
 
 
 def _iso(now: datetime) -> str:

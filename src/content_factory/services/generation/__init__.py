@@ -1,8 +1,17 @@
-"""Generation capsule: media helpers, supplier data and the DB-backed store."""
+"""Generation capsule: media helpers, order planning, supplier data and the store."""
 
 from content_factory.services.generation import store
 from content_factory.services.generation.media import strip_metadata
+from content_factory.services.generation.order import plan_order, plan_videos, seed_from_key
 from content_factory.services.generation.supplier_data import load_supplier_data
 from content_factory.services.generation.suppliers import get_supplier_state
 
-__all__ = ["get_supplier_state", "load_supplier_data", "store", "strip_metadata"]
+__all__ = [
+    "get_supplier_state",
+    "load_supplier_data",
+    "plan_order",
+    "plan_videos",
+    "seed_from_key",
+    "store",
+    "strip_metadata",
+]

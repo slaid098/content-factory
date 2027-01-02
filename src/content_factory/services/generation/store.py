@@ -196,6 +196,16 @@ def get_video(connection: Connection, key: str) -> GenVideo | None:
     return None if row is None else _video_from_row(row)
 
 
+def order_videos(connection: Connection, order_id: str) -> list[GenVideo]:
+    """Return all videos of one order in stable order."""
+    rows = connection.execute(
+        f"SELECT {_video_columns()} FROM gen_videos WHERE order_id = ? "
+        "ORDER BY created_at ASC, key ASC",
+        (_text(order_id, "order_id"),),
+    ).fetchall()
+    return [_video_from_row(row) for row in rows]
+
+
 def queued_videos(
     connection: Connection,
     *,

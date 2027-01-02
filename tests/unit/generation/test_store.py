@@ -344,7 +344,7 @@ def test_create_order_writes_the_order_and_all_videos(connection: Connection) ->
     fixed = by_seed[1]
     generated = by_seed[2**48 - 1]
     assert (fixed.key, fixed.variant_id, fixed.prompt_key) == ("fixed", "main", "scene-1")
-    assert len(generated.key) == 32
+    assert len(generated.key) == 12
     assert "-" not in generated.key
     assert all(video.status == store.VIDEO_QUEUED and video.attempts == 0 for video in queued)
 
