@@ -47,7 +47,6 @@ def download_batch() -> str:
         flow=_FLOW,
         db_path=db_path,
         now=now,
-        settings=settings,
         runtime=runtime,
         work=lambda: run_download_batch(
             data_dir=settings.data_dir,

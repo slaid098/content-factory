@@ -63,9 +63,7 @@ def queries() -> str:
             now=now,
         )
     except LlmError as ex:
-        action = apply_failure(
-            db_path, _FLOW, error=ex, settings=settings, runtime=runtime, now=now
-        )
+        action = apply_failure(db_path, _FLOW, error=ex, runtime=runtime, now=now)
         transient = _transient(action)
         _finish_run(
             settings.data_dir,
@@ -78,9 +76,7 @@ def queries() -> str:
         )
         return "llm_error"
     except SupplierError as ex:
-        action = apply_failure(
-            db_path, _FLOW, error=ex, settings=settings, runtime=runtime, now=now
-        )
+        action = apply_failure(db_path, _FLOW, error=ex, runtime=runtime, now=now)
         transient = _transient(action)
         _finish_run(
             settings.data_dir,

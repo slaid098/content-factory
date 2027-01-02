@@ -12,7 +12,6 @@ from loguru import logger
 from content_factory.config.defaults import CONFIG_TEMPLATE, DEFAULT_CONFIG
 from content_factory.exceptions.errors import ConfigError
 from content_factory.schemas.config.runtime import (
-    AlertsConfig,
     CaptchaConfig,
     DeliveryConfig,
     DownloadConfig,
@@ -137,7 +136,6 @@ def _build(data: Mapping[str, Any]) -> RuntimeConfig:
     filter_section = cast(Mapping[str, Any], data["filter"])
     download = cast(Mapping[str, Any], data["download"])
     captcha = cast(Mapping[str, Any], data["captcha"])
-    alerts = cast(Mapping[str, Any], data["alerts"])
     delivery = cast(Mapping[str, Any], data["delivery"])
     languages = cast(Mapping[str, Mapping[str, Any]], data["languages"])
 
@@ -167,7 +165,6 @@ def _build(data: Mapping[str, Any]) -> RuntimeConfig:
             pause=_duration(captcha, "pause", "captcha.pause"),
             long_pause=_duration(captcha, "long_pause", "captcha.long_pause"),
         ),
-        alerts=AlertsConfig(cooldown=_duration(alerts, "cooldown", "alerts.cooldown")),
         languages={code: _language(code, value) for code, value in languages.items()},
         generator=_generator_config(data),
         delivery=DeliveryConfig(

@@ -15,13 +15,10 @@ from pathlib import Path
 
 from loguru import logger
 
-from content_factory.config.runtime import load_runtime_config
-from content_factory.config.settings import get_settings
-from content_factory.constants import CONFIG_DIR, CONFIG_FILENAME, DB_DIR, DB_FILENAME
+from content_factory.constants import DB_DIR, DB_FILENAME
 from content_factory.db import steps as step_store
 from content_factory.db.connection import connect
 from content_factory.db.errors import DatabaseError
-from content_factory.db.runtime_state import load_alert_times, save_alert_time
 from content_factory.db.steps import get_photo_goal, get_state, move_photo_goal, upsert_settings
 from content_factory.exceptions.errors import (
     ConfigError,
@@ -41,7 +38,7 @@ from content_factory.schemas.steps.settings import (
     TripVerdict,
     step_value,
 )
-from content_factory.services.notify.service import send_critical
+from content_factory.services.notify.service import send_alert
 from content_factory.services.profiles import get_profile, list_profiles
 from content_factory.services.steps.guard import evaluate
 from content_factory.services.steps.modes import (
@@ -317,7 +314,7 @@ def _record_tick(
         settings.profile_id,
         verdict.reason,
     )
-    _notify_trip(connection, settings, verdict.reason, now)
+    _notify_trip(settings, verdict.reason)
     return verdict
 
 
@@ -349,10 +346,8 @@ def _advance(state: StepState, outcome: TickOutcome, now: datetime) -> StepState
 
 
 def _notify_trip(
-    connection: Connection,
     settings: StepSettings,
     reason: str,
-    now: datetime,
 ) -> None:
     """Send one critical alert about a stopped step, best effort."""
     step_id = step_value(settings.step)
@@ -361,7 +356,7 @@ def _notify_trip(
         "режим переведён в manual"
     )
     try:
-        sent = _send_trip_alert(connection, text, now)
+        send_alert(AlertKind.STEP_TRIPPED, text)
     except (OSError, ConfigError, DatabaseError) as ex:
         logger.bind(
             profile_id=settings.profile_id,
@@ -369,35 +364,6 @@ def _notify_trip(
             error=ex,
             error_type=type(ex).__name__,
         ).warning("Не удалось отправить алерт остановки шага {}", step_id)
-        return
-    if sent is None:
-        return
-    try:
-        save_alert_time(connection, AlertKind.STEP_TRIPPED.value, sent)
-    except DatabaseError as ex:
-        logger.bind(
-            profile_id=settings.profile_id,
-            step=step_id,
-            error=ex,
-            error_type=type(ex).__name__,
-        ).warning("Не удалось сохранить время алерта остановки шага {}", step_id)
-
-
-def _send_trip_alert(connection: Connection, text: str, now: datetime) -> datetime | None:
-    """Deliver the trip alert through the shared critical-alert service."""
-    app_settings = get_settings()
-    runtime = load_runtime_config(
-        app_settings.data_dir / CONFIG_DIR / CONFIG_FILENAME,
-        seed=False,
-    )
-    return send_critical(
-        AlertKind.STEP_TRIPPED,
-        text,
-        settings=app_settings,
-        last_sent=load_alert_times(connection),
-        cooldown=runtime.alerts.cooldown,
-        now=now,
-    )
 
 
 __all__ = [

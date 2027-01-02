@@ -852,13 +852,6 @@ check_id = "orm_in_core"
 path = "src/content_factory/services/supplier/queries_tick.py"
 reason = "оркестратор тика читает flow_state и алерты через db.connection, ORM-моделей нет"
 
-# alerting — отправка алертов и cooldown: журнал алертов и runtime_state
-# читаются через db.runtime_state, ORM-моделей в капсуле нет.
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/supplier/alerting.py"
-reason = "отправка алертов читает cooldown и runtime_state через db.runtime_state, ORM-моделей нет"
-
 # Контракт манифеста Prefect лежит вне доменных папок: он проверяет
 # prefect.yaml целиком, а не один домен.
 [[tool.audit.ignore]]

@@ -12,7 +12,6 @@ from pathlib import Path
 
 from loguru import logger
 
-from content_factory.config.settings import Settings
 from content_factory.db.connection import connect
 from content_factory.db.runtime_state import load_state, save_state
 from content_factory.db.supplier_flow_state import (
@@ -58,7 +57,6 @@ def apply_failure(
     flow: str,
     *,
     error: Exception,
-    settings: Settings,
     runtime: RuntimeConfig,
     now: datetime,
     incident_id: str | None = None,
@@ -69,8 +67,7 @@ def apply_failure(
         db_path: Path to the operational database.
         flow: Name of the failed flow.
         error: Exception caught by the tick.
-        settings: Settings with the bot token and the target chat.
-        runtime: Runtime limits with the tick interval and alert cooldown.
+        runtime: Runtime limits with the tick interval.
         now: Current aware UTC time.
         incident_id: Stored incident of the same failure, if any.
 
@@ -88,7 +85,6 @@ def apply_failure(
         db_path,
         flow,
         action=action,
-        settings=settings,
         runtime=runtime,
         now=now,
         incident_id=incident_id,
@@ -101,7 +97,6 @@ def apply_action(
     flow: str,
     *,
     action: FailureAction,
-    settings: Settings,
     runtime: RuntimeConfig,
     now: datetime,
     delta: int = 0,
@@ -109,16 +104,15 @@ def apply_action(
 ) -> None:
     """Store the pause of ``flow`` and send its alert, if the policy asks.
 
-    The pause and the alert share one connection. The alert text always names
-    the project, the cause, the last success, the delta and the next run, so
-    an operator can judge the tick without opening the logs.
+    The alert text always names the project, the cause, the last success, the
+    delta and the next run, so an operator can judge the tick without opening
+    the logs.
 
     Args:
         db_path: Path to the operational database.
         flow: Name of the paused flow.
         action: Pause, alert kind and reason from the failure policy.
-        settings: Settings with the bot token and the target chat.
-        runtime: Runtime limits with the tick interval and alert cooldown.
+        runtime: Runtime limits with the tick interval.
         now: Current aware UTC time.
         delta: Change against the previous tick for the alert text.
         incident_id: Stored incident of the same failure, if any.
@@ -148,16 +142,12 @@ def apply_action(
             )
         if action.alert is not None:
             state = alert_result(
-                connection,
                 state,
                 kind=action.alert,
                 reason=action.reason,
                 last_success_at=last_success,
                 delta=delta,
                 next_run_at=next_run_at,
-                settings=settings,
-                runtime=runtime,
-                now=now,
                 incident_id=incident_id,
             )
             save_state(connection, state)

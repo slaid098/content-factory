@@ -97,7 +97,7 @@ class DeliverySettings(BaseModel):
 class RuntimeSettings(BaseModel):
     """Safe editable slice of the runtime configuration.
 
-    Only fields exposed by the API live here. Captcha, alerts, stage pauses,
+    Only fields exposed by the API live here. Captcha, stage pauses,
     ``run.pause_between_languages`` and supplier environment settings stay out
     of the request and response. Languages are no longer a part of this slice:
     the theme and language catalogs live in the database and are edited

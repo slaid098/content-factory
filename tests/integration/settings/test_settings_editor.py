@@ -264,7 +264,6 @@ def test_apply_keeps_unedited_sections_and_comments(tmp_path: Path) -> None:
     assert updated.download.workers == 1
     assert updated.search == original.search
     assert updated.captcha == original.captcha
-    assert updated.alerts == original.alerts
     assert "# Сколько видео скачивать параллельно." in path.read_text(encoding="utf-8")
 
 

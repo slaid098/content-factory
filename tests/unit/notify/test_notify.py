@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -10,9 +9,6 @@ from loguru import logger
 from content_factory.config.settings import Settings
 from content_factory.schemas.notify.alert import AlertKind
 from content_factory.services.notify import client as notify_client
-from content_factory.services.notify import service
-
-_NOW = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
 
 
 def _settings(**overrides: object) -> Settings:
@@ -22,21 +18,6 @@ def _settings(**overrides: object) -> Settings:
         telegram_chat_id="42",
     )
     return base.model_copy(update=overrides)
-
-
-def _patch_send(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    result: bool = True,
-) -> list[tuple[Settings, AlertKind, str]]:
-    calls: list[tuple[Settings, AlertKind, str]] = []
-
-    def fake_send(settings: Settings, kind: AlertKind, text: str) -> bool:
-        calls.append((settings, kind, text))
-        return result
-
-    monkeypatch.setattr(notify_client, "send_message", fake_send)
-    return calls
 
 
 class _Response:
@@ -72,144 +53,6 @@ def _patch_post(
 
     monkeypatch.setattr(notify_client.httpx, "post", fake_post)
     return calls
-
-
-def test_without_credentials_is_a_noop(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _patch_send(monkeypatch)
-
-    result = service.send_critical(
-        AlertKind.SUPPLIER_CRASH,
-        "boom",
-        settings=_settings(telegram_bot_token=None),
-        last_sent={},
-        cooldown=3600.0,
-        now=_NOW,
-    )
-
-    assert result is None
-    assert calls == []
-
-
-def test_sends_first_alert_and_returns_send_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _patch_send(monkeypatch)
-
-    result = service.send_critical(
-        AlertKind.CAPTCHA_STREAK,
-        "капча",
-        settings=_settings(),
-        last_sent={},
-        cooldown=3600.0,
-        now=_NOW,
-    )
-
-    assert result == _NOW
-    assert len(calls) == 1
-    _, kind, text = calls[0]
-    assert kind is AlertKind.CAPTCHA_STREAK
-    assert text == "капча"
-
-
-def test_same_kind_within_cooldown_is_suppressed(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _patch_send(monkeypatch)
-    last_sent = {"captcha_streak": _NOW - timedelta(hours=1)}
-
-    result = service.send_critical(
-        AlertKind.CAPTCHA_STREAK,
-        "капча",
-        settings=_settings(),
-        last_sent=last_sent,
-        cooldown=6 * 3600.0,
-        now=_NOW,
-    )
-
-    assert result is None
-    assert calls == []
-
-
-def test_cooldown_boundary_allows_send(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _patch_send(monkeypatch)
-    last_sent = {"captcha_streak": _NOW - timedelta(hours=6)}
-
-    result = service.send_critical(
-        AlertKind.CAPTCHA_STREAK,
-        "капча",
-        settings=_settings(),
-        last_sent=last_sent,
-        cooldown=6 * 3600.0,
-        now=_NOW,
-    )
-
-    assert result == _NOW
-    assert len(calls) == 1
-
-
-def test_other_kind_bypasses_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _patch_send(monkeypatch)
-    last_sent = {"zero_production": _NOW - timedelta(minutes=1)}
-
-    result = service.send_critical(
-        AlertKind.CAPTCHA_STREAK,
-        "капча",
-        settings=_settings(),
-        last_sent=last_sent,
-        cooldown=6 * 3600.0,
-        now=_NOW,
-    )
-
-    assert result == _NOW
-    assert len(calls) == 1
-
-
-def test_alternating_kinds_do_not_reset_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _patch_send(monkeypatch)
-    last_sent = {
-        "captcha_streak": _NOW - timedelta(hours=1),
-        "supplier_crash": _NOW - timedelta(minutes=10),
-    }
-
-    result = service.send_critical(
-        AlertKind.CAPTCHA_STREAK,
-        "капча",
-        settings=_settings(),
-        last_sent=last_sent,
-        cooldown=6 * 3600.0,
-        now=_NOW,
-    )
-
-    assert result is None
-    assert calls == []
-
-
-def test_kind_without_timestamp_allows_send(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _patch_send(monkeypatch)
-
-    result = service.send_critical(
-        AlertKind.CAPTCHA_STREAK,
-        "капча",
-        settings=_settings(),
-        last_sent={"supplier_crash": _NOW - timedelta(minutes=1)},
-        cooldown=6 * 3600.0,
-        now=_NOW,
-    )
-
-    assert result == _NOW
-    assert len(calls) == 1
-
-
-def test_unsent_alert_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _patch_send(monkeypatch, result=False)
-
-    result = service.send_critical(
-        AlertKind.SUPPLIER_CRASH,
-        "boom",
-        settings=_settings(),
-        last_sent={},
-        cooldown=3600.0,
-        now=_NOW,
-    )
-
-    assert result is None
-    assert len(calls) == 1
 
 
 def test_client_posts_alert_message(monkeypatch: pytest.MonkeyPatch) -> None:

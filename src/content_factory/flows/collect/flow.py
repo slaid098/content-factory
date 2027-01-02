@@ -70,7 +70,7 @@ def collect() -> str:
     result = _window(settings, runtime, now, db_path)
     if result is None:
         return "supplier_error"
-    _apply_outcome(result, settings=settings, runtime=runtime, db_path=db_path, now=now)
+    _apply_outcome(result, runtime=runtime, db_path=db_path, now=now)
     _log_result(result)
     return result.outcome.value
 
@@ -118,7 +118,6 @@ def _window(
             db_path,
             _FLOW,
             error=ex,
-            settings=settings,
             runtime=runtime,
             now=now,
         )
@@ -135,7 +134,6 @@ def _window(
             db_path,
             _FLOW,
             error=ex,
-            settings=settings,
             runtime=runtime,
             now=now,
         )
@@ -156,7 +154,6 @@ def _window(
 def _apply_outcome(
     result: CollectResult,
     *,
-    settings: Settings,
     runtime: RuntimeConfig,
     db_path: Path,
     now: datetime,
@@ -170,19 +167,12 @@ def _apply_outcome(
     if result.outcome is CollectOutcome.CAPTCHA:
         _record_captcha(
             db_path,
-            settings=settings,
             runtime=runtime,
             now=now,
             incident_id=result.incident_id,
         )
     elif result.outcome is CollectOutcome.EXTRACTION_DRIFT:
-        _alert_extraction_drift(
-            db_path,
-            settings=settings,
-            runtime=runtime,
-            now=now,
-            incident_id=result.incident_id,
-        )
+        _alert_extraction_drift(db_path, incident_id=result.incident_id)
     elif result.outcome is CollectOutcome.DONE:
         _record_recovery(db_path, now)
     elif result.outcome is CollectOutcome.MCP_UNAVAILABLE and result.error is not None:
@@ -190,7 +180,6 @@ def _apply_outcome(
             db_path,
             _FLOW,
             error=result.error,
-            settings=settings,
             runtime=runtime,
             now=now,
             incident_id=result.incident_id,
@@ -200,9 +189,6 @@ def _apply_outcome(
 def _alert_extraction_drift(
     db_path: Path,
     *,
-    settings: Settings,
-    runtime: RuntimeConfig,
-    now: datetime,
     incident_id: str | None = None,
 ) -> None:
     """Report extraction drift without pausing the collector or the queries."""
@@ -219,7 +205,6 @@ def _alert_extraction_drift(
         if incident_id is not None:
             header = f"{header} · инцидент {incident_id}"
         state = alert(
-            connection,
             action.alert,
             (
                 f"{header}\n"
@@ -227,9 +212,6 @@ def _alert_extraction_drift(
                 "пауза не ставится, следующий тик повторит запрос"
             ),
             state,
-            settings,
-            runtime,
-            now,
         )
         save_state(connection, state)
     finally:
@@ -239,7 +221,6 @@ def _alert_extraction_drift(
 def _record_captcha(
     db_path: Path,
     *,
-    settings: Settings,
     runtime: RuntimeConfig,
     now: datetime,
     incident_id: str | None = None,
@@ -259,7 +240,6 @@ def _record_captcha(
         db_path,
         _FLOW,
         action=action,
-        settings=settings,
         runtime=runtime,
         now=now,
         incident_id=incident_id,

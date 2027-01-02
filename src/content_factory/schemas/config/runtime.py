@@ -79,13 +79,6 @@ class CaptchaConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class AlertsConfig:
-    """Alert throttling policy."""
-
-    cooldown: float
-
-
-@dataclass(frozen=True, slots=True)
 class LanguageConfig:
     """Per-language production switch and stock target."""
 
@@ -122,7 +115,6 @@ class RuntimeConfig:
     filter: FilterConfig
     download: DownloadConfig
     captcha: CaptchaConfig
-    alerts: AlertsConfig
     languages: dict[str, LanguageConfig]
     generator: GeneratorConfig
     # Required: DEFAULT_CONFIG.delivery is the single source of the default

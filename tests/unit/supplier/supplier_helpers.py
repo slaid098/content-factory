@@ -12,7 +12,6 @@ from content_factory.constants import DB_DIR, DB_FILENAME, language_label
 from content_factory.db.connection import connect
 from content_factory.db.profiles import insert_language, update_language_target
 from content_factory.schemas.config.runtime import (
-    AlertsConfig,
     CaptchaConfig,
     DeliveryConfig,
     DownloadConfig,
@@ -114,7 +113,6 @@ def make_runtime(**overrides: object) -> RuntimeConfig:
         filter=FilterConfig(max=100, pause=0.0),
         download=DownloadConfig(workers=1, max=10, pause=0.0),
         captcha=CaptchaConfig(streak=3, pause=1800.0, long_pause=21600.0),
-        alerts=AlertsConfig(cooldown=3600.0),
         languages={
             "ru": LanguageConfig(enabled=True, stock_target=100),
             "en": LanguageConfig(enabled=False, stock_target=50),

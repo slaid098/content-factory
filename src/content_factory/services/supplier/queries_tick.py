@@ -120,7 +120,7 @@ def run_queries_tick(
             outcome=QueriesOutcome.CYCLE_OPEN.value,
         ).warning("Циклы с extraction_drift не считаются пустой выдачей и не запускают паузу")
     if zero_streak(fresh, _STREAK_LIMIT) >= _STREAK_LIMIT:
-        return _zero_pause(db_path, settings, runtime, history, moment)
+        return _zero_pause(db_path, history, moment)
     open_languages = {
         cycle.language for cycle in open_cycles(db_path) if cycle.language is not None
     }
@@ -133,7 +133,7 @@ def run_queries_tick(
         return QueriesTickResult(QueriesOutcome.CYCLE_OPEN)
 
     language = targets[0]
-    return _open_next_cycle(db_path, language, runtime, settings, query_settings, moment)
+    return _open_next_cycle(db_path, language, runtime, query_settings, moment)
 
 
 def _read_state(db_path: Path) -> FlowState | None:
@@ -183,8 +183,6 @@ def _since_pause(history: list[CycleFunnel], state: FlowState | None) -> list[Cy
 
 def _zero_pause(
     db_path: Path,
-    settings: Settings,
-    runtime: RuntimeConfig,
     history: list[CycleFunnel],
     now: datetime,
 ) -> QueriesTickResult:
@@ -198,12 +196,9 @@ def _zero_pause(
     _pause(db_path, until=until, reason=action.reason, now=now)
     _notify(
         db_path,
-        settings,
-        runtime,
         action,
         history=history,
         next_run_at=until,
-        now=now,
     )
     logger.bind(outcome=QueriesOutcome.ZERO_PAUSE.value, paused_until=until).warning(
         "Три закрытых цикла подряд без скачиваний: пауза до {}",
@@ -214,13 +209,10 @@ def _zero_pause(
 
 def _notify(
     db_path: Path,
-    settings: Settings,
-    runtime: RuntimeConfig,
     action: FailureAction,
     *,
     history: list[CycleFunnel],
     next_run_at: datetime,
-    now: datetime,
 ) -> None:
     """Send the four-part alert of a paused or empty query step."""
     latest = history[0] if history else None
@@ -239,16 +231,12 @@ def _notify(
         if action.alert is None:
             return
         state = alert_result(
-            connection,
             state,
             kind=action.alert,
             reason=action.reason,
             last_success_at=last_success,
             delta=delta,
             next_run_at=next_run_at,
-            settings=settings,
-            runtime=runtime,
-            now=now,
         )
         save_state(connection, state)
     finally:
@@ -269,7 +257,6 @@ def _open_next_cycle(
     db_path: Path,
     language: str,
     runtime: RuntimeConfig,
-    service_settings: Settings,
     settings: QueryGeneratorSettings,
     now: datetime,
 ) -> QueriesTickResult:
@@ -281,7 +268,7 @@ def _open_next_cycle(
         now,
     )
     if not queries:
-        return _no_queries(db_path, service_settings, runtime, language, now)
+        return _no_queries(db_path, runtime, language, now)
     cycle_id = open_cycle(db_path, language, queries, now=now)
     outcome = QueriesOutcome.STARTED if starter else QueriesOutcome.OPENED
     logger.bind(
@@ -341,7 +328,6 @@ def _plan_queries(
 
 def _no_queries(
     db_path: Path,
-    settings: Settings,
     runtime: RuntimeConfig,
     language: str,
     now: datetime,
@@ -354,12 +340,9 @@ def _no_queries(
     )
     _notify(
         db_path,
-        settings,
-        runtime,
         action,
         history=[],
         next_run_at=now + timedelta(seconds=runtime.run.interval),
-        now=now,
     )
     logger.bind(outcome=QueriesOutcome.NO_QUERIES.value, language=language).warning(
         "Нет валидных запросов для {}, цикл не открыт",

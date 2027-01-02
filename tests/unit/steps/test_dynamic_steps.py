@@ -309,10 +309,9 @@ def test_record_tick_trips_and_alerts_a_dynamic_step(
     sent: list[str] = []
     monkeypatch.setattr(
         step_service,
-        "_send_trip_alert",
-        lambda _connection, text, now: sent.append(text) or now,
+        "send_alert",
+        lambda kind, text: sent.append(text) or None,
     )
-    monkeypatch.setattr(step_service, "save_alert_time", lambda *_args, **_kwargs: None)
     settings = StepSettings(
         profile_id="dating/profile_1",
         step="llm_step",
