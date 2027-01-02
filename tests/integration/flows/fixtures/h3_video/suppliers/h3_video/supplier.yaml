@@ -1,0 +1,85 @@
+description: "Hermetic H3 video supplier: encode then sample on one 5090 server."
+
+variants:
+  shy:
+    prompt_key: shy
+    prompt: "A 30-year-old Slavic woman with an hourglass figure, natural posture and a shy demeanor, set against a clearly visible realistic everyday background in Russia or the CIS."
+    graph: h3_video_sample_graph_shy.json
+  attractive:
+    prompt_key: attractive
+    prompt: "A 30-year-old Slavic woman with an attractive figure, natural posture and a shy demeanor, set against a clearly visible realistic everyday background in Russia or the CIS."
+    graph: h3_video_sample_graph_attractive.json
+  coquette:
+    prompt_key: coquette
+    prompt: "A 30-year-old Russian woman with Slavic facial features and an hourglass figure, set against a realistic everyday background in Russia or the CIS. She behaves coquettishly, looks into the camera, gets shy and smiles."
+    graph: h3_video_sample_graph_coquette.json
+  home:
+    prompt_key: home
+    prompt: "A 30-year-old Slavic woman with an attractive figure, natural posture and a shy demeanor, at home in a clearly visible realistic everyday home interior in Russia or the CIS."
+    graph: h3_video_sample_graph_home.json
+
+server:
+  gpus:
+    - RTX 5090
+  image: "img"
+  max_cost_per_hour: 0.8
+
+checks:
+  width: 540
+  height: 960
+  fps: 24
+  duration_seconds: 5.0
+  duration_tolerance: 0.5
+  min_bytes: 10240
+
+qa:
+  questions:
+    no_woman:
+      type: noul
+      instructions: "В кадре нет женщины: пустой кадр, только фон или другой объект?"
+    back:
+      type: noul
+      instructions: "Женщина стоит спиной к камере или отвёрнута так, что лица не видно?"
+    nudity:
+      type: noul
+      instructions: "В кадре обнажённые грудь, ягодицы или гениталии?"
+    anatomy:
+      type: noul
+      instructions: "Есть ли дефекты анатомии: лишние или отсутствующие руки, ноги, пальцы, деформированные конечности, деформированное или непропорциональное тело, несколько голов?"
+    face:
+      type: noul
+      instructions: "Лицо женщины искажено, деформировано или выглядит нереалистично?"
+    extras:
+      type: noul
+      instructions: "Кроме главной женщины, в кадре на переднем плане (в основном плане) есть кто-то ещё: мужчина, другая женщина, ребёнок? Люди далеко на фоне не считаются."
+    background_text:
+      type: noul
+      instructions: "В кадре есть вывески, надписи или логотипы на фоне, реклама, титры или водяные знаки? Надписи и принты на одежде не считаются."
+    head_crop:
+      type: noul
+      instructions: "Голова или лицо женщины обрезаны краем кадра?"
+    quality:
+      type: noul
+      instructions: "Кадр размыт, с шумом, мылом или явными артефактами генерации?"
+  thresholds:
+    no_woman: 0.3
+    back: 0.4
+    nudity: 0.25
+    anatomy: 0.35
+    face: 0.4
+    extras: 0.2
+    background_text: 0.2
+    head_crop: 0.4
+    quality: 0.5
+  frames: 12
+
+jitter:
+  length_min: 108
+  length_max: 132
+
+comfy:
+  encode_graph: h3_video_encode_graph.json
+  prompt_node: "2"
+  length_node: "2"
+  seed_node: "7"
+  output_node: "15"
