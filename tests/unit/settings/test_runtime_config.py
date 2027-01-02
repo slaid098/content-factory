@@ -45,7 +45,6 @@ _LEAF_KEYS = (
     "workers",
     "streak",
     "long_pause",
-    "cooldown",
     "max_count",
     "enabled",
     "stock_target",
@@ -65,7 +64,7 @@ def test_seeded_file_comments_every_key(tmp_path: Path) -> None:
         if line.strip().startswith(tuple(f"{key}:" for key in _LEAF_KEYS))
     ]
 
-    assert len(key_lines) == 25
+    assert len(key_lines) == 24
     for index, line in key_lines:
         assert lines[index - 1].strip().startswith("#"), f"нет комментария: {line.strip()}"
 
@@ -178,8 +177,6 @@ captcha:
   streak: 2
   pause: "8m"
   long_pause: "9h"
-alerts:
-  cooldown: "10s"
 delivery:
   max_count: 50
 languages:
@@ -210,7 +207,6 @@ languages:
     assert config.captcha.streak == 2
     assert config.captcha.pause == 480.0
     assert config.captcha.long_pause == 32400.0
-    assert config.alerts.cooldown == 10.0
     assert config.delivery.max_count == 50
     assert config.languages["ru"].enabled is False
     assert config.languages["ru"].stock_target == 3
@@ -331,9 +327,38 @@ def test_validate_runtime_config_merges_defaults_without_files() -> None:
     assert config.languages == default_config().languages
 
 
+def test_legacy_alerts_section_is_ignored(
+    tmp_path: Path,
+    log_records: list[dict[str, Any]],
+) -> None:
+    path = _write(
+        tmp_path / "config.yaml",
+        """
+alerts:
+  cooldown: "6h"
+run:
+  batch: 7
+""",
+    )
+
+    config = load_runtime_config(path)
+
+    assert config.run.batch == 7
+    assert config.run.interval == default_config().run.interval
+    assert any(
+        record["level"].name == "WARNING" and record["extra"].get("keys") == ["alerts"]
+        for record in log_records
+    )
+
+
 def test_validate_runtime_config_rejects_unknown_key() -> None:
     with pytest.raises(ConfigError, match="unknown"):
         validate_runtime_config({"unknown": 1})
+
+
+def test_validate_runtime_config_still_rejects_unknown_sections_beside_legacy() -> None:
+    with pytest.raises(ConfigError, match="unknown"):
+        validate_runtime_config({"alerts": {"cooldown": "6h"}, "unknown": 1})
 
 
 @pytest.mark.parametrize(

@@ -166,7 +166,7 @@ def test_broken_link_wave_pauses_download_not_filter(
         alerts.append(kind)
         return now
 
-    monkeypatch.setattr(alerting, "send_critical", send)
+    monkeypatch.setattr(alerting, "send_alert", send)
 
     result = flow_module.download_batch.fn()
 

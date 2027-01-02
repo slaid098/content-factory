@@ -4,9 +4,16 @@ from __future__ import annotations
 
 from enum import StrEnum
 
+ALERT_COOLDOWN = 3600.0
+"""Seconds before the same alert kind may be sent again."""
+
 
 class AlertKind(StrEnum):
-    """Kinds of critical alerts; each kind has its own cooldown."""
+    """Kinds of operational problems; each kind has its own cooldown.
+
+    Only problems are listed: a finished job or a successful tick is never an
+    alert.
+    """
 
     CAPTCHA_STREAK = "captcha_streak"
     ZERO_PRODUCTION = "zero_production"
@@ -18,3 +25,9 @@ class AlertKind(StrEnum):
     STEP_TRIPPED = "step_tripped"
     TITLES_STUCK = "titles_stuck"
     EXTRACTION_DRIFT = "extraction_drift"
+    RENT_FAILED = "rent_failed"
+    SERVER_KILLED = "server_killed"
+    GENERATION_PAUSED = "generation_paused"
+
+
+__all__ = ["ALERT_COOLDOWN", "AlertKind"]

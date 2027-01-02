@@ -477,7 +477,7 @@ def test_three_zero_cycles_pause_both_steps_and_alert(
         alerts.append({"kind": kind, "text": text, **kwargs})
         return now
 
-    monkeypatch.setattr(alerting, "send_critical", send)
+    monkeypatch.setattr(alerting, "send_alert", send)
 
     def fail(*args: object, **kwargs: object) -> QueryBatch:
         raise AssertionError("a zero streak must not generate queries")
@@ -521,7 +521,7 @@ def test_three_drift_cycles_do_not_pause_both_steps(
         alerts.append(kind)
         return now
 
-    monkeypatch.setattr(alerting, "send_critical", send)
+    monkeypatch.setattr(alerting, "send_alert", send)
     monkeypatch.setattr(
         tick,
         "generate_cycle_queries",
@@ -553,7 +553,7 @@ def test_zero_pause_is_not_repeated_after_it_expires(
             index + 1,
             now - timedelta(hours=3 - index),
         )
-    monkeypatch.setattr(alerting, "send_critical", lambda *args, **kwargs: now)
+    monkeypatch.setattr(alerting, "send_alert", lambda *args, **kwargs: now)
 
     module.queries.fn()
 
@@ -602,7 +602,7 @@ def test_no_valid_queries_alerts_without_a_pause(
         alerts.append(kind)
         return datetime.now(UTC)
 
-    monkeypatch.setattr(alerting, "send_critical", send)
+    monkeypatch.setattr(alerting, "send_alert", send)
 
     result = module.queries.fn()
 
@@ -672,7 +672,7 @@ def test_transient_llm_error_is_an_empty_tick_without_pause_or_alert(
         alerts.append(kind)
         return now
 
-    monkeypatch.setattr(alerting, "send_critical", send)
+    monkeypatch.setattr(alerting, "send_alert", send)
 
     result = module.queries.fn()
 
@@ -702,7 +702,7 @@ def test_bad_shape_querygen_answer_is_an_empty_tick_without_pause_or_alert(
         alerts.append(kind)
         return now
 
-    monkeypatch.setattr(alerting, "send_critical", send)
+    monkeypatch.setattr(alerting, "send_alert", send)
 
     result = module.queries.fn()
 

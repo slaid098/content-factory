@@ -7,7 +7,6 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from importlib import import_module
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -22,7 +21,6 @@ from content_factory.db.connection import connect
 from content_factory.db.errors import OperationalError
 from content_factory.db.steps import get_settings, get_state, upsert_settings, upsert_state
 from content_factory.exceptions.errors import (
-    ConfigError,
     ProfileStorageError,
 )
 from content_factory.exceptions.generator import ProfileError
@@ -82,16 +80,14 @@ def _persist_step(
 
 
 @pytest.fixture
-def _quiet_alerts(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, datetime]]:
+def _quiet_alerts(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Keep the guard away from the real Telegram and record its alerts."""
-    sent: list[tuple[str, datetime]] = []
+    sent: list[str] = []
 
-    def _send(_connection: Connection, text: str, now: datetime) -> datetime:
-        sent.append((text, now))
-        return now
+    def _send(_kind: AlertKind, text: str) -> None:
+        sent.append(text)
 
-    monkeypatch.setattr(service, "_send_trip_alert", _send)
-    monkeypatch.setattr(service, "save_alert_time", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(service, "send_alert", _send)
     return sent
 
 
@@ -155,7 +151,7 @@ def test_skipped_and_neutral_only_move_the_tick_time(
 
 def test_idle_ticks_trip_after_the_limit(
     connection: Connection,
-    _quiet_alerts: list[tuple[str, datetime]],
+    _quiet_alerts: list[str],
 ) -> None:
     for _ in range(5):
         assert service.record_tick(connection, _SETTINGS, TickOutcome.IDLE, now=_NOW).reason is None
@@ -173,7 +169,7 @@ def test_idle_ticks_trip_after_the_limit(
 
 def test_errors_trip_after_the_limit(
     connection: Connection,
-    _quiet_alerts: list[tuple[str, datetime]],
+    _quiet_alerts: list[str],
 ) -> None:
     service.record_tick(connection, _SETTINGS, TickOutcome.FAILED, now=_NOW, error="boom")
     service.record_tick(connection, _SETTINGS, TickOutcome.FAILED, now=_NOW, error="boom")
@@ -206,17 +202,16 @@ def test_failed_tick_logs_its_error(
 
 def test_trip_sends_one_alert_and_logs_the_reason(
     connection: Connection,
-    _quiet_alerts: list[tuple[str, datetime]],
+    _quiet_alerts: list[str],
     log_records: list[dict[str, Any]],
 ) -> None:
     for _ in range(3):
         service.record_tick(connection, _SETTINGS, TickOutcome.FAILED, now=_NOW, error="boom")
 
     assert len(_quiet_alerts) == 1
-    text, moment = _quiet_alerts[0]
+    text = _quiet_alerts[0]
     assert "dating/profile_2" in text
     assert "generation" in text
-    assert moment == _NOW
     assert any(
         record["level"].name == "WARNING" and "остановлен" in record["message"]
         for record in log_records
@@ -227,12 +222,12 @@ def test_alert_failure_does_not_raise(
     connection: Connection,
     monkeypatch: pytest.MonkeyPatch,
     log_records: list[dict[str, Any]],
-    _quiet_alerts: list[tuple[str, datetime]],
+    _quiet_alerts: list[str],
 ) -> None:
     def _fail(*_args: object, **_kwargs: object) -> datetime:
         raise OSError("telegram is down")
 
-    monkeypatch.setattr(service, "_send_trip_alert", _fail)
+    monkeypatch.setattr(service, "send_alert", _fail)
 
     for _ in range(2):
         service.record_tick(connection, _SETTINGS, TickOutcome.FAILED, now=_NOW, error="boom")
@@ -247,12 +242,12 @@ def test_alert_failure_does_not_raise(
 def test_alert_time_failure_does_not_raise(
     connection: Connection,
     monkeypatch: pytest.MonkeyPatch,
-    _quiet_alerts: list[tuple[str, datetime]],
+    _quiet_alerts: list[str],
 ) -> None:
     def _fail(*_args: object, **_kwargs: object) -> None:
         raise OperationalError("schema is locked")
 
-    monkeypatch.setattr(service, "save_alert_time", _fail)
+    monkeypatch.setattr(service, "send_alert", _fail)
 
     for _ in range(2):
         service.record_tick(connection, _SETTINGS, TickOutcome.FAILED, now=_NOW, error="boom")
@@ -600,7 +595,7 @@ def test_old_rows_of_absent_blocks_are_inert(tmp_path: Path) -> None:
 
 def test_guard_trip_of_one_profile_leaves_another_profile_untouched(
     connection: Connection,
-    _quiet_alerts: list[tuple[str, datetime]],
+    _quiet_alerts: list[str],
 ) -> None:
     first = replace(_SETTINGS, profile_id="dating/profile_1", step=StepName.TEXT)
 
@@ -616,48 +611,23 @@ def test_guard_trip_of_one_profile_leaves_another_profile_untouched(
     assert get_state(connection, "dating/profile_2", StepName.TEXT) == EMPTY_STATE
 
 
-def test_send_trip_alert_uses_the_shared_critical_service(
-    connection: Connection,
-    tmp_path: Path,
+def test_trip_alert_goes_through_send_alert(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen: list[tuple[AlertKind, str, int]] = []
+    seen: list[tuple[AlertKind, str]] = []
+    sent_at = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
 
-    monkeypatch.setattr(service, "get_settings", lambda: SimpleNamespace(data_dir=tmp_path))
-    monkeypatch.setattr(
-        service,
-        "load_runtime_config",
-        lambda *_args, **_kwargs: SimpleNamespace(alerts=SimpleNamespace(cooldown=3600)),
-    )
-    monkeypatch.setattr(service, "load_alert_times", lambda _connection: {})
+    def _send(kind: AlertKind, text: str) -> datetime:
+        seen.append((kind, text))
+        return sent_at
 
-    def _send(
-        kind: AlertKind,
-        text: str,
-        *,
-        settings: object,
-        last_sent: object,
-        cooldown: int,
-        now: datetime,
-    ) -> datetime:
-        seen.append((kind, text, cooldown))
-        assert now == _NOW
-        return now
+    monkeypatch.setattr(service, "send_alert", _send)
 
-    monkeypatch.setattr(service, "send_critical", _send)
+    service._notify_trip(_SETTINGS, "boom")
 
-    assert service._send_trip_alert(connection, "текст", _NOW) == _NOW
-    assert seen == [(AlertKind.STEP_TRIPPED, "текст", 3600)]
-
-
-def test_send_trip_alert_propagates_config_errors(
-    connection: Connection,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def _fail(*_args: object, **_kwargs: object) -> object:
-        raise ConfigError("нет конфига")
-
-    monkeypatch.setattr(service, "load_runtime_config", _fail)
-
-    with pytest.raises(ConfigError):
-        service._send_trip_alert(connection, "текст", _NOW)
+    assert len(seen) == 1
+    kind, text = seen[0]
+    assert kind is AlertKind.STEP_TRIPPED
+    assert "generation" in text
+    assert "dating/profile_2" in text
+    assert "boom" in text

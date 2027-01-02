@@ -15,7 +15,6 @@ from pathlib import Path
 
 from loguru import logger
 
-from content_factory.config.settings import Settings
 from content_factory.db.supplier_runs import DONE, EMPTY, FAILED
 from content_factory.flows.shared.journal import empty_row, finish_row, start_row
 from content_factory.flows.shared.pauses import (
@@ -39,7 +38,6 @@ def run_tick(
     db_path: Path,
     now: datetime,
     work: Callable[[], BatchReport],
-    settings: Settings,
     runtime: RuntimeConfig,
 ) -> TickResult:
     """Run one tick between the start and the finish of its journal row.
@@ -49,8 +47,7 @@ def run_tick(
         db_path: Path to the operational database.
         now: Current aware UTC time of the tick start.
         work: One batch scenario returning its counters.
-        settings: Settings with the data root and the alert chat.
-        runtime: Runtime limits with the tick interval and alert cooldown.
+        runtime: Runtime limits with the tick interval.
 
     Returns:
         The report, the journal status and the failure text, if any.
@@ -83,7 +80,6 @@ def run_tick(
             db_path,
             flow,
             error=failure,
-            settings=settings,
             runtime=runtime,
             now=now,
         )
@@ -96,7 +92,6 @@ def run_tick(
                 db_path,
                 _BROKEN_LINK_FLOW,
                 action=action,
-                settings=settings,
                 runtime=runtime,
                 now=now,
             )

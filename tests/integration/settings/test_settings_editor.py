@@ -264,7 +264,6 @@ def test_apply_keeps_unedited_sections_and_comments(tmp_path: Path) -> None:
     assert updated.download.workers == 1
     assert updated.search == original.search
     assert updated.captcha == original.captcha
-    assert updated.alerts == original.alerts
     assert "# Сколько видео скачивать параллельно." in path.read_text(encoding="utf-8")
 
 
@@ -302,6 +301,19 @@ def test_apply_rejects_unknown_key_in_file(tmp_path: Path) -> None:
         apply_settings(tmp_path, settings_payload())
 
     assert path.read_text(encoding="utf-8") == "unknown: 1\n"
+
+
+def test_apply_accepts_the_legacy_alerts_section(tmp_path: Path) -> None:
+    path = _seed(tmp_path)
+    path.write_text(
+        'alerts:\n  cooldown: "6h"\n' + path.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    result = apply_settings(tmp_path, settings_payload(download={"workers": 1}))
+
+    assert result.changed is True
+    assert load_runtime_config(path).download.workers == 1
 
 
 def test_apply_rejects_broken_yaml(tmp_path: Path) -> None:

@@ -16,7 +16,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "filter": {"max": 60, "pause": "20s"},
     "download": {"workers": 2, "max": 60, "pause": "10s"},
     "captcha": {"streak": 3, "pause": "2h", "long_pause": "6h"},
-    "alerts": {"cooldown": "6h"},
     "generator": {"target": 20, "refill_at": 2},
     "delivery": {"max_count": 100},
     "languages": {
@@ -73,10 +72,6 @@ captcha:
   pause: "2h"
   # Пауза после серии капч.
   long_pause: "6h"
-
-alerts:
-  # Минимальный интервал между одинаковыми алертами.
-  cooldown: "6h"
 
 generator:
   # Цель по стоку на один профиль генератора, видео.

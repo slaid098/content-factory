@@ -1,8 +1,9 @@
 """Alerts and crash classification of the supplier capsule.
 
 Alerts are best-effort: a missing Telegram token or a transport error never
-stops the tick. The cooldown is stored per alert kind, so a repeated failure
-does not flood the operations chat.
+stops the tick. Delivery and the per-kind cooldown live in
+:mod:`content_factory.services.notify.service`; this module only builds the
+text and stamps the runtime state.
 """
 
 from __future__ import annotations
@@ -10,13 +11,9 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime
 
-from content_factory.config.settings import Settings
-from content_factory.db.runtime_state import load_alert_times, save_alert_time
-from content_factory.schemas.config.runtime import RuntimeConfig
-from content_factory.schemas.database.port import Connection
 from content_factory.schemas.notify.alert import AlertKind
 from content_factory.schemas.state.state import RuntimeState
-from content_factory.services.notify.service import send_critical
+from content_factory.services.notify.service import send_alert
 
 _BITBROWSER_MARKERS = ("bitbrowser", "mcp call failed")
 _STORAGE_MARKERS = (
@@ -33,46 +30,25 @@ _STORAGE_MARKERS = (
 )
 
 
-def alert(
-    connection: Connection,
-    kind: AlertKind,
-    text: str,
-    state: RuntimeState,
-    settings: Settings,
-    runtime: RuntimeConfig,
-    now: datetime,
-) -> RuntimeState:
-    """Send one alert, persist its cooldown and stamp the state.
+def alert(kind: AlertKind, text: str, state: RuntimeState) -> RuntimeState:
+    """Send one alert and stamp the state with its kind and moment.
 
     Args:
-        connection: Open connection to the operational database.
         kind: Alert kind; its cooldown is checked separately from other kinds.
         text: Alert text without secrets.
         state: Current runtime state.
-        settings: Settings with the bot token and the target chat.
-        runtime: Runtime limits with the alert cooldown.
-        now: Current aware UTC time.
 
     Returns:
         The state with the alert stamp, or the same state when the alert was
         suppressed or could not be delivered.
     """
-    sent_at = send_critical(
-        kind,
-        text,
-        settings=settings,
-        last_sent=load_alert_times(connection),
-        cooldown=runtime.alerts.cooldown,
-        now=now,
-    )
+    sent_at = send_alert(kind, text)
     if sent_at is None:
         return state
-    save_alert_time(connection, kind.value, sent_at)
     return replace(state, last_alert_at=sent_at, last_alert_kind=kind.value)
 
 
 def alert_result(
-    connection: Connection,
     state: RuntimeState,
     *,
     kind: AlertKind | None,
@@ -80,9 +56,6 @@ def alert_result(
     last_success_at: datetime | None,
     delta: int,
     next_run_at: datetime,
-    settings: Settings,
-    runtime: RuntimeConfig,
-    now: datetime,
     incident_id: str | None = None,
 ) -> RuntimeState:
     """Send the four-part alert of a failed or paused tick.
@@ -92,16 +65,12 @@ def alert_result(
     logs. A stored incident adds its id to the first line.
 
     Args:
-        connection: Open connection to the operational database.
         state: Current runtime state.
         kind: Alert kind, or ``None`` when the failure must stay silent.
         reason: Human-readable cause of the failure.
         last_success_at: End of the latest successful tick, if any.
         delta: Change against the previous tick.
         next_run_at: Moment the next automatic tick may run.
-        settings: Settings with the bot token and the target chat.
-        runtime: Runtime limits with the alert cooldown.
-        now: Current aware UTC time.
         incident_id: Stored incident of the same failure, if one was written.
 
     Returns:
@@ -121,7 +90,7 @@ def alert_result(
         f"дельта: {delta:+d}\n"
         f"следующий запуск: {next_run_at.isoformat()}"
     )
-    return alert(connection, kind, text, state, settings, runtime, now)
+    return alert(kind, text, state)
 
 
 def classify_crash(error: Exception) -> AlertKind:

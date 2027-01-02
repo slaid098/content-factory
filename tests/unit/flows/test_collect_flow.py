@@ -129,7 +129,7 @@ def _collect_failure(
         alerts.append(kind)
         return now
 
-    monkeypatch.setattr(alerting, "send_critical", send)
+    monkeypatch.setattr(alerting, "send_alert", send)
     assert module.collect.fn() == "mcp_unavailable"
     return alerts
 
@@ -200,7 +200,7 @@ def test_collect_flow_does_not_invent_an_mcp_pause_without_an_exception(
         alerts.append(kind)
         return datetime.now(UTC)
 
-    monkeypatch.setattr(alerting, "send_critical", send)
+    monkeypatch.setattr(alerting, "send_alert", send)
 
     assert module.collect.fn() == "mcp_unavailable"
 
@@ -228,7 +228,7 @@ def test_collect_flow_alerts_extraction_drift_without_a_pause(
         alerts.append((kind, text))
         return datetime.now(UTC)
 
-    monkeypatch.setattr(alerting, "send_critical", send)
+    monkeypatch.setattr(alerting, "send_alert", send)
 
     assert module.collect.fn() == "extraction_drift"
 
@@ -253,7 +253,7 @@ def _alert_texts(
         texts.append(text)
         return now
 
-    monkeypatch.setattr(alerting, "send_critical", send)
+    monkeypatch.setattr(alerting, "send_alert", send)
     module.collect.fn()
     return texts
 

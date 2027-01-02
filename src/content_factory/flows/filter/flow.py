@@ -37,7 +37,6 @@ def filter_batch() -> str:
         flow=_FLOW,
         db_path=settings.data_dir / DB_DIR / DB_FILENAME,
         now=now,
-        settings=settings,
         runtime=runtime,
         work=lambda: run_filter_batch(
             data_dir=settings.data_dir,
