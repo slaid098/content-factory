@@ -110,16 +110,11 @@ exclude_lines = [
 ]
 
 [tool.audit]
-# server_shell — примитив SSH-перехода encode→sample внутри ComfyUI. Модуль
-# нужен уже в h3-server-ssh (R52) и покрыт тестами, но вызывающий шаг
-# перехода появится в следующем H3 work order; до него модуль не достижим из
-# service.py/двери. Осознанное исключение, а не мёртвый файл.
 # rejects — хранилище брака: rejected-файл переносится из work в
 # data_dir/rejects под именем item.key. Контракт покрыт тестами, но точку
 # отказа подключает следующий H3 work order; до неё модуль не достижим из
 # service.py/двери. Осознанное исключение, а не мёртвый файл.
 reachability_allowlist = [
-  "services/cubes/server_shell.py",
   "services/suppliers/rejects.py",
 ]
 
@@ -544,11 +539,6 @@ reason = "порт durable-состояния шага: db.production_items че
 # ORM-моделей и обхода слоя в капсуле нет.
 [[tool.audit.ignore]]
 check_id = "orm_in_core"
-path = "src/content_factory/services/cubes/raw_pool.py"
-reason = "кубик сырого пула: db.raw_pool через db-порт, ORM-моделей нет (#360)"
-
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
 path = "src/content_factory/services/cubes/claim.py"
 reason = "кубик сырого пула: db.raw_pool через db-порт, ORM-моделей нет (#360)"
 
@@ -637,14 +627,6 @@ reason = "DTO цикла объявлены контрактом issue #232, п�
 check_id = "duplicate_code"
 path = "src/content_factory/db/migrations/0011_supplier_queries.py"
 reason = "тривиальная apply-обёртка миграции; общий helper связал бы независимые версии схемы"
-
-# _production_sessions — композиционный адаптер аренды: он единственный
-# знает путь к БД и передаёт ServerJournal в VastSession. ORM-моделей здесь
-# нет: db.server_journal — писатель журнала через порт соединения.
-[[tool.audit.ignore]]
-check_id = "orm_in_core"
-path = "src/content_factory/services/generator/session_factory.py"
-reason = "фабрика-адаптер аренды: db.server_journal — писатель журнала, ORM-моделей нет"
 
 # index.py — адаптер синхронизации индекса стока: он открывает SQLite через
 # единую фабрику db.connection и пишет таблицу stock_items. ORM-моделей в
@@ -964,16 +946,6 @@ reason = "независимый порт рендера фона: импорт 
 check_id = "duplicate_code"
 path = "src/content_factory/services/cubes/procedural_video.py"
 reason = "тривиальный конструктор локального кубика: два поля, общий базовый класс не оправдан (#364)"
-
-# Порты кубиков обязаны обращаться к сохраняемым модулям капсулы генератора
-# (comfy_client, session_factory, vast, vast_cli, health) напрямую: дверь
-# services.generator сейчас тянет удаляемый service.py, а импорт на уровне
-# модуля замыкает цикл cubes ↔ generator. После #368 дверь очистится, но
-# контракт портов остаётся прежним (#391).
-[[tool.audit.ignore]]
-check_id = "capsule_door"
-path = "src/content_factory/services/cubes/generator_ports.py"
-reason = "порты кубиков связывают сохраняемые модули генератора; дверь тянет удаляемый service.py, модульный импорт даёт цикл cubes ↔ generator (#391, #368)"
 
 # Путь services/generation/ закреплён планом переделки генерации (issue #476):
 # это новая капсула генерации, а services/generator/ — легаси, которое планово

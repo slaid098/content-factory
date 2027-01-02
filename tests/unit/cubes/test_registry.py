@@ -40,32 +40,23 @@ def test_builtins_are_available_in_sorted_order() -> None:
         "check",
         "claim",
         "clef",
-        "comfy",
-        "download",
         "llm",
         "overlay",
-        "patch",
         "procedural_video",
         "prompts",
         "publish",
-        "server",
         "sidecar",
-        "stash",
         "texts",
         "uniq",
         "uniq_qc",
     )
     assert resolve("prompts").passport.work_type is WorkType.LOCAL
-    assert resolve("patch").passport.name == "patch"
     assert resolve("clef").passport.name == "clef"
     assert resolve("clef").passport.work_type is WorkType.LLM
     assert resolve("llm").passport.name == "llm"
     assert resolve("llm").passport.work_type is WorkType.LLM
     assert resolve("texts").passport.name == "texts"
     assert resolve("texts").passport.work_type is WorkType.LLM
-    assert resolve("server").passport.work_type is WorkType.GENERATE
-    assert resolve("comfy").passport.work_type is WorkType.GENERATE
-    assert resolve("download").passport.work_type is WorkType.GENERATE
     for name in (
         "background",
         "check",
@@ -73,7 +64,6 @@ def test_builtins_are_available_in_sorted_order() -> None:
         "procedural_video",
         "sidecar",
         "publish",
-        "stash",
         "claim",
         "uniq",
         "uniq_qc",
@@ -136,17 +126,12 @@ def test_global_register_and_reset_restore_builtins() -> None:
         "check",
         "claim",
         "clef",
-        "comfy",
-        "download",
         "llm",
         "overlay",
-        "patch",
         "procedural_video",
         "prompts",
         "publish",
-        "server",
         "sidecar",
-        "stash",
         "texts",
         "uniq",
         "uniq_qc",

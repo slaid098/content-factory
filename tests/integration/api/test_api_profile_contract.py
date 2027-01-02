@@ -473,7 +473,7 @@ def test_dynamic_registered_stage_and_check_appear_in_profile_api(
                     "main": {
                         "type": "video",
                         "steps": [
-                            {"id": "smoke_producer", "cube": "comfy"},
+                            {"id": "smoke_producer", "cube": "background"},
                             {"id": "clef", "cube": "clef"},
                             {"id": "mp4", "cube": "check", "config": {"kind": "video"}},
                             {"id": "smoke_check", "cube": "clef"},

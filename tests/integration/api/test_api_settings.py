@@ -370,9 +370,6 @@ _GENERATOR_KEYS = {
     "videos_per_server",
     "max_servers",
     "items_per_server",
-    "session_max_minutes",
-    "session_max_rejects",
-    "session_max_cost_cents",
     "offer_refresh_seconds",
     "server_ready_timeout",
     "comfy_health_timeout",
@@ -411,9 +408,6 @@ def test_generator_settings_return_a_safe_read_only_dto(
     assert body["model"] == "custom-model"
     assert body["max_servers"] == 1
     assert body["items_per_server"] == 1
-    assert body["session_max_minutes"] == 60
-    assert body["session_max_rejects"] == 10
-    assert body["session_max_cost_cents"] == 0
     assert body["safety_enabled"] is True
     assert body["safety_frames"] == 12
     assert body["safety_threshold"] == 0.5

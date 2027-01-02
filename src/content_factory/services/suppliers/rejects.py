@@ -1,7 +1,7 @@
 """Reject store: move a rejected artifact out of the supplier work tree.
 
 A reject is the artifact of an item whose step answered ``rejected``. It must
-never reach the raw pool, so the store is called instead of ``stash``: the
+never reach the raw pool, so the store moves it there only after approval: the
 file leaves the work directory and the consumer profile cannot pick it up as
 stock. The target ``data_dir/rejects/<supplier_id>/<variant_id>/<item_key><ext>``
 carries the item key, because every run of one variant writes the same recipe

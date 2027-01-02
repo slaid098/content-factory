@@ -226,7 +226,7 @@ def test_database_languages_steps_and_canonical_profile_ids_are_exposed(
             "main": {
                 "type": "video",
                 "steps": [
-                    {"id": "generation", "cube": "comfy"},
+                    {"id": "generation", "cube": "background"},
                     {"id": "text", "cube": "llm"},
                 ],
             }

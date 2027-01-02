@@ -393,7 +393,7 @@ def test_list_recipe_without_check_video_and_fixed_title_omits_them(data_dir: Pa
                 "main": {
                     "type": "video",
                     "steps": [
-                        {"id": "vast", "cube": "comfy"},
+                        {"id": "vast", "cube": "background"},
                         {"id": "clef", "cube": "clef"},
                     ],
                 }
@@ -1344,7 +1344,7 @@ def test_get_detail_exposes_read_only_recipe_variants_and_checks(data_dir: Path)
             "photo": {
                 "type": "photo",
                 "steps": [
-                    {"id": "gen_step", "cube": "comfy"},
+                    {"id": "gen_step", "cube": "background"},
                     {"id": "llm_step", "cube": "llm"},
                 ],
             },
@@ -1403,7 +1403,7 @@ def test_get_detail_exposes_read_only_recipe_variants_and_checks(data_dir: Path)
             "id": "photo",
             "type": "photo",
             "steps": [
-                {"id": "gen_step", "cube": "comfy", "work_type": "generate"},
+                {"id": "gen_step", "cube": "background", "work_type": "local"},
                 {"id": "llm_step", "cube": "llm", "work_type": "llm"},
             ],
         },

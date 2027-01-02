@@ -88,9 +88,9 @@ class CubeResult(BaseModel):
 class CubeContext(BaseModel):
     """Execution context available to a cube batch.
 
-    ``state`` is an optional durable item-state port and ``servers`` an
-    optional per-pass server tracker; both stay ``None`` outside the GPU
-    worker so pure cubes and tests keep the plain directory contract.
+    ``state`` is an optional durable item-state port and stays ``None``
+    outside the production worker so pure cubes and tests keep the plain
+    directory contract.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -98,7 +98,6 @@ class CubeContext(BaseModel):
     data_dir: Path
     work_dir: Path
     state: Any = None
-    servers: Any = None
     owner_id: str | None = None
     variant_id: str | None = None
     step_id: str | None = None
