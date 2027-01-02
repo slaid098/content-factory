@@ -83,6 +83,12 @@ def test_blank_optional_values_become_none(monkeypatch) -> None:
     assert settings.api_key is None
 
 
+def test_blank_max_cost_per_hour_falls_back_to_the_default(monkeypatch) -> None:
+    monkeypatch.setenv("GENERATOR_MAX_COST_PER_HOUR", "")
+
+    assert GeneratorSettings().max_cost_per_hour == 1.0
+
+
 def test_split_defaults_to_fifty_items_on_one_server() -> None:
     settings = GeneratorSettings()
 

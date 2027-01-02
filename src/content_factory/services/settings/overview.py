@@ -463,10 +463,9 @@ def _delivery_access_group(contract: Mapping[str, Any]) -> SettingGroup:
     )
 
 
-def _generator_qa_group(generator: Any, contract: Mapping[str, Any]) -> SettingGroup:
-    """Build the generator and QA environment group."""
-    safety = contract.get("safety", {})
-    rows = (
+def _generator_limits_rows(generator: Any) -> tuple[SettingRow, ...]:
+    """Build the server, timeout, cost and estimate rows of the generator group."""
+    return (
         _row(
             "GENERATOR_MAX_SERVERS / ITEMS_PER_SERVER",
             "Потолок серверов и роликов на сервер",
@@ -500,6 +499,15 @@ def _generator_qa_group(generator: Any, contract: Mapping[str, Any]) -> SettingG
             f"{generator.image_gb} ГБ · {generator.video_gb} ГБ · {generator.avg_video_min} мин",
             "env",
         ),
+    )
+
+
+def _generator_safety_rows(
+    generator: Any,
+    safety: Mapping[str, Any],
+) -> tuple[SettingRow, ...]:
+    """Build the Clef safety rows of the generator group."""
+    return (
         _row(
             "GENERATOR_SAFETY_ENABLED",
             "Clef-проверка кадров (FrameChecker)",
@@ -528,6 +536,12 @@ def _generator_qa_group(generator: Any, contract: Mapping[str, Any]) -> SettingG
             "env",
         ),
     )
+
+
+def _generator_qa_group(generator: Any, contract: Mapping[str, Any]) -> SettingGroup:
+    """Build the generator and QA environment group."""
+    safety = contract.get("safety", {})
+    rows = _generator_limits_rows(generator) + _generator_safety_rows(generator, safety)
     return SettingGroup(
         key="generator_qa",
         title="Генератор и QA",

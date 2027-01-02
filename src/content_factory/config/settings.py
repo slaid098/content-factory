@@ -351,6 +351,14 @@ class GeneratorSettings(_OpenAIEndpointSettings):
     def _expand_uniq_path(cls, value: Path | None) -> Path | None:
         return None if value is None else value.expanduser()
 
+    @field_validator("max_cost_per_hour", mode="before")
+    @classmethod
+    def _blank_cost_to_default(cls, value: object) -> object:
+        """Treat the legacy empty ``GENERATOR_MAX_COST_PER_HOUR`` as the default."""
+        if isinstance(value, str) and not value.strip():
+            return 1.0
+        return value
+
     @field_validator("vast_api_token", mode="before")
     @classmethod
     def _blank_to_none(cls, value: object) -> object:
