@@ -16,12 +16,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from loguru import logger
 
+from content_factory.schemas.content.provenance import AssetProvenance
 from content_factory.schemas.database.port import Connection
 
 PROVENANCE_RETENTION_DAYS = 180
@@ -58,19 +58,6 @@ WHERE id = ?
 """
 
 _PURGE = "DELETE FROM asset_provenance WHERE created_at < ?"
-
-
-@dataclass(frozen=True, slots=True)
-class AssetProvenance:
-    """One stored provenance row of a final profile asset."""
-
-    asset_id: str
-    raw_id: str | None
-    generation_key: str | None
-    supplier_id: str | None
-    variant_id: str | None
-    payload: dict[str, Any]
-    created_at: str
 
 
 def record_provenance(
@@ -353,7 +340,6 @@ def _defined_payload(values: Mapping[str, Any]) -> dict[str, Any]:
 
 __all__ = [
     "PROVENANCE_RETENTION_DAYS",
-    "AssetProvenance",
     "get_provenance",
     "purge_provenance",
     "record_provenance",

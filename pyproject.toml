@@ -169,13 +169,8 @@ check_id = "flat_service"
 path = "src/content_factory/services/clef.py"
 reason = "общий транспорт Клева закреплён путём services/clef.py контрактом issue #215"
 
-# Провенанс — общий модуль потребителя и публикации, а не доменная капсула.
-# Путь services/provenance.py и тест tests/unit/test_provenance.py закреплены
-# контрактом issue #484; перенос в капсулу сменил бы оба пути.
-[[tool.audit.ignore]]
-check_id = "flat_service"
-path = "src/content_factory/services/provenance.py"
-reason = "путь services/provenance.py закреплён контрактом issue #484"
+# Провенанс — капсула с дверью services/provenance; модели типа лежат в
+# schemas/content/provenance.py. Отдельного подавления нет.
 
 [[tool.audit.ignore]]
 check_id = "sibling_import"
@@ -346,6 +341,11 @@ reason = "миграция подключается по строке из MIGRA
 [[tool.audit.ignore]]
 check_id = "dead_module"
 path = "src/content_factory/db/migrations/0039_generation_rework.py"
+reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
+
+[[tool.audit.ignore]]
+check_id = "dead_module"
+path = "src/content_factory/db/migrations/0040_asset_provenance.py"
 reason = "миграция подключается по строке из MIGRATION_MODULES, прямой импорт не требуется"
 
 [[tool.audit.ignore]]
