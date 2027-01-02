@@ -1,6 +1,7 @@
 """Retained generator helpers: profiles, QC/Jade checks and providers."""  # isort: skip_file
 
 from content_factory.services.generator.background import validate_background
+from content_factory.services.generator.comfy_client import ComfyClient, OutputFile
 from content_factory.services.generator.connection import connection_from_instance
 from content_factory.services.generator.media import probe as probe
 from content_factory.services.generator.profile_checks import (
@@ -13,7 +14,7 @@ from content_factory.services.generator.vast import GENERATOR_LABEL, destroy_ver
 from content_factory.services.generator.vast_cli import VastProvider
 
 __all__ = (
-    "GENERATOR_LABEL", "TextClient", "VastProvider", "check_image",
+    "ComfyClient", "GENERATOR_LABEL", "OutputFile", "TextClient", "VastProvider", "check_image",
     "check_video", "connection_from_instance", "destroy_verified",
     "generate_overlay", "load_profile",
     "parse_names", "profile_identity", "profile_slug", "probe", "run_profile_checks",

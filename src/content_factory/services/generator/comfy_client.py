@@ -3,25 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
 
 from content_factory.exceptions.generator import ComfyError
+from content_factory.schemas.generator.output import OutputFile
 from content_factory.schemas.generator.server import ServerConnection
 
 _REQUEST_TIMEOUT = 120.0
 _HTTP_ERROR_LIMIT = 500
-
-
-@dataclass(frozen=True, slots=True)
-class _OutputFile:
-    """One output file referenced by the ComfyUI history."""
-
-    filename: str
-    subfolder: str = ""
-    folder_type: str = "output"
+_CHUNK_SIZE = 1024 * 1024
 
 
 class _ComfyTransport(Protocol):
@@ -60,8 +53,8 @@ class _ComfyTransport(Protocol):
         """Return one node entry or the whole ``/object_info`` catalog."""
         ...
 
-    def download(self, output: _OutputFile) -> bytes:
-        """Download one produced file."""
+    def download_to(self, output: OutputFile, destination: Path) -> int:
+        """Stream one produced file into *destination* and return its size."""
         ...
 
     def close(self) -> None:
@@ -192,18 +185,57 @@ class ComfyClient:
         entry = payload.get(node_class)
         return entry if isinstance(entry, dict) else {}
 
-    def download(self, output: _OutputFile) -> bytes:
-        """Download one produced file from the server."""
-        response = self._http().get(
-            f"{self._connection.url()}/view",
-            params={
-                "filename": output.filename,
-                "subfolder": output.subfolder,
-                "type": output.folder_type,
-            },
-        )
-        _raise_status(response, "скачивание результата")
-        return response.content
+    def download_to(self, output: OutputFile, destination: Path) -> int:
+        """Stream one produced file into *destination* and verify completeness.
+
+        The body goes to ``<destination>.part`` first and replaces the target
+        only after the whole answer arrived, so an interrupted download never
+        leaves a usable-looking half file. A declared ``Content-Length`` that
+        does not match the received size and an empty body are errors.
+
+        Args:
+            output: File reference taken from the ComfyUI history.
+            destination: Target path; its parent directory must exist.
+
+        Returns:
+            Number of bytes written.
+
+        Raises:
+            ComfyError: The request failed, the body was short or empty.
+        """
+        part = destination.with_name(f"{destination.name}.part")
+        expected: int | None = None
+        size = 0
+        try:
+            with self._http().stream(
+                "GET",
+                f"{self._connection.url()}/view",
+                params={
+                    "filename": output.filename,
+                    "subfolder": output.subfolder,
+                    "type": output.folder_type,
+                },
+            ) as response:
+                if not response.is_success:
+                    response.read()
+                    _raise_status(response, "скачивание результата")
+                expected = _content_length(response)
+                with part.open("wb") as file:
+                    for chunk in response.iter_bytes(chunk_size=_CHUNK_SIZE):
+                        file.write(chunk)
+                        size += len(chunk)
+            if expected is not None and size != expected:
+                raise ComfyError(f"скачивание результата: получено {size} из {expected} байт")
+            if size == 0:
+                raise ComfyError("скачивание результата: ComfyUI вернул пустой файл")
+            part.replace(destination)
+        except httpx.HTTPError as ex:
+            raise ComfyError(
+                f"ComfyUI не ответил на этапе «скачивание результата»: {type(ex).__name__}"
+            ) from ex
+        finally:
+            part.unlink(missing_ok=True)
+        return size
 
     def close(self) -> None:
         """Close the HTTP client when this instance owns it."""
@@ -229,6 +261,18 @@ def _raise_status(response: httpx.Response, stage: str) -> None:
     )
 
 
+def _content_length(response: httpx.Response) -> int | None:
+    """Return the declared body size or ``None`` when the answer is chunked."""
+    raw = response.headers.get("content-length")
+    if raw is None:
+        return None
+    try:
+        length = int(raw)
+    except ValueError:
+        return None
+    return length if length >= 0 else None
+
+
 def _json_body(response: httpx.Response, stage: str) -> dict[str, Any]:
     """Parse a ComfyUI JSON object or raise :class:`ComfyError`."""
     try:
@@ -240,4 +284,4 @@ def _json_body(response: httpx.Response, stage: str) -> dict[str, Any]:
     return payload
 
 
-__all__ = ["ComfyClient", "_ComfyTransport", "_OutputFile"]
+__all__ = ["ComfyClient", "OutputFile", "_ComfyTransport"]
