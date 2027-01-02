@@ -366,17 +366,20 @@ def test_apply_write_error_returns_500(
 
 
 _GENERATOR_KEYS = {
-    "rent_pool_size",
-    "videos_per_server",
     "max_servers",
     "items_per_server",
     "offer_refresh_seconds",
     "server_ready_timeout",
     "comfy_health_timeout",
-    "comfy_job_timeout",
     "comfy_health_interval",
+    "cold_start_timeout",
+    "video_timeout",
     "max_cost_per_hour",
-    "stale_instance_hours",
+    "max_inet_cost_per_gb",
+    "inet_down",
+    "image_gb",
+    "video_gb",
+    "avg_video_min",
     "safety_enabled",
     "safety_frames",
     "safety_threshold",
@@ -390,8 +393,8 @@ def test_generator_settings_return_a_safe_read_only_dto(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("GENERATOR_RENT_POOL_SIZE", "5")
-    monkeypatch.setenv("GENERATOR_VIDEOS_PER_SERVER", "9")
+    monkeypatch.setenv("GENERATOR_MAX_SERVERS", "5")
+    monkeypatch.setenv("GENERATOR_ITEMS_PER_SERVER", "9")
     monkeypatch.setenv("GENERATOR_MAX_COST_PER_HOUR", "1.25")
     monkeypatch.setenv("GENERATOR_MODEL", "custom-model")
     monkeypatch.setenv("VAST_API_TOKEN", "vast-secret")
@@ -402,12 +405,13 @@ def test_generator_settings_return_a_safe_read_only_dto(
     assert response.status_code == 200
     body = response.json()
     assert set(body) == _GENERATOR_KEYS
-    assert body["rent_pool_size"] == 5
-    assert body["videos_per_server"] == 9
+    assert body["max_servers"] == 5
+    assert body["items_per_server"] == 9
     assert body["max_cost_per_hour"] == 1.25
     assert body["model"] == "custom-model"
-    assert body["max_servers"] == 1
-    assert body["items_per_server"] == 1
+    assert body["max_inet_cost_per_gb"] == 0.004
+    assert body["inet_down"] == 500
+    assert body["avg_video_min"] == 5.0
     assert body["safety_enabled"] is True
     assert body["safety_frames"] == 12
     assert body["safety_threshold"] == 0.5
@@ -417,6 +421,42 @@ def test_generator_settings_return_a_safe_read_only_dto(
     assert "openai-secret" not in response.text
     assert "vast_api_token" not in response.text
     assert "api_key" not in response.text
+
+
+def test_generator_settings_return_the_new_server_defaults(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in (
+        "GENERATOR_MAX_SERVERS",
+        "GENERATOR_ITEMS_PER_SERVER",
+        "GENERATOR_OFFER_REFRESH_SECONDS",
+        "GENERATOR_SERVER_READY_TIMEOUT",
+        "GENERATOR_COMFY_HEALTH_TIMEOUT",
+        "GENERATOR_COMFY_HEALTH_INTERVAL",
+        "GENERATOR_COLD_START_TIMEOUT",
+        "GENERATOR_VIDEO_TIMEOUT",
+        "GENERATOR_MAX_COST_PER_HOUR",
+        "GENERATOR_MAX_INET_COST_PER_GB",
+        "GENERATOR_INET_DOWN",
+        "GENERATOR_IMAGE_GB",
+        "GENERATOR_VIDEO_GB",
+        "GENERATOR_AVG_VIDEO_MIN",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    body = _get(_client(), "/api/v1/content/settings/generator").json()
+
+    assert body["max_servers"] == 1
+    assert body["items_per_server"] == 50
+    assert body["server_ready_timeout"] == 3600
+    assert body["comfy_health_timeout"] == 300
+    assert body["cold_start_timeout"] == 900
+    assert body["video_timeout"] == 600
+    assert body["max_inet_cost_per_gb"] == 0.004
+    assert body["inet_down"] == 500
+    assert body["image_gb"] == 8.0
+    assert body["video_gb"] == 0.005
 
 
 def test_generator_settings_require_token(data_dir: Path) -> None:
@@ -440,7 +480,7 @@ def test_generator_settings_invalid_value_returns_500(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("GENERATOR_RENT_POOL_SIZE", "not-a-number")
+    monkeypatch.setenv("GENERATOR_MAX_SERVERS", "not-a-number")
 
     response = _get(_client(), "/api/v1/content/settings/generator")
 

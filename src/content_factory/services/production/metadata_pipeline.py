@@ -819,6 +819,55 @@ def prefect_overview(path: Path | None = None) -> dict[str, Any]:
     }
 
 
+def _contract_env(
+    settings: Settings,
+    generator: GeneratorSettings,
+    retention: int,
+) -> dict[str, Any]:
+    """Build the safe environment rows of the settings contract."""
+    return {
+        "CONTENT_FACTORY_DELIVERY_RETENTION_HOURS": retention,
+        "CONTENT_FACTORY_DEVICE_LINK_TTL_HOURS": settings.device_link_ttl_hours,
+        "CONTENT_FACTORY_DEVICE_TTL_DAYS": settings.device_ttl_days,
+        "CONTENT_FACTORY_DEVICE_GATE_ENABLED": settings.device_gate_enabled,
+        "GENERATOR_MAX_SERVERS": generator.max_servers,
+        "GENERATOR_ITEMS_PER_SERVER": generator.items_per_server,
+        "GENERATOR_OFFER_REFRESH_SECONDS": generator.offer_refresh_seconds,
+        "GENERATOR_SERVER_READY_TIMEOUT": generator.server_ready_timeout,
+        "GENERATOR_COMFY_HEALTH_TIMEOUT": generator.comfy_health_timeout,
+        "GENERATOR_COLD_START_TIMEOUT": generator.cold_start_timeout,
+        "GENERATOR_VIDEO_TIMEOUT": generator.video_timeout,
+        "GENERATOR_MAX_COST_PER_HOUR": generator.max_cost_per_hour,
+        "GENERATOR_MAX_INET_COST_PER_GB": generator.max_inet_cost_per_gb,
+        "GENERATOR_INET_DOWN": generator.inet_down,
+        "GENERATOR_IMAGE_GB": generator.image_gb,
+        "GENERATOR_VIDEO_GB": generator.video_gb,
+        "GENERATOR_AVG_VIDEO_MIN": generator.avg_video_min,
+        "GENERATOR_SAFETY_ENABLED": generator.safety_enabled,
+        "GENERATOR_SAFETY_FRAMES": generator.safety_frames,
+        "GENERATOR_SAFETY_THRESHOLD": generator.safety_threshold,
+        "GENERATOR_SAFETY_NUDE_THRESHOLD": generator.safety_nude_threshold,
+        "GENERATOR_SAFETY_FRAME_ATTEMPTS": generator.safety_frame_attempts,
+        "GENERATOR_MODEL": generator.model,
+        "GENERATOR_JUDGE_MODEL": generator.judge_model,
+    }
+
+
+def _contract_safety(generator: GeneratorSettings) -> dict[str, Any]:
+    """Build the safety and server timing rows of the settings contract."""
+    return {
+        "enabled": generator.safety_enabled,
+        "frames": generator.safety_frames,
+        "threshold": generator.safety_threshold,
+        "nude_threshold": generator.safety_nude_threshold,
+        "frame_attempts": generator.safety_frame_attempts,
+        "server_ready_timeout_seconds": generator.server_ready_timeout,
+        "video_timeout_seconds": generator.video_timeout,
+        "health_timeout_seconds": generator.comfy_health_timeout,
+        "cold_start_timeout_seconds": generator.cold_start_timeout,
+    }
+
+
 def settings_contract(
     *,
     settings: Settings | None = None,
@@ -835,22 +884,7 @@ def settings_contract(
     resolved_runtime = runtime or default_config()
     retention = resolved_settings.delivery_retention_hours
     return {
-        "env": {
-            "CONTENT_FACTORY_DELIVERY_RETENTION_HOURS": retention,
-            "CONTENT_FACTORY_DEVICE_LINK_TTL_HOURS": resolved_settings.device_link_ttl_hours,
-            "CONTENT_FACTORY_DEVICE_TTL_DAYS": resolved_settings.device_ttl_days,
-            "CONTENT_FACTORY_DEVICE_GATE_ENABLED": resolved_settings.device_gate_enabled,
-            "GENERATOR_RENT_POOL_SIZE": resolved_generator.rent_pool_size,
-            "GENERATOR_SAFETY_ENABLED": resolved_generator.safety_enabled,
-            "GENERATOR_SAFETY_FRAMES": resolved_generator.safety_frames,
-            "GENERATOR_SAFETY_THRESHOLD": resolved_generator.safety_threshold,
-            "GENERATOR_SAFETY_NUDE_THRESHOLD": resolved_generator.safety_nude_threshold,
-            "GENERATOR_SAFETY_FRAME_ATTEMPTS": resolved_generator.safety_frame_attempts,
-            "GENERATOR_COMFY_JOB_TIMEOUT": resolved_generator.comfy_job_timeout,
-            "GENERATOR_COMFY_HEALTH_TIMEOUT": resolved_generator.comfy_health_timeout,
-            "GENERATOR_MODEL": resolved_generator.model,
-            "GENERATOR_JUDGE_MODEL": resolved_generator.judge_model,
-        },
+        "env": _contract_env(resolved_settings, resolved_generator, retention),
         "device": {
             "gate_enabled": resolved_settings.device_gate_enabled,
             "link_ttl_hours": resolved_settings.device_link_ttl_hours,
@@ -863,14 +897,5 @@ def settings_contract(
             "retention_hours": retention,
             "retention_seconds": retention * 3600,
         },
-        "safety": {
-            "enabled": resolved_generator.safety_enabled,
-            "frames": resolved_generator.safety_frames,
-            "threshold": resolved_generator.safety_threshold,
-            "nude_threshold": resolved_generator.safety_nude_threshold,
-            "frame_attempts": resolved_generator.safety_frame_attempts,
-            "job_timeout_seconds": resolved_generator.comfy_job_timeout,
-            "health_timeout_seconds": resolved_generator.comfy_health_timeout,
-            "rent_pool_size": resolved_generator.rent_pool_size,
-        },
+        "safety": _contract_safety(resolved_generator),
     }

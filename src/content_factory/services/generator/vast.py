@@ -41,6 +41,7 @@ _POLL_SECONDS = 5.0
 _POOL_TICK_SECONDS = 0.05
 _GONE_GRACE_SECONDS = 60.0
 _RUNNING_NO_PORT_SECONDS = 300.0
+_STALE_INSTANCE_HOURS = 3
 _VERIFIED_PASSES: tuple[bool | None, ...] = (True, False, None)
 
 
@@ -106,7 +107,7 @@ class VastSession:
         """
         provider = self._provider or VastProvider(_token(self._settings))
         self._provider = provider
-        reap_stale(provider, self._settings.stale_instance_hours)
+        reap_stale(provider, _STALE_INSTANCE_HOURS)
         self._info = self._rent(provider)
         return self._info
 
@@ -140,7 +141,7 @@ class VastSession:
         reasons: list[str] = []
         for verified in _VERIFIED_PASSES:
             try:
-                if self._settings.rent_pool_size > 1:
+                if self._settings.max_servers > 1:
                     return self._rent_pool(provider, verified, used_offers, used_ips)
                 return self._rent_sequential(provider, verified, used_offers, used_ips)
             except _TeardownError:
@@ -257,7 +258,7 @@ class VastSession:
         state: _PoolState,
     ) -> ServerInfo | RentError:
         """Fill a floating pool from one verified pass until it wins or runs dry."""
-        size = self._settings.rent_pool_size
+        size = self._settings.max_servers
         offers = self._candidates(provider, verified, used_offers, used_ips, limit=size)
         if not offers:
             return RentError("рынок Vast.ai не дал офферов под фильтры профиля")
@@ -938,9 +939,7 @@ def _offers(
     verified: bool | None,
 ) -> list[dict[str, Any]]:
     """Search offers of one verified pass within the price ceiling."""
-    ceiling = profile.max_cost
-    if settings.max_cost_per_hour is not None:
-        ceiling = min(ceiling, settings.max_cost_per_hour)
+    ceiling = min(profile.max_cost, settings.max_cost_per_hour)
     query: dict[str, Any] = {
         "limit": 20,
         "order": [["dph_total", "asc"]],

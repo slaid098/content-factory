@@ -307,17 +307,20 @@ class GeneratorSettings(_OpenAIEndpointSettings):
     judge_model: str = Field(default="deepseek-v4.1-flash", min_length=1)
     reasoning_effort: Literal["none", "low", "high", "max"] = "none"
     judge_reasoning_effort: Literal["none", "low", "high", "max"] = "high"
-    server_ready_timeout: int = Field(default=3600, ge=60)
-    rent_pool_size: int = Field(default=1, ge=1, le=8)
-    videos_per_server: int = Field(default=7, ge=1, le=100)
     max_servers: int = Field(default=1, ge=1, le=10)
-    items_per_server: int = Field(default=1, ge=1, le=1000)
+    items_per_server: int = Field(default=50, ge=1, le=1000)
     offer_refresh_seconds: int = Field(default=60, ge=10, le=600)
+    server_ready_timeout: int = Field(default=3600, ge=60)
     comfy_health_timeout: int = Field(default=300, ge=10)
-    comfy_job_timeout: int = Field(default=1800, ge=300)
     comfy_health_interval: int = Field(default=60, ge=10)
-    max_cost_per_hour: float | None = Field(default=None, gt=0)
-    stale_instance_hours: int = Field(default=3, ge=1)
+    cold_start_timeout: int = Field(default=900, ge=60)
+    video_timeout: int = Field(default=600, ge=60)
+    max_cost_per_hour: float = Field(default=1.0, gt=0)
+    max_inet_cost_per_gb: float = Field(default=0.004, gt=0)
+    inet_down: int = Field(default=500, gt=0)
+    image_gb: float = Field(default=8.0, gt=0)
+    video_gb: float = Field(default=0.005, gt=0)
+    avg_video_min: float = Field(default=5.0, gt=0)
     output_dir: Path = Path("./app_data/generated")
     safety_enabled: bool = True
     safety_frames: int = Field(default=12, ge=3, le=24)
@@ -348,7 +351,15 @@ class GeneratorSettings(_OpenAIEndpointSettings):
     def _expand_uniq_path(cls, value: Path | None) -> Path | None:
         return None if value is None else value.expanduser()
 
-    @field_validator("vast_api_token", "max_cost_per_hour", mode="before")
+    @field_validator("max_cost_per_hour", mode="before")
+    @classmethod
+    def _blank_cost_to_default(cls, value: object) -> object:
+        """Treat the legacy empty ``GENERATOR_MAX_COST_PER_HOUR`` as the default."""
+        if isinstance(value, str) and not value.strip():
+            return 1.0
+        return value
+
+    @field_validator("vast_api_token", mode="before")
     @classmethod
     def _blank_to_none(cls, value: object) -> object:
         return _blank_to_none_value(value)

@@ -209,6 +209,76 @@ def test_generator_model_does_not_change_titles(monkeypatch: pytest.MonkeyPatch)
     assert TitlesSettings().model == "deepseek-v4.1-flash"
 
 
+_GENERATOR_ENV_NAMES = (
+    "GENERATOR_MAX_SERVERS",
+    "GENERATOR_ITEMS_PER_SERVER",
+    "GENERATOR_SERVER_READY_TIMEOUT",
+    "GENERATOR_COMFY_HEALTH_TIMEOUT",
+    "GENERATOR_COLD_START_TIMEOUT",
+    "GENERATOR_VIDEO_TIMEOUT",
+    "GENERATOR_MAX_COST_PER_HOUR",
+    "GENERATOR_MAX_INET_COST_PER_GB",
+    "GENERATOR_INET_DOWN",
+    "GENERATOR_IMAGE_GB",
+    "GENERATOR_VIDEO_GB",
+    "GENERATOR_AVG_VIDEO_MIN",
+)
+
+
+def test_generator_rent_and_traffic_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _GENERATOR_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+
+    settings = GeneratorSettings()
+
+    assert settings.max_servers == 1
+    assert settings.items_per_server == 50
+    assert settings.server_ready_timeout == 3600
+    assert settings.comfy_health_timeout == 300
+    assert settings.cold_start_timeout == 900
+    assert settings.video_timeout == 600
+    assert settings.max_cost_per_hour == 1.0
+    assert settings.max_inet_cost_per_gb == 0.004
+    assert settings.inet_down == 500
+    assert settings.image_gb == 8.0
+    assert settings.video_gb == 0.005
+    assert settings.avg_video_min == 5.0
+
+
+def test_generator_rent_and_traffic_environment_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in _GENERATOR_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GENERATOR_MAX_SERVERS", "2")
+    monkeypatch.setenv("GENERATOR_ITEMS_PER_SERVER", "10")
+    monkeypatch.setenv("GENERATOR_SERVER_READY_TIMEOUT", "7200")
+    monkeypatch.setenv("GENERATOR_COMFY_HEALTH_TIMEOUT", "120")
+    monkeypatch.setenv("GENERATOR_COLD_START_TIMEOUT", "1200")
+    monkeypatch.setenv("GENERATOR_VIDEO_TIMEOUT", "900")
+    monkeypatch.setenv("GENERATOR_MAX_COST_PER_HOUR", "0.8")
+    monkeypatch.setenv("GENERATOR_MAX_INET_COST_PER_GB", "0.002")
+    monkeypatch.setenv("GENERATOR_INET_DOWN", "1000")
+    monkeypatch.setenv("GENERATOR_IMAGE_GB", "6.5")
+    monkeypatch.setenv("GENERATOR_VIDEO_GB", "0.01")
+    monkeypatch.setenv("GENERATOR_AVG_VIDEO_MIN", "7.5")
+
+    settings = GeneratorSettings()
+
+    assert settings.max_servers == 2
+    assert settings.items_per_server == 10
+    assert settings.server_ready_timeout == 7200
+    assert settings.comfy_health_timeout == 120
+    assert settings.cold_start_timeout == 1200
+    assert settings.video_timeout == 900
+    assert settings.max_cost_per_hour == 0.8
+    assert settings.max_inet_cost_per_gb == 0.002
+    assert settings.inet_down == 1000
+    assert settings.image_gb == 6.5
+    assert settings.video_gb == 0.01
+    assert settings.avg_video_min == 7.5
+
+
 def test_load_settings_creates_data_directories(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

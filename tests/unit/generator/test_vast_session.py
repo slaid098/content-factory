@@ -38,7 +38,7 @@ def _settings(tmp_path: Path, **kwargs: Any) -> GeneratorSettings:
         "server_ready_timeout": 60,
         "comfy_health_timeout": 10,
         # Existing cases describe the one-server rental; pool tests raise it.
-        "rent_pool_size": 1,
+        "max_servers": 1,
     }
     values.update(kwargs)
     return GeneratorSettings(**values)
@@ -723,7 +723,7 @@ def test_pool_keeps_the_ready_offer_and_destroys_losers(tmp_path: Path, monkeypa
     monkeypatch.setattr(vast, "_healthy", lambda connection: True)
     session = _session(
         fixture_profile(tmp_path / "profiles"),
-        _settings(tmp_path, rent_pool_size=3),
+        _settings(tmp_path, max_servers=3),
         provider=provider,
     )
 
@@ -750,7 +750,7 @@ def test_pool_without_a_ready_server_destroys_every_candidate(tmp_path: Path, mo
     _, clock, sleep = _refill_clock(monkeypatch)
     session = _session(
         fixture_profile(tmp_path / "profiles"),
-        _settings(tmp_path, rent_pool_size=3),
+        _settings(tmp_path, max_servers=3),
         provider=provider,
         sleep=sleep,
         clock=clock,
@@ -777,7 +777,7 @@ def test_pool_of_one_rents_offers_one_by_one(tmp_path: Path, monkeypatch) -> Non
     monkeypatch.setattr(vast, "_healthy", lambda connection: True)
     session = _session(
         fixture_profile(tmp_path / "profiles"),
-        _settings(tmp_path, rent_pool_size=1),
+        _settings(tmp_path, max_servers=1),
         provider=provider,
         sleep=sleep,
         clock=clock,
@@ -816,7 +816,7 @@ def test_loser_teardown_failure_stops_the_pool(tmp_path: Path, monkeypatch) -> N
     monkeypatch.setattr(vast, "destroy_verified", fake_destroy)
     session = _session(
         fixture_profile(tmp_path / "profiles"),
-        _settings(tmp_path, rent_pool_size=3),
+        _settings(tmp_path, max_servers=3),
         provider=provider,
     )
 
@@ -841,7 +841,7 @@ def test_pool_survives_a_candidate_that_fails_to_start(tmp_path: Path, monkeypat
     monkeypatch.setattr(vast, "_healthy", lambda connection: True)
     session = _session(
         fixture_profile(tmp_path / "profiles"),
-        _settings(tmp_path, rent_pool_size=3),
+        _settings(tmp_path, max_servers=3),
         provider=provider,
     )
 
@@ -862,7 +862,7 @@ def test_pool_rents_the_offers_left_when_there_are_fewer_than_the_size(
     monkeypatch.setattr(vast, "_healthy", lambda connection: True)
     session = _session(
         fixture_profile(tmp_path / "profiles"),
-        _settings(tmp_path, rent_pool_size=3),
+        _settings(tmp_path, max_servers=3),
         provider=provider,
     )
 
@@ -880,7 +880,7 @@ def test_pool_rents_a_new_offer_found_while_it_waits(tmp_path: Path, monkeypatch
         fixture_profile(tmp_path / "profiles"),
         _settings(
             tmp_path,
-            rent_pool_size=2,
+            max_servers=2,
             offer_refresh_seconds=10,
             server_ready_timeout=60,
         ),
@@ -906,7 +906,7 @@ def test_pool_never_rents_more_than_the_size(tmp_path: Path, monkeypatch) -> Non
     state, clock, sleep = _refill_clock(monkeypatch)
     session = _session(
         fixture_profile(tmp_path / "profiles"),
-        _settings(tmp_path, rent_pool_size=2, offer_refresh_seconds=10),
+        _settings(tmp_path, max_servers=2, offer_refresh_seconds=10),
         provider=provider,
         sleep=sleep,
         clock=clock,
@@ -930,7 +930,7 @@ def test_pool_stops_searching_after_the_winner(tmp_path: Path, monkeypatch) -> N
         fixture_profile(tmp_path / "profiles"),
         _settings(
             tmp_path,
-            rent_pool_size=2,
+            max_servers=2,
             offer_refresh_seconds=60,
             server_ready_timeout=600,
         ),
@@ -958,7 +958,7 @@ def test_pool_does_not_rent_when_a_winner_appears_during_a_blocking_search(
         fixture_profile(tmp_path / "profiles"),
         _settings(
             tmp_path,
-            rent_pool_size=2,
+            max_servers=2,
             offer_refresh_seconds=10,
             server_ready_timeout=600,
         ),
@@ -1016,7 +1016,7 @@ def test_pool_gives_a_later_offer_its_own_full_ready_timeout(tmp_path: Path, mon
         fixture_profile(tmp_path / "profiles"),
         _settings(
             tmp_path,
-            rent_pool_size=2,
+            max_servers=2,
             offer_refresh_seconds=10,
             server_ready_timeout=60,
         ),
@@ -1088,7 +1088,7 @@ def test_pool_replaces_an_offer_that_disappeared_from_the_account(
         fixture_profile(tmp_path / "profiles"),
         _settings(
             tmp_path,
-            rent_pool_size=2,
+            max_servers=2,
             offer_refresh_seconds=10,
             server_ready_timeout=300,
         ),
@@ -1142,7 +1142,7 @@ def test_pool_propagates_a_fatal_error_without_trying_a_ready_replacement(
         fixture_profile(tmp_path / "profiles"),
         _settings(
             tmp_path,
-            rent_pool_size=2,
+            max_servers=2,
             offer_refresh_seconds=10,
             server_ready_timeout=60,
         ),
@@ -1174,7 +1174,7 @@ def test_sequential_path_gives_every_offer_its_own_full_ready_timeout(
     monkeypatch.setattr(vast, "_POLL_SECONDS", 5.0)
     session = _session(
         fixture_profile(tmp_path / "profiles"),
-        _settings(tmp_path, rent_pool_size=1, server_ready_timeout=60),
+        _settings(tmp_path, max_servers=1, server_ready_timeout=60),
         provider=provider,
         sleep=sleep,
         clock=clock,
@@ -1214,7 +1214,7 @@ def test_sequential_failure_logs_the_contract_and_reason(
     monkeypatch.setattr(vast, "_POLL_SECONDS", 5.0)
     session = _session(
         fixture_profile(tmp_path / "profiles"),
-        _settings(tmp_path, rent_pool_size=1, server_ready_timeout=60),
+        _settings(tmp_path, max_servers=1, server_ready_timeout=60),
         provider=provider,
         sleep=sleep,
         clock=clock,
@@ -1235,7 +1235,7 @@ def test_rent_reports_the_reasons_of_every_verified_pass(tmp_path: Path, monkeyp
     monkeypatch.setattr(vast, "_POLL_SECONDS", 5.0)
     session = _session(
         fixture_profile(tmp_path / "profiles"),
-        _settings(tmp_path, rent_pool_size=1, server_ready_timeout=60),
+        _settings(tmp_path, max_servers=1, server_ready_timeout=60),
         provider=provider,
         sleep=sleep,
         clock=clock,
@@ -1274,7 +1274,7 @@ def test_rent_does_not_try_the_next_verified_pass_after_a_fatal_error(
     state, clock, sleep = _refill_clock(monkeypatch)
     session = _session(
         fixture_profile(tmp_path / "profiles"),
-        _settings(tmp_path, rent_pool_size=1, server_ready_timeout=60),
+        _settings(tmp_path, max_servers=1, server_ready_timeout=60),
         provider=provider,
         sleep=sleep,
         clock=clock,
@@ -1299,7 +1299,7 @@ def test_pool_stops_renting_when_a_ready_worker_is_not_yet_reported(
         fixture_profile(tmp_path / "profiles"),
         _settings(
             tmp_path,
-            rent_pool_size=2,
+            max_servers=2,
             offer_refresh_seconds=10,
             server_ready_timeout=600,
         ),
@@ -1361,7 +1361,7 @@ def test_pool_keeps_a_candidate_that_failed_to_tear_down(tmp_path: Path, monkeyp
         fixture_profile(tmp_path / "profiles"),
         _settings(
             tmp_path,
-            rent_pool_size=2,
+            max_servers=2,
             offer_refresh_seconds=10,
             server_ready_timeout=60,
         ),
@@ -1389,7 +1389,7 @@ def test_pool_does_not_rent_after_stop(tmp_path: Path) -> None:
     provider = _RefillProvider(searches=[["1"]])
     session = _session(
         fixture_profile(tmp_path / "profiles"),
-        _settings(tmp_path, rent_pool_size=2),
+        _settings(tmp_path, max_servers=2),
         provider=provider,
     )
     pool_state = vast._PoolState()
@@ -1409,7 +1409,7 @@ def test_pool_ends_when_stopped_without_workers_or_a_winner(tmp_path: Path) -> N
     provider = _RefillProvider(searches=[["1"]])
     session = _session(
         fixture_profile(tmp_path / "profiles"),
-        _settings(tmp_path, rent_pool_size=2),
+        _settings(tmp_path, max_servers=2),
         provider=provider,
     )
     pool_state = vast._PoolState()
@@ -1440,7 +1440,7 @@ def test_pool_reads_a_winner_that_arrives_after_the_outcome_drain(
         fixture_profile(tmp_path / "profiles"),
         _settings(
             tmp_path,
-            rent_pool_size=2,
+            max_servers=2,
             offer_refresh_seconds=refresh,
             server_ready_timeout=60,
         ),
@@ -1481,7 +1481,7 @@ def test_pool_returns_a_queued_winner_without_waiting_for_the_refresh(
         fixture_profile(tmp_path / "profiles"),
         _settings(
             tmp_path,
-            rent_pool_size=2,
+            max_servers=2,
             offer_refresh_seconds=600,
             server_ready_timeout=600,
         ),
@@ -1514,7 +1514,7 @@ def test_pool_refills_a_slot_freed_by_a_failed_attempt(tmp_path: Path, monkeypat
     monkeypatch.setattr(vast, "_healthy", lambda connection: True)
     session = _session(
         fixture_profile(tmp_path / "profiles"),
-        _settings(tmp_path, rent_pool_size=2, offer_refresh_seconds=10),
+        _settings(tmp_path, max_servers=2, offer_refresh_seconds=10),
         provider=provider,
         sleep=sleep,
         clock=clock,
@@ -1538,7 +1538,7 @@ def test_pool_ends_the_pass_when_failed_attempts_find_no_fresh_offers(
     state, clock, sleep = _refill_clock(monkeypatch)
     session = _session(
         fixture_profile(tmp_path / "profiles"),
-        _settings(tmp_path, rent_pool_size=2, offer_refresh_seconds=10),
+        _settings(tmp_path, max_servers=2, offer_refresh_seconds=10),
         provider=provider,
         sleep=sleep,
         clock=clock,
@@ -1572,7 +1572,7 @@ def test_pool_destroys_rented_servers_when_the_refresh_search_raises(
         fixture_profile(tmp_path / "profiles"),
         _settings(
             tmp_path,
-            rent_pool_size=2,
+            max_servers=2,
             offer_refresh_seconds=10,
             server_ready_timeout=60,
         ),
@@ -1594,7 +1594,7 @@ def test_pool_empty_market_fails_without_waiting(tmp_path: Path, monkeypatch) ->
     state, clock, sleep = _refill_clock(monkeypatch)
     session = _session(
         fixture_profile(tmp_path / "profiles"),
-        _settings(tmp_path, rent_pool_size=3, offer_refresh_seconds=600),
+        _settings(tmp_path, max_servers=3, offer_refresh_seconds=600),
         provider=provider,
         sleep=sleep,
         clock=clock,

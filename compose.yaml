@@ -118,7 +118,8 @@ services:
       VAST_API_TOKEN: ${VAST_API_TOKEN:-}
       GENERATOR_MODEL: ${GENERATOR_MODEL:-deepseek-v4.1-flash}
       GENERATOR_JUDGE_MODEL: ${GENERATOR_JUDGE_MODEL:-deepseek-v4.1-flash}
-      GENERATOR_MAX_COST_PER_HOUR: ${GENERATOR_MAX_COST_PER_HOUR:-}
+      GENERATOR_MAX_SERVERS: ${GENERATOR_MAX_SERVERS:-1}
+      GENERATOR_ITEMS_PER_SERVER: ${GENERATOR_ITEMS_PER_SERVER:-50}
       # Внешний движок уникализации — версионируемый артефакт хоста, не часть
       # образа. current — единственная переключаемая ссылка; рабочий каталог
       # движка лежит в app_data, чтобы :ro-монтирование не ослаблялось.

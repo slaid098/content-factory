@@ -31,14 +31,25 @@ def _clear_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "CONTENT_FACTORY_DELIVERY_TOKEN",
         "CONTENT_FACTORY_DATABASE_URL",
         "CONTENT_FACTORY_PREFECT_CONFIG",
-        "GENERATOR_RENT_POOL_SIZE",
+        "GENERATOR_MAX_SERVERS",
+        "GENERATOR_ITEMS_PER_SERVER",
+        "GENERATOR_OFFER_REFRESH_SECONDS",
+        "GENERATOR_SERVER_READY_TIMEOUT",
+        "GENERATOR_COMFY_HEALTH_TIMEOUT",
+        "GENERATOR_COMFY_HEALTH_INTERVAL",
+        "GENERATOR_COLD_START_TIMEOUT",
+        "GENERATOR_VIDEO_TIMEOUT",
+        "GENERATOR_MAX_COST_PER_HOUR",
+        "GENERATOR_MAX_INET_COST_PER_GB",
+        "GENERATOR_INET_DOWN",
+        "GENERATOR_IMAGE_GB",
+        "GENERATOR_VIDEO_GB",
+        "GENERATOR_AVG_VIDEO_MIN",
         "GENERATOR_SAFETY_ENABLED",
         "GENERATOR_SAFETY_FRAMES",
         "GENERATOR_SAFETY_THRESHOLD",
         "GENERATOR_SAFETY_NUDE_THRESHOLD",
         "GENERATOR_SAFETY_FRAME_ATTEMPTS",
-        "GENERATOR_COMFY_JOB_TIMEOUT",
-        "GENERATOR_COMFY_HEALTH_TIMEOUT",
         "GENERATOR_MODEL",
         "GENERATOR_JUDGE_MODEL",
         "OPENAI_API_KEY",
@@ -81,23 +92,33 @@ def test_defaults_are_safe_and_do_not_create_files(
     assert result.link_ttl_seconds == 24 * 3600
     assert result.device["ttl_days"] == 180
     assert result.device_ttl_days == 180
-    assert result.rent_pool_size == 1
+    assert result.max_servers == 1
+    assert result.items_per_server == 50
     assert result.safety == {
         "enabled": True,
         "frames": 12,
         "threshold": 0.5,
         "nude_threshold": 0.3,
         "frame_attempts": 2,
-        "job_timeout_seconds": 1800,
+        "server_ready_timeout_seconds": 3600,
+        "video_timeout_seconds": 600,
         "health_timeout_seconds": 300,
-        "rent_pool_size": 1,
+        "cold_start_timeout_seconds": 900,
     }
     assert result.safety_frames == 12
     assert result.safety_threshold == 0.5
     assert result.safety_nude_threshold == 0.3
     assert result.safety_frame_attempts == 2
-    assert result.comfy_job_timeout == 1800
+    assert result.server_ready_timeout == 3600
     assert result.comfy_health_timeout == 300
+    assert result.cold_start_timeout == 900
+    assert result.video_timeout == 600
+    assert result.max_cost_per_hour == 1.0
+    assert result.max_inet_cost_per_gb == 0.004
+    assert result.inet_down == 500
+    assert result.image_gb == 8.0
+    assert result.video_gb == 0.005
+    assert result.avg_video_min == 5.0
 
     generation = result.steps["generation"]
     assert generation["mode"] == "manual"
@@ -138,12 +159,12 @@ def test_environment_overrides_are_read_and_secrets_never_returned(
     monkeypatch.setenv("CONTENT_FACTORY_DEVICE_LINK_TTL_HOURS", "12")
     monkeypatch.setenv("CONTENT_FACTORY_DEVICE_TTL_DAYS", "30")
     monkeypatch.setenv("CONTENT_FACTORY_DEVICE_GATE_ENABLED", "true")
-    monkeypatch.setenv("GENERATOR_RENT_POOL_SIZE", "3")
+    monkeypatch.setenv("GENERATOR_MAX_SERVERS", "3")
     monkeypatch.setenv("GENERATOR_SAFETY_FRAMES", "8")
     monkeypatch.setenv("GENERATOR_SAFETY_THRESHOLD", "0.4")
     monkeypatch.setenv("GENERATOR_SAFETY_NUDE_THRESHOLD", "0.2")
     monkeypatch.setenv("GENERATOR_SAFETY_FRAME_ATTEMPTS", "1")
-    monkeypatch.setenv("GENERATOR_COMFY_JOB_TIMEOUT", "1200")
+    monkeypatch.setenv("GENERATOR_VIDEO_TIMEOUT", "1200")
     monkeypatch.setenv("GENERATOR_COMFY_HEALTH_TIMEOUT", "120")
     monkeypatch.setenv("GENERATOR_MODEL", "writer-model")
     monkeypatch.setenv("GENERATOR_JUDGE_MODEL", "judge-model")
@@ -170,17 +191,17 @@ def test_environment_overrides_are_read_and_secrets_never_returned(
         "ttl_days": 30,
         "cookie_secure": True,
     }
-    assert result.generator["rent_pool_size"] == 3
+    assert result.generator["max_servers"] == 3
     assert result.generator["model"] == "writer-model"
     assert result.generator["judge_model"] == "judge-model"
     assert result.safety["frames"] == 8
     assert result.safety["threshold"] == 0.4
     assert result.safety["nude_threshold"] == 0.2
     assert result.safety["frame_attempts"] == 1
-    assert result.safety["job_timeout_seconds"] == 1200
+    assert result.safety["video_timeout_seconds"] == 1200
     assert result.safety["health_timeout_seconds"] == 120
     assert result.env["CONTENT_FACTORY_DELIVERY_RETENTION_HOURS"] == 48
-    assert result.env["GENERATOR_RENT_POOL_SIZE"] == 3
+    assert result.env["GENERATOR_MAX_SERVERS"] == 3
     assert result.env["GENERATOR_MODEL"] == "writer-model"
 
     for secret in (
