@@ -327,9 +327,38 @@ def test_validate_runtime_config_merges_defaults_without_files() -> None:
     assert config.languages == default_config().languages
 
 
+def test_legacy_alerts_section_is_ignored(
+    tmp_path: Path,
+    log_records: list[dict[str, Any]],
+) -> None:
+    path = _write(
+        tmp_path / "config.yaml",
+        """
+alerts:
+  cooldown: "6h"
+run:
+  batch: 7
+""",
+    )
+
+    config = load_runtime_config(path)
+
+    assert config.run.batch == 7
+    assert config.run.interval == default_config().run.interval
+    assert any(
+        record["level"].name == "WARNING" and record["extra"].get("keys") == ["alerts"]
+        for record in log_records
+    )
+
+
 def test_validate_runtime_config_rejects_unknown_key() -> None:
     with pytest.raises(ConfigError, match="unknown"):
         validate_runtime_config({"unknown": 1})
+
+
+def test_validate_runtime_config_still_rejects_unknown_sections_beside_legacy() -> None:
+    with pytest.raises(ConfigError, match="unknown"):
+        validate_runtime_config({"alerts": {"cooldown": "6h"}, "unknown": 1})
 
 
 @pytest.mark.parametrize(

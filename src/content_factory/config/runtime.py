@@ -25,6 +25,8 @@ from content_factory.schemas.config.runtime import (
 )
 from content_factory.utils.duration import parse_duration
 
+_LEGACY_SECTIONS = ("alerts",)
+
 
 def load_runtime_config(path: Path, *, seed: bool = True) -> RuntimeConfig:
     """Load the runtime config, seeding the default file on first start.
@@ -65,7 +67,23 @@ def validate_runtime_config(raw: Mapping[str, Any]) -> RuntimeConfig:
         ConfigError: A key is unknown, a value has the wrong type or a value
             violates a range or a cross-field rule.
     """
-    return _build(_merge(DEFAULT_CONFIG, raw, prefix=""))
+    return _build(_merge(DEFAULT_CONFIG, _drop_legacy_sections(raw), prefix=""))
+
+
+def _drop_legacy_sections(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Ignore sections that were removed from the schema.
+
+    An existing ``config.yaml`` still carries ``alerts`` written by an older
+    template. Dropping it before the strict merge keeps every deployed file
+    loadable, while unknown keys of any other section stay rejected.
+    """
+    legacy = [key for key in _LEGACY_SECTIONS if key in raw]
+    if legacy:
+        logger.bind(keys=legacy).warning(
+            "Устаревшие ключи runtime-конфига игнорируются: {}",
+            ", ".join(legacy),
+        )
+    return {key: value for key, value in raw.items() if key not in _LEGACY_SECTIONS}
 
 
 def _seed(path: Path) -> None:
