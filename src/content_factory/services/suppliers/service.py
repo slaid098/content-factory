@@ -19,7 +19,7 @@ from content_factory.schemas.database.port import Connection
 from content_factory.schemas.generation.supplier_state import SupplierMode, SupplierState
 from content_factory.schemas.suppliers.registry import SupplierInfo
 from content_factory.schemas.suppliers.view import SupplierView
-from content_factory.services.generation import store
+from content_factory.services.generation import get_supplier_state
 from content_factory.utils.storage import log_storage_failure
 
 
@@ -65,8 +65,7 @@ def read_supplier_views(
     return _with_connection(
         db_path,
         lambda connection: tuple(
-            _view(supplier, store.get_supplier_state(connection, supplier.id))
-            for supplier in suppliers
+            _view(supplier, get_supplier_state(connection, supplier.id)) for supplier in suppliers
         ),
     )
 
