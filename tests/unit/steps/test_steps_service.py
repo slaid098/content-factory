@@ -39,7 +39,7 @@ from content_factory.schemas.steps.settings import (
 )
 from content_factory.services.steps import service
 
-steps_pause = import_module("content_factory.services.steps.pause")
+steps_modes = import_module("content_factory.services.steps.modes")
 
 _NOW = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
 _CONFIG = GeneratorConfig(target=20, refill_at=2)
@@ -388,7 +388,7 @@ def test_update_profile_mode_rolls_back_a_failed_later_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     add_profile(tmp_path)
-    original = steps_pause.upsert_settings
+    original = steps_modes.upsert_settings
     written: list[str] = []
 
     def failing(connection: Connection, settings: StepSettings, moment: str) -> None:
@@ -397,7 +397,7 @@ def test_update_profile_mode_rolls_back_a_failed_later_write(
             raise OperationalError("disk is full")
         original(connection, settings, moment)
 
-    monkeypatch.setattr(steps_pause, "upsert_settings", failing)
+    monkeypatch.setattr(steps_modes, "upsert_settings", failing)
 
     with pytest.raises(ProfileStorageError):
         service.update_profile_mode(
@@ -614,27 +614,6 @@ def test_guard_trip_of_one_profile_leaves_another_profile_untouched(
         get_settings(connection, "dating/profile_2", StepName.TEXT, _CONFIG).mode is StepMode.AUTO
     )
     assert get_state(connection, "dating/profile_2", StepName.TEXT) == EMPTY_STATE
-
-
-def test_pause_moves_the_step_to_manual_with_its_reason(
-    connection: Connection,
-    _quiet_alerts: list[tuple[str, datetime]],
-) -> None:
-    service.pause(
-        connection,
-        "dating/profile_2",
-        "uniq",
-        "движок uniq поддерживает несовместимый CLI",
-        config=_CONFIG,
-        now=_NOW,
-    )
-
-    stored = get_settings(connection, "dating/profile_2", "uniq", _CONFIG)
-    state = get_state(connection, "dating/profile_2", "uniq")
-    assert stored.mode is StepMode.MANUAL
-    assert state.trip_reason == "движок uniq поддерживает несовместимый CLI"
-    assert state.tripped_at == _NOW.isoformat()
-    assert any("uniq" in text for text, _sent_at in _quiet_alerts)
 
 
 def test_send_trip_alert_uses_the_shared_critical_service(

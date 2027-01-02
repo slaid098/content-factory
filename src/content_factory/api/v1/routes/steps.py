@@ -21,7 +21,6 @@ from content_factory.exceptions.errors import (
     DatabaseError,
     ProfileStorageError,
     ProfileValidationError,
-    SupplierError,
 )
 from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
@@ -37,10 +36,6 @@ from content_factory.schemas.steps.api import (
     StepView,
 )
 from content_factory.schemas.steps.settings import require_step_id
-from content_factory.schemas.suppliers.api import SuppliersResponse, SupplierView
-from content_factory.schemas.suppliers.registry import (
-    require_supplier_id as require_safe_supplier_id,
-)
 from content_factory.services.steps import (
     list_profile_items,
     list_profile_journal,
@@ -50,7 +45,6 @@ from content_factory.services.steps import (
     update_profile_mode,
     update_step_mode,
 )
-from content_factory.services.suppliers import get_supplier_view, list_supplier_views
 from content_factory.utils.storage import log_storage_failure
 
 steps_router = APIRouter()
@@ -466,65 +460,6 @@ def get_profile_journal(
         ) from ex
 
 
-@steps_router.get(
-    "/production/suppliers",
-    response_model=SuppliersResponse,
-    responses={
-        **_AUTH_RESPONSES,
-        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "Suppliers cannot be read"},
-    },
-)
-def list_suppliers_index(
-    settings: Annotated[Settings, Depends(require_delivery_token)],
-) -> SuppliersResponse:
-    """Return every supplier with its variants, prompts and refill status."""
-    global_config = _context(settings)
-    try:
-        return SuppliersResponse(suppliers=list_supplier_views(settings.data_dir, global_config))
-    except ProfileStorageError as ex:
-        log_storage_failure(ex, "прочитать", subject="поставщики")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="suppliers unavailable",
-        ) from ex
-
-
-@steps_router.get(
-    "/production/suppliers/{supplier_id}",
-    response_model=SupplierView,
-    responses={
-        **_AUTH_RESPONSES,
-        status.HTTP_422_UNPROCESSABLE_ENTITY: {
-            "description": "Unsafe supplier id, missing or broken supplier"
-        },
-        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The supplier cannot be read"},
-    },
-)
-def get_supplier_detail(
-    supplier_id: Annotated[str, PathParam(min_length=1, max_length=100)],
-    settings: Annotated[Settings, Depends(require_delivery_token)],
-) -> SupplierView:
-    """Return one supplier with its variants, prompts and refill status."""
-    sid = _supplier_id(supplier_id)
-    global_config = _context(settings)
-    try:
-        return get_supplier_view(settings.data_dir, sid, global_config)
-    except SupplierError as ex:
-        logger.bind(supplier=sid, error=ex, error_type=type(ex).__name__).warning(
-            "Поставщик недоступен"
-        )
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="supplier not found",
-        ) from ex
-    except ProfileStorageError as ex:
-        log_storage_failure(ex, "прочитать", subject="поставщик")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="supplier unavailable",
-        ) from ex
-
-
 def _step(step: str) -> str:
     """Validate a dynamic step path segment and return its stored id."""
     try:
@@ -552,17 +487,6 @@ def _missing_profile(ex: ProfileError, profile_id: str) -> HTTPException:
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         detail="profile not found",
     )
-
-
-def _supplier_id(supplier_id: str) -> str:
-    """Validate a supplier path segment and return its safe id."""
-    try:
-        return require_safe_supplier_id(supplier_id)
-    except SupplierError as ex:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="unsafe supplier id",
-        ) from ex
 
 
 def _context(settings: Settings) -> GeneratorConfig:

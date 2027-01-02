@@ -3,6 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
+
+
+class SupplierMode(StrEnum):
+    """Whether automatic generation may top the supplier up on its own."""
+
+    PAUSED = "paused"
+    ACTIVE = "active"
 
 
 @dataclass(frozen=True, slots=True)

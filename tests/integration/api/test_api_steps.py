@@ -34,7 +34,7 @@ from content_factory.schemas.steps.settings import (
 )
 from content_factory.services.device_trust import issue_link
 
-steps_pause = import_module("content_factory.services.steps.pause")
+steps_modes = import_module("content_factory.services.steps.modes")
 
 _TOKEN = "delivery-secret"
 _PREFIX = "/api/v1/production/steps"
@@ -364,7 +364,7 @@ def test_put_profile_mode_rolls_back_when_a_later_write_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     add_profile(data_dir, "dating", "profile_1")
-    original = steps_pause.upsert_settings
+    original = steps_modes.upsert_settings
     written: list[str] = []
 
     def failing(connection: Any, settings: Any, moment: str) -> None:
@@ -373,7 +373,7 @@ def test_put_profile_mode_rolls_back_when_a_later_write_fails(
             raise OperationalError("disk is full")
         original(connection, settings, moment)
 
-    monkeypatch.setattr(steps_pause, "upsert_settings", failing)
+    monkeypatch.setattr(steps_modes, "upsert_settings", failing)
 
     response = _put(
         _client(),

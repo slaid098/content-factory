@@ -44,14 +44,11 @@ from content_factory.schemas.steps.settings import (
 from content_factory.services.notify.service import send_critical
 from content_factory.services.profiles import get_profile, list_profiles
 from content_factory.services.steps.guard import evaluate
-from content_factory.services.steps.pause import (
+from content_factory.services.steps.modes import (
     _pipeline_steps,
     _require_applicable,
     _view,
-    pause,
-    pause_step,
     reset,
-    reset_mode,
     set_mode,
     update_profile_mode,
     update_step_mode,
@@ -249,7 +246,7 @@ def reset_profile(
                 config,
                 target.work_type,
             )
-            updated = replace(current, mode=reset_mode(target.step))
+            updated = replace(current, mode=StepMode.AUTO)
             upsert_settings(connection, updated, moment.isoformat())
             step_store.reset_state(connection, profile.id, target.step)
             views.append(
@@ -407,8 +404,6 @@ __all__ = [
     "get_photo_goal",
     "list_step_views",
     "move_photo_goal",
-    "pause",
-    "pause_step",
     "record_tick",
     "reset",
     "reset_profile",

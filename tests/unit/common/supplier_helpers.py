@@ -1,4 +1,4 @@
-"""Shared builders for supplier registry, tick and refill tests."""
+"""Shared builders for supplier registry and API tests."""
 
 from __future__ import annotations
 
