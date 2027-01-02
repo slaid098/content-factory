@@ -142,6 +142,17 @@ def test_rejects_unknown_variant_key(tmp_path: Path) -> None:
         load_supplier_data(data_dir, "h3_video")
 
 
+@pytest.mark.parametrize("variant_id", ["../escape", "shy/01", "Shy", ""])
+def test_rejects_unsafe_variant_id(tmp_path: Path, variant_id: str) -> None:
+    data_dir = _copy_supplier(tmp_path)
+    payload = _read_yaml(_supplier_yaml(data_dir))
+    payload["variants"][variant_id] = payload["variants"].pop("shy")
+    _write_yaml(_supplier_yaml(data_dir), payload)
+
+    with pytest.raises(SupplierError, match="id варианта"):
+        load_supplier_data(data_dir, "h3_video")
+
+
 def test_checks_width_fps_duration_and_size() -> None:
     checks = load_supplier_data(_FIXTURE, "h3_video").checks
 
