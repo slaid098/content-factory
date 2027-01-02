@@ -625,25 +625,6 @@ def _prefect_group(production_payload: Mapping[str, Any]) -> SettingGroup:
             first(("titles",)),
             "prefect",
         ),
-        _row(
-            "supplier_refill / recipe_refill",
-            "Добор поставщиков и рецептов профилей",
-            first(("supplier_refill", "recipe_refill")),
-            "prefect",
-        ),
-        _row(
-            "llm_tick / local_tick / generate_tick",
-            "Тики кубиков: LLM, локальные и GPU-шаги",
-            " / ".join(
-                dict.fromkeys(
-                    _tick_label(views.get(name))
-                    for name in ("llm_tick", "local_tick", "generate_tick")
-                    if name in views
-                )
-            )
-            or "manual",
-            "prefect",
-        ),
     )
     return SettingGroup(
         key="prefect",

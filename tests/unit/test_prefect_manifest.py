@@ -1,8 +1,8 @@
 """Contracts of the Prefect deployment manifest.
 
-The supplier and recipe steps are independent deployments: each has its own
-tick and its own concurrency slot. A missing deployment silently stops a step,
-so the manifest is checked as data, without importing Prefect.
+The content steps are independent deployments: each has its own tick and its
+own concurrency slot. A missing deployment silently stops a step, so the
+manifest is checked as data, without importing Prefect.
 """
 
 from __future__ import annotations
@@ -29,6 +29,15 @@ _LEGACY_DEPLOYMENTS = frozenset(
         "uniq_assembly_batch",
         "uniq_shadow",
         "source_intake",
+        "supplier_refill",
+        "supplier_session",
+        "recipe_refill",
+        "generate_tick",
+        "generator_recovery",
+        "llm_tick",
+        "local_tick",
+        "incidents-prune",
+        "step_run",
     }
 )
 _LEGACY_FLOW_DIRS = (
@@ -41,6 +50,15 @@ _LEGACY_FLOW_DIRS = (
     "assembly_batch",
     "overlay_batch",
     "profile_refill",
+    "supplier_refill",
+    "supplier_session",
+    "recipe_refill",
+    "generate_tick",
+    "generator_recovery",
+    "llm_tick",
+    "local_tick",
+    "step_run",
+    "schedule",
 )
 _LEGACY_SHARED_MODULE = _ROOT / "src/content_factory/flows/shared/uniq.py"
 
@@ -61,7 +79,6 @@ _EVERY_10 = [
     }
 ]
 _DAILY = [{"slug": "daily", "cron": "0 4 * * *", "timezone": "UTC", "active": True}]
-_EVERY_2 = [{"slug": "every-2-minutes", "cron": "*/2 * * * *", "timezone": "UTC", "active": True}]
 
 # name → (entrypoint, flow function, expected schedules)
 _DEPLOYMENTS: dict[str, tuple[str, str, list[dict[str, Any]]]] = {
@@ -70,42 +87,10 @@ _DEPLOYMENTS: dict[str, tuple[str, str, list[dict[str, Any]]]] = {
     "download": ("src/content_factory/flows/download/flow.py", "download_batch", _EVERY_15),
     "queries": ("src/content_factory/flows/queries/flow.py", "queries", _EVERY_15),
     "titles": ("src/content_factory/flows/titles/flow.py", "titles", _EVERY_10),
-    "supplier_refill": (
-        "src/content_factory/flows/supplier_refill/flow.py",
-        "supplier_refill",
-        _EVERY_15,
-    ),
-    "recipe_refill": (
-        "src/content_factory/flows/recipe_refill/flow.py",
-        "recipe_refill",
-        _EVERY_15,
-    ),
     "profiles_describe": (
         "src/content_factory/flows/profiles_describe/flow.py",
         "profiles_describe",
         _DAILY,
-    ),
-    "generator_recovery": (
-        "src/content_factory/flows/generator_recovery/flow.py",
-        "generator_recovery",
-        _EVERY_2,
-    ),
-    "content-factory-incidents-prune": (
-        "src/content_factory/flows/incidents/flow.py",
-        "content_factory_incidents_prune",
-        _DAILY,
-    ),
-    "llm_tick": ("src/content_factory/flows/llm_tick/flow.py", "llm_tick", _EVERY_10),
-    "local_tick": ("src/content_factory/flows/local_tick/flow.py", "local_tick", _EVERY_10),
-    "generate_tick": (
-        "src/content_factory/flows/generate_tick/flow.py",
-        "generate_tick",
-        _EVERY_10,
-    ),
-    "supplier_session": (
-        "src/content_factory/flows/supplier_session/flow.py",
-        "supplier_session",
-        _EVERY_15,
     ),
 }
 
@@ -118,7 +103,7 @@ def _deployment(name: str) -> dict[str, Any]:
     return next(item for item in _deployments() if item["name"] == name)
 
 
-def test_manifest_declares_the_fourteen_working_deployments() -> None:
+def test_manifest_declares_the_working_deployments() -> None:
     names = [item["name"] for item in _deployments()]
 
     assert names == list(_DEPLOYMENTS)
@@ -177,4 +162,4 @@ def test_step_run_is_not_a_deployment() -> None:
     names = {item["name"] for item in _deployments()}
 
     assert "step_run" not in names
-    assert (_ROOT / "src/content_factory/flows/step_run/flow.py").is_file()
+    assert not (_ROOT / "src/content_factory/flows/step_run").exists()

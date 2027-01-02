@@ -7,7 +7,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
 from tests.unit.common.profile_helpers import add_profile, add_recipe_profile
 
 from content_factory.db.connection import connect
@@ -23,7 +22,6 @@ from content_factory.exceptions.generator import ProfileError
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.cubes.contract import WorkType
 from content_factory.schemas.database.port import Connection
-from content_factory.schemas.steps.api import StepRunResponse
 from content_factory.schemas.steps.settings import (
     EMPTY_STATE,
     StepMode,
@@ -337,15 +335,6 @@ def test_record_tick_trips_and_alerts_a_dynamic_step(
     assert state.tripped_at == _NOW_TEXT
     assert state.trip_reason == verdict.reason
     assert sent and "llm_step" in sent[0]
-
-
-def test_step_run_response_is_frozen() -> None:
-    response = StepRunResponse(profile_id="profile_1", step="llm_step")
-
-    assert response.status == "started"
-    assert response.flow_run_id is None
-    with pytest.raises(ValidationError):
-        response.status = "started"  # type: ignore[misc]
 
 
 def test_list_step_views_logs_and_skips_a_broken_recipe_profile(

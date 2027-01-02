@@ -1,20 +1,19 @@
-"""Manual supplier run session: workers, servers, limits and rejects.
+"""Supplier session service: grouping, limits, retries and rejects.
 
-The session under test is supplier-agnostic. The H3 fixture proves the real
-recipe end to end: one worker rents one server, walks every step, destroys the
-server as soon as its batch is accepted and replaces a rejected artifact
-immediately. Synthetic photo suppliers with their own server profile prove the
-same core without any H3, ComfyUI or GPU identifier: grouping, worker formula,
-limits, retries and the manual API/flow entry points.
+The session under test is supplier-agnostic. Synthetic photo suppliers with
+their own server profile prove grouping, worker formula, limits, retries and
+the manual step controls without any H3, ComfyUI or GPU identifier.
 """
 
 from __future__ import annotations
 
-import importlib.util
+import importlib
 import os
 from collections.abc import Iterator, Mapping, Sequence
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -27,9 +26,6 @@ from content_factory.db import raw_pool as raw_pool_db
 from content_factory.db.connection import connect
 from content_factory.db.item_queries import list_items
 from content_factory.db.item_store import STATUS_DONE
-from content_factory.db.lock import GENERATOR_LOCK, lock_path, try_acquire
-from content_factory.db.server_journal import ServerJournal
-from content_factory.flows.supplier_session import flow as flow_module
 from content_factory.schemas.config.runtime import GeneratorConfig
 from content_factory.schemas.cubes.contract import (
     CubeContext,
@@ -40,45 +36,29 @@ from content_factory.schemas.cubes.contract import (
     CubeResult,
     WorkType,
 )
-from content_factory.schemas.steps.settings import SESSION_STEP, StepMode, default_settings
+from content_factory.schemas.steps.settings import SESSION_STEP, StepMode
 from content_factory.schemas.suppliers.registry import supplier_owner_id
 from content_factory.schemas.suppliers.session import SessionSettings, SessionStop
-from content_factory.services.cubes import CubeRegistry, StashCube
-from content_factory.services.cubes._local import VideoFacts
-from content_factory.services.cubes.server_tracker import PassServerTracker
-from content_factory.services.steps import build_supplier_cube_context
-from content_factory.services.steps.manual_run import run_step
-from content_factory.services.steps.pause import reset_mode
+from content_factory.services.cubes import CubeRegistry, ItemStatePort, StashCube
 from content_factory.services.suppliers.registry import get_supplier, list_suppliers
 from content_factory.services.suppliers.session import (
     SessionGroupReport,
     SessionReport,
+    _artifact_path,
+    _number,
+    _path_in,
+    _text,
+    enabled_suppliers,
     group_suppliers,
     run_supplier_session,
     server_profile,
     workers_needed,
 )
-from content_factory.services.suppliers.steps import (
-    reset_supplier_step,
-    update_supplier_step_mode,
-)
+from content_factory.services.suppliers.steps import update_supplier_step_mode
 
 _ROOT = Path(__file__).resolve().parents[3]
 _NOW = datetime(2026, 12, 28, 10, 0, tzinfo=UTC)
 _CONFIG = GeneratorConfig(target=4, refill_at=1)
-
-
-def _load_module(name: str, filename: str) -> Any:
-    """Load a sibling test module for its fakes and flow helpers."""
-    path = Path(__file__).parent / filename
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-_H3 = _load_module("_supplier_session_h3", "test_h3_video_supplier_recipe.py")
 
 
 @pytest.fixture(autouse=True)
@@ -99,10 +79,19 @@ def _connection(data_dir: Path) -> Any:
 
 
 def _context_factory(data_dir: Path) -> Any:
-    """Bind the test data directory to the supplier cube context builder."""
-    return lambda supplier, servers: build_supplier_cube_context(
-        data_dir, supplier, servers=servers
-    )
+    """Build a supplier cube context with a temporary work directory."""
+
+    def build(supplier: Any, servers: Any) -> CubeContext:
+        work_dir = data_dir / "work" / "suppliers" / supplier.id
+        work_dir.mkdir(parents=True, exist_ok=True)
+        return CubeContext(
+            data_dir=data_dir,
+            work_dir=work_dir,
+            state=ItemStatePort(),
+            servers=servers,
+        )
+
+    return build
 
 
 def _raw_items(data_dir: Path, supplier_id: str) -> list[Any]:
@@ -633,328 +622,6 @@ class _RejectShyProbe:
     def __init__(self) -> None:
         self.calls = 0
 
-    def __call__(self, path: Path, *, timeout: float | None = None) -> VideoFacts:
-        del timeout
-        assert path.is_file(), path
-        self.calls += 1
-        duration = 2.0 if "shy_refill-000001" in path.name else 5.0
-        return VideoFacts(
-            duration=duration,
-            width=1080,
-            height=1920,
-            has_video=True,
-            has_audio=False,
-            fps=24.0,
-        )
-
-
-class _FirstBadClef:
-    """Clef port rejecting the first item on its first frame only."""
-
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def scores(
-        self,
-        png: bytes,
-        questions: Mapping[str, Mapping[str, Any]],
-    ) -> dict[str, float]:
-        del png
-        self.calls += 1
-        answer = dict.fromkeys(questions, 0.0)
-        if self.calls == 1:
-            answer["quality"] = 0.9
-        return answer
-
-
-def _h3_session(
-    data_dir: Path,
-    *,
-    provider: Any,
-    comfy: Any,
-    shell: Any,
-    session: SessionSettings,
-    probe: Any = None,
-    clef: Any = None,
-) -> SessionReport:
-    """Run the real H3 fixture through the session core with injected ports."""
-    _H3._setup_supplier(data_dir)
-    journal = ServerJournal(data_dir / DB_DIR / DB_FILENAME)
-    registry = _H3._registry(
-        data_dir,
-        provider,
-        journal,
-        comfy,
-        shell,
-        probe=probe,
-        clef=clef,
-    )
-
-    def tracker_factory() -> PassServerTracker:
-        return PassServerTracker(
-            provider=provider,
-            journal=ServerJournal(data_dir / DB_DIR / DB_FILENAME),
-            sleep=lambda _seconds: None,
-            hold=True,
-        )
-
-    connection = _connection(data_dir)
-    try:
-        return run_supplier_session(
-            connection,
-            data_dir=data_dir,
-            config=_CONFIG,
-            session=session,
-            registry=registry,
-            tracker_factory=tracker_factory,
-            context_factory=_context_factory(data_dir),
-            now=_NOW,
-            sleep=lambda _seconds: None,
-        )
-    finally:
-        connection.close()
-
-
-def _h3_ports(data_dir: Path) -> tuple[Any, Any, Any, Any]:
-    provider = _H3._H3Provider()
-    remote = _H3._Remote(data_dir)
-    comfy = _H3._H3Comfy(remote, provider)
-    shell = _H3._H3Shell(remote, provider)
-    return provider, comfy, shell, remote
-
-
-def test_h3_session_rotates_servers_and_destroys_each_in_time(tmp_path: Path) -> None:
-    provider, comfy, shell, _remote = _h3_ports(tmp_path)
-
-    report = _h3_session(
-        tmp_path,
-        provider=provider,
-        comfy=comfy,
-        shell=shell,
-        session=_session(max_servers=1, items_per_server=2),
-    )
-
-    assert report.accepted == 4
-    assert report.rejected == 0
-    assert report.failed == 0
-    assert report.need_accepted == 4
-    assert report.workers == 1
-    assert report.groups[0].profile == "RTX 5090/img"
-    assert report.groups[0].stop_reason is SessionStop.TARGET
-    assert report.code == "done"
-    assert len(provider.created) == 2
-    assert provider.destroyed == ["c1", "c2"]
-    assert provider.instances == {}
-    assert len(_raw_items(tmp_path, "h3_video")) == 4
-    assert sorted(item.variant_id for item in _raw_items(tmp_path, "h3_video")) == [
-        "attractive",
-        "coquette",
-        "home",
-        "shy",
-    ]
-
-
-def test_h3_check_reject_is_stored_and_replaced_immediately(tmp_path: Path) -> None:
-    provider, comfy, shell, _remote = _h3_ports(tmp_path)
-    probe = _RejectShyProbe()
-
-    report = _h3_session(
-        tmp_path,
-        provider=provider,
-        comfy=comfy,
-        shell=shell,
-        session=_session(max_servers=1, items_per_server=2),
-        probe=probe,
-    )
-
-    assert probe.calls >= 4
-    assert report.accepted == 4
-    assert report.rejected == 1
-    assert report.failed == 0
-    assert report.groups[0].stop_reason is SessionStop.TARGET
-    assert report.code == "limit"
-    assert len(provider.created) == 2
-    assert provider.destroyed == ["c1", "c2"]
-    assert provider.instances == {}
-    reject = tmp_path / "rejects" / "h3_video" / "shy" / "refill-000001.mp4"
-    assert reject.is_file()
-    raw = _raw_items(tmp_path, "h3_video")
-    assert len(raw) == 4
-    assert {item.variant_id for item in raw} == {
-        "shy",
-        "attractive",
-        "coquette",
-        "home",
-    }
-    done = _items(tmp_path, supplier_owner_id("h3_video"), "done")
-    assert any(item.item_key == "refill-000002" for item in done)
-
-
-def test_h3_clef_reject_is_stored_and_replaced_immediately(tmp_path: Path) -> None:
-    provider, comfy, shell, _remote = _h3_ports(tmp_path)
-    clef = _FirstBadClef()
-
-    report = _h3_session(
-        tmp_path,
-        provider=provider,
-        comfy=comfy,
-        shell=shell,
-        session=_session(max_servers=1, items_per_server=2),
-        clef=clef,
-    )
-
-    assert clef.calls >= 1
-    assert report.accepted == 4
-    assert report.rejected == 1
-    assert report.failed == 0
-    assert report.groups[0].stop_reason is SessionStop.TARGET
-    assert report.code == "limit"
-    assert provider.instances == {}
-    assert len(provider.created) == len(provider.destroyed)
-    reject = tmp_path / "rejects" / "h3_video" / "shy" / "refill-000001.mp4"
-    assert reject.is_file()
-    raw = _raw_items(tmp_path, "h3_video")
-    assert len(raw) == 4
-    assert "shy" in {item.variant_id for item in raw}
-
-
-# --------------------------------------------------------------------------- #
-# Manual and scheduled entry points
-# --------------------------------------------------------------------------- #
-
-
-def _satisfied_supplier(data_dir: Path) -> str:
-    """Create a valid supplier whose only variant already has raw stock."""
-    supplier_id = "session_flow"
-    add_supplier(data_dir, supplier_id, target=1, refill_at=0)
-    connection = _connection(data_dir)
-    try:
-        raw_pool_db.insert_raw_item(
-            connection,
-            raw_id=f"{supplier_id}-raw",
-            supplier_id=supplier_id,
-            variant_id="main",
-            content_type="video",
-            path=f"raw/{supplier_id}/main/raw.bin",
-            meta={},
-            now=_NOW,
-        )
-        connection.commit()
-    finally:
-        connection.close()
-    return supplier_id
-
-
-def test_flow_is_skipped_when_the_generator_lock_is_busy(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _satisfied_supplier(tmp_path)
-    lock = try_acquire(lock_path(tmp_path / DB_DIR, GENERATOR_LOCK))
-    assert lock is not None
-
-    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("busy session must not run the core")
-
-    monkeypatch.setattr(flow_module, "run_supplier_session", forbidden)
-    try:
-        code = flow_module.supplier_session.fn(scheduled_tick=False, supplier="session_flow")
-    finally:
-        lock.release()
-
-    assert code == "generator_busy"
-
-
-def test_scheduled_flow_skips_manual_suppliers_and_runs_auto(
-    tmp_path: Path,
-) -> None:
-    supplier_id = _satisfied_supplier(tmp_path)
-    config = GeneratorConfig(target=0, refill_at=0)
-
-    assert flow_module.supplier_session.fn(scheduled_tick=True) == "skipped"
-
-    update_supplier_step_mode(
-        tmp_path,
-        supplier_id,
-        SESSION_STEP,
-        StepMode.AUTO,
-        config=config,
-    )
-    assert flow_module.supplier_session.fn(scheduled_tick=True) == "empty"
-
-    reset_supplier_step(tmp_path, supplier_id, SESSION_STEP, config=config)
-    assert flow_module.supplier_session.fn(scheduled_tick=True) == "skipped"
-
-
-def test_manual_flow_starts_the_session_even_in_manual_mode(
-    tmp_path: Path,
-) -> None:
-    _satisfied_supplier(tmp_path)
-
-    assert flow_module.supplier_session.fn(scheduled_tick=False) == "empty"
-
-
-def test_session_step_starts_the_session_deployment(tmp_path: Path) -> None:
-    supplier_id = _satisfied_supplier(tmp_path)
-    calls: list[tuple[str, dict[str, Any]]] = []
-
-    def starter(deployment: str, **kwargs: Any) -> dict[str, str]:
-        calls.append((deployment, kwargs))
-        return {"id": "run-1"}
-
-    response = run_step(
-        tmp_path,
-        "",
-        SESSION_STEP,
-        supplier=supplier_id,
-        starter=starter,
-    )
-
-    assert response.profile_id == supplier_owner_id(supplier_id)
-    assert response.step == SESSION_STEP
-    assert response.flow_run_id == "run-1"
-    assert calls == [
-        (
-            "supplier_session/supplier_session",
-            {
-                "parameters": {"scheduled_tick": False, "supplier": supplier_id},
-                "timeout": 0,
-            },
-        )
-    ]
-
-
-def test_session_step_mode_and_reset_use_its_own_default(
-    tmp_path: Path,
-) -> None:
-    supplier_id = _satisfied_supplier(tmp_path)
-    config = GeneratorConfig(target=0, refill_at=0)
-
-    updated = update_supplier_step_mode(
-        tmp_path,
-        supplier_id,
-        SESSION_STEP,
-        StepMode.AUTO,
-        config=config,
-    )
-    assert updated.step == SESSION_STEP
-    assert updated.mode is StepMode.AUTO
-
-    restored = reset_supplier_step(tmp_path, supplier_id, SESSION_STEP, config=config)
-    assert restored.mode is StepMode.MANUAL
-
-
-def test_session_step_defaults_to_manual_and_reset_restores_it() -> None:
-    owner = supplier_owner_id("feed")
-    defaults = default_settings(
-        owner, SESSION_STEP, GeneratorConfig(target=0, refill_at=0), WorkType.GENERATE
-    )
-
-    assert defaults.mode is StepMode.MANUAL
-    assert (defaults.target, defaults.refill_at, defaults.limit) == (0, 0, 1)
-    assert reset_mode(SESSION_STEP) is StepMode.MANUAL
-    assert reset_mode("gen_step") is StepMode.AUTO
-
 
 # --------------------------------------------------------------------------- #
 # Universal core
@@ -964,7 +631,6 @@ def test_session_step_defaults_to_manual_and_reset_restores_it() -> None:
 def test_session_core_has_no_supplier_specific_identifiers() -> None:
     sources = (
         _ROOT / "src" / "content_factory" / "services" / "suppliers" / "session.py",
-        _ROOT / "src" / "content_factory" / "flows" / "supplier_session" / "flow.py",
         _ROOT / "src" / "content_factory" / "schemas" / "suppliers" / "session.py",
     )
     forbidden = ("h3", "rtx 5090", "comfyui", "minimax", "video-uniq-engine")
@@ -1015,6 +681,144 @@ def test_session_report_codes_cover_empty_limit_and_done() -> None:
     assert empty.code == "empty"
     assert limited.code == "limit"
     assert SessionReport().code == "skipped"
+
+
+def test_server_profile_reads_nested_flat_and_missing_server_data(tmp_path: Path) -> None:
+    nested = make_variant(
+        "nested",
+        steps=[
+            {
+                "id": "server",
+                "cube": "server",
+                "inputs": {},
+                "config": {"profile": {"gpu": " 5090 ", "image": "img", "max_cost": 1.5}},
+            },
+            {
+                "id": "stash",
+                "cube": "stash",
+                "inputs": {},
+                "config": {"supplier_id": "nested", "type": "video"},
+            },
+        ],
+    )
+    add_supplier(tmp_path, "nested", variants={"main": nested})
+    profile = server_profile(get_supplier(tmp_path, "nested"))
+    assert (profile.gpu, profile.image, profile.max_cost) == ("5090", "img", 1.5)
+
+    flat = make_variant(
+        "flat",
+        steps=[
+            {
+                "id": "server",
+                "cube": "server",
+                "inputs": {},
+                "config": {"gpu": "A100", "image": "flat", "max_cost": True},
+            },
+            {
+                "id": "stash",
+                "cube": "stash",
+                "inputs": {},
+                "config": {"supplier_id": "flat", "type": "video"},
+            },
+        ],
+    )
+    add_supplier(tmp_path, "flat", variants={"main": flat})
+    profile = server_profile(get_supplier(tmp_path, "flat"))
+    assert (profile.gpu, profile.image, profile.max_cost) == ("A100", "flat", 0.0)
+
+    add_supplier(tmp_path, "plain")
+    assert server_profile(get_supplier(tmp_path, "plain")).gpu == ""
+
+
+def test_artifact_path_finds_only_existing_absolute_files(tmp_path: Path) -> None:
+    media = tmp_path / "clip.mp4"
+    media.write_bytes(b"video")
+
+    assert _artifact_path({"media": str(media)}) == media
+    assert _artifact_path({"files": [str(media)]}) == media
+    assert _artifact_path({"media": {"files": [str(media)]}}) == media
+    assert _artifact_path({"media": "relative.mp4"}) is None
+    assert _artifact_path({"media": str(tmp_path / "missing.mp4")}) is None
+    assert _artifact_path({}) is None
+
+
+def test_session_value_helpers_are_defensive() -> None:
+    assert _text(" value ") == "value"
+    assert _text(None) == ""
+    assert _number(2) == 2.0
+    assert _number(-1.5) == 0.0
+    assert _number(True) == 0.0
+    assert _number("3") == 0.0
+
+
+def test_session_clock_and_final_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    session_module = importlib.import_module("content_factory.services.suppliers.session")
+    assert session_module._utc_now().tzinfo is UTC
+
+    group = object()
+    shared = SimpleNamespace(accepted=1, group=group)
+
+    monkeypatch.setattr(session_module, "group_need", lambda *_args, **_kwargs: 0)
+    assert session_module._final_reason(object(), shared, 5) is SessionStop.TARGET
+
+    monkeypatch.setattr(session_module, "group_need", lambda *_args, **_kwargs: 2)
+    assert session_module._final_reason(object(), shared, 1) is SessionStop.TARGET
+    assert session_module._final_reason(object(), shared, 2) is SessionStop.NO_WORK
+
+
+def test_worker_connection_failure_counts_as_failed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_module = importlib.import_module("content_factory.services.suppliers.session")
+
+    def broken(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("no database")
+
+    class _SharedStub:
+        failed = 0
+
+        def add(self, *, failed: int = 0, **_values: Any) -> None:
+            self.failed += failed
+
+    shared = _SharedStub()
+    monkeypatch.setattr(session_module, "connect", broken)
+
+    assert session_module._worker_connection(tmp_path, 1, shared) is None
+    assert shared.failed == 1
+
+
+def test_enabled_suppliers_keeps_only_auto_session_steps(tmp_path: Path) -> None:
+    add_supplier(tmp_path, "auto", target=1, refill_at=0)
+    add_supplier(tmp_path, "manual", target=1, refill_at=0)
+    config = GeneratorConfig(target=1, refill_at=0)
+    update_supplier_step_mode(tmp_path, "auto", SESSION_STEP, StepMode.AUTO, config=config)
+    enabled = get_supplier(tmp_path, "auto")
+    disabled = get_supplier(tmp_path, "manual")
+    connection = _connection(tmp_path)
+    try:
+        assert enabled_suppliers(connection, (enabled, disabled), config) == (enabled,)
+    finally:
+        connection.close()
+
+
+def test_path_in_walks_mappings_and_lists(tmp_path: Path) -> None:
+    media = tmp_path / "clip.mp4"
+    media.write_bytes(b"video")
+
+    assert _path_in({"other": str(media)}) == media
+    assert _path_in([str(media)]) == media
+    assert _path_in("relative.mp4") is None
+    assert _path_in(str(tmp_path / "missing.mp4")) is None
+
+
+def test_replace_rejected_leaves_a_fulfilled_goal(monkeypatch: pytest.MonkeyPatch) -> None:
+    session_module = importlib.import_module("content_factory.services.suppliers.session")
+    shared = SimpleNamespace(limit_reason=lambda: None, lock=nullcontext())
+    monkeypatch.setattr(session_module, "variant_need", lambda *_args, **_kwargs: 0)
+
+    picked = SimpleNamespace(supplier=object(), variant=object())
+    session_module._replace_rejected(object(), shared, picked, _NOW)
 
 
 __all__: list[str] = []
