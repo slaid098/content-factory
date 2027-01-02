@@ -211,6 +211,29 @@ def count_claims(connection: Connection, raw_id: str) -> int:
     return 0 if row is None else int(row[0])
 
 
+def count_unclaimed_raw_items(
+    connection: Connection,
+    *,
+    supplier_id: str,
+    content_type: str,
+) -> int:
+    """Return supplier files of one type that no profile has claimed yet.
+
+    An item with at least one claim is already on its way to a profile, so the
+    supplier stock top-up must not count it as free.
+    """
+    row = connection.execute(
+        """
+        SELECT COUNT(*)
+        FROM raw_items AS r
+        WHERE r.supplier_id = ? AND r.content_type = ?
+          AND NOT EXISTS (SELECT 1 FROM raw_claims AS c WHERE c.raw_id = r.raw_id)
+        """,
+        (supplier_id, content_type),
+    ).fetchone()
+    return 0 if row is None else int(row[0])
+
+
 def get_claim_binding(
     connection: Connection,
     *,

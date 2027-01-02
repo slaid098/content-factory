@@ -47,29 +47,47 @@ def create_server(
     inet_up_cost: float,
     inet_down_cost: float,
     ssh_key: str,
+    contract_id: str | None = None,
     now: datetime,
 ) -> GenServer:
-    """Insert a ``renting`` server with its price and network costs."""
+    """Insert a ``renting`` server with its Vast.ai contract, price and costs.
+
+    ``ssh_key`` is optional: the new generation talks to ComfyUI over HTTP, so
+    an empty key is stored as ``None``. The contract is stored immediately when
+    the caller already knows it, otherwise the server would be invisible to the
+    teardown of the manager.
+    """
     identifier = _text(server_id, "server_id")
     moment = _iso(now)
     gpu_name = _text(gpu, "gpu")
     price = _non_negative_float(price_per_hour, "price_per_hour")
     up_cost = _non_negative_float(inet_up_cost, "inet_up_cost")
     down_cost = _non_negative_float(inet_down_cost, "inet_down_cost")
-    key = _text(ssh_key, "ssh_key")
+    key = ssh_key.strip()
+    contract = None if contract_id is None else _text(contract_id, "contract_id")
     connection.execute(
         """
         INSERT INTO gen_servers (
-            id, gpu, status, price_per_hour, inet_up_cost, inet_down_cost,
+            id, contract_id, gpu, status, price_per_hour, inet_up_cost, inet_down_cost,
             ssh_key, rented_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (identifier, gpu_name, SERVER_RENTING, price, up_cost, down_cost, key, moment),
+        (
+            identifier,
+            contract,
+            gpu_name,
+            SERVER_RENTING,
+            price,
+            up_cost,
+            down_cost,
+            key or None,
+            moment,
+        ),
     )
     return GenServer(
         id=identifier,
-        contract_id=None,
+        contract_id=contract,
         gpu=gpu_name,
         status=SERVER_RENTING,
         price_per_hour=price,
@@ -77,7 +95,7 @@ def create_server(
         inet_down_cost=down_cost,
         ip=None,
         port=None,
-        ssh_key=key,
+        ssh_key=key or None,
         rented_at=moment,
         active_at=None,
         last_health_at=None,
@@ -220,6 +238,44 @@ def active_server(connection: Connection, *, supplier_id: str | None = None) -> 
     query += " ORDER BY s.active_at DESC, s.id ASC LIMIT 1"
     row = connection.execute(query, params).fetchone()
     return None if row is None else _server_from_row(row)
+
+
+def to_kill_servers(connection: Connection) -> list[GenServer]:
+    """Return every server waiting for the manager to destroy it."""
+    rows = connection.execute(
+        f"SELECT {_server_columns()} FROM gen_servers WHERE status = ? "
+        "ORDER BY to_kill_at ASC, id ASC",
+        (SERVER_TO_KILL,),
+    ).fetchall()
+    return [_server_from_row(row) for row in rows]
+
+
+def live_servers(connection: Connection) -> list[GenServer]:
+    """Return the renting and active servers that occupy a ``max_servers`` slot."""
+    rows = connection.execute(
+        f"SELECT {_server_columns()} FROM gen_servers WHERE status IN (?, ?) "
+        "ORDER BY rented_at ASC, id ASC",
+        (SERVER_RENTING, SERVER_ACTIVE),
+    ).fetchall()
+    return [_server_from_row(row) for row in rows]
+
+
+def server_supplier_id(connection: Connection, server_id: str) -> str | None:
+    """Return the supplier of the first video assigned to a server.
+
+    A server is bound to a supplier through the work it took; a server without
+    assigned videos has no supplier to charge a failed rental to.
+    """
+    row = connection.execute(
+        """
+        SELECT supplier_id FROM gen_videos
+        WHERE server_id = ?
+        ORDER BY created_at ASC, key ASC
+        LIMIT 1
+        """,
+        (_text(server_id, "server_id"),),
+    ).fetchone()
+    return None if row is None else str(row[0])
 
 
 def purge_generation_older_than(
