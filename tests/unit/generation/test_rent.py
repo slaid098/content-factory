@@ -162,14 +162,24 @@ def test_supplier_override_lowers_server_ceiling_to_eighty_cents() -> None:
     [
         pytest.param({"gpu_name": "RTX 4090"}, id="foreign-gpu"),
         pytest.param({"gpu_ram": 16}, id="small-ram"),
+        pytest.param({"gpu_ram": None}, id="missing-ram"),
         pytest.param({"disk_space": 50}, id="small-disk"),
+        pytest.param({"disk_space": None}, id="missing-disk"),
         pytest.param({"inet_down": 499}, id="slow-internet"),
+        pytest.param({"inet_down": None}, id="missing-internet-speed"),
+        pytest.param({"inet_down": "fast"}, id="broken-internet-speed"),
         pytest.param({"inet_down_cost": 0.005}, id="expensive-download"),
+        pytest.param({"inet_down_cost": None}, id="missing-download-price"),
         pytest.param({"inet_up_cost": 0.005}, id="expensive-upload"),
+        pytest.param({"inet_up_cost": None}, id="missing-upload-price"),
         pytest.param({"reliability2": 0.79}, id="low-reliability"),
+        pytest.param({"reliability2": None}, id="missing-reliability"),
         pytest.param({"cuda_max_good": 12.5}, id="old-cuda"),
+        pytest.param({"cuda_max_good": None}, id="missing-cuda"),
         pytest.param({"dph_total": 1.01}, id="price-over-ceiling"),
+        pytest.param({"dph_total": None}, id="missing-price"),
         pytest.param({"id": ""}, id="no-id"),
+        pytest.param({"id": 0}, id="zero-id"),
     ],
 )
 def test_offer_fits_rejects_a_broken_offer(overrides: dict[str, Any]) -> None:
@@ -251,6 +261,16 @@ def test_rent_server_rents_the_cheapest_fitting_offer() -> None:
     assert provider.created[0]["offer_id"] == "7"
     assert provider.created[0]["env"] == {"OPEN_BUTTON_TOKEN": "comfy"}
     assert provider.queries[0]["dph_total"] == {"lte": 1.0}
+
+
+def test_numeric_offer_id_of_the_vast_cli_is_rented() -> None:
+    offer = _offer(id=43812)
+    provider = _Provider([offer])
+
+    assert offer_fits(offer, _server()) is True
+    rent_server(provider, _server(), items_per_server=_ITEMS, ssh_key="", now=_NOW)
+
+    assert provider.created[0]["offer_id"] == "43812"
 
 
 def test_rent_server_keeps_address_unknown_until_status_flow() -> None:

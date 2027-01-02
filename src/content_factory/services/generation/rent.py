@@ -80,16 +80,16 @@ def total_cost(
 def offer_fits(offer: Mapping[str, Any], server: SupplierServer) -> bool:
     """Return whether one offer passes every filter and price ceiling."""
     return (
-        _text(offer.get("id")) != ""
+        _offer_id(offer.get("id")) != ""
         and _text(offer.get("gpu_name")) in server.gpus
         and _cost(offer.get("dph_total")) <= server.max_cost_per_hour
         and _cost(offer.get("inet_down_cost")) <= server.max_inet_cost_per_gb
         and _cost(offer.get("inet_up_cost")) <= server.max_inet_cost_per_gb
-        and _cost(offer.get("inet_down")) >= server.inet_down
-        and _cost(offer.get("reliability2")) >= RELIABILITY_MIN
-        and _cost(offer.get("cuda_max_good")) >= CUDA_MIN
-        and _cost(offer.get("gpu_ram")) >= _DEFAULTS.gpu_ram
-        and _cost(offer.get("disk_space")) >= _DEFAULTS.disk_space
+        and _at_least(offer.get("inet_down"), server.inet_down)
+        and _at_least(offer.get("reliability2"), RELIABILITY_MIN)
+        and _at_least(offer.get("cuda_max_good"), CUDA_MIN)
+        and _at_least(offer.get("gpu_ram"), _DEFAULTS.gpu_ram)
+        and _at_least(offer.get("disk_space"), _DEFAULTS.disk_space)
     )
 
 
@@ -180,7 +180,7 @@ def _create_config(
     if ssh_key.strip():
         env["SSH_PUBLIC_KEY"] = ssh_key.strip()
     return {
-        "offer_id": _text(offer.get("id")),
+        "offer_id": _offer_id(offer.get("id")),
         "image": server.image,
         "disk": _DEFAULTS.disk_space,
         "env": env,
@@ -208,6 +208,12 @@ def _address(
     return _text(offer.get("public_ipaddr")) or None, None
 
 
+def _at_least(value: object, minimum: float) -> bool:
+    """Return whether a present finite number reaches *minimum*."""
+    number = _cost(value)
+    return math.isfinite(number) and number >= minimum
+
+
 def _cost(value: object) -> float:
     """Return a non-negative number, or infinity for a missing or broken one."""
     try:
@@ -215,6 +221,11 @@ def _cost(value: object) -> float:
     except (TypeError, ValueError):
         return math.inf
     return number if math.isfinite(number) and number >= 0 else math.inf
+
+
+def _offer_id(value: object) -> str:
+    """Return the offer id as text; the Vast CLI prints it as a number."""
+    return str(value or "").strip()
 
 
 def _text(value: object) -> str:
